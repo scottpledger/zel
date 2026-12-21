@@ -8,6 +8,7 @@ use crate::registry::KnownHashesMode;
 use crate::resolve::*;
 use crate::rt::{ExternalOptions, Rt};
 use std::collections::{BTreeMap, HashSet};
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use zel_options::parser::ParsedCommandOptions;
@@ -48,6 +49,7 @@ pub struct BzlmodConfig {
     pub bazel_version: String,
     pub experimental_repository_ctx_execute_wasm: bool,
     pub experimental_sibling_repository_layout: bool,
+    pub experimental_repo_remote_exec: bool,
     pub incompatible_enable_deprecated_label_apis: bool,
     pub incompatible_stop_exporting_language_modules: bool,
     pub incompatible_enable_proto_toolchain_resolution: bool,
@@ -373,6 +375,9 @@ impl BzlmodConfig {
             .filter(|s| !s.is_empty())
             .map(PathBuf::from)
             .unwrap_or_else(|| workspace.to_path_buf());
+        crate::remote_repo_cache::configure(output_base, parsed);
+        crate::remote_downloader::configure(output_base, parsed);
+        crate::repo_remote_exec::configure(output_base, parsed);
         let user_home = resolve_user_home(&client_env);
         let windows_mode = cfg!(windows);
         let abs = |p: &str| -> PathBuf {
@@ -406,11 +411,13 @@ impl BzlmodConfig {
         };
         let check = |n: &str, d: &str| -> Result<CheckMode, String> {
             let s = mode_str(n, d);
-            CheckMode::parse(&s).ok_or_else(|| format!("Invalid value '{s}' for --{n}"))
+            str::parse::<CheckMode>(&s)
+                .ok()
+                .ok_or_else(|| format!("Invalid value '{s}' for --{n}"))
         };
         let lockfile_mode = {
             let s = mode_str("lockfile_mode", "update");
-            LockfileMode::parse(&s).ok_or_else(|| format!("While parsing option --lockfile_mode={s}: Not a valid Lockfile mode: '{s}' (should be off, update, refresh or error)"))?
+            str::parse::<LockfileMode>(&s).ok().ok_or_else(|| format!("While parsing option --lockfile_mode={s}: Not a valid Lockfile mode: '{s}' (should be off, update, refresh or error)"))?
         };
         let mut override_repository = BTreeMap::new();
         for v in raw(parsed, "override_repository") {
@@ -646,6 +653,9 @@ impl BzlmodConfig {
             experimental_sibling_repository_layout: parsed
                 .get_bool("experimental_sibling_repository_layout")
                 .unwrap_or(false),
+            experimental_repo_remote_exec: parsed
+                .get_bool("experimental_repo_remote_exec")
+                .unwrap_or(false),
             incompatible_enable_deprecated_label_apis: parsed
                 .get_bool("incompatible_enable_deprecated_label_apis")
                 .unwrap_or(true),
@@ -710,6 +720,7 @@ impl BzlmodConfig {
             bazel_version,
             experimental_repository_ctx_execute_wasm,
             experimental_sibling_repository_layout,
+            experimental_repo_remote_exec,
             incompatible_enable_deprecated_label_apis,
             incompatible_stop_exporting_language_modules,
             incompatible_enable_proto_toolchain_resolution,
@@ -751,6 +762,7 @@ impl BzlmodConfig {
             bazel_version: o_bazel_version,
             experimental_repository_ctx_execute_wasm: o_experimental_repository_ctx_execute_wasm,
             experimental_sibling_repository_layout: o_experimental_sibling_repository_layout,
+            experimental_repo_remote_exec: o_experimental_repo_remote_exec,
             incompatible_enable_deprecated_label_apis: o_incompatible_enable_deprecated_label_apis,
             incompatible_stop_exporting_language_modules:
                 o_incompatible_stop_exporting_language_modules,
@@ -796,6 +808,7 @@ impl BzlmodConfig {
             && experimental_repository_ctx_execute_wasm
                 == o_experimental_repository_ctx_execute_wasm
             && experimental_sibling_repository_layout == o_experimental_sibling_repository_layout
+            && experimental_repo_remote_exec == o_experimental_repo_remote_exec
             && incompatible_enable_deprecated_label_apis
                 == o_incompatible_enable_deprecated_label_apis
             && incompatible_stop_exporting_language_modules
@@ -817,6 +830,7 @@ impl BzlmodConfig {
             distdirs: self.distdirs.clone(),
             repository_cache: self.repository_cache.clone(),
             repo_contents_cache: self.repo_contents_cache.clone(),
+            remote_repo_contents_cache: crate::remote_repo_cache::get(&self.output_base),
             disable_download: self.disable_download,
             override_repository: self.override_repository.clone(),
             downloader_rewriter: self.downloader_rewriter.clone(),
@@ -836,6 +850,8 @@ impl BzlmodConfig {
             experimental_repository_ctx_execute_wasm: self.experimental_repository_ctx_execute_wasm,
             isolated_extension_usages: self.isolated_extension_usages,
             experimental_sibling_repository_layout: self.experimental_sibling_repository_layout,
+            experimental_repo_remote_exec: self.experimental_repo_remote_exec,
+            repo_remote_executor: crate::repo_remote_exec::get(&self.output_base),
             incompatible_enable_deprecated_label_apis: self
                 .incompatible_enable_deprecated_label_apis,
             incompatible_stop_exporting_language_modules: self
@@ -1217,7 +1233,7 @@ impl Session {
                     Some(s) => crate::ctx::escape_input(s),
                     None => "\\0".to_string(),
                 };
-                marker_text.push_str(&format!("{k} {val}\n"));
+                let _ = writeln!(marker_text, "{k} {val}");
             }
             std::fs::write(&marker, &marker_text).map_err(|e| e.to_string())?;
             if is_reproducible && !is_local {
@@ -1460,9 +1476,9 @@ fn warn_lines(ws: &[String]) -> String {
 fn session_error(e: SessionError) -> CmdOutput {
     let mut s = warn_lines(&e.warnings);
     if e.message.starts_with("ERROR: ") || e.message.starts_with("INFO: ") {
-        s.push_str(&format!("{}\n", e.message));
+        let _ = writeln!(s, "{}", e.message);
     } else {
-        s.push_str(&format!("ERROR: {}\n", e.message));
+        let _ = writeln!(s, "ERROR: {}", e.message);
     }
     CmdOutput::fail(e.exit_code, s)
 }
@@ -1639,19 +1655,19 @@ pub fn run_fetch(cfg: BzlmodConfig, parsed: &ParsedCommandOptions) -> CmdOutput 
         Ok("All external dependencies fetched successfully.".into())
     })();
     for l in rt.take_log() {
-        err.push_str(&format!("{l}\n"));
+        let _ = writeln!(err, "{l}");
     }
     let _ = session.finish();
     match result {
         Ok(msg) => {
-            err.push_str(&format!("INFO: {msg}\n"));
+            let _ = writeln!(err, "INFO: {msg}");
             CmdOutput::ok(err)
         }
         Err((code, e)) => {
             if e.starts_with("ERROR: ") || e.starts_with("INFO: ") || e.starts_with("WARNING: ") {
-                err.push_str(&format!("{e}\n"));
+                let _ = writeln!(err, "{e}");
             } else {
-                err.push_str(&format!("ERROR: {e}\n"));
+                let _ = writeln!(err, "ERROR: {e}");
             }
             CmdOutput::fail(code, err)
         }
@@ -1712,8 +1728,7 @@ fn fetch_targets(
 
     // 2. Package loader and pattern resolver for target dependency closure analysis
     let loader = rt.package_loader();
-    let resolver =
-        zel_packages::resolve::PatternResolver::new(loader.clone(), working_dir_rel.clone());
+    let resolver = zel_packages::resolve::PatternResolver::new(loader, working_dir_rel.clone());
     // Negative patterns naming external repos must not make the resolver load (and so fetch) them.
     let resolve_inputs: Vec<String> = targets
         .iter()
@@ -1735,17 +1750,19 @@ fn fetch_targets(
         // `FetchCommand` reports `QUERY_EVALUATION_ERROR` (exit 2).
         let mut m = String::from("WARNING: Target pattern parsing failed.\n");
         for err in &outcome.errors {
-            m.push_str(&format!(
+            let _ = write!(
+                m,
                 "ERROR: Skipping '{}': {}\nERROR: {}\n",
                 err.pattern, err.message, err.message
-            ));
+            );
         }
         m.push_str("INFO: Elapsed time: 0.050s\nINFO: 0 processes.\nERROR: Build did NOT complete successfully");
         if let Some(err) = outcome.errors.first() {
-            m.push_str(&format!(
+            let _ = write!(
+                m,
                 "\nERROR: Fetching some target dependencies failed with errors: {}",
                 err.message
-            ));
+            );
         }
         return Err(m);
     }
@@ -1906,7 +1923,7 @@ pub fn run_vendor(cfg: BzlmodConfig, parsed: &ParsedCommandOptions) -> CmdOutput
             };
             *ok_msg.borrow_mut() =
                 format!("INFO: All external dependencies for {subject} vendored successfully.");
-            err.push_str(&format!("INFO: Vendoring dependencies for {subject}...\n"));
+            let _ = writeln!(err, "INFO: Vendoring dependencies for {subject}...");
             fetch_targets(&session, &targets, &working_dir_rel)?;
             names = rt.state_fetched();
             if lockfile_deps {
@@ -2022,19 +2039,19 @@ pub fn run_vendor(cfg: BzlmodConfig, parsed: &ParsedCommandOptions) -> CmdOutput
     })();
     let _ = vd;
     for l in rt.take_log() {
-        err.push_str(&format!("{l}\n"));
+        let _ = writeln!(err, "{l}");
     }
     let _ = session.finish();
     match result {
         Ok(_) => {
-            err.push_str(&format!("{}\n", ok_msg.borrow()));
+            let _ = writeln!(err, "{}", ok_msg.borrow());
             CmdOutput::ok(err)
         }
         Err(e) => {
             if e.starts_with("ERROR: ") || e.starts_with("INFO: ") || e.starts_with("WARNING: ") {
-                err.push_str(&format!("{e}\n"));
+                let _ = writeln!(err, "{e}");
             } else {
-                err.push_str(&format!("ERROR: {e}\n"));
+                let _ = writeln!(err, "ERROR: {e}");
             }
             CmdOutput::fail(EXIT_FETCH_FAILED, err)
         }
@@ -2188,7 +2205,7 @@ mod repo_env_tests {
     use super::*;
 
     fn env_of(client: &[(&str, &str)], args: &[&str]) -> BTreeMap<String, String> {
-        let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+        let args: Vec<String> = args.iter().map(std::string::ToString::to_string).collect();
         let parsed = ParsedCommandOptions::parse_for_command("build", &args).unwrap();
         let client = client
             .iter()
@@ -2342,7 +2359,7 @@ mod repo_env_tests {
     #[test]
     fn tilde_paths_expand_home_and_windows_userprofile() {
         let cfg_of = |client: &[(&str, &str)], args: &[&str]| -> BzlmodConfig {
-            let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+            let args: Vec<String> = args.iter().map(std::string::ToString::to_string).collect();
             let parsed = ParsedCommandOptions::parse_for_command("build", &args).unwrap();
             let client = client
                 .iter()
@@ -2680,7 +2697,7 @@ mod info_repository_cache_tests {
     use super::*;
 
     fn run(args: &[&str]) -> Option<PathBuf> {
-        let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+        let args: Vec<String> = args.iter().map(std::string::ToString::to_string).collect();
         let parsed = ParsedCommandOptions::parse_for_command("info", &args).unwrap();
         info_repository_cache(
             &parsed,
@@ -2706,7 +2723,7 @@ mod allow_yanked_tests {
     use super::parse_allowed_yanked_versions as parse;
 
     fn flags(v: &[&str]) -> Vec<String> {
-        v.iter().map(|s| s.to_string()).collect()
+        v.iter().map(std::string::ToString::to_string).collect()
     }
 
     #[test]

@@ -67,13 +67,17 @@ pub enum CheckMode {
     Error,
 }
 
-impl CheckMode {
-    pub fn parse(s: &str) -> Option<CheckMode> {
+impl CheckMode {}
+
+impl std::str::FromStr for CheckMode {
+    type Err = zel_util::invalid_value::InvalidValue;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s.to_ascii_lowercase().as_str() {
-            "off" => Some(CheckMode::Off),
-            "warning" => Some(CheckMode::Warning),
-            "error" => Some(CheckMode::Error),
-            _ => None,
+            "off" => Ok(CheckMode::Off),
+            "warning" => Ok(CheckMode::Warning),
+            "error" => Ok(CheckMode::Error),
+            _ => Err(zel_util::invalid_value::InvalidValue),
         }
     }
 }
@@ -464,7 +468,7 @@ impl Ctx<'_> {
         // Unit tests build registries that only hold the modules under test; they keep the lenient
         // behaviour (dependencies the registries do not know are dropped) unless `STRICT_BAZEL_TOOLS` is set.
         #[cfg(test)]
-        if !STRICT_BAZEL_TOOLS.with(|h| h.get()) {
+        if !STRICT_BAZEL_TOOLS.with(std::cell::Cell::get) {
             let urls = self.default_registry_urls();
             let mut keep = Vec::new();
             for (n, k) in std::mem::take(&mut m.deps) {
@@ -501,7 +505,7 @@ impl Ctx<'_> {
         // Hermetic unit tests (no network) drop bazel_tools' own extension repositories
         // (remote_coverage_tools downloads an archive); see `HERMETIC_BAZEL_TOOLS`.
         #[cfg(test)]
-        if HERMETIC_BAZEL_TOOLS.with(|h| h.get()) {
+        if HERMETIC_BAZEL_TOOLS.with(std::cell::Cell::get) {
             m.extension_usages.clear();
         }
         m.execution_platforms_to_register.clear();
@@ -523,26 +527,23 @@ impl Ctx<'_> {
         if let Some(ModuleOverride::NonRegistry(spec)) = &ov {
             let dir = self.non_registry_module_dir(&key.name, spec)?;
             let mf = dir.join("MODULE.bazel");
-            let content = match read_file(&mf) {
-                Some(c) => c,
-                None => {
-                    // The repository fetch of the override fails first when the directory is not a repo at all.
-                    let is_repo = ["MODULE.bazel", "REPO.bazel", "WORKSPACE", "WORKSPACE.bazel"]
-                        .iter()
-                        .any(|f| dir.join(f).exists());
-                    if !is_repo {
-                        return Err(format!(
+            let Some(content) = read_file(&mf) else {
+                // The repository fetch of the override fails first when the directory is not a repo at all.
+                let is_repo = ["MODULE.bazel", "REPO.bazel", "WORKSPACE", "WORKSPACE.bazel"]
+                    .iter()
+                    .any(|f| dir.join(f).exists());
+                if !is_repo {
+                    return Err(format!(
                             "fetching {n}+: java.io.IOException: No MODULE.bazel, REPO.bazel, or WORKSPACE file found in {{OUTPUT_BASE}}/external/{n}+",
                             n = key.name
                         ));
-                    }
-                    return Err(format!(
-                        "MODULE.bazel expected but not found at {}",
-                        mf.display()
-                    ));
                 }
+                return Err(format!(
+                    "MODULE.bazel expected but not found at {}",
+                    mf.display()
+                ));
             };
-            let dir2 = dir.clone();
+            let dir2 = dir;
             let opts = ModuleFileOptions {
                 key: key.clone(),
                 ignore_dev_deps: true,
@@ -783,7 +784,7 @@ fn eval_root(
             Some(i) => r.module.extension_usages.remove(i),
             None => ExtensionUsage {
                 bzl_file: "//:MODULE.bazel".into(),
-                extension_name: ext.clone(),
+                extension_name: ext,
                 isolation_key: None,
                 proxies: vec![],
                 tags: vec![],
@@ -855,7 +856,7 @@ fn eval_root(
     for b in builtin_modules() {
         if !overrides.iter().any(|(n, _)| *n == b) {
             overrides.push((
-                b.clone(),
+                b,
                 ModuleOverride::NonRegistry(RepoSpec::new(LOCAL_BZL, "local_repository", vec![])),
             ));
         }
@@ -980,7 +981,7 @@ fn discover(ctx: &mut Ctx, root: &InterimModule) -> Result<Discovered, ResolveEr
                     chain.reverse();
                     let chain_s = chain
                         .iter()
-                        .map(|c| c.to_string())
+                        .map(std::string::ToString::to_string)
                         .collect::<Vec<_>>()
                         .join(" -> ");
                     ResolveError {
@@ -1253,7 +1254,7 @@ fn select(
                         from.map(|f| f.to_string()).unwrap_or_default(),
                         key,
                         key.name,
-                        versions.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(", ")
+                        versions.iter().map(std::string::ToString::to_string).collect::<Vec<_>>().join(", ")
                     ));
                 }
             }
@@ -1314,9 +1315,8 @@ fn select(
             break;
         }
     }
-    let choice_map = match winning_choices {
-        Some(c) => c,
-        None => return Err(first_err.unwrap()),
+    let Some(choice_map) = winning_choices else {
+        return Err(first_err.unwrap());
     };
     let pruned = walk(true, &choice_map)?;
     let mut unpruned = OrderedMap::new();
@@ -1475,7 +1475,7 @@ pub fn resolve(opts: &ResolveOptions) -> Result<Resolution, ResolveError> {
                     "For repository '{}', the root module requires module version {}, but got {} in the resolved dependency graph. Please update the version in your MODULE.bazel or set --check_direct_dependencies=off",
                     rn,
                     dk,
-                    resolved.map(|k| k.to_string()).unwrap_or_else(|| "null".into())
+                    resolved.map(std::string::ToString::to_string).unwrap_or_else(|| "null".into())
                 );
                 if opts.check_direct_dependencies == CheckMode::Warning {
                     ctx.warnings.push(msg);
@@ -1556,7 +1556,7 @@ pub fn resolve(opts: &ResolveOptions) -> Result<Resolution, ResolveError> {
                     .known_hashes
                     .as_ref()
                     .and_then(|kh| kh.get(&source_url))
-                    .is_some_and(|h| h.is_some());
+                    .is_some_and(std::option::Option::is_some);
                 if is_source_locked {
                     None
                 } else {
@@ -1780,7 +1780,7 @@ pub fn resolve(opts: &ResolveOptions) -> Result<Resolution, ResolveError> {
         loop {
             let cand = unique_name_candidate(&id, attempt);
             if taken.insert(cand.clone()) {
-                unique.insert(id.clone(), cand);
+                unique.insert(id, cand);
                 break;
             }
             attempt += 1;

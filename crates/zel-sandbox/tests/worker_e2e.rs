@@ -420,7 +420,7 @@ fn worker_no_tools_and_allowlist_enforcement() {
     let s = worker_spawn(&env, "a.out", "1", &[], &[]);
     assert!(!r.can_exec(&s), "TestWorker not in allowlist");
 
-    let mut s_allowed = s.clone();
+    let mut s_allowed = s;
     s_allowed.mnemonic = "AllowedMnemonic".into();
     assert!(r.can_exec(&s_allowed));
 

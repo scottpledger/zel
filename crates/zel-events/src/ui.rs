@@ -22,6 +22,7 @@
 
 use crate::{Event, EventHandler, EventKind};
 use std::collections::{BTreeMap, HashSet};
+use std::fmt::Write as _;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -71,13 +72,17 @@ pub enum TriState {
     Auto,
 }
 
-impl TriState {
-    pub fn parse(s: &str) -> Option<Self> {
+impl TriState {}
+
+impl std::str::FromStr for TriState {
+    type Err = zel_util::invalid_value::InvalidValue;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s.to_ascii_lowercase().as_str() {
-            "yes" | "true" | "1" | "y" | "t" => Some(Self::Yes),
-            "no" | "false" | "0" | "n" | "f" => Some(Self::No),
-            "auto" => Some(Self::Auto),
-            _ => None,
+            "yes" | "true" | "1" | "y" | "t" => Ok(Self::Yes),
+            "no" | "false" | "0" | "n" | "f" => Ok(Self::No),
+            "auto" => Ok(Self::Auto),
+            _ => Err(zel_util::invalid_value::InvalidValue),
         }
     }
 }
@@ -100,8 +105,9 @@ pub fn parse_event_filters(values: &[String]) -> Result<HashSet<EventKind>, Stri
                     continue;
                 }
                 let name = part.trim_start_matches(['+', '-']);
-                let kind = EventKind::from_name(name)
-                    .ok_or_else(|| format!("Not a valid event kind: '{name}'"))?;
+                let kind = name
+                    .parse::<EventKind>()
+                    .map_err(|_| format!("Not a valid event kind: '{name}'"))?;
                 if part.starts_with('-') {
                     f.insert(kind);
                     unf.remove(&kind);
@@ -190,10 +196,14 @@ impl UiOptions {
                 .map_err(|_| format!("bad --show_progress_rate_limit: {v}"))?;
         }
         if let Some(v) = get("color") {
-            o.color = TriState::parse(&v).ok_or_else(|| format!("bad --color value: {v}"))?;
+            o.color = str::parse::<TriState>(&v)
+                .ok()
+                .ok_or_else(|| format!("bad --color value: {v}"))?;
         }
         if let Some(v) = get("curses") {
-            o.curses = TriState::parse(&v).ok_or_else(|| format!("bad --curses value: {v}"))?;
+            o.curses = str::parse::<TriState>(&v)
+                .ok()
+                .ok_or_else(|| format!("bad --curses value: {v}"))?;
         }
         if let Some(v) = get("terminal_columns").and_then(|v| v.parse().ok()) {
             o.terminal_columns = v;
@@ -223,7 +233,7 @@ impl UiOptions {
             };
         }
         if let Some(v) = get("terminal_hyperlinks") {
-            o.terminal_hyperlinks = TriState::parse(&v).unwrap_or(TriState::No);
+            o.terminal_hyperlinks = str::parse::<TriState>(&v).ok().unwrap_or(TriState::No);
         }
         o.quiet = b(get("quiet"), false);
         let filters = get_all("ui_event_filters");
@@ -309,7 +319,7 @@ pub trait OutErr: Send + Sync {
     fn flush(&self) {}
 }
 
-/// Buffers output in memory; drain with [`BufferOutErr::take_err`]/[`take_out`].
+/// Buffers output in memory; drain with [`BufferOutErr::take_err`]/[`BufferOutErr::take_out`].
 #[derive(Default)]
 pub struct BufferOutErr {
     out: Mutex<Vec<u8>>,
@@ -874,7 +884,8 @@ impl UiStateTracker {
             }
         );
         if self.aspects_configured > 0 {
-            s.push_str(&format!(
+            let _ = write!(
+                s,
                 ", {} {}",
                 format_count(self.aspects_configured),
                 if self.aspects_configured == 1 {
@@ -882,7 +893,7 @@ impl UiStateTracker {
                 } else {
                     "aspect applications"
                 }
-            ));
+            );
         }
         s
     }
@@ -891,12 +902,13 @@ impl UiStateTracker {
         let progress = format!("{} packages loaded", format_count(self.packages_completed));
         let mut activity = String::new();
         if let Some(first) = self.pending_packages.first() {
-            activity.push_str(&format!("currently loading: {first}"));
+            let _ = write!(activity, "currently loading: {first}");
             if self.pending_packages.len() > 1 {
-                activity.push_str(&format!(
+                let _ = write!(
+                    activity,
                     " ... ({} packages)",
                     format_count(self.pending_packages.len() as u64)
-                ));
+                );
             }
         }
         (progress, activity)
@@ -908,9 +920,9 @@ impl UiStateTracker {
         let mut work = format!("Analyzed {}", self.additional_message);
         if self.package_progress {
             let (p, _) = self.package_progress_state();
-            work.push_str(&format!(" ({p}"));
+            let _ = write!(work, " ({p}");
             if self.analysis_progress {
-                work.push_str(&format!(", {}", self.analysis_progress_string()));
+                let _ = write!(work, ", {}", self.analysis_progress_string());
             }
             work.push(')');
         }
@@ -933,18 +945,20 @@ impl UiStateTracker {
             if self.failed_tests == 0 {
                 s.push_str(" successfully");
             } else {
-                s.push_str(&format!(
+                let _ = write!(
+                    s,
                     ", {}{} FAILED",
                     self.failed_tests,
                     pluralize(" test", self.failed_tests)
-                ));
+                );
             }
             if !self.new_stats_summary {
-                s.push_str(&format!(
+                let _ = write!(
+                    s,
                     ", {}{}",
                     self.actions_completed,
                     pluralize(" total action", self.actions_completed)
-                ));
+                );
             }
             Event::info(s)
         } else {
@@ -1028,7 +1042,7 @@ impl UiStateTracker {
             group(self.exclusive_tests + self.enqueued_actions.max(self.actions_completed))
         );
         if count != 1 {
-            s.push_str(&format!("Still waiting for {count} jobs to complete:"));
+            let _ = write!(s, "Still waiting for {count} jobs to complete:");
         } else {
             s.push_str("Still waiting for 1 job to complete:");
         }
@@ -1041,7 +1055,7 @@ impl UiStateTracker {
                 .filter(|a| a.status == status)
                 .collect();
             actions.sort_by_key(|a| a.status_nanos);
-            s.push_str(&format!("\n      {status}:"));
+            let _ = write!(s, "\n      {status}:");
             let truncate = actions.len() > MAX_LINES;
             let shown = if truncate {
                 MAX_LINES - 1
@@ -1050,13 +1064,14 @@ impl UiStateTracker {
             };
             for a in &actions[..shown] {
                 let run_secs = now.saturating_sub(a.status_nanos) / 1_000_000_000;
-                s.push_str(&format!("\n        {}, {run_secs} s", a.message));
+                let _ = write!(s, "\n        {}, {run_secs} s", a.message);
             }
             if truncate {
-                s.push_str(&format!(
+                let _ = write!(
+                    s,
                     "\n        ... {} more jobs",
                     actions.len() - MAX_LINES + 1
-                ));
+                );
             }
         }
         Some(s)
@@ -1324,7 +1339,7 @@ impl UiStateTracker {
             postfix = format!("; {secs}s");
         }
         if let Some(s) = &strategy {
-            postfix.push_str(&format!(" {s}"));
+            let _ = write!(postfix, " {s}");
         }
         let message = a.message.clone();
         let progress = Self::describe_action_progress(a, 0);
@@ -1523,7 +1538,7 @@ impl UiStateTracker {
                         if self.target_width == 0 { 0 } else { w },
                         None,
                     );
-                    msg.push_str(&format!(" ... ({})", self.count_actions().trim_start()));
+                    let _ = write!(msg, " ... ({})", self.count_actions().trim_start());
                     doc.normal().append(&format!(" {msg}"));
                 } else {
                     doc.normal()
@@ -2042,7 +2057,7 @@ impl UiEventHandler {
                     t.raw(&self.timestamp());
                 }
                 Self::set_kind_color(&mut t, event.kind);
-                t.raw(&format!("{}: ", event.kind.name()));
+                t.raw(&format!("{}: ", event.kind));
                 t.reset();
                 if let Some(loc) = &event.location {
                     t.raw(&format!("{}: ", self.format_location(loc)));
@@ -2218,12 +2233,12 @@ impl UiEventHandler {
 
     pub fn main_repo_mapping_computation_started(&self) {
         self.with_state(|st| st.build_running = true);
-        self.phase_changed(|t| t.main_repo_mapping_computation_started());
+        self.phase_changed(UiStateTracker::main_repo_mapping_computation_started);
     }
 
     pub fn build_started(&self) {
         self.with_state(|st| st.build_running = true);
-        self.phase_changed(|t| t.build_started());
+        self.phase_changed(UiStateTracker::build_started);
     }
 
     pub fn loading_started(&self, with_package_progress: bool) {
@@ -2231,7 +2246,7 @@ impl UiEventHandler {
     }
 
     pub fn configuration_started(&self) {
-        self.phase_changed(|t| t.configuration_started());
+        self.phase_changed(UiStateTracker::configuration_started);
     }
 
     pub fn loading_complete(&self, labels: &[String]) {
@@ -2255,7 +2270,7 @@ impl UiEventHandler {
     }
 
     pub fn execution_phase_started(&self) {
-        self.phase_changed(|t| t.execution_phase_started());
+        self.phase_changed(UiStateTracker::execution_phase_started);
     }
 
     pub fn package_loading_started(&self, pkg: &str) {
@@ -3028,13 +3043,16 @@ mod tests {
         ]
         .into_iter()
         .collect();
-        let o = UiOptions::from_flags(&|n| map.get(n).map(|s| s.to_string()), &|n| {
-            if n == "ui_event_filters" {
-                vec!["-debug".to_string()]
-            } else {
-                vec![]
-            }
-        })
+        let o = UiOptions::from_flags(
+            &|n| map.get(n).map(std::string::ToString::to_string),
+            &|n| {
+                if n == "ui_event_filters" {
+                    vec!["-debug".to_string()]
+                } else {
+                    vec![]
+                }
+            },
+        )
         .unwrap();
         assert!(o.use_color() && !o.use_cursor_control() && !o.show_progress);
         assert_eq!(o.terminal_columns, 120);

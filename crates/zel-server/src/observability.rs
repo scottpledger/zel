@@ -18,6 +18,7 @@
 
 use crate::exec_phase::{opt_all, opt_last};
 use std::collections::HashSet;
+use std::fmt::Write as _;
 use std::sync::Arc;
 use std::time::Instant;
 use zel_analysis::ConfiguredTarget;
@@ -44,6 +45,8 @@ struct ActionSpan {
     mnemonic: String,
     runner: String,
     description: String,
+    /// The owning target's label (`ActionOwner.getLabel`), when there is one.
+    target_label: String,
     inputs: Vec<String>,
     outputs: Vec<String>,
 }
@@ -139,6 +142,64 @@ fn is_process_summary(body: &str) -> bool {
                 || rest.starts_with("processes")
                 || rest.starts_with("process."))
     })
+}
+
+/// `--experimental_execution_graph_log_dep_type`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum ExecutionGraphDeps {
+    None,
+    Runfiles,
+    All,
+}
+
+/// `ExecutionGraphModule`: length-delimited `execution_graph.Node` records, one per executed
+/// action, with a dense index and the producers of its inputs as `dependent_index` when
+/// dependencies are logged.
+fn execution_graph_dump(spans: &[ActionSpan], deps: ExecutionGraphDeps) -> Vec<u8> {
+    fn varint(mut v: u64, out: &mut Vec<u8>) {
+        while v >= 0x80 {
+            out.push((v as u8 & 0x7f) | 0x80);
+            v >>= 7;
+        }
+        out.push(v as u8);
+    }
+    let mut producer: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for (i, s) in spans.iter().enumerate() {
+        for o in &s.outputs {
+            producer.entry(o.as_str()).or_insert(i);
+        }
+    }
+    let mut out = Vec::new();
+    for (i, s) in spans.iter().enumerate() {
+        let duration = (s.end_millis - s.start_millis).max(0);
+        let mut metrics = zel_proto::dynamic::Msg::new("execution_graph.Metrics");
+        metrics.set_int("start_timestamp_millis", s.start_millis);
+        metrics.set_int("duration_millis", duration);
+        metrics.set_int("process_millis", duration);
+        let mut node = zel_proto::dynamic::Msg::new("execution_graph.Node");
+        node.set_str("description", s.description.clone());
+        if deps != ExecutionGraphDeps::None {
+            node.set_int("index", i as i64);
+        }
+        node.set_str("target_label", s.target_label.clone());
+        node.set_str("mnemonic", s.mnemonic.clone());
+        node.set_msg("metrics", metrics);
+        if deps != ExecutionGraphDeps::None {
+            let mut seen = HashSet::new();
+            for inp in &s.inputs {
+                if let Some(&p) = producer.get(inp.as_str()) {
+                    if p != i && seen.insert(p) {
+                        node.set_int("dependent_index", p as i64);
+                    }
+                }
+            }
+        }
+        node.set_str("runner", s.runner.clone());
+        let bytes = node.encode_to_vec();
+        varint(bytes.len() as u64, &mut out);
+        out.extend_from_slice(&bytes);
+    }
+    out
 }
 
 /// `ActionExecutionInactivityWatchdog`: reports "Still waiting for N jobs to complete:" when no
@@ -512,6 +573,8 @@ pub(crate) struct BuildObserver {
     critical_path_profiling: bool,
     /// `--experimental_stats_summary`.
     stats_summary: bool,
+    /// `--experimental_enable_execution_graph_log`: the dump file and the dependency level.
+    execution_graph: Option<(String, ExecutionGraphDeps)>,
     /// Elapsed seconds of a withheld `Elapsed time` line, awaiting the process summary.
     pending_elapsed: std::sync::Mutex<Option<f64>>,
     memory_profile: bool,
@@ -647,6 +710,7 @@ impl ActionListener for ActionObserver {
             mnemonic: a.mnemonic.clone(),
             runner: runner_name,
             description: a.progress_message.clone(),
+            target_label: a.owner.clone(),
             inputs: a.inputs.iter().map(|(p, _)| p.clone()).collect(),
             outputs: a.outputs.clone(),
         });
@@ -663,7 +727,7 @@ impl ActionListener for ActionObserver {
                     let candidate = format!("{er}/{rel}");
                     std::fs::metadata(&candidate)
                         .ok()
-                        .filter(|m| m.is_file())
+                        .filter(std::fs::Metadata::is_file)
                         .map(|_| candidate)
                 } else {
                     None
@@ -720,6 +784,13 @@ impl ActionListener for ActionObserver {
                     return f;
                 }
                 let full = std::path::Path::new(&execroot).join(path);
+                // An unresolved symlink is logged as the link itself, never as its target.
+                if a.unresolved_symlinks.contains(path) {
+                    if let Ok(t) = std::fs::read_link(&full) {
+                        f.symlink_target = t.to_string_lossy().into_owned();
+                    }
+                    return f;
+                }
                 // Follow symlinks: execroot inputs are usually links to the real files, and
                 // only a link that cannot be resolved is recorded by its target.
                 match std::fs::metadata(&full) {
@@ -773,6 +844,7 @@ impl ActionListener for ActionObserver {
                 .collect();
             log.log(&SpawnRecord {
                 runfiles_trees,
+                platform: log.platform_for(&a.execution_info),
                 args: a.argv.clone(),
                 env: a.env.clone(),
                 inputs: files(&a.inputs),
@@ -801,16 +873,17 @@ impl ActionListener for ActionObserver {
                     _ => "local".into(),
                 },
                 cache_hit: r.cache_hit,
-                status: if !r.spawn_status.is_empty() {
-                    r.spawn_status.clone()
+                status: if r.spawn_status.is_some() {
+                    r.spawn_status
                 } else if r.exit_code == 0 {
-                    String::new()
+                    None
                 } else {
-                    "NON_ZERO_EXIT".into()
+                    Some(zel_util::spawn_status::SpawnFailureStatus::NonZeroExit)
                 },
                 exit_code: r.exit_code,
                 total_time_ms: Some(r.wall_time_ms as i64),
-                ..Default::default()
+                action_digest: r.spawn_digest.clone(),
+                executor_hostname: r.executor_hostname.clone().unwrap_or_default(),
             });
         }
     }
@@ -1050,6 +1123,11 @@ impl BuildObserver {
 
         // Execution logs.
         let mut exec_opts = ExecLogOptions::from_flags(&get);
+        exec_opts.default_exec_properties = get_all("remote_default_exec_properties")
+            .iter()
+            .filter_map(|v| v.split_once('='))
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
         // Digests are computed with the server's digest function, so label them with it.
         exec_opts.hash_function_name = zel_exec::digest::server_digest_function()
             .name()
@@ -1149,6 +1227,61 @@ impl BuildObserver {
         let critical_path_profiling =
             parse_bool("experimental_enable_critical_path_profiling", true);
         let stats_summary = parse_bool("experimental_stats_summary", false);
+        // `WorkspaceRuleModule.beforeCommand`: the log of repository / extension operations is
+        // created up front, relative to the client's working directory.
+        {
+            let log_path = get("experimental_workspace_rules_log_file").filter(|p| !p.is_empty());
+            let opened = match log_path {
+                Some(p) => {
+                    let base = if working_dir.is_empty() {
+                        workspace_dir
+                    } else {
+                        working_dir
+                    };
+                    // `PathFragmentConverter` already expanded a leading `~` with the client's home.
+                    let full = std::path::Path::new(base).join(p);
+                    zel_bzlmod::workspace_log::set_log_file(Some(&full)).map_err(|e| e.to_string())
+                }
+                None => zel_bzlmod::workspace_log::set_log_file(None).map_err(|e| e.to_string()),
+            };
+            if let Err(e) = opened {
+                setup_errors.push(e);
+            }
+        }
+        // `ExecutionGraphModule` (build only): the log is written to the output base unless
+        // `--experimental_execution_graph_log_path` names another file.
+        let execution_graph = if command == "build" {
+            let path = get("experimental_execution_graph_log_path").unwrap_or_default();
+            if parse_bool("experimental_enable_execution_graph_log", false) {
+                let path = if path.trim().is_empty() {
+                    "execution_graph_dump.proto.zst".to_string()
+                } else {
+                    path
+                };
+                let deps = match get("experimental_execution_graph_log_dep_type")
+                    .map(|v| v.to_ascii_lowercase())
+                    .as_deref()
+                {
+                    Some("all") => ExecutionGraphDeps::All,
+                    Some("runfiles") => ExecutionGraphDeps::Runfiles,
+                    _ => ExecutionGraphDeps::None,
+                };
+                Some((
+                    std::path::Path::new(output_base)
+                        .join(path)
+                        .to_string_lossy()
+                        .into_owned(),
+                    deps,
+                ))
+            } else {
+                if !path.trim().is_empty() {
+                    setup_errors.push("experimental_execution_graph_log_path cannot be set when experimental_enable_execution_graph_log is false".to_string());
+                }
+                None
+            }
+        } else {
+            None
+        };
         ui.set_new_stats_summary(stats_summary);
         let progress_report_interval = get("progress_report_interval")
             .and_then(|v| v.trim().parse::<i32>().ok())
@@ -1225,6 +1358,7 @@ impl BuildObserver {
             watchdog: std::sync::Mutex::new(None),
             critical_path_profiling,
             stats_summary,
+            execution_graph,
             pending_elapsed: Default::default(),
             memory_profile,
             namer: std::sync::Mutex::new(bep::ArtifactGroupNamer::new()),
@@ -1681,7 +1815,7 @@ impl BuildObserver {
             // for test rules, the declared size.
             let target = targets.iter().find(|t| t.label() == &ct.label);
             let kind = target
-                .map(|t| t.target_kind())
+                .map(zel_packages::Target::target_kind)
                 .unwrap_or_else(|| format!("{} rule", ct.rule_class));
             let mut tags: Vec<String> = Vec::new();
             let mut test_size: Option<&'static str> = None;
@@ -2012,11 +2146,12 @@ impl BuildObserver {
                 if let Some(i) = rest.rfind(", ") {
                     let tail = &rest[i + 2..];
                     if tail.ends_with(" total action") || tail.ends_with(" total actions") {
-                        out.push_str(&format!(
+                        let _ = write!(
+                            out,
                             "INFO: Build completed{}{}",
                             &rest[..i],
                             &line[body.len()..]
-                        ));
+                        );
                         continue;
                     }
                 }
@@ -2183,6 +2318,7 @@ impl BuildObserver {
         }
         // Stop collecting once loading is over; the recorder is read for the BEP below.
         crate::package_metrics::remove_listener();
+        let _ = zel_bzlmod::workspace_log::set_log_file(None);
         // `PackageMetricsModule.afterCommand` -> `ExtremaPackageMetricsRecorder.loadingFinished`.
         for line in self.package_metrics.lock().unwrap().log_lines() {
             let _ = zel_exec::layout::append_server_log(
@@ -2248,6 +2384,21 @@ impl BuildObserver {
                         }
                     }
                 }
+            }
+        }
+        if let Some((path, deps)) = &self.execution_graph {
+            let raw = execution_graph_dump(&self.actions.spans.lock().unwrap(), *deps);
+            let data = zel_events::exec_log::zstd_store(&raw);
+            let _ = std::fs::create_dir_all(
+                std::path::Path::new(path)
+                    .parent()
+                    .unwrap_or(std::path::Path::new(".")),
+            );
+            if let Err(e) = std::fs::write(path, data) {
+                self.reporter.handle(Event::error(
+                    None,
+                    format!("Could not write execution graph log {path}: {e}"),
+                ));
             }
         }
         // Counter lanes of `CollectLocalResourceUsage`.
@@ -3015,7 +3166,7 @@ impl BuildObserver {
             .lock()
             .unwrap()
             .take()
-            .and_then(|usage| usage.finish())
+            .and_then(super::network_metrics::NetworkUsage::finish)
         {
             let mut sys =
                 Msg::new("build_event_stream.BuildMetrics.NetworkMetrics.SystemNetworkStats");
@@ -3085,7 +3236,7 @@ impl BuildObserver {
                 let mut ps =
                     Msg::new("build_event_stream.BuildMetrics.WorkerPoolMetrics.WorkerPoolStats");
                 ps.set_int("hash", hash as i32 as i64);
-                ps.set_str("mnemonic", now.mnemonic.clone());
+                ps.set_str("mnemonic", now.mnemonic);
                 ps.set_int("created_count", created as i64);
                 // The reason a worker was destroyed is not tracked.
                 ps.set_int("destroyed_count", destroyed as i64);
@@ -3622,7 +3773,10 @@ fn split_source_exec_path(p: &str) -> (Vec<String>, String) {
     let parts: Vec<&str> = p.split('/').collect();
     if parts.len() > 2 && (parts[0] == "external" || parts[0] == "..") {
         (
-            parts[..2].iter().map(|s| s.to_string()).collect(),
+            parts[..2]
+                .iter()
+                .map(std::string::ToString::to_string)
+                .collect(),
             parts[2..].join("/"),
         )
     } else {
@@ -3634,7 +3788,10 @@ fn split_exec_path(p: &str) -> (Vec<String>, String) {
     let parts: Vec<&str> = p.split('/').collect();
     if parts.len() > 3 && parts[0] == "bazel-out" {
         (
-            parts[..3].iter().map(|s| s.to_string()).collect(),
+            parts[..3]
+                .iter()
+                .map(std::string::ToString::to_string)
+                .collect(),
             parts[3..].join("/"),
         )
     } else {
@@ -3783,6 +3940,54 @@ mod tests {
             "INFO: Elapsed time: 2.000s"
         );
         assert_eq!(strip_critical_path_item("other\n"), "other\n");
+    }
+
+    #[test]
+    fn execution_graph_dump_links_actions_through_their_inputs() {
+        fn span(desc: &str, inputs: &[&str], outputs: &[&str]) -> ActionSpan {
+            ActionSpan {
+                start_ns: 0,
+                end_ns: 0,
+                start_millis: 1000,
+                end_millis: 1250,
+                is_local_spawn: true,
+                cache_hit: false,
+                mnemonic: "Genrule".into(),
+                runner: "local".into(),
+                description: desc.into(),
+                target_label: "//a:b".into(),
+                inputs: inputs
+                    .iter()
+                    .map(std::string::ToString::to_string)
+                    .collect(),
+                outputs: outputs
+                    .iter()
+                    .map(std::string::ToString::to_string)
+                    .collect(),
+            }
+        }
+        let spans = [span("first", &[], &["x"]), span("second", &["x"], &["y"])];
+        let nodes = |deps| {
+            let bytes = execution_graph_dump(&spans, deps);
+            let mut out = Vec::new();
+            let mut i = 0;
+            while i < bytes.len() {
+                let (len, n) = (bytes[i] as usize, 1);
+                out.push(bytes[i + n..i + n + len].to_vec());
+                i += n + len;
+            }
+            out
+        };
+        let with_edges = nodes(ExecutionGraphDeps::All);
+        assert_eq!(with_edges.len(), 2);
+        let contains = |hay: &[u8], needle: &[u8]| hay.windows(needle.len()).any(|w| w == needle);
+        assert!(contains(&with_edges[1], b"second"));
+        // `dependent_index` (packed field 6) = [0], and the node's own index (field 2) = 1.
+        assert!(contains(&with_edges[1], &[0x32, 0x01, 0x00]));
+        assert!(contains(&with_edges[1], &[0x10, 0x01]));
+        // Without dependency info there is neither an index nor an edge.
+        let none = nodes(ExecutionGraphDeps::None);
+        assert!(!contains(&none[1], &[0x32, 0x01, 0x00]));
     }
 
     #[test]
@@ -5262,7 +5467,7 @@ mod tests {
                 .lock()
                 .unwrap()
                 .iter()
-                .map(|m| m.to_json())
+                .map(zel_proto::dynamic::Msg::to_json)
                 .collect()
         }
 

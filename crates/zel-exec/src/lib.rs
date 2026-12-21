@@ -17,6 +17,7 @@
 //! Mirrors `src/main/java/com/google/devtools/build/lib/exec` and `actions/cache`.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -49,7 +50,7 @@ use zel_sandbox::{execute_spawn_local, Spawn, SpawnStatus};
 use zel_vfs::{FileSystem, PathFragment};
 
 pub use action_cache::{
-    ActionCacheEntry, ActionKeyParts, CompactPersistentActionCache, MustExecuteReason,
+    ActionCacheEntry, ActionKeyParts, ActionKind, CompactPersistentActionCache, MustExecuteReason,
 };
 pub use digest::DigestFunction;
 
@@ -198,7 +199,11 @@ pub struct ActionExecutionOutcome {
     /// Progress message of the spawn (`Executing genrule //:x`), for `INFO: From <progress>:`.
     pub progress: String,
     /// Status of the spawn that ran the action, if one ran (`SpawnResult.status`).
-    pub spawn_status: Option<&'static str>,
+    pub spawn_status: Option<zel_util::spawn_status::SpawnFailureStatus>,
+    /// Digest of the remote action of the spawn (`SpawnResult.getDigest`).
+    pub spawn_digest: Option<(String, i64)>,
+    /// Host that ran the spawn remotely (`SpawnResult.getExecutorHostName`).
+    pub executor_hostname: Option<String>,
 }
 
 impl ActionExecutionOutcome {
@@ -216,6 +221,8 @@ impl ActionExecutionOutcome {
             runner: None,
             progress: String::new(),
             spawn_status: None,
+            spawn_digest: None,
+            executor_hostname: None,
         }
     }
 }
@@ -352,7 +359,7 @@ struct Race {
     winner: Mutex<Option<Branch>>,
     local_cancel: zel_sandbox::process_wrapper::CancelFlag,
     outer_cancel: Option<zel_sandbox::process_wrapper::CancelFlag>,
-    remote_cancelled: AtomicBool,
+    remote_cancelled: zel_sandbox::process_wrapper::CancelFlag,
     local_done: (Mutex<bool>, Condvar),
     outcome: Mutex<RaceOutcome>,
     changed: Condvar,
@@ -369,12 +376,14 @@ struct RaceOutcome {
 
 impl Race {
     fn is_outer_cancelled(&self) -> bool {
-        self.outer_cancel.as_ref().is_some_and(|c| c.is_cancelled())
+        self.outer_cancel
+            .as_ref()
+            .is_some_and(zel_sandbox::process_wrapper::CancelFlag::is_cancelled)
     }
 
     fn cancel_all(&self) {
         self.local_cancel.cancel();
-        self.remote_cancelled.store(true, Ordering::SeqCst);
+        self.remote_cancelled.cancel();
         self.local_done.1.notify_all();
         self.changed.notify_all();
     }
@@ -386,7 +395,7 @@ impl Race {
         }
         match b {
             Branch::Local => self.local_cancel.is_cancelled(),
-            Branch::Remote => self.remote_cancelled.load(Ordering::SeqCst),
+            Branch::Remote => self.remote_cancelled.is_cancelled(),
         }
     }
 
@@ -437,9 +446,9 @@ impl Race {
                 }
                 Branch::Local => {
                     if self.cancel_remote_on_local_win {
-                        // The remote branch cannot be interrupted mid-RPC; it is flagged so that it
-                        // never publishes outputs and finishes in the background.
-                        self.remote_cancelled.store(true, Ordering::SeqCst);
+                        // `Branch.cancel()`: the flag aborts the remote branch's in-flight RPCs and
+                        // stops it from publishing outputs.
+                        self.remote_cancelled.cancel();
                     }
                 }
             }
@@ -784,7 +793,7 @@ impl ExecRuntime {
         let progress = resolved_progress.or_else(|| {
             progress_event
                 .filter(|p| !p.is_empty())
-                .map(|p| p.to_string())
+                .map(std::string::ToString::to_string)
         });
         if let Some(p) = progress {
             reporter.handle(Event::progress(p));
@@ -842,7 +851,7 @@ impl ExecRuntime {
             winner: Mutex::new(None),
             local_cancel: Default::default(),
             outer_cancel: outer_hooks.cancel.clone(),
-            remote_cancelled: AtomicBool::new(false),
+            remote_cancelled: Default::default(),
             local_done: (Mutex::new(false), Condvar::new()),
             outcome: Mutex::new(RaceOutcome::default()),
             changed: Condvar::new(),
@@ -869,7 +878,10 @@ impl ExecRuntime {
                 None
             };
             zel_sandbox::ExecHooks {
-                cancel: (b == Branch::Local).then(|| race.local_cancel.clone()),
+                cancel: Some(match b {
+                    Branch::Local => race.local_cancel.clone(),
+                    Branch::Remote => race.remote_cancelled.clone(),
+                }),
                 lock_outputs: Some(Arc::new(move |code| {
                     race_lock.lock_with_outer(b, code, outer_lock.as_deref(), false)
                 })),
@@ -878,7 +890,7 @@ impl ExecRuntime {
                 stream_out,
             }
         };
-        // Remote branch: detached (an in-flight RPC cannot be interrupted).
+        // Remote branch: detached; cancelling it aborts its in-flight RPCs.
         {
             let rt = self.clone();
             let race = race.clone();
@@ -1025,7 +1037,7 @@ impl ExecRuntime {
         if let Some(n) = self
             .sandbox_runners
             .iter()
-            .map(|r| r.async_tree_delete_idle_threads())
+            .map(zel_sandbox::sandbox::SandboxRunner::async_tree_delete_idle_threads)
             .max()
         {
             zel_sandbox::tree_deleter::ramp_up_after_command(n);
@@ -1185,7 +1197,7 @@ impl<V: Clone> SharedMap<V> {
     pub fn get(&self, key: &str) -> Option<V> {
         self.0
             .read()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(key)
             .cloned()
     }
@@ -1193,7 +1205,7 @@ impl<V: Clone> SharedMap<V> {
     pub fn insert(&self, key: String, value: V) {
         self.0
             .write()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(key, value);
     }
 
@@ -1202,7 +1214,7 @@ impl<V: Clone> SharedMap<V> {
         if let Some(v) = self
             .0
             .write()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get_mut(key)
         {
             f(v);
@@ -1210,7 +1222,10 @@ impl<V: Clone> SharedMap<V> {
     }
 
     pub fn len(&self) -> usize {
-        self.0.read().unwrap_or_else(|e| e.into_inner()).len()
+        self.0
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -1309,15 +1324,15 @@ fn describe_command_pretty(
         shell_quote(execroot.path_string())
     );
     for (k, v) in env {
-        s.push_str(&format!("    {}={} \\\n", shell_quote(k), shell_quote(v)));
+        let _ = writeln!(s, "    {}={} \\", shell_quote(k), shell_quote(v));
     }
     let quoted: Vec<String> = argv.iter().map(|a| shell_quote(a)).collect();
     for (i, a) in quoted.iter().enumerate() {
         let indent = if i == 0 { "  " } else { "    " };
         if i + 1 == quoted.len() {
-            s.push_str(&format!("{indent}{a})"));
+            let _ = write!(s, "{indent}{a})");
         } else {
-            s.push_str(&format!("{indent}{a} \\\n"));
+            let _ = writeln!(s, "{indent}{a} \\");
         }
     }
     s
@@ -1340,10 +1355,11 @@ fn describe_command(
             // Java `String.length()` counts UTF-16 code units.
             let utf16_len = |t: &str| t.encode_utf16().count();
             if utf16_len(&message) + utf16_len(a) > APPROXIMATE_MAXIMUM_MESSAGE_LENGTH {
-                message.push_str(&format!(
+                let _ = write!(
+                    message,
                     " ... (remaining {remaining} argument{} skipped)",
                     if remaining == 1 { "" } else { "s" }
-                ));
+                );
                 break;
             }
             if remaining < size {
@@ -1360,9 +1376,9 @@ fn describe_command(
         shell_quote(execroot.path_string())
     );
     for (k, v) in env {
-        s.push_str(&format!("    {}={} \\\n", shell_quote(k), shell_quote(v)));
+        let _ = writeln!(s, "    {}={} \\", shell_quote(k), shell_quote(v));
     }
-    s.push_str(&format!("  {})", quoted.join(" ")));
+    let _ = write!(s, "  {})", quoted.join(" "));
     s
 }
 
@@ -1774,7 +1790,7 @@ pub fn path_digest(
 
 /// Decodes raw `.d` bytes as ISO-8859-1 (`Latin-1`), matching Bazel's `DepsScanner`.
 pub fn decode_latin1(bytes: &[u8]) -> String {
-    bytes.iter().map(|&b| b as char).collect()
+    zel_vfs::path_encoding::latin1_from_bytes(bytes)
 }
 
 /// Filters MSVC `/showIncludes` lines (`ShowIncludesFilter`) from `stdout`, returning
@@ -2417,7 +2433,7 @@ pub fn action_key_parts(action: &ActionAnalysisMetadata) -> ActionKeyParts {
             unused_inputs_list,
             ..
         } => {
-            p.kind = "spawn".into();
+            p.kind = ActionKind::Spawn;
             p.command_line = argv.clone();
             p.env = env.clone();
             p.inherited_env = inherited_env.iter().cloned().collect();
@@ -2436,7 +2452,7 @@ pub fn action_key_parts(action: &ActionAnalysisMetadata) -> ActionKeyParts {
             param_file_spec,
             ..
         } => {
-            p.kind = "file_write".into();
+            p.kind = ActionKind::FileWrite;
             p.payload = content.clone();
             p.payload.push(*is_executable as u8);
             if let Some(spec) = param_file_spec {
@@ -2462,7 +2478,7 @@ pub fn action_key_parts(action: &ActionAnalysisMetadata) -> ActionKeyParts {
             }
         }
         ActionAnalysisMetadata::SourceSymlinkManifestAction { spec, inputs, .. } => {
-            p.kind = "source_symlink_manifest".into();
+            p.kind = ActionKind::SourceSymlinkManifest;
             p.payload
                 .extend_from_slice(&(spec.workspace_name.len() as u32).to_le_bytes());
             p.payload.extend_from_slice(spec.workspace_name.as_bytes());
@@ -2489,11 +2505,11 @@ pub fn action_key_parts(action: &ActionAnalysisMetadata) -> ActionKeyParts {
             }
         }
         ActionAnalysisMetadata::SymlinkAction { input_path, .. } => {
-            p.kind = "symlink".into();
+            p.kind = ActionKind::Symlink;
             p.payload = input_path.path_string().as_bytes().to_vec();
         }
         ActionAnalysisMetadata::TemplateExpansionAction { substitutions, .. } => {
-            p.kind = "template".into();
+            p.kind = ActionKind::Template;
             for (k, v) in substitutions {
                 p.payload.extend_from_slice(k.as_bytes());
                 p.payload.push(0);
@@ -2508,7 +2524,7 @@ pub fn action_key_parts(action: &ActionAnalysisMetadata) -> ActionKeyParts {
             translator,
             ..
         } => {
-            p.kind = "build_info_translate".into();
+            p.kind = ActionKind::BuildInfoTranslate;
             p.payload
                 .extend_from_slice(template.exec_path.path_string().as_bytes());
             p.payload.push(0);
@@ -2522,7 +2538,7 @@ pub fn action_key_parts(action: &ActionAnalysisMetadata) -> ActionKeyParts {
                 buf.extend_from_slice(&(s.len() as u64).to_le_bytes());
                 buf.extend_from_slice(s.as_bytes());
             }
-            p.kind = "map_directory".into();
+            p.kind = ActionKind::MapDirectory;
             p.env = spec.env.clone();
             p.inherited_env = spec.inherited_env.iter().cloned().collect();
             p.unset_env = spec.unset_env.iter().cloned().collect();
@@ -2738,6 +2754,8 @@ fn execute_action_with_rewind(
                 runner: None,
                 progress: String::new(),
                 spawn_status: None,
+                spawn_digest: None,
+                executor_hostname: None,
             });
         }
         let expanded = match original
@@ -2768,6 +2786,8 @@ fn execute_action_with_rewind(
                     runner: None,
                     progress: String::new(),
                     spawn_status: None,
+                    spawn_digest: None,
+                    executor_hostname: None,
                 });
             }
         };
@@ -2813,7 +2833,7 @@ fn execute_action_with_rewind(
         _ => BTreeMap::new(),
     };
     let env_digest = action_cache.client_env_digest(&used_client_env);
-    let declared_inputs: Vec<String> = parts.input_paths.clone();
+    let declared_inputs: Vec<String> = parts.input_paths;
     let mut tool_rf_entries: Vec<(String, Option<String>)> = Vec::new();
     let action_tools: &[Artifact] = match action {
         ActionAnalysisMetadata::SpawnAction { tools, .. } => tools,
@@ -3016,6 +3036,23 @@ fn execute_action_with_rewind(
     // Cache check (`ActionCacheChecker.mustExecute`): every output must exist and match the
     // recorded digest, and the action key / inputs (incl. discovered inputs) must be unchanged.
     if let Some(primary) = outputs.first() {
+        // Remote-only outputs recorded by an earlier server are trusted again while their lease
+        // lasts (`ActionCacheChecker` honoring the expiration time of remote metadata).
+        let mut restored_remote = 0;
+        if let (Some(r), Some(e)) = (
+            remote_runner,
+            action_cache.get_entry(primary.exec_path.path_string()),
+        ) {
+            if e.action_key == action_key && !e.remote_outputs.is_empty() {
+                let absent: BTreeMap<_, _> = e
+                    .remote_outputs
+                    .iter()
+                    .filter(|(p, _)| fs.stat(&execroot.get_relative_str(p), false).is_err())
+                    .map(|(p, o)| (p.clone(), o.clone()))
+                    .collect();
+                restored_remote = r.restore_remote_outputs(&absent);
+            }
+        }
         let current: Vec<(String, Option<String>)> = outputs
             .iter()
             .map(|o| (o.exec_path.path_string().to_string(), out_digest(o)))
@@ -3032,7 +3069,40 @@ fn execute_action_with_rewind(
             && reason == MustExecuteReason::UpToDate
         {
             action_cache.account_hit();
+            // Leases extended since the entry was written are persisted with it
+            // (`RemoteLeaseExtension.extendLeaseForAction` updating the action cache).
+            if let Some(r) = remote_runner {
+                if let Some(mut e) = action_cache.get_entry(primary.exec_path.path_string()) {
+                    if !e.remote_outputs.is_empty() {
+                        let fresh = r.persisted_remote_outputs(
+                            outputs.iter().map(|o| o.exec_path.path_string()),
+                        );
+                        let mut changed = false;
+                        for (p, o) in e.remote_outputs.iter_mut() {
+                            if let Some(f) = fresh.get(p) {
+                                if f.hash == o.hash && f.expires_at_ms > o.expires_at_ms {
+                                    o.expires_at_ms = f.expires_at_ms;
+                                    changed = true;
+                                }
+                            }
+                        }
+                        if changed {
+                            action_cache.put_entry(primary.exec_path.path_string(), e);
+                        }
+                    }
+                }
+            }
             return Ok(ActionExecutionOutcome::ok(true));
+        }
+        // The action is going to run (`--check_up_to_date` never runs it): outputs restored from the persisted entry are stale.
+        if restored_remote > 0 && !opts.check_up_to_date {
+            if let Some(r) = remote_runner {
+                let stale: Vec<String> = outputs
+                    .iter()
+                    .map(|o| o.exec_path.path_string().to_string())
+                    .collect();
+                r.invalidate_outputs(&stale);
+            }
         }
         // `ActionCacheChecker.mustExecute` miss accounting. An up-to-date entry held back only
         // by missing generated inputs is rewound, not a miss.
@@ -3139,6 +3209,8 @@ fn execute_action_with_rewind(
             runner: None,
             progress: String::new(),
             spawn_status: None,
+            spawn_digest: None,
+            executor_hostname: None,
         });
     }
 
@@ -3149,7 +3221,10 @@ fn execute_action_with_rewind(
     let owner = action.owner();
     let loc = build_file_location(opts.workspace_dir.as_ref(), owner);
     let mut outcome = ActionExecutionOutcome::ok(false);
-    let spawn_status: std::cell::Cell<Option<&'static str>> = std::cell::Cell::new(None);
+    let spawn_status: std::cell::Cell<Option<zel_util::spawn_status::SpawnFailureStatus>> =
+        std::cell::Cell::new(None);
+    let spawn_digest: std::cell::RefCell<Option<(String, i64)>> = std::cell::RefCell::new(None);
+    let executor_hostname: std::cell::RefCell<Option<String>> = std::cell::RefCell::new(None);
 
     let fail_ext = |messages: Vec<String>,
                     code: i32,
@@ -3177,6 +3252,8 @@ fn execute_action_with_rewind(
             runner,
             progress: String::new(),
             spawn_status: spawn_status.get(),
+            spawn_digest: spawn_digest.borrow().clone(),
+            executor_hostname: executor_hostname.borrow().clone(),
         }
     };
     let fail = |messages: Vec<String>,
@@ -3920,7 +3997,7 @@ fn execute_action_with_rewind(
                         };
                         let _rf_guard = zel_sandbox::TOOL_RUNFILES_LOCK
                             .write()
-                            .unwrap_or_else(|e| e.into_inner());
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
                         let _ = crate::runfiles_tree::build_runfiles_tree(
                             er_path,
                             &exe_abs,
@@ -4159,9 +4236,13 @@ fn execute_action_with_rewind(
                     }
                     Err(error) => return Err(error),
                 };
-                let status_name = res.status.bazel_name(res.catastrophic);
-                spawn_status.set(Some(status_name));
-                outcome.spawn_status = Some(status_name);
+                let failure = res.status.failure_status(res.catastrophic);
+                spawn_status.set(failure);
+                outcome.spawn_status = failure;
+                outcome.spawn_digest = res.digest.clone();
+                outcome.executor_hostname = res.executor_hostname.clone();
+                *spawn_digest.borrow_mut() = res.digest.clone();
+                *executor_hostname.borrow_mut() = res.executor_hostname.clone();
                 let missing_after_spawn: Vec<String> = inputs
                     .iter()
                     .filter(|input| {
@@ -5076,6 +5157,13 @@ fn execute_action_with_rewind(
                     md_digest: recorded_md,
                     files,
                     discovered_inputs: discovered,
+                    remote_outputs: remote_runner
+                        .map(|r| {
+                            r.persisted_remote_outputs(
+                                outputs.iter().map(|o| o.exec_path.path_string()),
+                            )
+                        })
+                        .unwrap_or_default(),
                 },
             );
         }
@@ -5443,7 +5531,7 @@ mod tests {
             argv,
             mnemonic: "CppCompile".into(),
             inputs: inputs.iter().map(|input| input.exec_path.clone()).collect(),
-            tool_inputs: vec![tool.exec_path.clone()],
+            tool_inputs: vec![tool.exec_path],
             ..Default::default()
         };
         prune_scanned_include_inputs(&mut spawn, Some(&reachable));
@@ -5702,7 +5790,7 @@ mod tests {
 
         let placeholder = format!("{}\u{1}\u{1}{tree_exec}", zel_analysis::TREE_MARKER);
         let mut typed = zel_analysis::Action::new(
-            lbl.clone(),
+            lbl,
             "FileWrite",
             zel_analysis::ActionKind::FileWrite {
                 content: zel_analysis::FileContent::Args {
@@ -6153,7 +6241,7 @@ mod tests {
                 expanded_mnemonic: "MapSub".to_string(),
                 expander: std::sync::Arc::new(TestMapExpander {
                     owner,
-                    out_dir: out_dir.clone(),
+                    out_dir,
                     mapper_bin,
                     log_file: log_file.clone(),
                 }),

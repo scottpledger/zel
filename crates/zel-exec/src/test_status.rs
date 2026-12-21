@@ -385,11 +385,7 @@ fn tokenize(xml: &str) -> Result<Vec<Tok>, String> {
         let end = find_tag_end(xml, i + 1)?;
         let inner = &xml[i + 1..end];
         if let Some(after_slash) = inner.strip_prefix('/') {
-            if after_slash.is_empty()
-                || after_slash
-                    .chars()
-                    .next()
-                    .is_some_and(|c| c.is_whitespace())
+            if after_slash.is_empty() || after_slash.chars().next().is_some_and(char::is_whitespace)
             {
                 return Err("malformed end tag".into());
             }

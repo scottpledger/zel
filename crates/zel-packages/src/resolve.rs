@@ -652,11 +652,14 @@ impl PatternResolver {
     fn interpret_path_as_target(&self, original: &str, path: &str) -> Result<Label, String> {
         let segs: Vec<String> = if cfg!(windows) {
             let frag = PathFragment::create(path);
-            frag.segments().iter().map(|s| s.to_string()).collect()
+            frag.segments()
+                .iter()
+                .map(std::string::ToString::to_string)
+                .collect()
         } else {
             path.split('/')
                 .filter(|s| !s.is_empty() && *s != ".")
-                .map(|s| s.to_string())
+                .map(std::string::ToString::to_string)
                 .collect()
         };
         let lookup = &self.loader.config().lookup;
@@ -927,23 +930,20 @@ impl PatternResolver {
                     }
                 }
             }
-            let cst = match lookup.fs.stat(&child_abs, true) {
-                Ok(s) => s,
-                Err(_) => {
-                    if e.dirent_type == DirentType::Symlink
-                        && Self::resolve_real_dir(lookup.fs.as_ref(), &child_abs).is_none()
-                        && lookup.fs.read_symbolic_link(&child_abs).is_ok()
-                    {
-                        events.push(PackageEvent::error(
-                            None,
-                            format!(
-                                "Failed to get information about path, for {}, skipping: Symlink cycle",
-                                child_rel.path_string()
-                            ),
-                        ));
-                    }
-                    continue;
+            let Ok(cst) = lookup.fs.stat(&child_abs, true) else {
+                if e.dirent_type == DirentType::Symlink
+                    && Self::resolve_real_dir(lookup.fs.as_ref(), &child_abs).is_none()
+                    && lookup.fs.read_symbolic_link(&child_abs).is_ok()
+                {
+                    events.push(PackageEvent::error(
+                        None,
+                        format!(
+                            "Failed to get information about path, for {}, skipping: Symlink cycle",
+                            child_rel.path_string()
+                        ),
+                    ));
                 }
+                continue;
             };
             if !cst.is_directory {
                 continue;
@@ -1273,7 +1273,7 @@ impl PatternResolver {
         events
             .iter()
             .filter(|e| e.kind == EventKind::Error)
-            .map(|e| e.render())
+            .map(super::lookup::PackageEvent::render)
             .collect()
     }
 }

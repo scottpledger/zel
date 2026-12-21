@@ -18,6 +18,7 @@
 
 use crate::analyze_target_with;
 use std::collections::{BTreeMap, HashMap};
+use std::fmt::Write as _;
 use std::sync::{Arc, Mutex, Weak};
 use zel_analysis::starlark_rule::DepResolver;
 use zel_analysis::{Artifact, BuildConfigurationKey, ConfiguredTarget, DefaultInfo};
@@ -119,7 +120,7 @@ pub trait PatternExpander: Send + Sync + std::fmt::Debug {
         Ok(groups)
     }
 
-    /// True only for the default [`LoaderExpander`] installed automatically by
+    /// True only for the default `LoaderExpander` installed automatically by
     /// [`TargetResolver::new`] when `AnalysisConfig::expander` is `None`.
     fn is_default_loader_expander(&self) -> bool {
         false
@@ -453,6 +454,10 @@ pub struct TargetResolver {
     all_deps: Mutex<HashMap<(String, String), Vec<(String, String)>>>,
     /// Analysis-time rule warnings (`ruleContext.ruleWarning`), in the order they were reported.
     warnings: Mutex<Vec<String>>,
+    /// Deprecated-prerequisite warnings reported while a consumer's edges were validated, keyed by
+    /// the consumer's label; folded into that configured target's `warnings` so cached and
+    /// remotely restored analysis replays them.
+    edge_warnings: Mutex<HashMap<(String, String), Vec<String>>>,
     me: Weak<TargetResolver>,
 }
 
@@ -529,6 +534,36 @@ impl std::fmt::Debug for LoaderExpander {
     }
 }
 
+/// The toolchain types a registered non-`toolchain` rule target requires, when it requires any.
+fn misconfigured_toolchain_types(t: &Target) -> Option<Vec<Label>> {
+    let Target::Rule(r) = t else { return None };
+    let spec = r.extra.rule_class.as_ref()?.starlark.as_ref()?;
+    let mut types = crate::toolchain_requests(spec.kwargs.get("toolchains"));
+    // Subrules and exec groups declare toolchains that analysis resolves too.
+    let subrules = spec
+        .kwargs
+        .get("subrules")
+        .and_then(|v| zel_starlark::eval::builtins::value_to_sequence(v).ok())
+        .unwrap_or_default();
+    crate::merge_subrule_toolchain_requests(&mut types, &subrules);
+    if let Some(zel_starlark::Value::Dict(d)) = spec.kwargs.get("exec_groups") {
+        for (_, g) in d.lock().unwrap().items() {
+            if let zel_starlark::Value::Struct(gs) = &g {
+                for req in crate::toolchain_requests(gs.fields.get("toolchains")) {
+                    if !types.iter().any(|x| x.toolchain_type == req.toolchain_type) {
+                        types.push(req);
+                    }
+                }
+            }
+        }
+    }
+    if types.is_empty() {
+        None
+    } else {
+        Some(types.into_iter().map(|t| t.toolchain_type).collect())
+    }
+}
+
 impl LoaderExpander {
     fn expand_one(
         &self,
@@ -558,7 +593,7 @@ impl LoaderExpander {
                 .events
                 .iter()
                 .filter(|ev| ev.kind == zel_packages::lookup::EventKind::Error)
-                .map(|ev| ev.render())
+                .map(zel_packages::PackageEvent::render)
                 .collect();
             if lines.is_empty() {
                 return Err(summary);
@@ -638,8 +673,31 @@ impl LoaderExpander {
                         } else {
                             None
                         };
-                        out.push((original, r.label.clone(), raw_ty));
+                        out.push((original, r.label, raw_ty));
                     }
+                }
+                _ if explicit
+                    && rule_class == "toolchain"
+                    && misconfigured_toolchain_types(&t).is_some() =>
+                {
+                    // `RegisteredToolchainsCycleReporter`: analysing the registered target itself
+                    // requires toolchains, which requires `RegisteredToolchains` again.
+                    let types = misconfigured_toolchain_types(&t).unwrap_or_default();
+                    let joined = types
+                        .iter()
+                        .map(Label::canonical_form)
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let mut msg = format!(
+                        "Misconfigured toolchains: {} is declared as a toolchain but has inappropriate dependencies. Declared toolchains should be created with the 'toolchain' rule and should not have dependencies that themselves require toolchains.\n.-> RegisteredToolchains\n|   {}\n|   toolchain types {joined}",
+                        t.label().canonical_form(),
+                        t.label().canonical_form()
+                    );
+                    for ty in &types {
+                        let _ = write!(msg, "\n|   toolchain type {}", ty.canonical_form());
+                    }
+                    msg.push_str("\n`-- RegisteredToolchains");
+                    return Err(msg);
                 }
                 _ if explicit => {
                     return Err(format!(
@@ -783,6 +841,7 @@ impl TargetResolver {
             prerequisite_edges: Mutex::new(HashMap::new()),
             all_deps: Mutex::new(HashMap::new()),
             warnings: Mutex::new(Vec::new()),
+            edge_warnings: Mutex::new(HashMap::new()),
             me: me.clone(),
         })
     }
@@ -797,9 +856,9 @@ impl TargetResolver {
                 .events
                 .iter()
                 .filter(|ev| ev.kind == zel_packages::lookup::EventKind::Error)
-                .map(|ev| ev.render())
+                .map(zel_packages::PackageEvent::render)
                 .collect();
-            lines.push(e.message.clone());
+            lines.push(e.message);
             lines.join("\n")
         })?;
         if pkg.contains_errors {
@@ -807,7 +866,7 @@ impl TargetResolver {
                 .events
                 .iter()
                 .filter(|e| e.kind == zel_packages::lookup::EventKind::Error)
-                .map(|e| e.render())
+                .map(zel_packages::PackageEvent::render)
                 .collect();
             return Err(format!(
                 "error loading package '{}': {}",
@@ -844,9 +903,9 @@ impl TargetResolver {
                     .events
                     .iter()
                     .filter(|event| event.kind == zel_packages::lookup::EventKind::Error)
-                    .map(|event| event.render())
+                    .map(zel_packages::PackageEvent::render)
                     .collect();
-                lines.push(error.message.clone());
+                lines.push(error.message);
                 lines.join("\n")
             })?;
         if package.contains_errors {
@@ -854,7 +913,7 @@ impl TargetResolver {
                 .events
                 .iter()
                 .filter(|event| event.kind == zel_packages::lookup::EventKind::Error)
-                .map(|event| event.render())
+                .map(zel_packages::PackageEvent::render)
                 .collect();
             return Err(format!(
                 "error loading package '{}': {}",
@@ -998,7 +1057,7 @@ impl TargetResolver {
                 return Err(format!("{file} is not a file"));
             }
             if has_build && matches!(project_file, ProjectInput::File(_)) {
-                let pkg = PackageIdentifier::create(package.repository().clone(), path.clone())
+                let pkg = PackageIdentifier::create(package.repository().clone(), path)
                     .map_err(|e| e.to_string())?;
                 project = Some(Label::create(pkg, "PROJECT.scl").map_err(|e| e.to_string())?);
                 break;
@@ -1434,7 +1493,9 @@ impl TargetResolver {
                     if is_pkg_group(&st[i].0) {
                         "null".to_string()
                     } else {
-                        cfgs.get(i).map(|c| c.checksum()).unwrap_or_default()
+                        cfgs.get(i)
+                            .map(zel_analysis::BuildConfigurationKey::checksum)
+                            .unwrap_or_default()
                     }
                 };
                 // `CycleInfo` printing (`SkyframeErrorProcessor`/`CycleUtils`): the path from the
@@ -1525,6 +1586,8 @@ impl TargetResolver {
             self.stack_cfg.lock().unwrap().push(cfg.clone());
         }
         let r = self.analyze_uncached(label, cfg);
+        // A failed analysis must not leave staged warnings for a later analysis of this target.
+        self.edge_warnings.lock().unwrap().remove(&k);
         self.stack.lock().unwrap().pop();
         self.stack_cfg.lock().unwrap().pop();
         let ct = Arc::new(r?);
@@ -1684,8 +1747,7 @@ impl TargetResolver {
             self.config.sibling_repository_layout || self.loader.config().sibling_repository_layout;
         inputs.exec_platform = Some(self.config.default_exec_platform());
         for a in aspects {
-            ct = zel_analysis::starlark_rule::apply_aspect_cli(&inputs, ct, a, params)
-                .map_err(|e| e.to_string())?;
+            ct = zel_analysis::starlark_rule::apply_aspect_cli(&inputs, ct, a, params)?;
         }
         // Keep what each aspect applied to this root (or to the rule generating it) contributed,
         // for the `Aspect <name> of <label>` result lines. Steps on dependencies are not top-level.
@@ -2095,6 +2157,13 @@ impl TargetResolver {
             }
             _ => {}
         }
+        if let Some(w) = self.edge_warnings.lock().unwrap().remove(&key(label, cfg)) {
+            for w in w {
+                if !ct.warnings.contains(&w) {
+                    ct.warnings.push(w);
+                }
+            }
+        }
         if !ct.warnings.is_empty() {
             self.warnings
                 .lock()
@@ -2168,7 +2237,7 @@ impl TargetResolver {
                 let src: Vec<String> = pkg
                     .exported_files
                     .get(label.name())
-                    .map(|v| v.iter().map(|l| l.canonical_form()).collect())
+                    .map(|v| v.iter().map(zel_cmdline::Label::canonical_form).collect())
                     .unwrap_or_default();
                 if pkg.exported_files.contains_key(label.name()) {
                     pkg.exported_files[label.name()].clone()
@@ -2229,7 +2298,10 @@ impl TargetResolver {
         top: bool,
     ) -> Result<(), String> {
         if let Some(pos) = visiting.iter().position(|x| x == label) {
-            let mut cyc: Vec<String> = visiting[pos..].iter().map(|l| l.canonical_form()).collect();
+            let mut cyc: Vec<String> = visiting[pos..]
+                .iter()
+                .map(zel_cmdline::Label::canonical_form)
+                .collect();
             cyc.push(label.canonical_form());
             return Err(format!(
                 "cycles detected during target parsing: in test_suite rule {}: cycle in dependency graph: {}",
@@ -2636,6 +2708,75 @@ pub(crate) fn validate_execution_property_groups(
         }
     }
     Ok(())
+}
+
+impl TargetResolver {
+    /// `CommonPrerequisiteValidator.validateDirectPrerequisiteForDeprecation`: a rule warning when
+    /// a rule that is not itself deprecated depends, from another package, on a deprecated rule
+    /// (or on an output file of one).
+    fn warn_if_deprecated_prerequisite(&self, consumer: &RuleInstance, dep: &ConfiguredTarget) {
+        use zel_packages::attr::AttrValue;
+        let deprecation_of = |r: &RuleInstance| match r.extra.attr_values.get("deprecation") {
+            Some(AttrValue::Str(d)) => Some(d.clone()),
+            _ => None,
+        };
+        if deprecation_of(consumer).is_some() {
+            return;
+        }
+        let target_label = dep.dependency_label();
+        if target_label.package_identifier() == consumer.label.package_identifier() {
+            return;
+        }
+        let Ok(pkg) = self.loader.load_package(target_label.package_identifier()) else {
+            return;
+        };
+        let (generating, rule) = match pkg.targets.get(target_label.name()) {
+            Some(zel_packages::Target::Rule(r)) => (None, r),
+            Some(zel_packages::Target::OutputFile {
+                generating_rule, ..
+            }) => match pkg.targets.get(generating_rule.name()) {
+                Some(zel_packages::Target::Rule(r)) => (Some(generating_rule.clone()), r),
+                _ => return,
+            },
+            _ => return,
+        };
+        let Some(msg) = deprecation_of(rule) else {
+            return;
+        };
+        let loc = consumer
+            .extra
+            .location
+            .clone()
+            .map(|l| format!("{l}: "))
+            .unwrap_or_default();
+        let head = format!(
+            "WARNING: {loc}in {} rule {}: target '{}' depends on",
+            consumer.rule_class,
+            consumer.label.canonical_form(),
+            consumer.label.canonical_form()
+        );
+        let warning = match generating {
+            Some(g) => format!(
+                "{head} the output file {} of a deprecated rule {}': {msg}",
+                target_label.canonical_form(),
+                g.canonical_form()
+            ),
+            None => format!(
+                "{head} deprecated target '{}': {msg}",
+                target_label.canonical_form()
+            ),
+        };
+        // Keyed by the configured target under analysis (the top of the stack), so nested
+        // analyses of the same label in another configuration keep their own warnings.
+        let Some(owner) = self.stack.lock().unwrap().last().cloned() else {
+            return;
+        };
+        let mut edge_warnings = self.edge_warnings.lock().unwrap();
+        let warnings = edge_warnings.entry(owner).or_default();
+        if !warnings.contains(&warning) {
+            warnings.push(warning);
+        }
+    }
 }
 
 impl DepResolver for TargetResolver {
@@ -3095,6 +3236,9 @@ impl DepResolver for TargetResolver {
             let st = self.stack.lock().unwrap();
             (st.last().cloned(), st.len())
         };
+        // `RuleContext.Builder.forAspect()`: edges requested by an aspect never warn about
+        // deprecation (the base target already did).
+        let mut for_aspect = false;
         if let Some(owner) = stack_owner {
             {
                 let mut e = self.edges.lock().unwrap();
@@ -3110,6 +3254,7 @@ impl DepResolver for TargetResolver {
                 let ao = self.aspect_owners.lock().unwrap();
                 matches!(ao.last(), Some((_, depth)) if stack_depth == *depth)
             };
+            for_aspect = in_aspect;
             if !in_aspect && !attr.starts_with('[') && !attr.starts_with('$') {
                 let mut pe = self.prerequisite_edges.lock().unwrap();
                 let v = pe.entry(owner.clone()).or_default();
@@ -3341,7 +3486,7 @@ impl DepResolver for TargetResolver {
                 } else if !visible {
                     let reported_from = def_label
                         .as_ref()
-                        .map(|l| l.canonical_form())
+                        .map(zel_cmdline::Label::canonical_form)
                         .unwrap_or_else(|| consumer.label.canonical_form());
                     let mut msg = format!(
                         "Visibility error:\n{} is not visible from\ntarget '{reported_from}'\nRecommendation: modify the visibility declaration if you think the dependency is legitimate. For more info see https://bazel.build/concepts/visibility",
@@ -3412,6 +3557,9 @@ impl DepResolver for TargetResolver {
                 consumer.label.canonical_form(),
                 dep.describe_with_aliases(false)
             ));
+        }
+        if !for_aspect {
+            self.warn_if_deprecated_prerequisite(consumer, dep);
         }
         let enforce_constraints = self
             .stack_cfg
@@ -3510,7 +3658,7 @@ mod visibility_tests {
         let group =
             PackageIdentifier::create(repository.clone(), PathFragment::create("kythe/cxx/tools"))
                 .unwrap();
-        let subpackages = Label::create(group.clone(), "__subpackages__").unwrap();
+        let subpackages = Label::create(group, "__subpackages__").unwrap();
         let descendant =
             PackageIdentifier::create(repository, PathFragment::create("kythe/cxx/tools/compiler"))
                 .unwrap();

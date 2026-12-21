@@ -1,5 +1,6 @@
 #![cfg(unix)]
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::sync::Arc;
 use zel_proto::command_server::{ExecRequest, RunRequest};
@@ -31,9 +32,7 @@ fn shell_loads(rel: &str, content: &str) -> String {
     let mut out = String::new();
     for name in ["sh_binary", "sh_test", "sh_library"] {
         if content.contains(&format!("{name}(")) && !content.contains(&format!("\"{name}\")")) {
-            out.push_str(&format!(
-                "load(\"@rules_shell//shell:{name}.bzl\", \"{name}\")\n"
-            ));
+            let _ = writeln!(out, "load(\"@rules_shell//shell:{name}.bzl\", \"{name}\")");
         }
     }
     out.push_str(content);
@@ -1139,7 +1138,10 @@ fn test_run_test_env_vars() {
             )
         })
         .collect();
-    assert_eq!(env.get("TEST_TARGET").map(|s| s.as_str()), Some("//pkg:t"));
+    assert_eq!(
+        env.get("TEST_TARGET").map(std::string::String::as_str),
+        Some("//pkg:t")
+    );
     assert!(env.contains_key("TEST_TMPDIR"), "{:?}", env);
     assert!(env.contains_key("TEST_SRCDIR"), "{:?}", env);
     assert!(env.contains_key("TEST_WORKSPACE"), "{:?}", env);
@@ -1504,8 +1506,14 @@ fn test_run_test_target_full_env_and_setup_script() {
             )
         })
         .collect();
-    assert_eq!(env.get("TEST_TARGET").map(|s| s.as_str()), Some("//pkg:t"));
-    assert_eq!(env.get("TEST_BINARY").map(|s| s.as_str()), Some("pkg/t"));
+    assert_eq!(
+        env.get("TEST_TARGET").map(std::string::String::as_str),
+        Some("//pkg:t")
+    );
+    assert_eq!(
+        env.get("TEST_BINARY").map(std::string::String::as_str),
+        Some("pkg/t")
+    );
     assert!(
         env.get("TEST_TMPDIR").unwrap().contains("_tmp"),
         "{:?}",
@@ -1900,7 +1908,7 @@ fn top_level_aspect_bep_events() {
             .unwrap()
             .lines()
             .filter(|l| l.contains(filter))
-            .map(|l| l.to_string())
+            .map(std::string::ToString::to_string)
             .collect()
     };
 
@@ -2469,6 +2477,32 @@ genrule(name = "so", outs = ["so.out"], cmd = "echo hello-stdout; echo warn >&2;
 }
 
 #[test]
+fn package_default_deprecation_is_not_reported_for_requested_target() {
+    let w = make_ws("pkg-default-deprecation");
+    w.write(
+        "dep/BUILD",
+        r#"
+package(default_deprecation = "pkg default")
+genrule(name = "old", outs = ["old.out"], cmd = "echo o > $@")
+genrule(name = "explicit", outs = ["e.out"], cmd = "echo e > $@", deprecation = "own")
+"#,
+    );
+    let res = w.run(&["build", "//dep:old", "//dep:explicit"]);
+    assert_eq!(res.code, 0, "{}", res.err);
+    assert!(
+        !res.err.contains("target '//dep:old' is deprecated"),
+        "{}",
+        res.err
+    );
+    assert!(
+        res.err
+            .contains("target '//dep:explicit' is deprecated: own"),
+        "{}",
+        res.err
+    );
+}
+
+#[test]
 fn round7_deprecation_warnings_and_source_file_target() {
     let w = make_ws("r7-deprecation");
     w.write(
@@ -2497,6 +2531,33 @@ genrule(name = "user", srcs = ["//dep:old"], outs = ["u.out"], cmd = "cat $< > $
     );
     let res = w.run(&["build", "//dep:f.txt"]);
     assert!(res.err.contains("//dep:f.txt is a source file, nothing will be built for it. If you want to build a target that consumes this file, try --compile_one_dependency"), "{}", res.err);
+}
+
+#[test]
+fn deprecation_warning_follows_output_files_and_skips_deprecated_consumers() {
+    let w = make_ws("deprecation-edges");
+    w.write(
+        "dep/BUILD",
+        r#"
+genrule(name = "old", outs = ["old.out"], cmd = "echo o > $@", deprecation = "use new", visibility = ["//visibility:public"])
+alias(name = "old_alias", actual = ":old", visibility = ["//visibility:public"])
+"#,
+    );
+    w.write(
+        "pkg/BUILD",
+        r#"
+genrule(name = "file_user", srcs = ["//dep:old.out"], outs = ["f.out"], cmd = "cat $< > $@")
+genrule(name = "quiet", srcs = ["//dep:old"], outs = ["q.out"], cmd = "cat $< > $@", deprecation = "mine")
+"#,
+    );
+    let res = w.run(&["build", "//pkg:file_user", "//pkg:quiet"]);
+    assert_eq!(res.code, 0, "{}", res.err);
+    assert!(res.err.contains("target '//pkg:file_user' depends on the output file //dep:old.out of a deprecated rule //dep:old': use new"), "{}", res.err);
+    assert!(
+        !res.err.contains("target '//pkg:quiet' depends on"),
+        "{}",
+        res.err
+    );
 }
 
 #[test]
@@ -3891,5 +3952,41 @@ sh_test(name = "two", srcs = ["s.sh"], shard_count = 2)
         summary("two").contains("\"totalRunCount\":2"),
         "{}",
         summary("two")
+    );
+}
+
+#[test]
+fn registered_toolchain_that_requires_toolchains_reports_misconfigured_toolchains() {
+    let w = make_ws("misconfigured-toolchain");
+    w.write(
+        "MODULE.bazel",
+        "module(name = \"w\")\nregister_toolchains(\"//tc:impl\")\n",
+    );
+    w.write(
+        "tc/defs.bzl",
+        r#"
+def _impl(ctx):
+    return [platform_common.ToolchainInfo()]
+needy = rule(implementation = _impl, toolchains = ["//tc:type"])
+def _use(ctx):
+    return []
+user = rule(implementation = _use, toolchains = ["//tc:type"])
+"#,
+    );
+    w.write(
+        "tc/BUILD",
+        r#"
+load(":defs.bzl", "needy", "user")
+toolchain_type(name = "type")
+needy(name = "impl")
+user(name = "u")
+"#,
+    );
+    let res = w.run(&["build", "//tc:u"]);
+    assert_eq!(res.code, 1, "{}", res.err);
+    assert!(
+        res.err.contains("ERROR: Misconfigured toolchains: //tc:impl is declared as a toolchain but has inappropriate dependencies. Declared toolchains should be created with the 'toolchain' rule and should not have dependencies that themselves require toolchains.\n.-> RegisteredToolchains\n|   //tc:impl\n|   toolchain types //tc:type\n|   toolchain type //tc:type\n`-- RegisteredToolchains"),
+        "{}",
+        res.err
     );
 }

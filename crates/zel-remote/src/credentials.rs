@@ -31,6 +31,7 @@ use rsa::{pkcs1v15::SigningKey, RsaPrivateKey};
 use sha2::Sha256;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
+use std::fmt::Write as _;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -266,7 +267,9 @@ fn json_escape(s: &str) -> String {
             '"' => o.push_str("\\\""),
             '\\' => o.push_str("\\\\"),
             '\n' => o.push_str("\\n"),
-            c if (c as u32) < 0x20 => o.push_str(&format!("\\u{:04x}", c as u32)),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(o, "\\u{:04x}", c as u32);
+            }
             c => o.push(c),
         }
     }
@@ -541,7 +544,7 @@ pub fn parse_rfc3339(s: &str) -> Result<SystemTime, String> {
     let mut rem = &time_part[8..];
     let mut nanos: u32 = 0;
     if let Some(after_dot) = rem.strip_prefix('.') {
-        let digits_len = after_dot.bytes().take_while(|c| c.is_ascii_digit()).count();
+        let digits_len = after_dot.bytes().take_while(u8::is_ascii_digit).count();
         if digits_len == 0 {
             return Err("empty fractional seconds".into());
         }
@@ -1377,7 +1380,7 @@ fn url_form_encode(s: &str) -> String {
         if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
             out.push(b as char);
         } else {
-            out.push_str(&format!("%{b:02X}"));
+            let _ = write!(out, "%{b:02X}");
         }
     }
     out
@@ -1453,7 +1456,7 @@ fn exchange_oauth_token(
 
     let mut transport = if tls_scheme {
         TlsConnector {
-            host: host.clone(),
+            host,
             port,
             connect_timeout: Duration::from_secs(10),
             alpn: None,
@@ -1462,7 +1465,7 @@ fn exchange_oauth_token(
         }
         .connect()
     } else {
-        TcpConnector::new(host.clone(), port, Duration::from_secs(10)).connect()
+        TcpConnector::new(host, port, Duration::from_secs(10)).connect()
     }
     .map_err(|e| CredentialError::Auth(format!("Failed connecting to {token_uri}: {e}")))?;
 

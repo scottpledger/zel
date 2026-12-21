@@ -897,7 +897,7 @@ mod tests {
                 let (m, cur, peak) = (m.clone(), cur.clone(), peak.clone());
                 s.spawn(move || {
                     let rs = ResourceSet::for_test("small", &["resources:gpu:1".to_string()]);
-                    let mut rs2 = rs.clone();
+                    let mut rs2 = rs;
                     rs2.extra.clear(); // slots only
                     let _h = m.acquire(&rs2).unwrap();
                     let n = cur.fetch_add(1, Ordering::SeqCst) + 1;

@@ -642,7 +642,7 @@ fn apply_to_file(
             )
         })?;
     }
-    let output = if old.map(|o| o.exists()).unwrap_or(false) && !renaming {
+    let output = if old.map(std::path::Path::exists).unwrap_or(false) && !renaming {
         old
     } else {
         new
@@ -822,14 +822,14 @@ fn apply_lines(
                             None => ", old file name is not specified".to_string(),
                             Some(_) => format!(
                                 ", old file name ({}) doesn't exist",
-                                old_str.clone().unwrap_or_default()
+                                old_str.unwrap_or_default()
                             ),
                         };
                         let ne = match &new_file {
                             None => ", new file name is not specified".to_string(),
                             Some(_) => format!(
                                 ", new file name ({}) doesn't exist",
-                                new_str.clone().unwrap_or_default()
+                                new_str.unwrap_or_default()
                             ),
                         };
                         return Err(format!(

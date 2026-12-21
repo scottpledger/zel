@@ -17,6 +17,7 @@
 
 use crate::error::OptionsParsingError;
 use crate::rc::get_command_ancestry;
+use std::fmt::Write as _;
 use zel_proto::wire;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -181,20 +182,22 @@ pub fn flag_policy_text(f: &FlagPolicy) -> String {
     }
     fn repl(o: &mut String, r: &Option<ReplacementValue>) {
         match r {
-            Some(ReplacementValue::NewValue(v)) => o.push_str(&format!("  new_value: {}\n", q(v))),
+            Some(ReplacementValue::NewValue(v)) => {
+                let _ = writeln!(o, "  new_value: {}", q(v));
+            }
             Some(ReplacementValue::UseDefault) => o.push_str("  use_default {\n  }\n"),
             None => {}
         }
     }
     let mut o = format!("flag_name: {}\n", q(&f.flag_name));
     for c in &f.commands {
-        o.push_str(&format!("commands: {}\n", q(c)));
+        let _ = writeln!(o, "commands: {}", q(c));
     }
     match &f.operation {
         Some(PolicyOperation::SetValue(sv)) => {
             o.push_str("set_value {\n");
             for v in &sv.flag_values {
-                o.push_str(&format!("  flag_value: {}\n", q(v)));
+                let _ = writeln!(o, "  flag_value: {}", q(v));
             }
             let b = match sv.behavior {
                 SetValueBehavior::Undefined if sv.behavior_set => Some("UNDEFINED"),
@@ -207,7 +210,7 @@ pub fn flag_policy_text(f: &FlagPolicy) -> String {
                 }
             };
             if let Some(b) = b {
-                o.push_str(&format!("  behavior: {b}\n"));
+                let _ = writeln!(o, "  behavior: {b}");
             }
             o.push_str("}\n");
         }
@@ -215,7 +218,7 @@ pub fn flag_policy_text(f: &FlagPolicy) -> String {
         Some(PolicyOperation::DisallowValues(d)) => {
             o.push_str("disallow_values {\n");
             for v in &d.disallowed_values {
-                o.push_str(&format!("  disallowed_values: {}\n", q(v)));
+                let _ = writeln!(o, "  disallowed_values: {}", q(v));
             }
             repl(&mut o, &d.replacement);
             o.push_str("}\n");
@@ -223,7 +226,7 @@ pub fn flag_policy_text(f: &FlagPolicy) -> String {
         Some(PolicyOperation::AllowValues(a)) => {
             o.push_str("allow_values {\n");
             for v in &a.allowed_values {
-                o.push_str(&format!("  allowed_values: {}\n", q(v)));
+                let _ = writeln!(o, "  allowed_values: {}", q(v));
             }
             repl(&mut o, &a.replacement);
             o.push_str("}\n");
@@ -231,7 +234,7 @@ pub fn flag_policy_text(f: &FlagPolicy) -> String {
         None => {}
     }
     if let Some(m) = &f.custom_error_message {
-        o.push_str(&format!("custom_error_message: {}\n", q(m)));
+        let _ = writeln!(o, "custom_error_message: {}", q(m));
     }
     o
 }
@@ -672,9 +675,8 @@ fn tokenize_proto_text(input: &str) -> Result<Vec<Tok>, OptionsParsingError> {
                         bytes.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
                     }
                     'x' | 'X' => {
-                        let mut v = match chars.get(i).and_then(|d| d.to_digit(16)) {
-                            Some(d) => d,
-                            None => return Err(malformed()),
+                        let Some(mut v) = chars.get(i).and_then(|d| d.to_digit(16)) else {
+                            return Err(malformed());
                         };
                         i += 1;
                         if let Some(d) = chars.get(i).and_then(|d| d.to_digit(16)) {

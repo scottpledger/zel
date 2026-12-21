@@ -26,6 +26,7 @@ use crate::{
     Spawn, SpawnResult, SpawnStatus, DEFAULT_KILL_DELAY_MS,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fmt::Write as _;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -123,7 +124,12 @@ pub fn parse_mount_pair(input: &str) -> Result<(String, String), String> {
     }
     parts.push(cur);
     // Java's split drops trailing empty strings.
-    while parts.len() > 1 && parts.last().map(|p| p.is_empty()).unwrap_or(false) {
+    while parts.len() > 1
+        && parts
+            .last()
+            .map(std::string::String::is_empty)
+            .unwrap_or(false)
+    {
         parts.pop();
     }
     let mut paths = Vec::new();
@@ -152,6 +158,12 @@ pub enum SandboxKind {
     Linux,
     /// `WindowsSandboxedSpawnRunner` (`--experimental_use_windows_sandbox`).
     Windows,
+}
+
+impl std::fmt::Display for SandboxKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.name())
+    }
 }
 
 impl SandboxKind {
@@ -540,18 +552,14 @@ fn format_interactive_debug_command(
 ) -> String {
     let mut s = format!("(cd {} && \\\n  exec env - \\\n", shell_escape_arg(cwd));
     for (k, v) in env {
-        s.push_str(&format!(
-            "    {}={} \\\n",
-            shell_escape_arg(k),
-            shell_escape_arg(v)
-        ));
+        let _ = writeln!(s, "    {}={} \\", shell_escape_arg(k), shell_escape_arg(v));
     }
     let cmd = argv
         .iter()
         .map(|a| shell_escape_arg(a))
         .collect::<Vec<_>>()
         .join(" ");
-    s.push_str(&format!("  {cmd})"));
+    let _ = write!(s, "  {cmd})");
     s
 }
 
@@ -694,16 +702,16 @@ pub fn darwin_sandbox_config(
     o.push_str("(deny file-write*)\n");
     o.push_str("(allow file-write*\n");
     for p in writable_dirs {
-        o.push_str(&format!("    (subpath \"{}\")\n", escape_scheme_string(p)));
+        let _ = writeln!(o, "    (subpath \"{}\")", escape_scheme_string(p));
     }
     if let Some(s) = statistics_path {
-        o.push_str(&format!("    (literal \"{}\")\n", escape_scheme_string(s)));
+        let _ = writeln!(o, "    (literal \"{}\")", escape_scheme_string(s));
     }
     o.push_str(")\n");
     if !inaccessible_paths.is_empty() {
         o.push_str("(deny file-read*\n");
         for p in inaccessible_paths {
-            o.push_str(&format!("    (subpath \"{}\")\n", escape_scheme_string(p)));
+            let _ = writeln!(o, "    (subpath \"{}\")", escape_scheme_string(p));
         }
         o.push_str(")\n");
     }
@@ -765,7 +773,7 @@ pub fn validate_dotted_version(version: &str) -> Result<(), String> {
                 "Invalid Xcode version '{version}': empty component"
             ));
         }
-        let digit_len = comp.bytes().take_while(|b| b.is_ascii_digit()).count();
+        let digit_len = comp.bytes().take_while(u8::is_ascii_digit).count();
         if digit_len == 0 {
             return Err(format!(
                 "Invalid Xcode version '{version}': component '{comp}' must start with digits"
@@ -2080,9 +2088,9 @@ impl SandboxRunner {
             let Some(stash) = self
                 .stashes
                 .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .get_mut(mnemonic)
-                .and_then(|v| v.pop())
+                .and_then(std::vec::Vec::pop)
             else {
                 return false;
             };
@@ -2126,7 +2134,7 @@ impl SandboxRunner {
         if moved {
             self.stashes
                 .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .entry(mnemonic.to_string())
                 .or_default()
                 .push(stash);
@@ -2270,7 +2278,7 @@ impl SandboxRunner {
         // take it again below.
         let _rf_guard = crate::TOOL_RUNFILES_LOCK
             .read()
-            .unwrap_or_else(|e| e.into_inner());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let sandbox_path = self.sandbox_base.join(self.name()).join(id.to_string());
         let reused = self.take_stashed_sandbox(&spawn.mnemonic, &sandbox_path);
         io_context(
@@ -2282,7 +2290,7 @@ impl SandboxRunner {
         let ws_name = self
             .exec_root
             .file_name()
-            .map(|s| s.to_os_string())
+            .map(std::ffi::OsStr::to_os_string)
             .unwrap_or_else(|| "_main".into());
         let sandbox_exec_root = sandbox_path.join("execroot").join(ws_name);
         io_context(
@@ -3131,7 +3139,7 @@ impl SandboxRunner {
         }
         self.stashes
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clear();
         if self.cgroup_factory.is_some() {
             // `cleanupSandboxBase`: `VirtualCgroup.deleteInstance()`.
@@ -3166,7 +3174,7 @@ fn stage_runfiles_dir(src_dir: &Path, dest_dir: &Path) -> io::Result<()> {
                 let target = if md.file_type().is_symlink() {
                     std::fs::read_link(&src).unwrap_or_else(|_| src.clone())
                 } else {
-                    src.clone()
+                    src
                 };
                 io_context(
                     std::os::unix::fs::symlink(&target, &dest),
@@ -3526,7 +3534,7 @@ mod tests {
         // The sandbox directory is named by the process-wide spawn execution id (not necessarily 1
         // when other tests ran first).
         let cmd = res.executed_command.unwrap();
-        let cwd = cmd.cwd.to_string();
+        let cwd = cmd.cwd;
         assert!(
             cwd.contains("processwrapper-sandbox/") && cwd.ends_with("/execroot/ws"),
             "{cwd}"
@@ -3616,7 +3624,7 @@ mod tests {
         assert!(w.contains(&tmpd.to_string_lossy().to_string()));
         assert!(w.contains(&extra.to_string_lossy().to_string()));
         // A TEST_TMPDIR that does not exist outside the exec root is an error.
-        let mut env2 = env.clone();
+        let mut env2 = env;
         env2.insert("TEST_TMPDIR".into(), "/definitely/not/here".into());
         let e = r.writable_dirs(&er, &env2).unwrap_err();
         assert!(e
@@ -3963,7 +3971,7 @@ mod tests {
         let r = darwin_runner(&root, &er, opts);
         let res = r.exec(&spawn("echo hi > o", &[], &["o"])).unwrap();
         assert!(res.is_ok());
-        let cwd = res.executed_command.unwrap().cwd.to_string();
+        let cwd = res.executed_command.unwrap().cwd;
         // `<sandbox>/darwin-sandbox/<id>/execroot/ws` -> the profile sits next to `execroot`.
         let profile = Path::new(&cwd)
             .parent()

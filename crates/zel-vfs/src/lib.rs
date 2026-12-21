@@ -28,6 +28,7 @@ use zel_util::{md5, sha1, sha256, Os};
 
 pub mod digest_utils;
 pub mod fs_utils;
+pub mod path_encoding;
 pub mod syscall_cache;
 
 pub use digest_utils::*;
@@ -301,11 +302,11 @@ impl PathFragment {
         self.segments().into_iter().nth(index)
     }
 
-    pub fn get_segment_checked(&self, index: usize) -> Result<&str, String> {
+    pub fn get_segment_checked(&self, index: usize) -> Result<&str, PathError> {
         self.segments()
             .into_iter()
             .nth(index)
-            .ok_or_else(|| format!("Illegal segment index: {index}"))
+            .ok_or(PathError::IllegalSegmentIndex { index })
     }
 
     pub fn sub_fragment(&self, begin_index: usize) -> Self {
@@ -421,12 +422,12 @@ impl PathFragment {
             && self.normalized.as_bytes().get(other.normalized.len()) == Some(&b'/')
     }
 
-    pub fn relative_to(&self, base: &PathFragment) -> Result<Self, String> {
+    pub fn relative_to(&self, base: &PathFragment) -> Result<Self, PathError> {
         if !self.starts_with(base) {
-            return Err(format!(
-                "Path '{}' is not under '{}' , cannot relativize",
-                self, base
-            ));
+            return Err(PathError::CannotRelativize {
+                path: self.clone(),
+                base: base.clone(),
+            });
         }
         if self.normalized == base.normalized {
             return Ok(Self::empty());
@@ -537,20 +538,24 @@ impl PathFragment {
         }
     }
 
-    pub fn get_child(&self, base_name: &str) -> Result<Self, String> {
+    pub fn get_child(&self, base_name: &str) -> Result<Self, PathError> {
         self.get_child_for_os(base_name, OsPathPolicy::host())
     }
 
-    pub fn get_child_for_os(&self, base_name: &str, policy: OsPathPolicy) -> Result<Self, String> {
+    pub fn get_child_for_os(
+        &self,
+        base_name: &str,
+        policy: OsPathPolicy,
+    ) -> Result<Self, PathError> {
         if base_name.is_empty()
             || base_name == "."
             || base_name == ".."
             || base_name.contains('/')
             || (policy == OsPathPolicy::Windows && base_name.contains('\\'))
         {
-            return Err(format!(
-                "baseName must be a non-empty single segment: '{base_name}'"
-            ));
+            return Err(PathError::InvalidBaseName {
+                base_name: base_name.to_string(),
+            });
         }
         let s = if self.is_empty() {
             base_name.to_string()
@@ -573,9 +578,9 @@ impl PathFragment {
         Self::create_already_normalized(&self.normalized[self.drive_str_length()..])
     }
 
-    pub fn strip_components(&self, num: isize) -> Result<Self, String> {
+    pub fn strip_components(&self, num: isize) -> Result<Self, PathError> {
         if num < 0 {
-            return Err(format!("numSegments must be non-negative: {num}"));
+            return Err(PathError::NegativeSegmentCount { num });
         }
         let n = num as usize;
         let segs = self.segments();
@@ -695,13 +700,16 @@ impl PathFragment {
     pub fn check_all_paths_are_under<'a, I>(
         paths: I,
         except_for_under: &PathFragment,
-    ) -> Result<(), String>
+    ) -> Result<(), PathError>
     where
         I: IntoIterator<Item = &'a PathFragment>,
     {
         for p in paths {
             if !p.starts_with(except_for_under) {
-                return Err(format!("Path '{p}' is not under '{except_for_under}'"));
+                return Err(PathError::NotUnder {
+                    path: p.clone(),
+                    base: except_for_under.clone(),
+                });
             }
         }
         Ok(())
@@ -1041,7 +1049,7 @@ static DIGEST_HASH_ATTRIBUTE: RwLock<(String, usize)> = RwLock::new((String::new
 pub fn set_digest_hash_attribute(name: &str, digest_length: usize) {
     *DIGEST_HASH_ATTRIBUTE
         .write()
-        .unwrap_or_else(|e| e.into_inner()) = (name.to_string(), digest_length);
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = (name.to_string(), digest_length);
 }
 
 /// Reads extended attribute `name` of `path`; `Ok(None)` when it is absent or unsupported.
@@ -1172,7 +1180,7 @@ impl FileSystem for LocalFileSystem {
     fn get_fast_digest(&self, path: &PathFragment) -> io::Result<Option<Vec<u8>>> {
         let (name, want) = DIGEST_HASH_ATTRIBUTE
             .read()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
         if name.is_empty() {
             return Ok(None);
@@ -2488,14 +2496,12 @@ impl RootedPath {
     pub fn to_rooted_path(
         root: PathFragment,
         root_relative_path: PathFragment,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, PathError> {
         if !root.is_absolute() {
-            return Err(format!("root must be absolute: {root}"));
+            return Err(PathError::RootNotAbsolute { root });
         }
         if root_relative_path.is_absolute() {
-            return Err(format!(
-                "root_relative_path must be relative: {root_relative_path}"
-            ));
+            return Err(PathError::RootRelativePathAbsolute { root_relative_path });
         }
         Ok(Self {
             root,
@@ -2508,7 +2514,7 @@ impl RootedPath {
     pub fn to_rooted_path_from_root(
         root: Root,
         relative_or_abs: PathFragment,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, PathError> {
         match root {
             Root::PathRoot(base) => {
                 if relative_or_abs.is_absolute() {
@@ -2520,9 +2526,9 @@ impl RootedPath {
             }
             Root::AbsoluteRoot => {
                 if !relative_or_abs.is_absolute() {
-                    return Err(format!(
-                        "AbsoluteRoot requires an absolute path, got '{relative_or_abs}'"
-                    ));
+                    return Err(PathError::AbsoluteRootRequiresAbsolute {
+                        path: relative_or_abs,
+                    });
                 }
                 let drive = PathFragment::create_already_normalized(relative_or_abs.drive_str());
                 let rel = relative_or_abs.to_relative();
@@ -2598,9 +2604,8 @@ fn collect_package_files_recursive(
     out: &mut Vec<String>,
 ) -> io::Result<()> {
     let abs_dir = package_dir.get_relative(rel_dir);
-    let entries = match fs.readdir(&abs_dir) {
-        Ok(e) => e,
-        Err(_) => return Ok(()),
+    let Ok(entries) = fs.readdir(&abs_dir) else {
+        return Ok(());
     };
     for entry in entries {
         let child_rel = rel_dir.get_relative_str(&entry.name);
@@ -2676,6 +2681,43 @@ fn segment_wildcard_match(pat: &[u8], text: &[u8]) -> bool {
     }
 }
 
+/// Errors from validating or combining [`PathFragment`]s and [`RootedPath`]s.
+///
+/// `Display` output is byte-identical to the strings these APIs previously
+/// returned. `From<PathError> for String` keeps callers that still propagate
+/// `String` errors compiling via `?` while they are migrated.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum PathError {
+    #[error("Illegal segment index: {index}")]
+    IllegalSegmentIndex { index: usize },
+    #[error("Path '{path}' is not under '{base}' , cannot relativize")]
+    CannotRelativize {
+        path: PathFragment,
+        base: PathFragment,
+    },
+    #[error("baseName must be a non-empty single segment: '{base_name}'")]
+    InvalidBaseName { base_name: String },
+    #[error("numSegments must be non-negative: {num}")]
+    NegativeSegmentCount { num: isize },
+    #[error("Path '{path}' is not under '{base}'")]
+    NotUnder {
+        path: PathFragment,
+        base: PathFragment,
+    },
+    #[error("root must be absolute: {root}")]
+    RootNotAbsolute { root: PathFragment },
+    #[error("root_relative_path must be relative: {root_relative_path}")]
+    RootRelativePathAbsolute { root_relative_path: PathFragment },
+    #[error("AbsoluteRoot requires an absolute path, got '{path}'")]
+    AbsoluteRootRequiresAbsolute { path: PathFragment },
+}
+
+impl From<PathError> for String {
+    fn from(e: PathError) -> Self {
+        e.to_string()
+    }
+}
+
 /// Symlink-resolution error matching Bazel's `FileSymlinkCycleException` /
 /// `FileSymlinkInfiniteExpansionException` / `IOException`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2712,11 +2754,11 @@ impl fmt::Display for SymlinkError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Cycle { chain, .. } => {
-                let s: Vec<&str> = chain.iter().map(|p| p.path_string()).collect();
+                let s: Vec<&str> = chain.iter().map(PathFragment::path_string).collect();
                 write!(f, "Symlink cycle: {}", s.join("- > "))
             }
             Self::InfiniteExpansion { chain, .. } => {
-                let s: Vec<&str> = chain.iter().map(|p| p.path_string()).collect();
+                let s: Vec<&str> = chain.iter().map(PathFragment::path_string).collect();
                 write!(f, "Infinite symlink expansion: {}", s.join("- > "))
             }
             Self::Io(m) => f.write_str(m),
@@ -3648,5 +3690,48 @@ mod digest_xattr_tests {
         assert_eq!(lfs.get_fast_digest(&path).unwrap(), None);
         set_digest_hash_attribute("", 32);
         let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod path_error_tests {
+    use super::*;
+
+    #[test]
+    fn path_error_messages_are_unchanged() {
+        let a = PathFragment::create("/a/b");
+        let c = PathFragment::create("/c");
+        assert_eq!(
+            a.relative_to(&c).unwrap_err().to_string(),
+            "Path '/a/b' is not under '/c' , cannot relativize"
+        );
+        assert_eq!(
+            a.get_child("x/y").unwrap_err().to_string(),
+            "baseName must be a non-empty single segment: 'x/y'"
+        );
+        assert_eq!(
+            a.strip_components(-1).unwrap_err().to_string(),
+            "numSegments must be non-negative: -1"
+        );
+        assert_eq!(
+            a.get_segment_checked(9).unwrap_err().to_string(),
+            "Illegal segment index: 9"
+        );
+        assert_eq!(
+            PathFragment::check_all_paths_are_under([&a], &c)
+                .unwrap_err()
+                .to_string(),
+            "Path '/a/b' is not under '/c'"
+        );
+        assert_eq!(
+            RootedPath::to_rooted_path(PathFragment::create("rel"), PathFragment::create("x"))
+                .unwrap_err()
+                .to_string(),
+            "root must be absolute: rel"
+        );
+        assert!(matches!(
+            a.get_child(""),
+            Err(PathError::InvalidBaseName { .. })
+        ));
     }
 }

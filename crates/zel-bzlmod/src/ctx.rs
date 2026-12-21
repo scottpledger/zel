@@ -40,6 +40,10 @@ pub struct CtxData {
     pub facts: Value,
     pub is_isolated: bool,
     pub extension_id: Option<String>,
+    /// The repository rule is `remotable` (`repository_rule(remotable = True)`).
+    pub remotable: bool,
+    /// The `exec_properties` attribute of a remotable rule.
+    pub exec_properties: BTreeMap<String, String>,
 }
 
 pub struct PendingDownload {
@@ -86,9 +90,8 @@ fn wait_pending_download(rt: &Arc<Rt>, id_str: &str) -> Result<Value, StarlarkEr
     let Some(rx) = pd.receiver.take() else {
         return err("pending_download has no receiver");
     };
-    let (r, warnings) = match rx.recv() {
-        Ok(x) => x,
-        Err(_) => return err("Download thread terminated unexpectedly"),
+    let Ok((r, warnings)) = rx.recv() else {
+        return err("Download thread terminated unexpectedly");
     };
     finish_download(rt, pd, r, warnings)
 }
@@ -313,8 +316,12 @@ fn parse_auth(
             .iter()
             .map(|(k, v)| (k.to_string(), v.clone()))
             .collect();
-        let sget = |n: &str| map.get(n).map(|v| v.to_string());
-        match map.get("type").map(|v| v.to_string()).as_deref() {
+        let sget = |n: &str| map.get(n).map(std::string::ToString::to_string);
+        match map
+            .get("type")
+            .map(std::string::ToString::to_string)
+            .as_deref()
+        {
             Some("basic") => {
                 if !map.contains_key("login") || !map.contains_key("password") {
                     return err(format!("Found request to do basic auth for {url} without 'login' and 'password' being provided."));
@@ -977,7 +984,7 @@ fn check_type(rule: &str, n: &str, d: &AttrDef, v: &Value) -> Result<(), Starlar
                 return err(format!(
                     "{rule}: expected value of type '{}' for attribute '{n}' to be one of [{}], but got {}",
                     "string",
-                    d.values.iter().map(|x| x.repr()).collect::<Vec<_>>().join(", "),
+                    d.values.iter().map(super::model::AttrVal::repr).collect::<Vec<_>>().join(", "),
                     a.repr()
                 ));
             }
@@ -996,7 +1003,7 @@ fn check_type(rule: &str, n: &str, d: &AttrDef, v: &Value) -> Result<(), Starlar
                 return err(format!(
                     "{rule}: expected value of type '{}' for attribute '{n}' to be one of [{}], but got {}",
                     "int",
-                    d.values.iter().map(|x| x.repr()).collect::<Vec<_>>().join(", "),
+                    d.values.iter().map(super::model::AttrVal::repr).collect::<Vec<_>>().join(", "),
                     a.repr()
                 ));
             }
@@ -1359,7 +1366,7 @@ fn bool_arg(
     default: bool,
 ) -> bool {
     arg(pos, kw, i, name)
-        .map(|v| v.is_truthy())
+        .map(zel_starlark::Value::is_truthy)
         .unwrap_or(default)
 }
 
@@ -1501,6 +1508,224 @@ pub(crate) fn facts_op(name: &str, pos: &[Value]) -> Result<Value, StarlarkError
     })
 }
 
+/// `WorkspaceRuleModule`: logs a `repository_ctx` / `module_ctx` operation as a
+/// `workspace_log.WorkspaceEvent` (best effort; arguments that don't resolve are left out).
+fn log_workspace_event(
+    rt: &Arc<Rt>,
+    loc: &zel_starlark::Location,
+    data: &CtxData,
+    member: &str,
+    kwr: &BTreeMap<String, Value>,
+) {
+    use crate::workspace_log::{event, put, write};
+    use zel_proto::dynamic::Msg;
+    let s = |name: &str| match kwr.get(name) {
+        Some(Value::String(v)) => v.clone(),
+        _ => String::new(),
+    };
+    let path = |name: &str| match kwr.get(name) {
+        Some(v) => data
+            .resolve(rt, v)
+            .map(|p| p.display().to_string())
+            .unwrap_or_default(),
+        None => String::new(),
+    };
+    // `output` defaults to the context's directory when omitted or empty.
+    let out_path = || match kwr.get("output") {
+        Some(Value::String(o)) if o.is_empty() => data.dir.display().to_string(),
+        Some(_) => path("output"),
+        None => data.dir.display().to_string(),
+    };
+    let flag = |name: &str, default: bool| match kwr.get(name) {
+        Some(v) => v.is_truthy(),
+        None => default,
+    };
+    let strs = |name: &str| -> Vec<String> {
+        match kwr.get(name) {
+            Some(Value::String(u)) => vec![u.clone()],
+            Some(v) => v.to_string_list(),
+            None => Vec::new(),
+        }
+    };
+    let dict = |name: &str| -> Vec<(String, String)> {
+        match kwr.get(name) {
+            Some(Value::Dict(d)) => d
+                .lock()
+                .unwrap()
+                .entries
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+            _ => Vec::new(),
+        }
+    };
+    let context = match (&data.kind, &data.extension_id) {
+        (CtxKind::Module, Some(id)) => format!("module extension {} in {id}", data.name),
+        _ => format!("repository @@{}", data.canonical),
+    };
+    let (kind, details) = match member {
+        "execute" => {
+            let mut m = Msg::new("workspace_log.ExecuteEvent");
+            // Paths and labels are logged as the resolved paths that actually run.
+            if let Some(v) = kwr.get("arguments") {
+                for item in zel_starlark::eval::builtins::value_to_sequence(v).unwrap_or_default() {
+                    match item {
+                        Value::String(a) => {
+                            m.set_str("arguments", a);
+                        }
+                        Value::Host(k, p) if k == "path" => {
+                            m.set_str("arguments", p);
+                        }
+                        // Not resolved here: resolving would fetch and watch the label's
+                        // repository as a side effect of logging.
+                        l @ Value::Label(_) => {
+                            m.set_str("arguments", l.to_string());
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            let timeout = match kwr.get("timeout") {
+                Some(Value::Int(i)) => i.to_i64().unwrap_or(600),
+                _ => 600,
+            };
+            m.set_int("timeout_seconds", timeout);
+            // The environment the process runs with: the client environment plus overrides,
+            // where `None` removes a variable.
+            let mut env = rt.opts.client_env.clone();
+            if let Some(Value::Dict(d)) = kwr.get("environment") {
+                for (k, v) in &d.lock().unwrap().entries {
+                    if let Value::String(ks) = k {
+                        match v {
+                            Value::None => {
+                                env.remove(ks);
+                            }
+                            Value::String(vs) => {
+                                env.insert(ks.clone(), vs.clone());
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            for (k, v) in &env {
+                put(&mut m, "environment", k, v);
+            }
+            m.set_bool("quiet", flag("quiet", true));
+            let wd = match kwr.get("working_directory") {
+                Some(Value::String(w)) if !w.is_empty() => path("working_directory"),
+                _ => data.dir.display().to_string(),
+            };
+            m.set_str("output_directory", wd);
+            ("execute_event", m)
+        }
+        "download" => {
+            let mut m = Msg::new("workspace_log.DownloadEvent");
+            for u in strs("url") {
+                m.set_str("url", u);
+            }
+            m.set_str("output", out_path());
+            m.set_str("sha256", s("sha256"));
+            m.set_bool("executable", flag("executable", false));
+            m.set_str("integrity", s("integrity"));
+            ("download_event", m)
+        }
+        "download_and_extract" => {
+            let mut m = Msg::new("workspace_log.DownloadAndExtractEvent");
+            for u in strs("url") {
+                m.set_str("url", u);
+            }
+            m.set_str("output", out_path());
+            m.set_str("sha256", s("sha256"));
+            m.set_str("type", s("type"));
+            let strip = if s("strip_prefix").is_empty() {
+                s("stripPrefix")
+            } else {
+                s("strip_prefix")
+            };
+            m.set_str("strip_prefix", strip);
+            m.set_str("integrity", s("integrity"));
+            for (k, v) in dict("rename_files") {
+                put(&mut m, "rename_files", &k, &v);
+            }
+            ("download_and_extract_event", m)
+        }
+        "extract" => {
+            let mut m = Msg::new("workspace_log.ExtractEvent");
+            m.set_str("archive", path("archive"));
+            m.set_str("output", out_path());
+            let strip = if s("strip_prefix").is_empty() {
+                s("stripPrefix")
+            } else {
+                s("strip_prefix")
+            };
+            m.set_str("strip_prefix", strip);
+            for (k, v) in dict("rename_files") {
+                put(&mut m, "rename_files", &k, &v);
+            }
+            ("extract_event", m)
+        }
+        "file" => {
+            let mut m = Msg::new("workspace_log.FileEvent");
+            m.set_str("path", path("path"));
+            m.set_str("content", s("content"));
+            m.set_bool("executable", flag("executable", true));
+            ("file_event", m)
+        }
+        "read" => {
+            let mut m = Msg::new("workspace_log.ReadEvent");
+            m.set_str("path", path("path"));
+            ("read_event", m)
+        }
+        "delete" => {
+            let mut m = Msg::new("workspace_log.DeleteEvent");
+            m.set_str("path", path("path"));
+            ("delete_event", m)
+        }
+        "patch" => {
+            let mut m = Msg::new("workspace_log.PatchEvent");
+            m.set_str("patch_file", path("patch_file"));
+            m.set_int(
+                "strip",
+                match kwr.get("strip") {
+                    Some(Value::Int(i)) => i.to_i64().unwrap_or(0),
+                    _ => 0,
+                },
+            );
+            ("patch_event", m)
+        }
+        "rename" => {
+            let mut m = Msg::new("workspace_log.RenameEvent");
+            m.set_str("src", path("src"));
+            m.set_str("dst", path("dst"));
+            ("rename_event", m)
+        }
+        "symlink" => {
+            let mut m = Msg::new("workspace_log.SymlinkEvent");
+            m.set_str("target", path("target"));
+            m.set_str("path", path("link_name"));
+            ("symlink_event", m)
+        }
+        "template" => {
+            let mut m = Msg::new("workspace_log.TemplateEvent");
+            m.set_str("path", path("path"));
+            m.set_str("template", path("template"));
+            for (k, v) in dict("substitutions") {
+                put(&mut m, "substitutions", &k, &v);
+            }
+            m.set_bool("executable", flag("executable", true));
+            ("template_event", m)
+        }
+        "which" => {
+            let mut m = Msg::new("workspace_log.WhichEvent");
+            m.set_str("program", s("program"));
+            ("which_event", m)
+        }
+        _ => return,
+    };
+    write(&event(&loc.to_string(), &context, kind, details));
+}
+
 pub(crate) fn dispatch_object(
     rt: &Arc<Rt>,
     ctx: &mut EvalContext,
@@ -1584,7 +1809,7 @@ pub(crate) fn dispatch_object(
 
 fn dispatch_object_inner(
     rt: &Arc<Rt>,
-    _ctx: &mut EvalContext,
+    ctx: &mut EvalContext,
     name: &str,
     pos: Vec<Value>,
     kw: BTreeMap<String, Value>,
@@ -1677,7 +1902,7 @@ fn dispatch_object_inner(
                             errno_text(&e)
                         ))
                     })?
-                    .filter_map(|e| e.ok())
+                    .filter_map(std::result::Result::ok)
                     .map(|e| e.file_name().to_string_lossy().into_owned())
                     .collect();
                 // Bazel's Unix native directory stream exposes these entries in reverse lexical
@@ -1754,22 +1979,37 @@ fn dispatch_object_inner(
         .unwrap()
         .ctxs
         .get(idx)
-        .and_then(|c| c.clone());
+        .and_then(std::clone::Clone::clone);
     let Some(data) = data else {
         return err("the context object is no longer valid");
     };
     if !is_method {
         return match member {
             "name" if kind != "module_ctx" => Ok(str_value(&data.name)),
-            "attr" if kind != "module_ctx" => Ok(data.attr.clone()),
-            "os" => Ok(os_value(rt)),
+            "attr" if kind != "module_ctx" => Ok(data.attr),
+            "os" => {
+                if crate::workspace_log::enabled() {
+                    crate::workspace_log::write(&crate::workspace_log::event(
+                        &ctx.call_location,
+                        &match (&data.kind, &data.extension_id) {
+                            (CtxKind::Module, Some(id)) => {
+                                format!("module extension {} in {id}", data.name)
+                            }
+                            _ => format!("repository @@{}", data.canonical),
+                        },
+                        "os_event",
+                        zel_proto::dynamic::Msg::new("workspace_log.OsEvent"),
+                    ));
+                }
+                Ok(os_value(rt))
+            }
             "workspace_root" if kind != "module_ctx" => Ok(path_value(&rt.opts.workspace_root)),
             "original_name" if kind != "module_ctx" => Ok(str_value(&data.original_name)),
-            "modules" if kind == "module_ctx" => Ok(data.modules.clone()),
+            "modules" if kind == "module_ctx" => Ok(data.modules),
             "root_module_has_non_dev_dependency" if kind == "module_ctx" => {
                 Ok(Value::Bool(data.root_has_non_dev))
             }
-            "facts" if kind == "module_ctx" => Ok(data.facts.clone()),
+            "facts" if kind == "module_ctx" => Ok(data.facts),
             "is_isolated" if kind == "module_ctx" && rt.opts.isolated_extension_usages => {
                 Ok(Value::Bool(data.is_isolated))
             }
@@ -1835,6 +2075,9 @@ fn dispatch_object_inner(
         return err(format!(
             "{NOFN}'{kind}' value has no field or method '{member}'"
         ));
+    }
+    if crate::workspace_log::enabled() {
+        log_workspace_event(rt, &ctx.last_call_loc, &data, member, kwr);
     }
     match member {
         "name" | "original_name" => err(format!("{NOFN}'string' object is not callable")),
@@ -2128,6 +2371,14 @@ fn dispatch_object_inner(
                     "working_directory",
                 ],
             )?;
+            // `canExecuteRemotely`: only remotable rules run remotely, and only with an executor.
+            let remote = if data.remotable && rt.opts.experimental_repo_remote_exec {
+                rt.opts.repo_remote_executor.clone()
+            } else {
+                None
+            };
+            // Remote path -> local file of the label arguments, which become inputs.
+            let mut remote_inputs: BTreeMap<String, PathBuf> = BTreeMap::new();
             let argv: Vec<String> = {
                 let v = kwr.get("arguments").unwrap();
                 let items = zel_starlark::eval::builtins::value_to_sequence(v)?;
@@ -2135,14 +2386,24 @@ fn dispatch_object_inner(
                 for (i, item) in items.into_iter().enumerate() {
                     out.push(match item {
                         Value::String(s) => s,
-                        Value::Host(k, p) if k == "path" => p,
+                        Value::Host(k, p) if k == "path" && remote.is_none() => p,
+                        Value::Label(l) if remote.is_some() => {
+                            let local = data.resolve(rt, &Value::Label(l.clone()))?;
+                            let remote_path = label_source_path(&l);
+                            remote_inputs.insert(remote_path.clone(), local);
+                            remote_path
+                        }
                         Value::Label(l) => {
                             data.resolve(rt, &Value::Label(l))?.display().to_string()
                         }
                         _ => {
-                            return err(format!(
-                                "Argument {i} of execute is neither a path, label, nor string."
-                            ))
+                            return err(if remote.is_some() {
+                                format!("Argument {i} of execute is neither a label nor string.")
+                            } else {
+                                format!(
+                                    "Argument {i} of execute is neither a path, label, nor string."
+                                )
+                            })
                         }
                     });
                 }
@@ -2196,7 +2457,35 @@ fn dispatch_object_inner(
                     }
                 }
             }
-            let (code, out, errs) = run_process(&argv, &wd, &env, timeout)?;
+            let (code, out, errs) = if let Some(executor) = remote {
+                // `executeRemotely`: only the explicit `environment` is sent (no client
+                // environment, and no way to unset a variable).
+                let mut remote_env = BTreeMap::new();
+                if let Some(Value::Dict(d)) = envm {
+                    for (k, v) in &d.lock().unwrap().entries {
+                        if let (Value::String(k), Value::String(v)) = (k, v) {
+                            remote_env.insert(k.clone(), v.clone());
+                        }
+                    }
+                }
+                let working_directory = match arg(args, kwr, 4, "working_directory") {
+                    Some(Value::String(s)) => s.clone(),
+                    _ => String::new(),
+                };
+                let o = executor
+                    .execute(
+                        &argv,
+                        &remote_inputs,
+                        &data.exec_properties,
+                        &remote_env,
+                        &working_directory,
+                        std::time::Duration::from_secs(timeout.max(0) as u64),
+                    )
+                    .map_err(StarlarkError)?;
+                (o.exit_code, o.stdout, o.stderr)
+            } else {
+                run_process(&argv, &wd, &env, timeout)?
+            };
             if !quiet {
                 if !out.is_empty() {
                     rt.info(
@@ -2306,7 +2595,7 @@ fn dispatch_object_inner(
                 executable: if extract_after { false } else { executable },
                 canonical_id,
                 context: urls.first().cloned().unwrap_or_default(),
-                archive_type: type_suffix.clone().unwrap_or_default(),
+                archive_type: type_suffix.unwrap_or_default(),
                 // Only extracted archives are never touched by the rule afterwards.
                 may_hardlink: extract_after,
             };
@@ -2326,7 +2615,7 @@ fn dispatch_object_inner(
             let pd = PendingDownload {
                 owner: idx,
                 receiver: None,
-                output: output.clone(),
+                output,
                 target: target.clone(),
                 allow_fail,
                 extract_after,
@@ -2334,7 +2623,7 @@ fn dispatch_object_inner(
                 extract_opts,
                 deferred,
                 canonical: data.canonical.clone(),
-                urls: urls.clone(),
+                urls,
                 report_cache_hit: data.kind == CtxKind::Repository,
             };
             if !block {
@@ -2460,7 +2749,7 @@ fn dispatch_object_inner(
                         .unwrap_or_else(|| {
                             s.fields
                                 .get("_dev_dependency")
-                                .map(|v| v.is_truthy())
+                                .map(zel_starlark::Value::is_truthy)
                                 .unwrap_or(false)
                         });
                     Ok(Value::Bool(is_dev))
@@ -2550,7 +2839,7 @@ fn dispatch_object_inner(
                 anc.push(src.to_path_buf());
                 let mut names: Vec<String> = std::fs::read_dir(src)
                     .map_err(|e| (true, format!("{} ({})", src.display(), errno_text(&e))))?
-                    .filter_map(|e| e.ok())
+                    .filter_map(std::result::Result::ok)
                     .map(|e| e.file_name().to_string_lossy().into_owned())
                     .collect();
                 names.sort();
@@ -2764,7 +3053,7 @@ fn dispatch_object_inner(
             Ok(Value::Host("repo_metadata".into(), id.to_string()))
         }
         "extension_metadata" if kind == "module_ctx" => {
-            rt.host_dispatch(_ctx, "extension_metadata", args.to_vec(), kw.clone())
+            rt.host_dispatch(ctx, "extension_metadata", args.to_vec(), kw)
         }
         other => err(format!(
             "{NOFN}'{kind}' value has no field or method '{other}'"
@@ -3209,6 +3498,22 @@ fn write_file(p: &Path, content: &[u8], exec: bool) -> Result<(), StarlarkError>
     Ok(())
 }
 
+/// The path of the file of `label` relative to the (remote) input root:
+/// `PackageIdentifier.getSourceRoot().getRelative(name)`.
+fn label_source_path(l: &zel_cmdline::Label) -> String {
+    let repo = l.repository().name().to_string();
+    let mut parts: Vec<String> = Vec::new();
+    if !repo.is_empty() {
+        parts.push(format!("external/{repo}"));
+    }
+    let pkg = l.package_name().to_string();
+    if !pkg.is_empty() {
+        parts.push(pkg);
+    }
+    parts.push(l.name().to_string());
+    parts.join("/")
+}
+
 fn validate_process_args(argv: &[String], timeout_secs: i64) -> Result<(), StarlarkError> {
     if argv.is_empty() {
         return err("execute requires at least one argument");
@@ -3384,6 +3689,7 @@ impl Rt {
         d.rewriter = self.opts.downloader_rewriter.clone();
         d.credential_helpers = self.opts.credential_helpers.clone();
         d.client_env = self.opts.client_env.clone();
+        d.remote_downloader = crate::remote_downloader::get(&self.opts.output_base);
         d
     }
 
@@ -3420,7 +3726,7 @@ mod tests {
     fn file_bytes_round_trip_through_string() {
         let all: Vec<u8> = (0..=255u8).collect();
         for bytes in [
-            all.clone(),
+            all,
             b"caf\xc3\xa9 ok".to_vec(),
             b"\xff\xfe\xc3".to_vec(),
             b"a\xe2\x82".to_vec(),
@@ -3449,6 +3755,8 @@ mod tests {
             facts: Value::None,
             is_isolated: false,
             extension_id: None,
+            remotable: false,
+            exec_properties: BTreeMap::new(),
         }
     }
 
@@ -3701,6 +4009,8 @@ mod tests {
             facts: Value::None,
             is_isolated: false,
             extension_id: None,
+            remotable: false,
+            exec_properties: BTreeMap::new(),
         };
         let idx = rt.register_ctx(data);
 
@@ -3775,6 +4085,8 @@ mod tests {
             facts: Value::None,
             is_isolated: false,
             extension_id: None,
+            remotable: false,
+            exec_properties: BTreeMap::new(),
         };
         let idx = rt.register_ctx(data);
 
@@ -3831,6 +4143,8 @@ mod tests {
             )]),
             is_isolated: true,
             extension_id: Some("@@//:e.bzl%ext".into()),
+            remotable: false,
+            exec_properties: BTreeMap::new(),
         };
         let disabled = Rt::new(
             ExternalOptions::default(),

@@ -15,6 +15,7 @@
 // Host-function half of `loader.rs` (included textually): native functions available to
 // BUILD/.bzl files, rule instantiation, symbolic macros.
 
+use std::fmt::Write as _;
 type HostResult = Result<Value, StarlarkError>;
 
 fn herr(ctx: &EvalContext, msg: impl AsRef<str>) -> StarlarkError {
@@ -959,7 +960,7 @@ impl PackageLoader {
                 ))));
             }
             "exec_group" => {
-                let mut f = kw.clone();
+                let mut f = kw;
                 f.insert("_exec_group".into(), Value::Bool(true));
                 return Ok(Value::Struct(Arc::new(StructValue::new_builtin(f, "exec_group"))));
             }
@@ -1251,10 +1252,7 @@ impl PackageLoader {
     ) -> HostResult {
         let fname = format!("config.{kind}");
         let bool_arg = |p_idx: Option<usize>, key: &str| -> Result<bool, StarlarkError> {
-            let v = match p_idx.and_then(|i| pos.get(i)).or_else(|| kw.get(key)) {
-                None => return Ok(false),
-                Some(v) => v,
-            };
+            let Some(v) = p_idx.and_then(|i| pos.get(i)).or_else(|| kw.get(key)) else { return Ok(false) };
             if p_idx.and_then(|i| pos.get(i)).is_some() && kw.contains_key(key) {
                 return Err(herr(
                     ctx,
@@ -1785,7 +1783,7 @@ impl PackageLoader {
             }
         };
         let mut visibility = explicit_vis
-            .clone()
+
             .unwrap_or_else(|| vec![Label::parse_canonical("//visibility:public").unwrap()]);
         if let Some((_, def_pkg, _)) = s.macro_stack.last() {
             visibility = crate::pkg_spec::concat_visibility_with_package(&visibility, def_pkg);
@@ -1793,12 +1791,8 @@ impl PackageLoader {
         let explicit_licenses: Option<Vec<String>> = match arg(pos, kw, 2, "licenses") {
             None | Some(Value::None) => None,
             Some(v) => {
-                let raw = match convert_plain(v, AttrType::StringList, "licenses", &cctx)
-                    .map_err(|e| herr(ctx, e))?
-                {
-                    AttrValue::StrList(l) => l,
-                    _ => unreachable!(),
-                };
+                let AttrValue::StrList(raw) = convert_plain(v, AttrType::StringList, "licenses", &cctx)
+                    .map_err(|e| herr(ctx, e))? else { unreachable!() };
                 Some(parse_license_strings(&raw, &cctx).map_err(|e| herr(ctx, e))?)
             }
         };
@@ -2045,14 +2039,14 @@ impl PackageLoader {
         let mut ordered_names: Vec<String> = Vec::new();
         if let Some(rc) = rc {
             for an in &rc.attr_order {
-                if an != "name" && an.chars().next().map(|c| c.is_alphabetic()).unwrap_or(false) {
+                if an != "name" && an.chars().next().map(char::is_alphabetic).unwrap_or(false) {
                     ordered_names.push(an.clone());
                 }
             }
         }
         for an in r.extra.attr_values.keys() {
             if an != "name"
-                && an.chars().next().map(|c| c.is_alphabetic()).unwrap_or(false)
+                && an.chars().next().map(char::is_alphabetic).unwrap_or(false)
                 && !ordered_names.contains(an)
             {
                 ordered_names.push(an.clone());
@@ -2343,7 +2337,7 @@ impl PackageLoader {
                     values.get(&param.name).cloned().unwrap_or_else(|| dep.default_value())
                 };
                 let ty = if param.name == "name" { AttrType::String } else { rc.attr(&param.name).unwrap().ty };
-                let default = rc.attr(&param.name).map(|a| a.default_value()).unwrap_or_else(|| AttrValue::Str(String::new()));
+                let default = rc.attr(&param.name).map(super::attr::Attribute::default_value).unwrap_or_else(|| AttrValue::Str(String::new()));
                 let choices = crate::attr::possible_values(&param_value, ty, &default).map_err(|e| herr(ctx, e))?;
                 if combinations.len().saturating_mul(choices.len()) > 64 {
                     return Err(herr(ctx, format!("computed default of attribute '{attr_name}' exceeds the maximum of 64 combinations")));
@@ -2388,7 +2382,7 @@ impl PackageLoader {
         // Non-fatal validations.
         let mut soft_errors: Vec<String> = Vec::new();
         if rc.attr("size").is_some() {
-            let size = match values.get("size").cloned().or_else(|| rc.attr("size").map(|a| a.default_value())) {
+            let size = match values.get("size").cloned().or_else(|| rc.attr("size").map(super::attr::Attribute::default_value)) {
                 Some(AttrValue::Str(v)) => v,
                 _ => "medium".to_string(),
             };
@@ -2768,7 +2762,7 @@ impl PackageLoader {
             outs,
             tools,
             data,
-            visibility: effective_vis.iter().map(|l| l.canonical_form()).collect(),
+            visibility: effective_vis.iter().map(zel_cmdline::Label::canonical_form).collect(),
             cmd,
             executable,
             testonly,
@@ -2815,7 +2809,7 @@ impl PackageLoader {
         }
         s.targets.insert(name.clone(), Target::Rule(rule));
         s.rule_order.push(name.clone());
-        s.target_locations.insert(name, rule_loc.clone());
+        s.target_locations.insert(name, rule_loc);
         s.any_target_declared = true;
         for e in soft_errors {
             s.error(Some(loc.clone()), e);
@@ -2969,6 +2963,48 @@ impl PackageLoader {
         if let Some(v) = kw.get("doc") {
             if !matches!(v, Value::String(_) | Value::None) {
                 return Err(herr(ctx, type_mismatch("doc", v, "string or NoneType", &fname)));
+            }
+        }
+        // `StarlarkAttrModule.createAttributeDescriptor`: a materializer replaces the value, so it
+        // excludes the parameters that would also provide one.
+        if let Some(m) = kw
+            .get("materializer")
+            .filter(|m| !matches!(m, Value::None) && self.cfg.experimental_dormant_deps)
+        {
+            if !matches!(m, Value::UserFunction(_)) {
+                return Err(herr(
+                    ctx,
+                    format!(
+                        "Expected a function in 'materializer' parameter, got '{}'",
+                        m.type_name()
+                    ),
+                ));
+            }
+            let default_set = match kw.get("default") {
+                None | Some(Value::None) => false,
+                // `attr.label_list` defaults to `[]`; `attr.label` defaults to `None`.
+                Some(Value::List(l)) if kind == "label_list" => {
+                    !l.lock().unwrap().elements.is_empty()
+                }
+                Some(_) => true,
+            };
+            if default_set {
+                return Err(herr(
+                    ctx,
+                    "The 'materializer' and 'default' parameters are incompatible",
+                ));
+            }
+            if matches!(kw.get("mandatory"), Some(Value::Bool(true))) {
+                return Err(herr(
+                    ctx,
+                    "The 'materializer' and 'mandatory' parameters are incompatible",
+                ));
+            }
+            if matches!(kw.get("configurable"), Some(v) if !matches!(v, Value::None)) {
+                return Err(herr(
+                    ctx,
+                    "The 'materializer' and 'configurable' parameters are incompatible",
+                ));
             }
         }
         if matches!(kw.get("executable"), Some(Value::Bool(true))) && !kw.contains_key("cfg") {
@@ -3150,6 +3186,17 @@ impl PackageLoader {
         };
         let mut a = Attribute::new(name, ty);
         a.dormant = matches!(kind.as_str(), "dormant_label" | "dormant_label_list");
+        if self.cfg.experimental_dormant_deps {
+            a.materializer = s
+                .fields
+                .get("materializer")
+                .filter(|m| matches!(m, Value::UserFunction(_)))
+                .cloned();
+            a.for_dependency_resolution = matches!(
+                s.fields.get("for_dependency_resolution"),
+                Some(Value::Bool(true))
+            );
+        }
         if let Some(Value::String(doc_str)) = s.fields.get("doc") {
             a.doc = doc_str.clone();
         }
@@ -3929,7 +3976,8 @@ impl PackageLoader {
         let own_exec = bool_kw("executable")?;
         let output_to_genfiles = bool_kw("output_to_genfiles")?;
         let skylark_testable = bool_kw("_skylark_testable")?;
-        let _ = bool_kw("dependency_resolution_rule")?;
+        let dependency_resolution_rule = bool_kw("dependency_resolution_rule")?;
+        let is_materializer_rule = bool_kw("_materializer_rule")?;
         let raw_extendable = match kw.get("extendable") {
             None | Some(Value::None) => None,
             Some(Value::Bool(b)) => Some(*b),
@@ -4182,6 +4230,7 @@ impl PackageLoader {
         }
         let executable = own_exec || parent_exec || test;
         let mut attrs = parent_attrs;
+        let mut dormant_attrs: Vec<String> = Vec::new();
         if let Some(a) = kw.get("attrs") {
             let Value::Dict(d) = a else {
                 return Err(herr(ctx, type_mismatch("attrs", a, "dict", "rule")));
@@ -4200,7 +4249,48 @@ impl PackageLoader {
                         ));
                     }
                 }
-                let parsed = self.attr_from_value(&k, &v, owner).map_err(|e| herr(ctx, e))?;
+                let mut parsed = self.attr_from_value(&k, &v, owner).map_err(|e| herr(ctx, e))?;
+                if let Some(s) = resolve_attr_struct(&v)
+                    .ok()
+                    .filter(|_| self.cfg.experimental_dormant_deps)
+                {
+                    let materializing = s
+                        .fields
+                        .get("materializer")
+                        .is_some_and(|m| !matches!(m, Value::None));
+                    if materializing && !k.starts_with('_') {
+                        return Err(herr(ctx, format!("When an attribute value is a function, the attribute must be private (i.e. start with '_'). Found '{k}'")));
+                    }
+                    let is_dependency = !parsed.dormant
+                        && matches!(
+                            parsed.ty,
+                            AttrType::Label
+                                | AttrType::LabelList
+                                | AttrType::LabelKeyedStringDict
+                                | AttrType::StringKeyedLabelDict
+                                | AttrType::LabelListDict
+                        );
+                    if dependency_resolution_rule && materializing {
+                        return Err(herr(
+                            ctx,
+                            format!("attribute '{k}' has a materializer which is not allowed on rules for dependency resolution"),
+                        ));
+                    }
+                    if dependency_resolution_rule && is_dependency {
+                        if matches!(s.fields.get("for_dependency_resolution"), Some(Value::Bool(false))) {
+                            return Err(herr(
+                                ctx,
+                                format!("attribute '{k}' is explicitly marked as not for dependency resolution, which is disallowed on rules for dependency resolution"),
+                            ));
+                        }
+                        // `nonconfigurable("On a rule used in dependency resolution")`.
+                        parsed.configurable = false;
+                        parsed.for_dependency_resolution = true;
+                    }
+                }
+                if parsed.dormant {
+                    dormant_attrs.push(k.clone());
+                }
                 if matches!(parsed.computed_default, Some(Value::UserFunction(_))) {
                     if !matches!(parsed.ty, AttrType::Label | AttrType::LabelList) {
                         return Err(herr(ctx, format!("function defaults are not allowed for attribute type '{}'", parsed.ty.name())));
@@ -4218,6 +4308,23 @@ impl PackageLoader {
                     attrs.push(parsed);
                 }
             }
+        }
+        if self.cfg.experimental_dormant_deps
+            && !dormant_attrs.is_empty()
+            && !dependency_resolution_rule
+            && !is_materializer_rule
+        {
+            return Err(herr(
+                ctx,
+                format!(
+                    "Has dormant attributes ({}) but is not marked as allowed in materializers",
+                    dormant_attrs
+                        .iter()
+                        .map(|n| format!("'{n}'"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+            ));
         }
         if let Some(o) = kw.get("outputs") {
             match o {
@@ -4802,10 +4909,10 @@ impl PackageLoader {
                     "macro '{inst_name}' is {kind_phrase} recursive call of '{anc_name}'. Macro instantiation traceback (most recent call last):"
                 );
                 for (_, f_inst, f_pkg, f_type) in &s.active_macro_ids {
-                    tb.push_str(&format!(
+                    let _ = write!(tb,
                         "\n\tPackage {}, macro '{f_inst}' of type {f_type}",
                         Self::fmt_pkg_display(f_pkg)
-                    ));
+                    );
                 }
                 return Err(herr(ctx, tb));
             }
@@ -4935,7 +5042,7 @@ impl PackageLoader {
                 };
                 let site = Label::create(loc_pkg, "__pkg__").unwrap();
                 let mut out: Vec<Label> = if parsed.contains(&public) {
-                    vec![public.clone()]
+                    vec![public]
                 } else {
                     let mut o: Vec<Label> =
                         parsed.iter().filter(|l| **l != private).cloned().collect();
@@ -5476,7 +5583,7 @@ impl PackageLoader {
             for env_label in envs {
                 if let Some(cyc) = visit_fulfills(env_label, &direct_fulfillers, &mut state) {
                     env_errors.push((
-                        gloc.clone(),
+                        gloc,
                         format!(
                             "cycle detected in environment_group '{gname}' involving environment {}",
                             cyc.canonical_form()
@@ -5563,7 +5670,7 @@ fn expand_implicit_outputs(
             let av = values
                 .get(ph)
                 .cloned()
-                .or_else(|| rc.attr_or_implicit(ph).map(|a| a.default_value()));
+                .or_else(|| rc.attr_or_implicit(ph).map(super::attr::Attribute::default_value));
             let Some(av) = av else {
                 return Ok(Vec::new());
             };

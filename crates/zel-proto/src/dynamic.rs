@@ -23,6 +23,7 @@ use crate::schema::{registry, FieldDesc, FieldType, MessageDesc};
 use crate::wire;
 use crate::DecodeError;
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 
 /// A single scalar/message value.
 #[derive(Debug, Clone, PartialEq)]
@@ -657,14 +658,14 @@ impl Msg {
                 match v {
                     Value::MapEntry(k, val) => {
                         let (kt, vt) = f.map.as_ref().unwrap();
-                        out.push_str(&format!("{pad}{} {{\n", f.name));
+                        let _ = writeln!(out, "{pad}{} {{", f.name);
                         if !is_default(kt, k) {
                             text_field("key", kt, k, out, depth + 1);
                         }
                         if !is_default(vt, val) {
                             text_field("value", vt, val, out, depth + 1);
                         }
-                        out.push_str(&format!("{pad}}}\n"));
+                        let _ = writeln!(out, "{pad}}}");
                     }
                     _ => text_field(&f.name, &f.ty, v, out, depth),
                 }
@@ -702,8 +703,12 @@ fn json_str(s: &str, out: &mut String) {
             '\t' => out.push_str("\\t"),
             '\u{8}' => out.push_str("\\b"),
             '\u{c}' => out.push_str("\\f"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            '<' | '>' | '&' | '=' | '\'' => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            '<' | '>' | '&' | '=' | '\'' => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
             '\u{2028}' => out.push_str("\\u2028"),
             '\u{2029}' => out.push_str("\\u2029"),
             c => out.push(c),
@@ -761,14 +766,14 @@ fn json_value(ty: &FieldType, v: &Value, out: &mut String, indent: Option<usize>
         }
         (t, Value::Int(i)) => {
             if t.is_64bit_int() {
-                out.push_str(&format!("\"{i}\""));
+                let _ = write!(out, "\"{i}\"");
             } else {
                 out.push_str(&i.to_string());
             }
         }
         (t, Value::UInt(u)) => {
             if t.is_64bit_int() {
-                out.push_str(&format!("\"{u}\""));
+                let _ = write!(out, "\"{u}\"");
             } else {
                 out.push_str(&u.to_string());
             }
@@ -802,7 +807,9 @@ fn text_escape(bytes: &[u8]) -> String {
             b'\'' => s.push_str("\\'"),
             b'\\' => s.push_str("\\\\"),
             0x20..=0x7e => s.push(b as char),
-            _ => s.push_str(&format!("\\{:03o}", b)),
+            _ => {
+                let _ = write!(s, "\\{:03o}", b);
+            }
         }
     }
     s
@@ -812,17 +819,31 @@ fn text_field(name: &str, ty: &FieldType, v: &Value, out: &mut String, depth: us
     let pad = "  ".repeat(depth);
     match v {
         Value::Msg(m) => {
-            out.push_str(&format!("{pad}{name} {{\n"));
+            let _ = writeln!(out, "{pad}{name} {{");
             m.write_text(out, depth + 1);
-            out.push_str(&format!("{pad}}}\n"));
+            let _ = writeln!(out, "{pad}}}");
         }
-        Value::Str(s) => out.push_str(&format!("{pad}{name}: \"{}\"\n", text_escape(s.as_bytes()))),
-        Value::Bytes(b) => out.push_str(&format!("{pad}{name}: \"{}\"\n", text_escape(b))),
-        Value::Bool(b) => out.push_str(&format!("{pad}{name}: {b}\n")),
-        Value::Int(i) => out.push_str(&format!("{pad}{name}: {i}\n")),
-        Value::UInt(u) => out.push_str(&format!("{pad}{name}: {u}\n")),
-        Value::Float(f) => out.push_str(&format!("{pad}{name}: {}\n", fmt_java_float32(*f))),
-        Value::Double(f) => out.push_str(&format!("{pad}{name}: {}\n", fmt_java_double(*f))),
+        Value::Str(s) => {
+            let _ = writeln!(out, "{pad}{name}: \"{}\"", text_escape(s.as_bytes()));
+        }
+        Value::Bytes(b) => {
+            let _ = writeln!(out, "{pad}{name}: \"{}\"", text_escape(b));
+        }
+        Value::Bool(b) => {
+            let _ = writeln!(out, "{pad}{name}: {b}");
+        }
+        Value::Int(i) => {
+            let _ = writeln!(out, "{pad}{name}: {i}");
+        }
+        Value::UInt(u) => {
+            let _ = writeln!(out, "{pad}{name}: {u}");
+        }
+        Value::Float(f) => {
+            let _ = writeln!(out, "{pad}{name}: {}", fmt_java_float32(*f));
+        }
+        Value::Double(f) => {
+            let _ = writeln!(out, "{pad}{name}: {}", fmt_java_double(*f));
+        }
         Value::Enum(n) => {
             let label = match ty {
                 FieldType::Enum(en) => registry()
@@ -832,7 +853,7 @@ fn text_field(name: &str, ty: &FieldType, v: &Value, out: &mut String, depth: us
                     .unwrap_or_else(|| n.to_string()),
                 _ => n.to_string(),
             };
-            out.push_str(&format!("{pad}{name}: {label}\n"));
+            let _ = writeln!(out, "{pad}{name}: {label}");
         }
         Value::MapEntry(..) => {}
     }

@@ -96,7 +96,7 @@ fn errors(p: &Package) -> Vec<String> {
     p.events
         .iter()
         .filter(|e| e.kind == EventKind::Error)
-        .map(|e| e.render())
+        .map(super::lookup::PackageEvent::render)
         .collect()
 }
 
@@ -110,7 +110,7 @@ fn load_errors(ws: &Ws, pkg: &str) -> Vec<String> {
             .events
             .iter()
             .filter(|ev| ev.kind == EventKind::Error)
-            .map(|ev| ev.render())
+            .map(super::lookup::PackageEvent::render)
             .chain(std::iter::once(format!("ERROR: {}", e.message)))
             .collect(),
     }
@@ -803,9 +803,60 @@ fn bzl_load_errors() {
     ]);
     let e = load_errors(&ws, "").join("\n");
     assert!(
-        e.contains("Starlark load cycle detected: //:a.bzl -> //:b.bzl -> //:a.bzl"),
+        e.contains(
+            "cycle detected in extension files: \n    /BUILD\n.-> //:a.bzl\n|   //:b.bzl\n`-- //:a.bzl"
+        ),
         "{e}"
     );
+    // A label in a directory that is not a package, inside an enclosing package.
+    let ws = Ws::new(&[
+        ("BUILD", "load('//a/b:c.bzl', 'x')"),
+        ("a/BUILD", ""),
+        ("a/b/c.bzl", "x = 1\n"),
+    ]);
+    let e = load_errors(&ws, "").join("\n");
+    assert!(
+        e.contains(
+            "Label '//a/b:c.bzl' is invalid because 'a/b' is not a package; perhaps you meant to put the colon here: '//a:b/c.bzl'?"
+        ),
+        "{e}"
+    );
+    // A label whose own package does not exist but whose file lives in a package below it.
+    let ws = Ws::new(&[
+        ("BUILD", "load('//x:y/z.bzl', 'v')"),
+        ("x/y/BUILD", ""),
+        ("x/y/z.bzl", "v = 1\n"),
+    ]);
+    let e = load_errors(&ws, "").join("\n");
+    assert!(
+        e.contains(
+            "Label '//x:y/z.bzl' is invalid because 'x/y' is a subpackage; perhaps you meant to put the colon here: '//x/y:z.bzl'?"
+        ),
+        "{e}"
+    );
+    // A cycle reached through the prelude starts at the package's BUILD file, then the prelude.
+    let ws = Ws::new(&[
+        ("BUILD", ""),
+        ("tools/build_rules/prelude_bazel", "load('//:a.bzl', 'x')\n"),
+        ("a.bzl", "load(':b.bzl', 'y')\nx = 1\n"),
+        ("b.bzl", "load(':a.bzl', 'x')\ny = 1\n"),
+    ]);
+    let e = load_errors(&ws, "").join("\n");
+    assert!(
+        e.contains(
+            "cycle detected in extension files: \n    /BUILD\n    //tools/build_rules:prelude_bazel\n.-> //:a.bzl\n|   //:b.bzl\n`-- //:a.bzl"
+        ),
+        "{e}"
+    );
+    // A cached cycle failure is not replayed with another package's BUILD path.
+    let ws = Ws::new(&[
+        ("BUILD", "load(':a.bzl', 'x')"),
+        ("p/BUILD", "load('//:a.bzl', 'x')"),
+        ("a.bzl", "load(':b.bzl', 'y')\nx = 1\n"),
+        ("b.bzl", "load(':a.bzl', 'x')\ny = 1\n"),
+    ]);
+    let e = load_errors(&ws, "p").join("\n");
+    assert!(e.contains("    p/BUILD\n.-> //:a.bzl"), "{e}");
     // external repo that is not defined: surfaces, no scraper fallback
     let ws = Ws::new(&[(
         "BUILD",
@@ -824,7 +875,18 @@ fn bzl_load_errors() {
         ("BUILD", "load('//nopkg:a.bzl', 'x')"),
         ("nopkg/a.bzl", "x=1"),
     ]);
+    // The root package encloses `nopkg`, so Bazel reports the label crossing a package boundary.
     let e = load_errors(&ws, "").join("\n");
+    assert!(
+        e.contains("Label '//nopkg:a.bzl' is invalid because 'nopkg' is not a package; perhaps you meant to put the colon here: '//:nopkg/a.bzl'?"),
+        "{e}"
+    );
+    // With no enclosing package at all, the file simply has no package.
+    let ws = Ws::new(&[
+        ("p/BUILD", "load('//nopkg:a.bzl', 'x')"),
+        ("nopkg/a.bzl", "x=1"),
+    ]);
+    let e = load_errors(&ws, "p").join("\n");
     assert!(e.contains("Every .bzl file must have a corresponding package, but '//nopkg:a.bzl' does not have one."), "{e}");
     // load crossing a package boundary
     let ws = Ws::new(&[
@@ -1027,7 +1089,7 @@ my_macro = macro(
     assert_eq!(
         p.macro_namespace_violating_targets
             .get("stray")
-            .map(|s| s.as_str()),
+            .map(std::string::String::as_str),
         Some("foo")
     );
     assert!(!p.macro_namespace_violating_targets.contains_key("foo_gen"));
@@ -1107,7 +1169,7 @@ make = macro(
     assert!(!package.contains_errors, "{:?}", errors(&package));
     assert!(package.targets.contains_key("wanted_child"));
     assert!(!package.targets.contains_key("unused_child"));
-    let outcome = PatternResolver::new(loader.clone(), PathFragment::empty())
+    let outcome = PatternResolver::new(loader, PathFragment::empty())
         .resolve_patterns(&["//:root".to_string()]);
     assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
     assert!(outcome
@@ -1233,9 +1295,9 @@ genrule(name = "g", outs = select({"//conditions:default": ["o"]}), cmd = "")
     let labels: Vec<String> = a.extra.attr_values["srcs"]
         .labels()
         .iter()
-        .map(|l| l.canonical_form())
+        .map(zel_cmdline::Label::canonical_form)
         .collect();
-    let mut sorted = labels.clone();
+    let mut sorted = labels;
     sorted.sort();
     assert_eq!(sorted, vec!["//:cond", "//:x", "//:y", "//:z"]);
 }
@@ -1738,7 +1800,7 @@ fn order_independent_tags_and_implicit_tests() {
         rule(n).extra.attr_values["$implicit_tests"]
             .labels()
             .iter()
-            .map(|l| l.canonical_form())
+            .map(zel_cmdline::Label::canonical_form)
             .collect()
     };
     assert_eq!(labels("all"), vec!["//:t1"]);
@@ -1795,7 +1857,7 @@ fn load_failures_abort_package_loading() {
         "error loading package '': malformed load statements"
     );
     assert_eq!(
-        e.events.iter().map(|ev| ev.render()).collect::<Vec<_>>(),
+        e.events.iter().map(super::lookup::PackageEvent::render).collect::<Vec<_>>(),
         vec!["ERROR: /ws/BUILD:1:6: in load statement: The label must reference a file with extension \".bzl\" or \".scl\"".to_string()]
     );
     // Resolver errors (private symbol) are reported before any load is attempted.
@@ -3121,7 +3183,7 @@ fn nested_bzl_load_chain_preserves_missing_file_eval_and_compile_errors() {
     let rendered = e_eval
         .events
         .iter()
-        .map(|ev| ev.render())
+        .map(super::lookup::PackageEvent::render)
         .collect::<Vec<_>>()
         .join("\n");
     assert!(
@@ -3496,7 +3558,7 @@ fn attr_mandatory_with_non_empty_default_rejected() {
         let errs = err
             .events
             .iter()
-            .map(|e| e.render())
+            .map(super::lookup::PackageEvent::render)
             .collect::<Vec<_>>()
             .join("\n");
         let expected = format!("attribute '{attr_name}' has mandatory=True and a default value");
@@ -3531,7 +3593,11 @@ fn recursive_pattern_emits_leaf_bzl_compile_error_events_once_and_drains_failed_
     // `drain_new_events()` does not duplicate it.
     let r_single = make_resolver();
     let single = r_single.resolve_patterns(&["//bad1:all".to_string()]);
-    let single_rendered: Vec<String> = single.events.iter().map(|e| e.render()).collect();
+    let single_rendered: Vec<String> = single
+        .events
+        .iter()
+        .map(super::lookup::PackageEvent::render)
+        .collect();
     assert_eq!(
         single_rendered
             .iter()
@@ -3550,7 +3616,11 @@ fn recursive_pattern_emits_leaf_bzl_compile_error_events_once_and_drains_failed_
     let r_rec = make_resolver();
     let rec = r_rec.resolve_patterns_with_options(&["//...".to_string()], false, false);
     assert!(!rec.errors.is_empty());
-    let rec_rendered: Vec<String> = rec.events.iter().map(|e| e.render()).collect();
+    let rec_rendered: Vec<String> = rec
+        .events
+        .iter()
+        .map(super::lookup::PackageEvent::render)
+        .collect();
     assert_eq!(
         rec_rendered
             .iter()
@@ -3571,7 +3641,11 @@ fn recursive_pattern_emits_leaf_bzl_compile_error_events_once_and_drains_failed_
         .map(|t| t.label().canonical_form())
         .collect();
     assert_eq!(kg_targets, vec!["//good:g1"]);
-    let kg_rendered: Vec<String> = kg.events.iter().map(|e| e.render()).collect();
+    let kg_rendered: Vec<String> = kg
+        .events
+        .iter()
+        .map(super::lookup::PackageEvent::render)
+        .collect();
     assert_eq!(
         kg_rendered
             .iter()
@@ -3589,7 +3663,7 @@ fn recursive_pattern_emits_leaf_bzl_compile_error_events_once_and_drains_failed_
     let drained: Vec<String> = r_direct
         .drain_new_events()
         .iter()
-        .map(|e| e.render())
+        .map(super::lookup::PackageEvent::render)
         .collect();
     assert_eq!(
         drained
@@ -3637,7 +3711,7 @@ mod utf8_enforcement {
         p.events
             .iter()
             .filter(|e| e.kind == EventKind::Warning)
-            .map(|e| e.render())
+            .map(super::super::lookup::PackageEvent::render)
             .collect()
     }
 
@@ -3727,7 +3801,7 @@ static METRICS_LISTENER_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 fn package_load_metrics_report_targets_steps_and_transitive_loads() {
     let _guard = METRICS_LISTENER_LOCK
         .lock()
-        .unwrap_or_else(|e| e.into_inner());
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let ws = Ws::new(&[
         ("BUILD", ""),
         ("c.bzl", "C = 1\n"),
@@ -3761,7 +3835,7 @@ fn package_load_metrics_report_targets_steps_and_transitive_loads() {
 fn package_load_metrics_report_unique_glob_filesystem_operation_cost() {
     let _guard = METRICS_LISTENER_LOCK
         .lock()
-        .unwrap_or_else(|e| e.into_inner());
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let ws = Ws::new(&[
         ("BUILD", ""),
         (
@@ -3795,7 +3869,7 @@ fn package_load_metrics_report_unique_glob_filesystem_operation_cost() {
 fn package_load_metrics_skip_partial_lazy_pieces_but_report_full_loads() {
     let _guard = METRICS_LISTENER_LOCK
         .lock()
-        .unwrap_or_else(|e| e.into_inner());
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let ws = Ws::new(&[
         (
             "lazy_metrics_pkg/BUILD",

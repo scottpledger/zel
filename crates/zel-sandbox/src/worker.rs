@@ -27,6 +27,7 @@ use crate::{
     RunfilesTreeUpdater, Spawn, SpawnResult, SpawnStatus,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::fmt::Write as _;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
@@ -152,9 +153,8 @@ pub fn parse_instances_flag_opt(
     if value == "auto" || value == "null" {
         return Ok(Some((name, default_auto)));
     }
-    let converted = zel_util::resource_converter::IntegerSpec::WORKER_VALUE
-        .convert_detected(value)
-        .map_err(|e| e.to_string())?;
+    let converted =
+        zel_util::resource_converter::IntegerSpec::WORKER_VALUE.convert_detected(value)?;
     Ok(Some((name, usize::try_from(converted).unwrap_or(0))))
 }
 
@@ -517,7 +517,7 @@ impl<'a, R: Read + ?Sized> RecordingReader<'a, R> {
                 if idx > 0 {
                     out.push(' ');
                 }
-                out.push_str(&format!("{b:02x}"));
+                let _ = write!(out, "{b:02x}");
             }
             out.push('\n');
         }
@@ -575,7 +575,9 @@ pub fn json_escape(s: &str) -> String {
             '\n' => o.push_str("\\n"),
             '\r' => o.push_str("\\r"),
             '\t' => o.push_str("\\t"),
-            c if (c as u32) < 0x20 => o.push_str(&format!("\\u{:04x}", c as u32)),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(o, "\\u{:04x}", c as u32);
+            }
             c => o.push(c),
         }
     }
@@ -614,9 +616,8 @@ impl JParser<'_> {
                         self.i += 1;
                         self.ws();
                     }
-                    let k = match self.value()? {
-                        Json::Str(s) => s,
-                        _ => return Err("expected string key".into()),
+                    let Json::Str(k) = self.value()? else {
+                        return Err("expected string key".into());
                     };
                     self.ws();
                     if self.b.get(self.i) != Some(&b':') {
@@ -1325,7 +1326,7 @@ fn pool_counters() -> std::sync::MutexGuard<'static, HashMap<u64, WorkerPoolCoun
     POOL_COUNTERS
         .get_or_init(|| Mutex::new(HashMap::new()))
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// `SandboxedWorker.createProcess` (hardened): `linux-sandbox` command line for a sandboxed
@@ -1613,7 +1614,7 @@ impl WorkerProcess {
             dead: Arc::new(AtomicBool::new(false)),
             actions_executed: AtomicU64::new(0),
             pending_kill: AtomicBool::new(false),
-            cgroup_factory: cgroup_factory.clone(),
+            cgroup_factory,
             last_action_start_ms: AtomicU64::new(now_epoch_ms()),
             destroy_counted: AtomicBool::new(false),
         });
@@ -2109,7 +2110,7 @@ fn format_worker_files_diff(old_key: &WorkerKey, new_key: &WorkerKey) -> String 
             let new_s = new_d
                 .map(|b| zel_util::to_hex(b))
                 .unwrap_or_else(|| "<none>".to_string());
-            lines.push_str(&format!("\n  {path}: {old_s} -> {new_s}"));
+            let _ = write!(lines, "\n  {path}: {old_s} -> {new_s}");
         }
     }
     if lines.is_empty() {
@@ -2209,14 +2210,20 @@ impl WorkerPool {
 
     /// A snapshot of the pool's current options.
     pub fn options(&self) -> WorkerOptions {
-        self.opts.read().unwrap_or_else(|e| e.into_inner()).clone()
+        self.opts
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     /// Replaces the options of a pool that is being kept across commands. Only options outside
     /// `WorkerOptions::pool_signature` may differ (`WorkerPool` recycles on `WorkerPoolConfig` /
     /// `WorkerFactory` equality, not on every worker flag).
     pub fn set_options(&self, opts: WorkerOptions) {
-        *self.opts.write().unwrap_or_else(|e| e.into_inner()) = opts;
+        *self
+            .opts
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = opts;
     }
 
     fn limit(&self, key: &WorkerKey) -> usize {
@@ -2547,13 +2554,18 @@ impl WorkerPool {
 
     /// Takes the warnings the lifecycle manager recorded since the last call.
     pub fn take_warnings(&self) -> Vec<String> {
-        std::mem::take(&mut *self.warnings.lock().unwrap_or_else(|e| e.into_inner()))
+        std::mem::take(
+            &mut *self
+                .warnings
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
     }
 
     fn warn(&self, msg: String) {
         self.warnings
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push(msg);
     }
 
@@ -2573,10 +2585,12 @@ impl WorkerPool {
                     .max(Duration::from_secs(1));
                 drop(p);
                 let (lock, cv) = &*stopped;
-                let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                let guard = lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 let (guard, _) = cv
                     .wait_timeout_while(guard, interval, |s| !*s)
-                    .unwrap_or_else(|e| e.into_inner());
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 if *guard {
                     return;
                 }
@@ -2666,7 +2680,9 @@ impl WorkerPool {
     pub fn shutdown(&self) {
         {
             let (lock, cv) = &*self.stopped;
-            *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+            *lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
             cv.notify_all();
         }
         let mut st = self.state.lock().unwrap();
@@ -3317,7 +3333,7 @@ impl WorkerSpawnRunner {
         }
         result.wall_time_ms = started.elapsed().as_millis() as u64;
         result.executed_command = Some(ExecutedCommand {
-            argv: key.args.clone(),
+            argv: key.args,
             env,
             cwd: self.exec_root.to_string_lossy().into_owned(),
             debug_output: None,
@@ -3360,7 +3376,7 @@ mod tests {
     fn sp(args: &[&str]) -> Spawn {
         Spawn {
             mnemonic: "Javac".into(),
-            argv: args.iter().map(|s| s.to_string()).collect(),
+            argv: args.iter().map(std::string::ToString::to_string).collect(),
             ..Default::default()
         }
     }
@@ -3966,7 +3982,7 @@ mod tests {
 
         s.tool_inputs.push(PathFragment::create("missing.jar"));
         let err =
-            WorkerFilesHash::get_worker_files_with_digests(&s, &er, |b| b.to_vec()).unwrap_err();
+            WorkerFilesHash::get_worker_files_with_digests(&s, &er, <[u8]>::to_vec).unwrap_err();
         assert!(
             err.contains("Missing input metadata for: 'missing.jar'"),
             "{err}"

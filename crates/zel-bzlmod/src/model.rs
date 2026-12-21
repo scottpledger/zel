@@ -52,7 +52,12 @@ impl ModuleKey {
             format!("{}+", self.name)
         }
     }
-    pub fn parse(s: &str) -> Result<Self, String> {
+}
+
+impl std::str::FromStr for ModuleKey {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, String> {
         if s == "<root>" {
             return Ok(Self::root());
         }
@@ -209,7 +214,7 @@ impl AttrVal {
                 .map(Value::Label)
                 .unwrap_or_else(|_| Value::String(s.clone())),
             AttrVal::List(l) => Value::List(Arc::new(Mutex::new(StarlarkList::new(
-                l.iter().map(|x| x.to_value()).collect(),
+                l.iter().map(AttrVal::to_value).collect(),
             )))),
             AttrVal::Dict(d) => {
                 let mut dict = StarlarkDict::new();
@@ -242,7 +247,7 @@ impl AttrVal {
             // label (`@@...`) or like an escaped string (`'...'`) are wrapped in one more layer of `'`.
             AttrVal::Label(s) => Json::Str(s.clone()),
             AttrVal::Str(s) => Json::Str(escape_attr_string(s)),
-            AttrVal::List(l) => Json::Arr(l.iter().map(|x| x.to_json()).collect()),
+            AttrVal::List(l) => Json::Arr(l.iter().map(AttrVal::to_json).collect()),
             AttrVal::Dict(d) => Json::Obj(
                 d.iter()
                     .map(|(k, v)| (escape_attr_string(k), v.to_json()))
@@ -341,7 +346,7 @@ impl AttrVal {
             }
             AttrVal::List(l) => format!(
                 "[{}]",
-                l.iter().map(|x| x.repr()).collect::<Vec<_>>().join(", ")
+                l.iter().map(AttrVal::repr).collect::<Vec<_>>().join(", ")
             ),
             AttrVal::Dict(d) => format!(
                 "{{{}}}",
@@ -478,7 +483,7 @@ impl std::fmt::Display for ModuleOverride {
             ModuleOverride::MultipleVersion { versions, registry } => write!(
                 f,
                 "MultipleVersionOverride[versions=[{}], registry={registry}]",
-                versions.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(", ")
+                versions.iter().map(std::string::ToString::to_string).collect::<Vec<_>>().join(", ")
             ),
             ModuleOverride::NonRegistry(spec) => {
                 let attrs: Vec<(String, AttrVal)> = spec
@@ -648,7 +653,7 @@ mod tests {
             AttrVal::Str("@@//:x".into()),
             AttrVal::Str("'q'".into()),
             AttrVal::Label("@@r+//p:t".into()),
-            AttrVal::BigInt(big.clone()),
+            AttrVal::BigInt(big),
             AttrVal::Float(1.0),
             AttrVal::Dict(vec![("@@k".into(), AttrVal::Str("@@v".into()))]),
             AttrVal::LabelDict(vec![("@@//:lbl".into(), AttrVal::Str("val".into()))]),

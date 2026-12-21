@@ -33,6 +33,7 @@
 //! converted values, implemented here per Java type.
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 
 pub use crate::build_options_table::{CONFIG_FRAGMENTS, CONFIG_OPTION_CLASSES, EXEC_PROPAGATED};
 
@@ -184,13 +185,13 @@ fn duration_string(secs: i64) -> String {
     let s = secs % 60;
     let mut o = String::from("PT");
     if h != 0 {
-        o.push_str(&format!("{h}H"));
+        let _ = write!(o, "{h}H");
     }
     if m != 0 {
-        o.push_str(&format!("{m}M"));
+        let _ = write!(o, "{m}M");
     }
     if s != 0 {
-        o.push_str(&format!("{s}S"));
+        let _ = write!(o, "{s}S");
     }
     o
 }
@@ -772,7 +773,7 @@ impl BuildOptions {
         // PlatformOptions: an empty `--platforms` means the host platform.
         let host = b
             .get("host_platform")
-            .map(|v| v.display())
+            .map(ConfigValue::display)
             .unwrap_or_default();
         if b.get("platforms") == Some(&ConfigValue::List(vec![])) {
             b.set("platforms", ConfigValue::List(vec![host]));
@@ -957,7 +958,7 @@ impl BuildOptions {
         }
         if src
             .get("experimental_exclude_defines_from_exec_config")
-            .map(|v| v.display())
+            .map(ConfigValue::display)
             != Some("true".into())
         {
             if let Some(d) = src.get("define") {
@@ -966,7 +967,7 @@ impl BuildOptions {
         }
         let exclude_starlark_flags = src
             .get("incompatible_exclude_starlark_flags_from_exec_config")
-            .map(|v| v.display())
+            .map(ConfigValue::display)
             == Some("true".into());
         for (label, value) in &src.starlark {
             let keep = match src.scopes.get(label).map(String::as_str) {
@@ -1352,12 +1353,12 @@ mod tests {
         ]));
         let mut out = String::new();
         for (cls, opts) in &b.fragments {
-            out.push_str(&format!("FragmentOptions {cls} {{\n"));
+            let _ = writeln!(out, "FragmentOptions {cls} {{");
             for (k, v) in opts {
                 if *k == "define" {
                     continue;
                 }
-                out.push_str(&format!("  {k}: {}\n", v.display()));
+                let _ = writeln!(out, "  {k}: {}", v.display());
             }
             out.push_str("}\n");
         }

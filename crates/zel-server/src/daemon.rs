@@ -1290,7 +1290,7 @@ mod tests {
         crate::exec_phase::register_disk_cache_gc_config(
             &ob_str,
             Some(crate::exec_phase::DiskCacheGcTaskConfig {
-                root: dc_root.clone(),
+                root: dc_root,
                 digest_fn: zel_remote::digest::DigestFn::Sha256,
                 policy: zel_remote::disk_cache::DiskCacheGcPolicy {
                     max_size: 120,
@@ -1330,7 +1330,11 @@ mod tests {
         let pid_file = ob.join("server").join("server.pid.txt");
         let _ = std::fs::remove_file(&pid_file);
         let err = handle.join().unwrap().unwrap_err();
-        assert!(err.get_ref().is_some_and(|e| e.is::<PidFileLost>()));
+        assert!(err.get_ref().is_some_and(
+            <dyn std::error::Error + std::marker::Send + std::marker::Sync + 'static>::is::<
+                PidFileLost,
+            >
+        ));
 
         assert!(
             crate::exec_phase::disk_cache_gc_config(&ob_str).is_none(),

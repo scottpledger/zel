@@ -437,7 +437,7 @@ pub(crate) fn config_setting(n: &Nctx) -> Result<ConfiguredTarget, String> {
                     continue;
                 };
                 settings.push(format!("values:define={v}"));
-                if n.cfg.user_defines.get(dk).map(|x| x.as_str()) != Some(dv) {
+                if n.cfg.user_defines.get(dk).map(std::string::String::as_str) != Some(dv) {
                     matches = false;
                 }
                 continue;
@@ -831,9 +831,8 @@ pub(crate) fn constraint_setting(n: &Nctx) -> Result<ConfiguredTarget, String> {
 }
 
 pub(crate) fn constraint_value(n: &Nctx) -> Result<ConfiguredTarget, String> {
-    let setting = match n.value("constraint_setting")? {
-        Some(AttrValue::Label(Some(l))) => l,
-        _ => return Err(format!("{}: missing value for mandatory attribute 'constraint_setting' in 'constraint_value' rule", n.rule.label)),
+    let Some(AttrValue::Label(Some(setting))) = n.value("constraint_setting")? else {
+        return Err(format!("{}: missing value for mandatory attribute 'constraint_setting' in 'constraint_value' rule", n.rule.label));
     };
     let core_cfg =
         zel_analysis::BuildConfigurationKey::target(&n.cfg.cpu, "fastbuild").to_core_only();
@@ -989,7 +988,7 @@ pub(crate) fn platform(n: &Nctx) -> Result<ConfiguredTarget, String> {
             };
             let real_rl = match rf.get("label") {
                 Some(Value::Label(l)) => l.clone(),
-                _ => rl.clone(),
+                _ => rl,
             };
             let Some(Value::ProviderInstance { fields: rsf, .. }) = rf.get("constraint") else {
                 continue;
@@ -1208,14 +1207,11 @@ pub(crate) fn toolchain_type(n: &Nctx) -> Result<ConfiguredTarget, String> {
 }
 
 pub(crate) fn toolchain(n: &Nctx) -> Result<ConfiguredTarget, String> {
-    let ty = match n.value("toolchain_type")? {
-        Some(AttrValue::Label(Some(l))) => l,
-        _ => {
-            return Err(format!(
-                "{}: missing value for mandatory attribute 'toolchain_type' in 'toolchain' rule",
-                n.rule.label
-            ))
-        }
+    let Some(AttrValue::Label(Some(ty))) = n.value("toolchain_type")? else {
+        return Err(format!(
+            "{}: missing value for mandatory attribute 'toolchain_type' in 'toolchain' rule",
+            n.rule.label
+        ));
     };
     let target = match n.value("toolchain")? {
         Some(AttrValue::Label(Some(l))) => l,
@@ -1271,7 +1267,7 @@ pub(crate) fn toolchain(n: &Nctx) -> Result<ConfiguredTarget, String> {
     };
     let resolved_ty = match tt_fields.get("type_label") {
         Some(Value::Label(l)) => l.clone(),
-        _ => ty.clone(),
+        _ => ty,
     };
     let check_constraints = |attr_key: &str,
                              desc: &str,

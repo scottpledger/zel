@@ -62,6 +62,7 @@ fn fetch_all_repos_from_vendored_registry() {
         repo_contents_cache: None,
         experimental_repository_ctx_execute_wasm: false,
         experimental_sibling_repository_layout: false,
+        experimental_repo_remote_exec: false,
         incompatible_enable_deprecated_label_apis: true,
         incompatible_stop_exporting_language_modules: false,
         incompatible_enable_proto_toolchain_resolution: true,
@@ -98,7 +99,7 @@ fn fetch_all_repos_from_vendored_registry() {
         std::sync::Arc::new(zel_vfs::LocalFileSystem::new(
             zel_vfs::DigestHashFunction::Sha256,
         )),
-        resolver.clone(),
+        resolver,
     );
     let loader = zel_packages::PackageLoader::new(cfg);
     let entries = [

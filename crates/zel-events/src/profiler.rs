@@ -21,6 +21,7 @@
 //! slim-profile merging, and gzip output.
 
 use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
 use std::io;
 use std::sync::Mutex;
 use std::time::Instant;
@@ -234,9 +235,13 @@ impl SlimProfile {
     pub fn has_size_limit(&self) -> bool {
         self.enabled && self.size_limit > 0
     }
+}
+
+impl std::str::FromStr for SlimProfile {
+    type Err = String;
 
     /// Parses `true`/`false`/`yes`/`no`/`1`/`0` or `<n>[k|m|g]`/`<n>` byte size.
-    pub fn parse(s: &str) -> Result<Self, String> {
+    fn from_str(s: &str) -> Result<Self, String> {
         match s.to_ascii_lowercase().as_str() {
             "true" | "yes" | "1" | "always" => return Ok(Self::ALWAYS),
             "false" | "no" | "0" | "never" | "" => return Ok(Self::DISABLED),
@@ -346,7 +351,7 @@ impl ProfilerOptions {
         o.profiled_tasks = Self::default_tasks(&additional, record_full);
         let slim = get("slim_profile").or_else(|| get("experimental_slim_json_profile"));
         o.slim = match slim {
-            Some(s) => SlimProfile::parse(&s)?,
+            Some(s) => str::parse::<SlimProfile>(&s)?,
             None => SlimProfile::ALWAYS,
         };
         o.include_primary_output = b("experimental_profile_include_primary_output", false);
@@ -374,7 +379,7 @@ pub fn resolve_profile_path(
     command_is_build_like: bool,
 ) -> Option<(String, bool)> {
     let enabled = match generate_json_trace_profile
-        .map(|s| s.to_ascii_lowercase())
+        .map(str::to_ascii_lowercase)
         .as_deref()
     {
         Some("true" | "yes" | "1" | "t" | "y") => true,
@@ -488,7 +493,7 @@ fn thread_sort_index(name: &str) -> i64 {
     let digits: String = name
         .chars()
         .skip_while(|c| !c.is_ascii_digit())
-        .take_while(|c| c.is_ascii_digit())
+        .take_while(char::is_ascii_digit)
         .collect();
     let Ok(n) = digits.parse::<i64>() else {
         return 1_000_000;
@@ -762,14 +767,11 @@ impl Profiler {
         for i in 0..len {
             let ts = (start_ns + bucket_ns * i as i64) / 1000;
             let mut s = String::from("{");
-            s.push_str(&format!(
-                "\"name\":{},\"pid\":1,\"tid\":{tid}",
-                json::escape(lane)
-            ));
+            let _ = write!(s, "\"name\":{},\"pid\":1,\"tid\":{tid}", json::escape(lane));
             if let Some(c) = color {
-                s.push_str(&format!(",\"cname\":{}", json::escape(c)));
+                let _ = write!(s, ",\"cname\":{}", json::escape(c));
             }
-            s.push_str(&format!(",\"ph\":\"C\",\"ts\":{ts},\"args\":{{"));
+            let _ = write!(s, ",\"ph\":\"C\",\"ts\":{ts},\"args\":{{");
             let mut first = true;
             for (name, vals) in series {
                 let v = vals.get(i).copied().unwrap_or(0.0);
@@ -778,7 +780,7 @@ impl Profiler {
                         s.push(',');
                     }
                     first = false;
-                    s.push_str(&format!("{}:{}", json::escape(name), fmt_double(v)));
+                    let _ = write!(s, "{}:{}", json::escape(name), fmt_double(v));
                     recorded = true;
                 }
             }
@@ -886,19 +888,20 @@ impl Profiler {
         };
         let ph = if *dur_ns <= 0 { "i" } else { "X" };
         let mut s = String::from("{");
-        s.push_str(&format!("\"cat\":{},", json::escape(task.description())));
-        s.push_str(&format!(
+        let _ = write!(s, "\"cat\":{},", json::escape(task.description()));
+        let _ = write!(
+            s,
             "\"name\":{},\"ph\":\"{ph}\",\"ts\":{}",
             json::escape(desc),
             start_ns / 1000
-        ));
+        );
         if *dur_ns > 0 {
-            s.push_str(&format!(",\"dur\":{}", dur_ns / 1000));
+            let _ = write!(s, ",\"dur\":{}", dur_ns / 1000);
         }
         s.push_str(",\"pid\":1");
         if let Some(a) = action {
             if let Some(o) = &a.primary_output {
-                s.push_str(&format!(",\"out\":{}", json::escape(o)));
+                let _ = write!(s, ",\"out\":{}", json::escape(o));
             }
         }
         let critical = *task == ProfilerTask::CRITICAL_PATH_COMPONENT;
@@ -914,7 +917,7 @@ impl Profiler {
                     s.push(',');
                 }
                 first = false;
-                s.push_str(&format!("\"{k}\":{v}"));
+                let _ = write!(s, "\"{k}\":{v}");
             };
             if critical {
                 put("tid", tid.to_string());
@@ -932,14 +935,15 @@ impl Profiler {
             }
             s.push('}');
         }
-        s.push_str(&format!(
+        let _ = write!(
+            s,
             ",\"tid\":{}}}",
             if critical {
                 CRITICAL_PATH_THREAD_ID
             } else {
                 *tid
             }
-        ));
+        );
         s
     }
 
@@ -955,14 +959,14 @@ impl Profiler {
         let inner = self.inner.lock().unwrap();
         let mut out = String::new();
         out.push_str("{\"otherData\":{");
-        out.push_str(&format!(
+        let _ = write!(out,
             "\"bazel_version\":{},\"build_id\":{},\"output_base\":{},\"date\":{},\"profile_start_ts\":{}",
             json::escape(&self.opts.bazel_version),
             json::escape(&self.opts.build_id),
             json::escape(&self.opts.output_base),
             json::escape(&zel_proto::dynamic::format_timestamp(self.start_epoch_ms.div_euclid(1000), (self.start_epoch_ms.rem_euclid(1000) * 1_000_000) as i32)),
             self.start_epoch_ms
-        ));
+        );
         out.push_str("},\"traceEvents\":[");
         let mut first = true;
         let mut emit = |out: &mut String, e: &str| {
@@ -1472,34 +1476,37 @@ fn java_date_string(iso: &str) -> String {
 pub fn render_analysis(p: &JsonProfile) -> String {
     let mut o = String::new();
     let none = "null".to_string();
-    o.push_str(&format!(
-        "INFO: Profile created on {}, build ID: {}, output base: {}\n",
+    let _ = writeln!(
+        o,
+        "INFO: Profile created on {}, build ID: {}, output base: {}",
         p.date
             .as_deref()
             .map(java_date_string)
             .unwrap_or_else(|| none.clone()),
         p.build_id.clone().unwrap_or_else(|| none.clone()),
         p.output_base.clone().unwrap_or(none),
-    ));
+    );
     // Phase summary (THREE_COLUMN_FORMAT = "%-28s %10s %8s").
     let total: i64 = p.phases.iter().map(|(_, d)| *d).sum();
     o.push_str("\n=== PHASE SUMMARY INFORMATION ===\n\n");
     for (phase, d) in &p.phases {
-        o.push_str(&format!(
-            "{:<28} {:>10} {:>8}\n",
+        let _ = writeln!(
+            o,
+            "{:<28} {:>10} {:>8}",
             format!("Total {} phase time", phase.nick),
             pretty_time(*d as f64),
             pretty_percentage(*d as f64 / total as f64)
-        ));
+        );
     }
     o.push_str(&"-".repeat(48));
     o.push('\n');
-    o.push_str(&format!(
-        "{:<28} {:>10} {:>8}\n",
+    let _ = writeln!(
+        o,
+        "{:<28} {:>10} {:>8}",
         "Total run time",
         pretty_time(total as f64),
         "100.00%"
-    ));
+    );
     // Critical path.
     let crit: Vec<&TraceEvent> = p
         .events
@@ -1510,22 +1517,17 @@ pub fn render_analysis(p: &JsonProfile) -> String {
         .collect();
     if !crit.is_empty() {
         let total_ns: i64 = crit.iter().map(|e| e.dur_us.unwrap_or(0) * 1000).sum();
-        o.push_str(&format!(
-            "\nCritical path ({}):\n",
-            pretty_time(total_ns as f64)
-        ));
-        o.push_str(&format!(
-            "{:>11} {:>8}   {}\n",
-            "Time", "Percentage", "Description"
-        ));
+        let _ = write!(o, "\nCritical path ({}):\n", pretty_time(total_ns as f64));
+        let _ = writeln!(o, "{:>11} {:>8}   Description", "Time", "Percentage");
         for e in crit {
             let ns = e.dur_us.unwrap_or(0) * 1000;
-            o.push_str(&format!(
-                "{:>11} {:>8}   {}\n",
+            let _ = writeln!(
+                o,
+                "{:>11} {:>8}   {}",
                 pretty_time(ns as f64),
                 pretty_percentage(ns as f64 / total_ns as f64),
                 e.name.replace(':', " ")
-            ));
+            );
         }
     }
     o
@@ -1543,8 +1545,9 @@ pub fn render_dump(p: &JsonProfile, mode: &str) -> String {
     }
     let mut o = String::new();
     for e in evs {
-        o.push_str(&format!(
-            "{} thread={} ph={} cat={} dur={} {}\n",
+        let _ = writeln!(
+            o,
+            "{} thread={} ph={} cat={} dur={} {}",
             e.ts_us.map(|t| format!("{t}us")).unwrap_or_default(),
             e.tid,
             e.ph.as_deref().unwrap_or("?"),
@@ -1553,7 +1556,7 @@ pub fn render_dump(p: &JsonProfile, mode: &str) -> String {
                 .map(|d| format!("{d}us"))
                 .unwrap_or_else(|| "-".into()),
             e.name
-        ));
+        );
     }
     o
 }
@@ -1629,7 +1632,7 @@ pub fn analyze_profile_command(
                 }
             }
             Err(e) => {
-                stderr.push_str(&format!("ERROR: Failed to analyze profile file(s): {e}\n"));
+                let _ = writeln!(stderr, "ERROR: Failed to analyze profile file(s): {e}");
                 code = 1;
             }
         }
@@ -1959,19 +1962,19 @@ mod tests {
             Some(("/ob/command.profile.gz".into(), true))
         );
         assert_eq!(
-            SlimProfile::parse("5m").unwrap(),
+            str::parse::<SlimProfile>("5m").unwrap(),
             SlimProfile {
                 enabled: true,
                 size_limit: 5 * 1024 * 1024
             }
         );
-        assert!(SlimProfile::parse("zzz").is_err());
+        assert!(str::parse::<SlimProfile>("zzz").is_err());
         let m: std::collections::HashMap<&str, &str> =
             [("slim_profile", "false"), ("profile", "/p.json")]
                 .into_iter()
                 .collect();
         let o = ProfilerOptions::from_flags(
-            &|n| m.get(n).map(|s| s.to_string()),
+            &|n| m.get(n).map(std::string::ToString::to_string),
             &|n| {
                 if n == "experimental_profile_additional_tasks" {
                     vec!["vfs_stat,skyfunction".into()]
@@ -2032,7 +2035,7 @@ mod tests {
         .into_iter()
         .collect();
         let opts = ProfilerOptions::from_flags(
-            &|n| m.get(n).map(|s| s.to_string()),
+            &|n| m.get(n).map(std::string::ToString::to_string),
             &|_| vec![],
             "id",
             "/ob",

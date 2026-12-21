@@ -73,9 +73,8 @@ pub fn parse_active_directories(raw: &str) -> Vec<String> {
 
 /// Whether `key` is a file-system node of the workspace beneath one of `dirs`.
 pub fn is_active_leaf(key: &SkyKey, workspace: &str, dirs: &[String]) -> bool {
-    let rp = match key {
-        SkyKey::FileState(rp) | SkyKey::File(rp) | SkyKey::DirectoryListingState(rp) => rp,
-        _ => return false,
+    let (SkyKey::FileState(rp) | SkyKey::File(rp) | SkyKey::DirectoryListingState(rp)) = key else {
+        return false;
     };
     if rp.root().path_string() != workspace {
         return false;
@@ -202,7 +201,11 @@ pub fn render_changed(ev: &InMemoryMemoizingEvaluator, out: &mut Vec<u8>) {
         out,
         "Values re-evaluated to an equal value, which stopped the invalidation:"
     );
-    let mut pruned: Vec<String> = log.pruned.iter().map(|k| k.to_string()).collect();
+    let mut pruned: Vec<String> = log
+        .pruned
+        .iter()
+        .map(std::string::ToString::to_string)
+        .collect();
     pruned.sort();
     for k in pruned {
         let _ = writeln!(out, "  {k}");
@@ -443,7 +446,7 @@ pub fn write_thread_dump(dir: &Path) -> std::io::Result<PathBuf> {
     }
     if !listed {
         let n = std::thread::available_parallelism()
-            .map(|n| n.get())
+            .map(std::num::NonZero::get)
             .unwrap_or(1);
         let _ = writeln!(text, "threads: unavailable on this platform (cpus: {n})");
     }
@@ -520,7 +523,11 @@ mod tests {
         assert!(!dir.exists());
         d.configure(true, Duration::from_millis(30), Duration::ZERO, dir.clone());
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while std::fs::read_dir(&dir).map(|r| r.count()).unwrap_or(0) == 0 {
+        while std::fs::read_dir(&dir)
+            .map(std::iter::Iterator::count)
+            .unwrap_or(0)
+            == 0
+        {
             assert!(
                 std::time::Instant::now() < deadline,
                 "no thread dump written"

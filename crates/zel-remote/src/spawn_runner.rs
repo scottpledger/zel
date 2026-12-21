@@ -633,6 +633,23 @@ enum CacheHit {
     Remote(ActionResult),
 }
 
+/// A remote-only output as stored in the persisted action cache: its digest and the time (Unix
+/// epoch milliseconds) until which the remote cache is trusted to still hold it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PersistedRemoteOutput {
+    pub hash: String,
+    pub size_bytes: i64,
+    pub executable: bool,
+    pub expires_at_ms: u64,
+}
+
+fn epoch_millis() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
 pub struct RemoteSpawnRunner {
     pub opts: RemoteOptions,
     client: Option<Arc<ReapiClient>>,
@@ -643,6 +660,7 @@ pub struct RemoteSpawnRunner {
     download_regexes: Vec<Regex>,
     fallback: Arc<dyn SpawnRunner>,
     lazy: Arc<Mutex<HashMap<String, RemoteOutput>>>,
+    lease_extension: crate::lease_extension::LeaseExtension,
     output_service: std::sync::OnceLock<crate::output_service::OutputServiceSession>,
     toplevel_paths: Mutex<HashSet<String>>,
     skip_download: Mutex<HashSet<String>>,
@@ -730,6 +748,7 @@ impl RemoteSpawnRunner {
             download_regexes,
             fallback,
             lazy: Arc::new(Mutex::new(HashMap::new())),
+            lease_extension: Default::default(),
             output_service: std::sync::OnceLock::new(),
             toplevel_paths: Mutex::new(HashSet::new()),
             skip_download: Mutex::new(HashSet::new()),
@@ -908,6 +927,82 @@ impl RemoteSpawnRunner {
                     .map(|rel| (rel.to_string(), o.digest.hash.clone(), now < o.expires_at))
             })
             .collect()
+    }
+
+    /// The remote-only outputs at or under the exec-root-relative `paths` in the form stored in
+    /// the persisted action cache (`ActionCache.Entry.outputFile/outputTrees` with their
+    /// expiration time).
+    pub fn persisted_remote_outputs<'a>(
+        &self,
+        paths: impl IntoIterator<Item = &'a str>,
+    ) -> BTreeMap<String, PersistedRemoteOutput> {
+        let paths: Vec<(&str, String)> = paths.into_iter().map(|p| (p, format!("{p}/"))).collect();
+        let (now, now_ms) = (Instant::now(), epoch_millis());
+        let lazy = self.lazy.lock().unwrap();
+        let mut out = BTreeMap::new();
+        for (k, o) in lazy.iter() {
+            if paths
+                .iter()
+                .any(|(p, prefix)| k == p || k.starts_with(prefix.as_str()))
+            {
+                let remaining = o.expires_at.saturating_duration_since(now).as_millis() as u64;
+                out.insert(
+                    k.clone(),
+                    PersistedRemoteOutput {
+                        hash: o.digest.hash.clone(),
+                        size_bytes: o.digest.size_bytes,
+                        executable: o.executable,
+                        expires_at_ms: now_ms + remaining,
+                    },
+                );
+            }
+        }
+        out
+    }
+
+    /// Re-learns outputs recorded in the persisted action cache by an earlier server (or run) that
+    /// are not on disk, as long as their lease has not expired (`ActionCacheChecker` trusting a
+    /// `RemoteFileArtifactValue` with a future expiration time). Existing entries are kept.
+    /// Returns how many outputs were restored.
+    pub fn restore_remote_outputs(
+        &self,
+        entries: &BTreeMap<String, PersistedRemoteOutput>,
+    ) -> usize {
+        let (now, now_ms) = (Instant::now(), epoch_millis());
+        let mut restored = 0;
+        {
+            let mut lazy = self.lazy.lock().unwrap();
+            for (path, o) in entries {
+                if o.expires_at_ms <= now_ms || lazy.contains_key(path) {
+                    continue;
+                }
+                lazy.insert(
+                    path.clone(),
+                    RemoteOutput {
+                        digest: Digest {
+                            hash: o.hash.clone(),
+                            size_bytes: o.size_bytes,
+                        },
+                        executable: o.executable,
+                        expires_at: now
+                            + std::time::Duration::from_millis(o.expires_at_ms - now_ms),
+                    },
+                );
+                restored += 1;
+            }
+        }
+        // `LeaseService`: restored outputs are known to the build, so their leases are extended
+        // right away.
+        if restored > 0 && self.opts.remote_cache_lease_extension {
+            if let Some(client) = &self.client {
+                self.lease_extension.start(
+                    self.lazy.clone(),
+                    client.clone(),
+                    self.opts.remote_cache_ttl,
+                );
+            }
+        }
+        restored
     }
 
     /// Number of outputs currently known only by digest (not downloaded).
@@ -1110,13 +1205,107 @@ impl RemoteSpawnRunner {
         Ok(out)
     }
 
+    /// `RemoteExecutionService.getToolSignature`: for worker-capable spawns with tools (and
+    /// `--experimental_remote_mark_tool_inputs`), the persistent worker key and the tool paths.
+    fn tool_signature(
+        &self,
+        spawn: &Spawn,
+        inputs: &[MerkleInput],
+    ) -> Result<Option<ToolSignature>, ActionBuildError> {
+        use zel_sandbox::worker::{
+            split_spawn_args, supports_workers, WorkerFilesHash, WorkerOptions,
+        };
+        if !self.opts.mark_tool_inputs
+            || !supports_workers(&spawn.execution_info)
+            || !spawn.has_tools()
+        {
+            return Ok(None);
+        }
+        // Hash the tool files from the already-collected inputs, so remote-only tools (known
+        // only by digest) and directory tools (expanded into child files) are covered.
+        let mut tool_paths: Vec<String> = spawn
+            .tool_inputs
+            .iter()
+            .map(|p| spawn.path_mapper.map(p).path_string().to_string())
+            .collect();
+        tool_paths.extend(
+            spawn
+                .tool_tree_inputs
+                .keys()
+                .map(|p| spawn.path_mapper.map(p).path_string().to_string()),
+        );
+        let is_tool = |path: &str| {
+            tool_paths.iter().any(|t| {
+                path == t
+                    || path
+                        .strip_prefix(t.as_str())
+                        .is_some_and(|r| r.starts_with('/'))
+            })
+        };
+        // All kinds use the configured digest function, so the key doesn't depend on whether
+        // a tool is present locally or known only by its remote digest.
+        let hash_bytes =
+            |b: &[u8]| zel_util::from_hex(&self.opts.digest_fn.digest(b).hash).unwrap_or_default();
+        let mut files = BTreeMap::new();
+        for i in inputs.iter().filter(|i| is_tool(&i.path)) {
+            let digest = match &i.kind {
+                InputKind::File { local, .. } => match std::fs::read(local) {
+                    Ok(b) => hash_bytes(&b),
+                    Err(_) => return Ok(None),
+                },
+                InputKind::Bytes { data, .. } => hash_bytes(data),
+                InputKind::Remote { digest, .. } => {
+                    zel_util::from_hex(&digest.hash).unwrap_or_default()
+                }
+                InputKind::Symlink { target } => hash_bytes(target.as_bytes()),
+                InputKind::EmptyDirectory => continue,
+            };
+            files.insert(PathFragment::create(&i.path), digest);
+        }
+        if files.is_empty() {
+            return Ok(None);
+        }
+        let combined =
+            zel_util::from_hex(&WorkerFilesHash::get_combined_hash(&files)).unwrap_or_default();
+        // A spawn that is not a well-formed worker request is simply not marked.
+        let Ok((worker_args, _)) = split_spawn_args(spawn, &WorkerOptions::default()) else {
+            return Ok(None);
+        };
+        // `computePersistentWorkerSignature`.
+        let mut fp = zel_util::Fingerprint::new();
+        fp.add_bytes(&combined);
+        fp.add_strings(&worker_args);
+        fp.add_string_map(&spawn.env);
+        Ok(Some(ToolSignature {
+            key: fp.hex_digest_and_reset(),
+            tool_inputs: files.keys().map(|p| p.path_string().to_string()).collect(),
+        }))
+    }
+
     fn build_action(
         &self,
         spawn: &Spawn,
         execroot: &Path,
     ) -> Result<RemoteAction, ActionBuildError> {
         let scrub_rule = self.scrubber.match_spawn(spawn);
-        let inputs = self.collect_inputs(spawn, execroot, scrub_rule)?;
+        let mut inputs = self.collect_inputs(spawn, execroot, scrub_rule)?;
+        let tool_signature = self.tool_signature(spawn, &inputs)?;
+        if let Some(sig) = &tool_signature {
+            // `MerkleTreeComputer.TOOL_NODE_PROPERTIES`.
+            let tool_props = NodeProperties {
+                properties: vec![NodeProperty {
+                    name: "bazel_tool_input".into(),
+                    value: String::new(),
+                }],
+                ..Default::default()
+            };
+            for i in inputs
+                .iter_mut()
+                .filter(|i| sig.tool_inputs.contains(&i.path))
+            {
+                i.node_properties = Some(tool_props.clone());
+            }
+        }
         let tree = self
             .merkle
             .build(&inputs)
@@ -1190,6 +1379,13 @@ impl RemoteSpawnRunner {
                 props.insert(name.to_string(), v.clone());
             }
         }
+        if let Some(sig) = &tool_signature {
+            // `PlatformProperties.PERSISTENT_WORKER_KEY` / `PERSISTENT_WORKER_PROTOCOL`.
+            props.insert("persistentWorkerKey".into(), sig.key.clone());
+            if let Some(p) = spawn.execution_info.get("requires-worker-protocol") {
+                props.insert("persistentWorkerProtocol".into(), p.clone());
+            }
+        }
         let platform = if !props.is_empty() {
             let mut properties: Vec<PlatformProperty> = props
                 .into_iter()
@@ -1238,6 +1434,7 @@ impl RemoteSpawnRunner {
                 action_id: action_digest.hash.clone(),
                 mnemonic: spawn.mnemonic.clone(),
                 target_id: spawn.owner_label.clone(),
+                cancel: None,
             },
             command_bytes,
             action_bytes,
@@ -1405,7 +1602,7 @@ impl RemoteSpawnRunner {
         let optional: HashSet<&str> = spawn
             .optional_outputs
             .iter()
-            .map(|p| p.path_string())
+            .map(zel_vfs::PathFragment::path_string)
             .collect();
         for o in &spawn.outputs {
             let p = o.path_string();
@@ -1749,6 +1946,17 @@ impl RemoteSpawnRunner {
         for (k, v) in staged.lazy_updates {
             lazy.insert(k, v);
         }
+        drop(lazy);
+        // `LeaseService.finalizeAction`: the first finished action starts the lease extension.
+        if self.opts.remote_cache_lease_extension {
+            if let Some(client) = &self.client {
+                self.lease_extension.start(
+                    self.lazy.clone(),
+                    client.clone(),
+                    self.opts.remote_cache_ttl,
+                );
+            }
+        }
         Ok((staged.stdout, staged.stderr, staged.all_downloaded))
     }
 
@@ -1865,7 +2073,14 @@ impl RemoteSpawnRunner {
 
     /// Uploads a locally produced result (`exit_code == 0`) to the disk and/or remote cache
     /// (`UploadManifest` + `CombinedCache`).
-    fn upload_result(&self, ra: &RemoteAction, spawn: &Spawn, execroot: &Path, res: &SpawnResult) {
+    fn upload_result(
+        &self,
+        ra: &RemoteAction,
+        spawn: &Spawn,
+        execroot: &Path,
+        res: &SpawnResult,
+        finished_at: std::time::SystemTime,
+    ) {
         if res.exit_code != 0 || res.status != SpawnStatus::Success {
             return;
         }
@@ -1890,6 +2105,29 @@ impl RemoteSpawnRunner {
             exit_code: res.exit_code,
             ..Default::default()
         };
+        // `UploadManifest.create`: when the wall time is known, the local execution window is
+        // recorded as the worker/execution start and completion timestamps. The window ends when
+        // the execution returned and spans the reported wall time, so sandbox setup or retries
+        // before the measured run don't push the completion into the past.
+        if res.wall_time_ms != 0 {
+            let to_ts = |t: std::time::SystemTime| {
+                let d = t.duration_since(UNIX_EPOCH).unwrap_or_default();
+                Timestamp {
+                    seconds: d.as_secs() as i64,
+                    nanos: d.subsec_nanos() as i32,
+                }
+            };
+            let wall = std::time::Duration::from_millis(res.wall_time_ms);
+            let start = to_ts(finished_at.checked_sub(wall).unwrap_or(finished_at));
+            let done = to_ts(finished_at);
+            ar.execution_metadata = Some(ExecutedActionMetadata {
+                worker_start_timestamp: Some(start.clone()),
+                execution_start_timestamp: Some(start),
+                execution_completed_timestamp: Some(done.clone()),
+                worker_completed_timestamp: Some(done),
+                ..Default::default()
+            });
+        }
         let f = self.opts.digest_fn;
         let allow_abs = self.allows_absolute_symlinks();
         let trees = tree_outputs(spawn);
@@ -2184,7 +2422,13 @@ impl RemoteSpawnRunner {
                 }
             }
             if let Some(ra) = ra {
-                self.upload_result(ra, spawn, Path::new(execroot.path_string()), &res);
+                self.upload_result(
+                    ra,
+                    spawn,
+                    Path::new(execroot.path_string()),
+                    &res,
+                    std::time::SystemTime::now(),
+                );
             }
         }
         Ok(res)
@@ -2315,7 +2559,7 @@ impl RemoteSpawnRunner {
         if !self.has_cache() {
             return self.run_local(spawn, execroot, fs, None, mode);
         }
-        let ra = match self.build_action(spawn, &root) {
+        let mut ra = match self.build_action(spawn, &root) {
             Ok(ra) => ra,
             Err(ActionBuildError::MissingInputs(_missing)) => {
                 // Let the local runner produce the canonical missing-inputs diagnostics.
@@ -2323,6 +2567,9 @@ impl RemoteSpawnRunner {
             }
             Err(ActionBuildError::Io(e)) => return Err(e),
         };
+        // RPCs made for this spawn abort mid-flight when its branch is cancelled (the losing
+        // side of a dynamic-execution race, or the command itself).
+        ra.meta.cancel = mode.hooks.cancel.clone();
         let will_exec_remotely = mode.allow_remote_exec
             && self.exec_remotely_enabled()
             && may_be_executed_remotely(spawn)
@@ -2442,8 +2689,16 @@ impl RemoteSpawnRunner {
                                 stderr,
                                 wall_time_ms: start.elapsed().as_millis() as u64,
                                 runner_name: runner.to_string(),
+                                digest: Some((
+                                    ra.action_digest.hash.clone(),
+                                    ra.action_digest.size_bytes,
+                                )),
+                                executor_hostname: executor_hostname(&r),
                                 ..Default::default()
                             });
+                        }
+                        Err(e) if e.is_cancelled_by_caller() => {
+                            return Err(zel_sandbox::cancelled_error())
                         }
                         Err(e) if e.is_credential_helper_error() => {
                             return Ok(self.failed_with_code(
@@ -2483,6 +2738,7 @@ impl RemoteSpawnRunner {
                 }
             }
             Ok(None) => {}
+            Err(e) if e.is_cancelled_by_caller() => return Err(zel_sandbox::cancelled_error()),
             Err(e) if e.is_credential_helper_error() => {
                 return Ok(self.failed_with_code(
                     format!("Credential helper failed: {e}"),
@@ -2630,8 +2886,16 @@ impl RemoteSpawnRunner {
                                     } else {
                                         "remote".to_string()
                                     },
+                                    digest: Some((
+                                        ra.action_digest.hash.clone(),
+                                        ra.action_digest.size_bytes,
+                                    )),
+                                    executor_hostname: executor_hostname(&r),
                                     ..Default::default()
                                 });
+                            }
+                            Err(e) if e.is_cancelled_by_caller() => {
+                                return Err(zel_sandbox::cancelled_error())
                             }
                             Err(e)
                                 if cached
@@ -2641,6 +2905,9 @@ impl RemoteSpawnRunner {
                                 retried_stale_exec_cache = true;
                                 skip_cache = true;
                                 continue;
+                            }
+                            Err(e) if e.is_cancelled_by_caller() => {
+                                return Err(zel_sandbox::cancelled_error())
                             }
                             Err(e) => {
                                 if self.opts.local_fallback
@@ -2678,6 +2945,9 @@ impl RemoteSpawnRunner {
                                 return Ok(sr);
                             }
                         }
+                    }
+                    Err(e) if e.is_cancelled_by_caller() => {
+                        return Err(zel_sandbox::cancelled_error())
                     }
                     Err(e) => {
                         if let RemoteError::Exec(status) = &e {
@@ -2759,6 +3029,11 @@ impl RemoteSpawnRunner {
     }
 }
 
+struct ToolSignature {
+    key: String,
+    tool_inputs: HashSet<String>,
+}
+
 enum ActionBuildError {
     MissingInputs(Vec<String>),
     Io(io::Error),
@@ -2776,7 +3051,7 @@ fn expand_dir(
         return Ok(());
     };
     let mut entries: Vec<_> = rd.flatten().collect();
-    entries.sort_by_key(|e| e.file_name());
+    entries.sort_by_key(std::fs::DirEntry::file_name);
     if entries.is_empty() {
         out.push(MerkleInput::empty_dir(rel));
     }
@@ -3075,4 +3350,12 @@ mod path_mapping_tests {
         let mapped = rewrite_result_paths(real, |p| map_exec_path(&mapper, p));
         assert_eq!(mapped.output_files[0].path, "bazel-out/cfg/bin/p/o.txt");
     }
+}
+
+/// The worker that produced an action result (`ExecutedActionMetadata.worker`).
+fn executor_hostname(r: &ActionResult) -> Option<String> {
+    r.execution_metadata
+        .as_ref()
+        .map(|m| m.worker.clone())
+        .filter(|w| !w.is_empty())
 }

@@ -18,6 +18,7 @@
 use super::{not_in_workspace_message, product_name};
 use crate::{writeln_bytes, BlazeRuntime};
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use zel_options::ParsedCommandOptions;
 use zel_util::ExitCode;
 
@@ -162,7 +163,7 @@ pub fn hardwired_info_item_names() -> Vec<String> {
         "local_resources",
     ]
     .iter()
-    .map(|s| s.to_string())
+    .map(std::string::ToString::to_string)
     .collect()
 }
 
@@ -442,7 +443,7 @@ impl BlazeRuntime {
                 }
                 for name in inherited {
                     if let Some(v) = client_env.get(&name) {
-                        client_env_text.push_str(&format!("build --{label}={name}={v}\n"));
+                        let _ = writeln!(client_env_text, "build --{label}={name}={v}");
                     }
                 }
             }

@@ -1120,7 +1120,10 @@ fn test_path_fragment_converter_expands_tilde_and_normalizes() {
             Some(format!("{norm_home}/trace.json.gz").as_str())
         );
         assert_eq!(
-            parsed.profile.as_ref().map(|p| p.path_string()),
+            parsed
+                .profile
+                .as_ref()
+                .map(zel_vfs::PathFragment::path_string),
             Some(format!("{norm_home}/trace.json.gz").as_str())
         );
         assert_eq!(
@@ -1134,7 +1137,10 @@ fn test_path_fragment_converter_expands_tilde_and_normalizes() {
         ])
         .unwrap();
         assert_eq!(
-            startup.output_base.as_ref().map(|p| p.path_string()),
+            startup
+                .output_base
+                .as_ref()
+                .map(zel_vfs::PathFragment::path_string),
             Some(format!("{norm_home}/my_ob").as_str())
         );
     }

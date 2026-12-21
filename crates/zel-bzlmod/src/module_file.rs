@@ -3,6 +3,7 @@
 use crate::model::*;
 use crate::version::Version;
 use std::collections::{BTreeMap, HashMap};
+use std::fmt::Write as _;
 use std::sync::{Arc, Mutex};
 use zel_starlark::{EvalContext, StarlarkError, Value};
 
@@ -97,7 +98,7 @@ fn tb_frame(loc: &str) -> String {
         .ok()
         .and_then(|l| zel_starlark::source_line(file, l))
     {
-        out.push_str(&format!("\t\t{src}\n"));
+        let _ = writeln!(out, "\t\t{src}");
     }
     out
 }
@@ -745,9 +746,9 @@ fn run_file(
                     e.as_str()
                 };
                 if clean.starts_with("ERROR: ") {
-                    msg.push_str(&format!("{clean}\n"));
+                    let _ = writeln!(msg, "{clean}");
                 } else {
-                    msg.push_str(&format!("ERROR: {clean}\n"));
+                    let _ = writeln!(msg, "ERROR: {clean}");
                 }
             }
             return Err(msg.trim_end().to_string());
@@ -799,14 +800,14 @@ fn run_file(
             let line = e.trim_matches(|c| c == '\n' || c == '\r');
             if is_syntax {
                 if line.starts_with("ERROR: ") {
-                    msg.push_str(&format!("{line}\n"));
+                    let _ = writeln!(msg, "{line}");
                 } else {
-                    msg.push_str(&format!("ERROR: {line}\n"));
+                    let _ = writeln!(msg, "ERROR: {line}");
                 }
             } else if line.starts_with("ERROR: ") {
-                msg.push_str(&format!("{line}\n"));
+                let _ = writeln!(msg, "{line}");
             } else {
-                msg.push_str(&format!("ERROR: {line}\n"));
+                let _ = writeln!(msg, "ERROR: {line}");
             }
         }
         if !is_syntax
@@ -814,17 +815,13 @@ fn run_file(
                 .iter()
                 .any(|e| e.contains("Traceback (most recent call last)"))
         {
-            msg.push_str(&format!(
-                "ERROR: error executing MODULE.bazel file for {key}"
-            ));
+            let _ = write!(msg, "ERROR: error executing MODULE.bazel file for {key}");
         }
         if is_syntax {
             if errors.iter().any(|e| e.contains("syntax error at")) {
-                msg.push_str(&format!("ERROR: error parsing MODULE.bazel file for {key}"));
+                let _ = write!(msg, "ERROR: error parsing MODULE.bazel file for {key}");
             } else {
-                msg.push_str(&format!(
-                    "ERROR: syntax error in MODULE.bazel file for {key}"
-                ));
+                let _ = write!(msg, "ERROR: syntax error in MODULE.bazel file for {key}");
             }
         }
         return Err(msg.trim_end().to_string());
@@ -1253,10 +1250,10 @@ fn dispatch_inner(
             let at = if at_assignment {
                 ctx.assign_stmt_location
                     .as_ref()
-                    .map(|l| l.to_string())
+                    .map(std::string::ToString::to_string)
                     .unwrap_or_else(|| loc.clone())
             } else {
-                loc.clone()
+                loc
             };
             return tb_err(&at, fname, m);
         }
@@ -1448,7 +1445,7 @@ fn dispatch_inner(
             if !(s.ignore_dev_deps && dev) {
                 match &repo_name {
                     Some(r) => {
-                        let key = ModuleKey::new(dname.clone(), parsed);
+                        let key = ModuleKey::new(dname, parsed);
                         if let Some(e) = s.deps.iter_mut().find(|(n, _)| n == r) {
                             e.1 = key;
                         } else {
@@ -1457,7 +1454,7 @@ fn dispatch_inner(
                         s.dep_max_compat.insert(r.clone(), -1);
                     }
                     None => {
-                        s.nodeps.push(ModuleKey::new(dname.clone(), parsed));
+                        s.nodeps.push(ModuleKey::new(dname, parsed));
                         s.nodep_max_compat.push(-1);
                     }
                 }
@@ -1524,7 +1521,7 @@ fn dispatch_inner(
                         let at = ctx
                             .assign_stmt_location
                             .as_ref()
-                            .map(|l| l.to_string())
+                            .map(std::string::ToString::to_string)
                             .unwrap_or_else(|| loc.clone());
                         return tb_err(&at, fname, "in call to use_extension(), parameter 'isolate' is experimental and thus unavailable with the current flags. It may be enabled by setting --experimental_isolated_extension_usages");
                     }
@@ -1717,7 +1714,7 @@ fn dispatch_inner(
             if s.include_stack.contains(&label) {
                 let i = s.include_stack.iter().position(|x| *x == label).unwrap();
                 let mut chain: Vec<String> = s.include_stack[i..].to_vec();
-                chain.push(label.clone());
+                chain.push(label);
                 return tb_err(
                     &loc,
                     fname,
@@ -2711,7 +2708,8 @@ single_version_override(
         match ov_a {
             ModuleOverride::NonRegistry(spec) => {
                 assert_eq!(
-                    spec.attr("patches").map(|v| v.str_list()),
+                    spec.attr("patches")
+                        .map(super::super::model::AttrVal::str_list),
                     Some(vec![
                         "@@bazel_tools//tools/build_defs/repo:fix.patch".to_string(),
                         "@@other_repo//:ext.patch".to_string(),

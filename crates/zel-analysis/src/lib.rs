@@ -18,6 +18,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::fmt::Write as _;
 use std::sync::Arc;
 use zel_cmdline::Label;
 use zel_util::Fingerprint;
@@ -669,7 +670,7 @@ impl BuildConfigurationKey {
         let trim = self
             .untrimmed_build_options()
             .get("trim_test_configuration")
-            .map(|v| v.display())
+            .map(build_options::ConfigValue::display)
             != Some("false".to_string());
         trim && !((self.keep_test && !self.is_exec) || self.keep_test_exec)
     }
@@ -685,7 +686,7 @@ impl BuildConfigurationKey {
             self.exec_platform_suffix = self
                 .untrimmed_options_for(Some(source_trimmed))
                 .get("platform_suffix")
-                .map(|v| v.display());
+                .map(build_options::ConfigValue::display);
         }
     }
 
@@ -1275,7 +1276,7 @@ impl BuildConfigurationKey {
                     || self.platform_allowed_in_output_dir(&self.target_platform_label()))
         };
         let cpu_part = if use_platform {
-            self.platform_output_dir_segment(override_name.clone())
+            self.platform_output_dir_segment(override_name)
         } else {
             self.cpu.clone()
         };
@@ -1291,10 +1292,7 @@ impl BuildConfigurationKey {
                     .first()
                     .map(String::as_str)
                     .unwrap_or("@@platforms//host:host");
-                base.push_str(&format!(
-                    "-{:X}",
-                    build_options::java_string_hash(plat) as u32
-                ));
+                let _ = write!(base, "-{:X}", build_options::java_string_hash(plat) as u32);
             } else if distinguisher.as_deref() == Some("FULL_HASH") {
                 // `ExecutionTransitionFactory`: `platform_suffix = exec-<hash of the whole
                 // configuration>`; the suffix is already `exec-...` so drop the `-exec` pushed above.
@@ -1304,7 +1302,7 @@ impl BuildConfigurationKey {
                     .or_else(|| {
                         self.untrimmed_build_options()
                             .get("platform_suffix")
-                            .map(|v| v.display())
+                            .map(build_options::ConfigValue::display)
                     })
                     .unwrap_or_default();
                 if let Some(hash) = suffix.strip_prefix("exec-") {
@@ -1558,7 +1556,9 @@ impl BuildConfigurationKey {
             // on the exec result, so `full_hash` covers the source's trimming state).
             let source_trimmed = source_trimmed.unwrap_or_else(|| {
                 !self.keep_test_exec
-                    && o.get("trim_test_configuration").map(|v| v.display()) != Some("false".into())
+                    && o.get("trim_test_configuration")
+                        .map(build_options::ConfigValue::display)
+                        != Some("false".into())
             });
             let mut e = o.exec_trimmed(&platform, source_trimmed);
             for (name, raw) in &self.post_exec {
@@ -1628,8 +1628,10 @@ impl BuildConfigurationKey {
         }
         let o = self.untrimmed_build_options();
         // `TestTrimmingTransition` is a no-op with `--notrim_test_configuration`.
-        let trim =
-            o.get("trim_test_configuration").map(|v| v.display()) != Some("false".to_string());
+        let trim = o
+            .get("trim_test_configuration")
+            .map(build_options::ConfigValue::display)
+            != Some("false".to_string());
         if !trim || (self.keep_test && !self.is_exec) || self.keep_test_exec {
             o
         } else {
@@ -1695,7 +1697,7 @@ static CONFIGURATION_REGISTRY: std::sync::Mutex<BTreeMap<String, BuildConfigurat
 fn record_configuration(hash: &str, key: &BuildConfigurationKey) {
     let mut reg = CONFIGURATION_REGISTRY
         .lock()
-        .unwrap_or_else(|e| e.into_inner());
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if !reg.contains_key(hash) {
         reg.insert(hash.to_string(), key.clone());
     }
@@ -1706,7 +1708,7 @@ fn record_configuration(hash: &str, key: &BuildConfigurationKey) {
 pub fn registered_configurations() -> BTreeMap<String, BuildConfigurationKey> {
     CONFIGURATION_REGISTRY
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clone()
 }
 
@@ -1716,14 +1718,14 @@ pub fn registered_configurations() -> BTreeMap<String, BuildConfigurationKey> {
 pub fn reset_registered_configurations() {
     CONFIGURATION_REGISTRY
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .retain(|h, c| (c.is_exec && h == "04bf134") || c.core_only);
 }
 
 pub fn clear_exec_configurations() {
     CONFIGURATION_REGISTRY
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .retain(|_, c| c.core_only);
 }
 
@@ -2784,28 +2786,29 @@ impl ActionAnalysisMetadata {
 
     pub fn format_aquery_text(&self, config: &BuildConfigurationKey) -> String {
         let mut out = String::new();
-        out.push_str(&format!("action '{}'\n", self.pretty_print()));
-        out.push_str(&format!("  Mnemonic: {}\n", self.mnemonic()));
-        out.push_str(&format!("  Target: {}\n", self.owner().canonical_form()));
-        out.push_str(&format!(
-            "  Configuration: {} ({})\n",
+        let _ = writeln!(out, "action '{}'", self.pretty_print());
+        let _ = writeln!(out, "  Mnemonic: {}", self.mnemonic());
+        let _ = writeln!(out, "  Target: {}", self.owner().canonical_form());
+        let _ = writeln!(
+            out,
+            "  Configuration: {} ({})",
             config.mnemonic(),
             config.short_hash()
-        ));
-        out.push_str(&format!("  ActionKey: {}\n", self.action_key()));
+        );
+        let _ = writeln!(out, "  ActionKey: {}", self.action_key());
         let inputs = self.inputs();
         if !inputs.is_empty() {
             let list: Vec<String> = inputs.iter().map(|a| a.exec_path.to_string()).collect();
-            out.push_str(&format!("  Inputs: [{}]\n", list.join(", ")));
+            let _ = writeln!(out, "  Inputs: [{}]", list.join(", "));
         }
         let outputs = self.outputs();
         if !outputs.is_empty() {
             let list: Vec<String> = outputs.iter().map(|a| a.exec_path.to_string()).collect();
-            out.push_str(&format!("  Outputs: [{}]\n", list.join(", ")));
+            let _ = writeln!(out, "  Outputs: [{}]", list.join(", "));
         }
         let argv = self.argv();
         if !argv.is_empty() {
-            out.push_str(&format!("  Command Line: ({})\n", argv.join(" \\\n    ")));
+            let _ = writeln!(out, "  Command Line: ({})", argv.join(" \\\n    "));
         }
         out.push('\n');
         out
@@ -3099,9 +3102,9 @@ impl ConfiguredTarget {
         if self.alias_chain.len() > 1 {
             let mid: Vec<String> = self.alias_chain[1..]
                 .iter()
-                .map(|l| l.canonical_form())
+                .map(zel_cmdline::Label::canonical_form)
                 .collect();
-            s.push_str(&format!(" through '{}'", mid.join("' -> '")));
+            let _ = write!(s, " through '{}'", mid.join("' -> '"));
         }
         s
     }
@@ -3127,7 +3130,7 @@ pub fn register_constraint_collection(
     let data = std::sync::Arc::new(ConstraintCollectionData { entries, parent });
     let mut reg = CONSTRAINT_COLLECTIONS
         .lock()
-        .unwrap_or_else(|e| e.into_inner());
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let id = reg.len();
     reg.push(data);
     zel_starlark::Value::Host("constraint_collection".to_string(), id.to_string())
@@ -3145,7 +3148,7 @@ pub fn constraint_collection_of(
     let idx: usize = id.parse().ok()?;
     CONSTRAINT_COLLECTIONS
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .get(idx)
         .cloned()
 }
@@ -3550,7 +3553,9 @@ mod tests {
 
     #[test]
     fn custom_exec_config_hook_is_applied() {
-        let _guard = HOOK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = HOOK_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         struct H;
         impl ExecConfigHook for H {
             fn apply(
@@ -3619,7 +3624,9 @@ mod tests {
 
     #[test]
     fn failing_custom_exec_config_is_reported_and_outputs_are_not_post_exec() {
-        let _guard = HOOK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = HOOK_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         struct H(bool);
         impl ExecConfigHook for H {
             fn apply(
@@ -3713,7 +3720,7 @@ mod tests {
         let opts = cfg.build_options();
         assert_eq!(
             opts.get("affected by starlark transition")
-                .map(|v| v.display()),
+                .map(super::build_options::ConfigValue::display),
             Some("[//command_line_option:copt]".to_string())
         );
     }
@@ -3938,8 +3945,8 @@ mod tests {
             lbl.clone(),
         );
         let act1 = ActionAnalysisMetadata::FileWriteAction {
-            owner: lbl.clone(),
-            output: out_art.clone(),
+            owner: lbl,
+            output: out_art,
             content: b"#!/bin/sh\necho hi\n".to_vec(),
             is_executable: true,
             inputs: Vec::new(),
@@ -4174,7 +4181,7 @@ mod tests {
             &zel_starlark::Value::String("remotejdk_25".into()),
         )
         .unwrap();
-        let mut pre_exec_prop = target.clone();
+        let mut pre_exec_prop = target;
         transition::set_setting(
             &mut pre_exec_prop,
             "//command_line_option:protocopt",
@@ -4234,7 +4241,7 @@ mod tests {
         assert!(core_cfg.bool_option("incompatible_stop_exporting_build_file_path", false));
         assert_eq!(core_cfg.checksum(), default_cfg.to_core_only().checksum());
 
-        let mut disabled_cfg = default_cfg.clone();
+        let mut disabled_cfg = default_cfg;
         disabled_cfg.options.insert(
             "incompatible_stop_exporting_build_file_path".to_string(),
             "false".to_string(),

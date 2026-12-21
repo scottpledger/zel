@@ -381,7 +381,7 @@ pub(crate) fn genquery(n: &Nctx) -> Result<ConfiguredTarget, String> {
     let scope: Vec<String> = n
         .labels("scope")?
         .iter()
-        .map(|l| l.canonical_form())
+        .map(zel_cmdline::Label::canonical_form)
         .collect();
     let out_label = n.rule.label.clone();
     let out = n.out_artifact(&out_label);
@@ -418,14 +418,11 @@ pub(crate) fn genquery(n: &Nctx) -> Result<ConfiguredTarget, String> {
 }
 
 pub(crate) fn alias(n: &Nctx) -> Result<ConfiguredTarget, String> {
-    let actual = match n.value("actual")? {
-        Some(AttrValue::Label(Some(l))) => l,
-        _ => {
-            return Err(n.attr_err(
-                "actual",
-                "missing value for mandatory attribute 'actual' in 'alias' rule",
-            ))
-        }
+    let Some(AttrValue::Label(Some(actual))) = n.value("actual")? else {
+        return Err(n.attr_err(
+            "actual",
+            "missing value for mandatory attribute 'actual' in 'alias' rule",
+        ));
     };
     // `Alias.java`: aliasing into `@bazel_tools//platforms` is not allowed.
     if actual.repository().name() == "bazel_tools"
@@ -629,17 +626,14 @@ fn parse_libc_top_label(raw: &str) -> Result<Option<Label>, String> {
 }
 
 fn label_build_setting(n: &Nctx, is_flag: bool) -> Result<ConfiguredTarget, String> {
-    let default_lbl = match n.value("build_setting_default")? {
-        Some(AttrValue::Label(Some(l))) => l,
-        _ => {
-            return Err(n.err(
-                "build_setting_default",
-                &format!(
-                    "missing value for mandatory attribute 'build_setting_default' in '{}' rule",
-                    n.rule.rule_class
-                ),
-            ))
-        }
+    let Some(AttrValue::Label(Some(default_lbl))) = n.value("build_setting_default")? else {
+        return Err(n.err(
+            "build_setting_default",
+            &format!(
+                "missing value for mandatory attribute 'build_setting_default' in '{}' rule",
+                n.rule.rule_class
+            ),
+        ));
     };
     // `LabelBuildSetting.java`: `scope` is one of `universal`, `target` or `project`.
     if let Some(AttrValue::Str(scope)) = n.value("scope")? {
@@ -852,7 +846,7 @@ pub(crate) fn cc_libc_top_alias(n: &Nctx) -> Result<ConfiguredTarget, String> {
         .cfg
         .build_options()
         .get("grte_top")
-        .map(|v| v.display())
+        .map(zel_analysis::build_options::ConfigValue::display)
         .filter(|s| !s.is_empty() && s != "null")
         .or_else(|| n.cfg.options.get("grte_top").cloned())
         .unwrap_or_default();
@@ -1073,7 +1067,7 @@ pub(crate) fn genrule(n: &Nctx) -> Result<ConfiguredTarget, String> {
         }
         if has_tt {
             tc_types.push(crate::toolchain::ToolchainTypeRequest {
-                toolchain_type: l.clone(),
+                toolchain_type: l,
                 mandatory: true,
             });
         }
@@ -1319,7 +1313,7 @@ pub(crate) fn genrule(n: &Nctx) -> Result<ConfiguredTarget, String> {
         )
     };
     let rule_dir = if pkg.path_string().is_empty() {
-        repo_bin_dir.clone()
+        repo_bin_dir
     } else {
         format!("{repo_bin_dir}/{}", pkg.path_string())
     };
@@ -1516,7 +1510,7 @@ pub(crate) fn genrule(n: &Nctx) -> Result<ConfiguredTarget, String> {
             } else {
                 (
                     "powershell.exe".to_string(),
-                    vec!["-Command".to_string(), expanded_cmd.clone()],
+                    vec!["-Command".to_string(), expanded_cmd],
                     None,
                     false,
                 )
@@ -1554,7 +1548,7 @@ pub(crate) fn genrule(n: &Nctx) -> Result<ConfiguredTarget, String> {
                         "/V:ON".to_string(),
                         "/D".to_string(),
                         "/C".to_string(),
-                        expanded_cmd.clone(),
+                        expanded_cmd,
                     ],
                     None,
                     false,
@@ -2866,9 +2860,8 @@ fn build_attribute_info(attr_name: &str, expr: &Expr, module: &ParsedBzlModule) 
 }
 
 fn extract_provider_name_group(expr: &Expr, file_display: &str) -> Option<Msg> {
-    let items = match expr {
-        Expr::List(v, _) | Expr::Tuple(v, _) => v,
-        _ => return None,
+    let (Expr::List(items, _) | Expr::Tuple(items, _)) = expr else {
+        return None;
     };
     if items.is_empty() {
         return None;
@@ -3123,10 +3116,13 @@ fn normalize_docstring(raw: &str) -> String {
             normalized.push(trimmed_end.chars().skip(min_indent).collect());
         }
     }
-    while normalized.first().is_some_and(|l| l.is_empty()) {
+    while normalized
+        .first()
+        .is_some_and(std::string::String::is_empty)
+    {
         normalized.remove(0);
     }
-    while normalized.last().is_some_and(|l| l.is_empty()) {
+    while normalized.last().is_some_and(std::string::String::is_empty) {
         normalized.pop();
     }
     normalized.join("\n")

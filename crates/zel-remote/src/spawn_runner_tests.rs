@@ -49,7 +49,7 @@ fn spawn(argv: &[&str], inputs: &[&str], outputs: &[&str]) -> Spawn {
     Spawn {
         mnemonic: "Gen".into(),
         owner_label: "//t:t".into(),
-        argv: argv.iter().map(|s| s.to_string()).collect(),
+        argv: argv.iter().map(std::string::ToString::to_string).collect(),
         env: BTreeMap::from([("LANG".to_string(), "C".to_string())]),
         inputs: inputs.iter().map(|s| PathFragment::create(s)).collect(),
         outputs: outputs.iter().map(|s| PathFragment::create(s)).collect(),
@@ -237,7 +237,7 @@ fn upload_and_accept_flags_and_execution_requirements() {
     run(&r, &s, &ws);
     assert_eq!(server.ac_count(), 0, "--noremote_upload_local_results");
 
-    let r = runner(&server, false, &[], fb.clone());
+    let r = runner(&server, false, &[], fb);
     let lookups_before_tagged = server.request_count("GetActionResult");
     let mut tagged = s.clone();
     tagged
@@ -389,12 +389,7 @@ fn lazy_outputs_toplevel_mode_and_materialization() {
     assert_eq!(r.pending_remote_outputs(), 1);
     // A local spawn needing the lazy intermediate triggers materialization first.
     let fb = counting();
-    let r_local = runner(
-        &server,
-        false,
-        &["--remote_download_outputs=toplevel"],
-        fb.clone(),
-    );
+    let r_local = runner(&server, false, &["--remote_download_outputs=toplevel"], fb);
     let _ = r_local; // (lazy state is per-runner; use the same runner with a no-exec spawn instead)
     let mut s3 = spawn(
         &["sh", "-c", "cat mid.txt > copy.txt"],
@@ -825,12 +820,7 @@ fn cached_nonzero_exit_or_missing_output_reruns_with_skip_cache_lookup() {
 
     // Run once to populate AC, then poison AC with exit_code = 7.
     let fb = counting();
-    let r = runner(
-        &server,
-        true,
-        &["--remote_download_outputs=all"],
-        fb.clone(),
-    );
+    let r = runner(&server, true, &["--remote_download_outputs=all"], fb);
     assert_eq!(run(&r, &s, &ws).status, SpawnStatus::Success);
     assert_eq!(server.executions(), 1);
 
@@ -1088,7 +1078,7 @@ fn credential_helper_failure_aborts_spawn_even_in_remote_spawn_cache_mode() {
     let mut no_check_opts = opts;
     no_check_opts.accept_cached = true;
     // check_compatibility itself also fails with CredentialHelper error:
-    let init_err = RemoteSpawnRunner::new(no_check_opts.clone(), Some(client.clone()), counting())
+    let init_err = RemoteSpawnRunner::new(no_check_opts, Some(client), counting())
         .err()
         .unwrap();
     assert!(init_err.contains("Credential helper"), "{init_err}");
@@ -1335,12 +1325,7 @@ fn path_mapped_actions_hit_the_remote_cache_across_configurations() {
         std::fs::write(ws.join(format!("bazel-out/{cfg}/bin/in.txt")), "same").unwrap();
     }
     let fb = counting();
-    let r = runner(
-        &server,
-        true,
-        &["--remote_download_outputs=all"],
-        fb.clone(),
-    );
+    let r = runner(&server, true, &["--remote_download_outputs=all"], fb);
     let mapped = |cfg: &str| {
         let mut s = spawn(
             // `StrippingPathMapper` already rewrote the command line.
@@ -1518,5 +1503,104 @@ fn concurrent_path_mapped_spawns_with_one_action_key_are_deduplicated() {
             std::fs::read_to_string(ws.join(format!("bazel-out/{cfg}/bin/out.txt"))).unwrap(),
             "SAME\n"
         );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn local_execution_upload_records_execution_metadata_timestamps() {
+    let server = FakeReapiServer::new();
+    let ws = tmp("exec_metadata");
+    std::fs::write(ws.join("i"), "x").unwrap();
+    let s = spawn(&["sh", "-c", "sleep 0.05; echo r > o"], &["i"], &["o"]);
+    let r = runner(&server, false, &[], counting());
+    let res = run(&r, &s, &ws);
+    assert!(res.wall_time_ms > 0);
+    assert_eq!(server.ac_count(), 1);
+    let ar = server.action_results().pop().unwrap();
+    let m = ar.execution_metadata.expect("execution metadata");
+    let (ws_ts, we_ts) = (
+        m.execution_start_timestamp.unwrap(),
+        m.execution_completed_timestamp.unwrap(),
+    );
+    assert_eq!(m.worker_start_timestamp.as_ref(), Some(&ws_ts));
+    assert_eq!(m.worker_completed_timestamp.as_ref(), Some(&we_ts));
+    let ms = |t: &Timestamp| t.seconds * 1000 + i64::from(t.nanos) / 1_000_000;
+    assert_eq!(ms(&we_ts) - ms(&ws_ts), res.wall_time_ms as i64);
+}
+
+#[test]
+fn mark_tool_inputs_adds_node_property_and_worker_key() {
+    for enabled in [false, true] {
+        let server = FakeReapiServer::new();
+        let seen: Arc<std::sync::Mutex<Option<(Command, Directory)>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let seen2 = seen.clone();
+        server.set_executor(move |ctx| {
+            let root = Directory::decode(
+                &ctx.server
+                    .get_blob(ctx.action.input_root_digest.as_ref().unwrap())
+                    .unwrap(),
+            )
+            .unwrap();
+            *seen2.lock().unwrap() = Some((ctx.command.clone(), root));
+            Ok(ActionResult::default())
+        });
+        let ws = tmp("tool_inputs");
+        std::fs::write(ws.join("tool"), "t").unwrap();
+        std::fs::write(ws.join("i"), "x").unwrap();
+        std::fs::create_dir_all(ws.join("tdir")).unwrap();
+        std::fs::write(ws.join("tdir/lib"), "l").unwrap();
+        let mut s = spawn(&["tool", "--flag", "@i"], &["tool", "i", "tdir"], &["o"]);
+        s.tool_inputs.push(PathFragment::create("tool"));
+        s.tool_inputs.push(PathFragment::create("tdir"));
+        s.execution_info
+            .insert("supports-workers".into(), "1".into());
+        s.execution_info
+            .insert("requires-worker-protocol".into(), "json".into());
+        let flags: &[&str] = if enabled {
+            &["--experimental_remote_mark_tool_inputs"]
+        } else {
+            &[]
+        };
+        let r = runner(&server, true, flags, counting());
+        let _ = run(&r, &s, &ws);
+        let (cmd, root) = seen.lock().unwrap().clone().unwrap();
+        let tool = root.files.iter().find(|f| f.name == "tool").unwrap();
+        let other = root.files.iter().find(|f| f.name == "i").unwrap();
+        let names: Vec<_> = cmd
+            .platform
+            .iter()
+            .flat_map(|p| p.properties.iter().map(|p| p.name.as_str()))
+            .collect();
+        if enabled {
+            let np = tool.node_properties.as_ref().expect("tool marked");
+            assert_eq!(np.properties[0].name, "bazel_tool_input");
+            assert!(other.node_properties.is_none());
+            let lib = Directory::decode(
+                &server
+                    .get_blob(
+                        root.directories
+                            .iter()
+                            .find(|d| d.name == "tdir")
+                            .unwrap()
+                            .digest
+                            .as_ref()
+                            .unwrap(),
+                    )
+                    .unwrap(),
+            )
+            .unwrap();
+            assert!(
+                lib.files[0].node_properties.is_some(),
+                "children of directory tools are marked"
+            );
+            assert!(names.contains(&"persistentWorkerKey"), "{names:?}");
+            assert!(names.contains(&"persistentWorkerProtocol"), "{names:?}");
+        } else {
+            assert!(tool.node_properties.is_none());
+            assert!(!names.contains(&"persistentWorkerKey"));
+        }
+        let _ = std::fs::remove_dir_all(&ws);
     }
 }

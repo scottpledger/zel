@@ -438,9 +438,9 @@ impl BlazeRuntime {
         parsed: &ParsedCommandOptions,
         output_base: &Path,
     ) -> Result<(), String> {
-        if parsed
-            .get_str("experimental_remote_output_service")
-            .is_none_or(|v| v.is_empty())
+        if zel_options::typed::CleanOptions::from_parsed(parsed)
+            .remote_output_service
+            .is_empty()
         {
             return Ok(());
         }
@@ -481,9 +481,9 @@ impl BlazeRuntime {
             );
             return ExitCode::COMMAND_LINE_ERROR;
         }
-        let expunge =
-            parsed.expunge || parsed.expunge_async || parsed.get_bool("expunge").unwrap_or(false);
-        let r#async = parsed.get_bool("async").unwrap_or(false) || parsed.expunge_async;
+        let clean_opts = zel_options::typed::CleanOptions::from_parsed(&parsed);
+        let expunge = clean_opts.expunge;
+        let r#async = clean_opts.r#async;
         let async_ok = cfg!(any(unix, windows));
         let r#async = if r#async && !async_ok {
             let fallback = if expunge {
@@ -542,7 +542,10 @@ impl BlazeRuntime {
         }
         self.repo_resolver.invalidate_cache();
         self.invalidate_analysis_cache();
-        *self.eval_memo.lock().unwrap_or_else(|e| e.into_inner()) =
+        *self
+            .eval_memo
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
             (String::new(), Default::default(), false);
 
         // `--experimental_remote_output_service`: the service owns the output tree, so it must be
@@ -552,8 +555,8 @@ impl BlazeRuntime {
             return ExitCode::LOCAL_ENVIRONMENTAL_ERROR;
         }
 
-        let symlink_prefix = match parsed.get_str("symlink_prefix") {
-            Some(p) => p.to_string(),
+        let symlink_prefix = match clean_opts.symlink_prefix {
+            Some(p) => p,
             None => format!("{}-", product_name()),
         };
 

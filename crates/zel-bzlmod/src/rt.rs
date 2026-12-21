@@ -19,6 +19,9 @@ pub struct ExternalOptions {
     pub distdirs: Vec<PathBuf>,
     pub repository_cache: Option<PathBuf>,
     pub repo_contents_cache: Option<PathBuf>,
+    /// `--experimental_remote_repo_contents_cache`.
+    pub remote_repo_contents_cache:
+        Option<std::sync::Arc<dyn crate::remote_repo_cache::RemoteRepoContentsCache>>,
     pub disable_download: bool,
     /// `--override_repository=name=path` (apparent or canonical name -> local path).
     pub override_repository: BTreeMap<String, PathBuf>,
@@ -37,6 +40,10 @@ pub struct ExternalOptions {
     pub experimental_repository_ctx_execute_wasm: bool,
     pub isolated_extension_usages: bool,
     pub experimental_sibling_repository_layout: bool,
+    /// `--experimental_repo_remote_exec`.
+    pub experimental_repo_remote_exec: bool,
+    /// The remote executor of `--experimental_repo_remote_exec`, when one is configured.
+    pub repo_remote_executor: Option<Arc<dyn crate::repo_remote_exec::RepoRemoteExecutor>>,
     pub incompatible_enable_deprecated_label_apis: bool,
     pub incompatible_stop_exporting_language_modules: bool,
     pub incompatible_enable_proto_toolchain_resolution: bool,
@@ -55,6 +62,7 @@ impl Default for ExternalOptions {
             distdirs: Vec::new(),
             repository_cache: None,
             repo_contents_cache: None,
+            remote_repo_contents_cache: None,
             disable_download: false,
             override_repository: BTreeMap::new(),
             downloader_rewriter: None,
@@ -70,6 +78,8 @@ impl Default for ExternalOptions {
             experimental_repository_ctx_execute_wasm: false,
             isolated_extension_usages: false,
             experimental_sibling_repository_layout: false,
+            experimental_repo_remote_exec: false,
+            repo_remote_executor: None,
             incompatible_enable_deprecated_label_apis: true,
             incompatible_stop_exporting_language_modules: false,
             incompatible_enable_proto_toolchain_resolution: true,
@@ -113,6 +123,8 @@ pub struct RuleDef {
     pub local: bool,
     pub environ: Vec<String>,
     pub configure: bool,
+    /// `repository_rule(remotable = True)`.
+    pub remotable: bool,
     /// Canonical label of the defining bzl file and exported symbol name.
     pub bzl_file: String,
     pub name: String,
@@ -499,6 +511,7 @@ fn host_globals() -> Vec<&'static str> {
         "exec_result",
         "watch_marker",
         "rule",
+        "provider",
         "__do_not_use_fail_with_incompatible_use_cc_configure_from_rules_cc",
     ]
 }
@@ -1100,6 +1113,7 @@ impl Rt {
             "native".into(),
             Value::Struct(Arc::new(StructValue::new_native(native_fields))),
         );
+        zel_packages::loader::install_platform_common(&mut ctx);
         for n in ["AnalysisFailureInfo", "AnalysisTestResultInfo"] {
             ctx.globals
                 .entry(n.to_string())
@@ -1129,7 +1143,7 @@ impl Rt {
             let mut st = self.state.lock().unwrap();
             if st.loading.contains(&key) {
                 let mut chain = st.loading.clone();
-                chain.push(key.clone());
+                chain.push(key);
                 return Err(format!("cycle in load graph: {}", chain.join(" -> ")));
             }
             st.loading.push(key.clone());
@@ -1188,7 +1202,10 @@ impl Rt {
                 .to_string(),
         );
         ctx.static_names = true;
-        ctx.static_universe = BZL_BUILTIN_NAMES.iter().map(|s| s.to_string()).collect();
+        ctx.static_universe = BZL_BUILTIN_NAMES
+            .iter()
+            .map(std::string::ToString::to_string)
+            .collect();
         // `--incompatible_stop_exporting_language_modules`: `android_common` is only available to
         // `.bzl` files of `@rules_android` (same guard as the package loader).
         if self.opts.incompatible_stop_exporting_language_modules
@@ -1254,6 +1271,38 @@ impl Rt {
                 FileStamp::capture_with_sha256(&path, sha.clone()),
             );
             st.bzl_deps.insert(key.to_string(), (sha, children));
+        }
+        // Provider symbols bound at module scope get their exported key (`<bzl label>%<name>`), also
+        // when assigned inside a top-level `if`/`for` (not recorded in `exported_assignments`), so
+        // instances created before the export resolve to the same key. Names are visited in
+        // assignment order so an aliased provider keeps its first name, and the label matches the
+        // package loader's `Label::canonical_form()` (e.g. `//pkg:f.bzl` in the main repo).
+        {
+            let bzl_label = zel_cmdline::Label::parse_canonical(key)
+                .map(|l| l.canonical_form())
+                .unwrap_or_else(|_| key.to_string());
+            let mut names: Vec<String> = ctx
+                .exported_assignments
+                .iter()
+                .map(|(n, _)| n.clone())
+                .collect();
+            names.extend(ctx.globals.keys().cloned());
+            let mut seen = std::collections::HashSet::new();
+            for n in names {
+                if !seen.insert(n.clone()) {
+                    continue;
+                }
+                if let Some(Value::Host(kind, id)) = ctx.globals.get(&n) {
+                    if kind == "provider" {
+                        if let Ok(idx) = id.parse::<usize>() {
+                            // Pre-registered builtin provider symbols only exist for plain `.bzl` files
+                            // loaded through the package loader, never for this path, so the shared
+                            // symbol returned for them is not needed here.
+                            let _ = zel_packages::provider::export_provider(idx, &n, &bzl_label);
+                        }
+                    }
+                }
+            }
         }
         for pass_private in [false, true] {
             for (n, v) in &ctx.exported_assignments {
@@ -1422,6 +1471,8 @@ impl Rt {
                     | "json"
                     | "proto"
                     | "rule"
+                    | "provider"
+                    | "platform_common"
             ) && matches!(v, Value::BuiltinFunction(_) | Value::Struct(_));
             if predeclared
                 && pristine
@@ -1476,6 +1527,25 @@ impl Rt {
         pos: Vec<Value>,
         kw: BTreeMap<String, Value>,
     ) -> Result<Value, StarlarkError> {
+        // `.bzl` files without extension/repo-rule machinery are loaded through the package loader,
+        // whose `native` binds the BUILD-file functions as bare `host:<fn>` names. Closures from such
+        // files may later run inside a module extension or repository rule (e.g. rules_ruby's
+        // `native.existing_rules()` guard), so route them to the `native.<fn>` handlers below.
+        let native_alias;
+        let name = if matches!(
+            name,
+            "existing_rule" | "existing_rules" | "package_name" | "glob"
+        ) {
+            native_alias = format!("native.{name}");
+            native_alias.as_str()
+        } else {
+            name
+        };
+        // Starlark-defined providers (`provider()`), e.g. rules_android's `AndroidRevisionInfo`
+        // constructed from an extension: the same registry the package loader uses.
+        if matches!(name, "provider" | "call:provider" | "call:provider_raw") {
+            return zel_packages::provider::host_dispatch(ctx, name, pos, kw);
+        }
         if let Some(kind) = name.strip_prefix("attr.") {
             return self.make_attr(kind, pos, kw);
         }
@@ -1903,7 +1973,7 @@ impl Rt {
                 mandatory: s
                     .fields
                     .get("mandatory")
-                    .map(|x| x.is_truthy())
+                    .map(zel_starlark::Value::is_truthy)
                     .unwrap_or(false),
                 values: s
                     .fields
@@ -1916,7 +1986,7 @@ impl Rt {
                 allow_empty: s
                     .fields
                     .get("allow_empty")
-                    .map(|x| x.is_truthy())
+                    .map(zel_starlark::Value::is_truthy)
                     .unwrap_or(true),
             };
             out.push((k.clone(), def));
@@ -1997,10 +2067,20 @@ impl Rt {
         let Some(implementation) = implementation else {
             return err("repository_rule() missing 1 required positional argument: implementation");
         };
-        // `@Param(name = "remotable", enableOnlyWithFlag = EXPERIMENTAL_REPO_REMOTE_EXEC)`; the flag is off.
-        if kw.contains_key("remotable") {
-            return err("in call to repository_rule(), parameter 'remotable' is experimental and thus unavailable with the current flags. It may be enabled by setting --experimental_repo_remote_exec");
-        }
+        // `@Param(name = "remotable", enableOnlyWithFlag = EXPERIMENTAL_REPO_REMOTE_EXEC)`.
+        let remotable = match kw.get("remotable") {
+            None => false,
+            Some(_) if !self.opts.experimental_repo_remote_exec => {
+                return err("in call to repository_rule(), parameter 'remotable' is experimental and thus unavailable with the current flags. It may be enabled by setting --experimental_repo_remote_exec");
+            }
+            Some(Value::Bool(b)) => *b,
+            Some(other) => {
+                return err(format!(
+                    "in call to repository_rule(), parameter 'remotable' got value of type '{}', want 'bool'",
+                    other.type_name()
+                ))
+            }
+        };
         let mut attrs = self.attrs_from_kw(kw.get("attrs"))?;
         for (n, _) in &attrs {
             if matches!(n.as_str(), "name" | "tags" | "deprecation" | "visibility") {
@@ -2013,6 +2093,19 @@ impl Rt {
         if !user_has_repo_mapping {
             attrs.push((
                 "repo_mapping".into(),
+                AttrDef {
+                    kind: "string_dict".into(),
+                    default: None,
+                    mandatory: false,
+                    values: vec![],
+                    allow_empty: true,
+                },
+            ));
+        }
+        if remotable && !attrs.iter().any(|(n, _)| n == "exec_properties") {
+            // `BaseRuleClasses.execPropertiesAttribute`: where the remote platform comes from.
+            attrs.push((
+                "exec_properties".into(),
                 AttrDef {
                     kind: "string_dict".into(),
                     default: None,
@@ -2049,9 +2142,10 @@ impl Rt {
             local,
             environ: kw
                 .get("environ")
-                .map(|v| v.to_string_list())
+                .map(zel_starlark::Value::to_string_list)
                 .unwrap_or_default(),
             configure,
+            remotable,
             bzl_file: String::new(),
             name: String::new(),
         };
@@ -2155,7 +2249,7 @@ impl Rt {
             tag_classes,
             environ: kw
                 .get("environ")
-                .map(|v| v.to_string_list())
+                .map(zel_starlark::Value::to_string_list)
                 .unwrap_or_default(),
             os_dependent,
             arch_dependent,
@@ -2200,7 +2294,7 @@ impl Rt {
                 let name = match kw.get("name") {
                     Some(Value::String(s)) => s.clone(),
                     other => {
-                        let t = other.map(|v| v.type_name()).unwrap_or("NoneType");
+                        let t = other.map(zel_starlark::Value::type_name).unwrap_or("NoneType");
                         return builtin_err(_ctx, format!("expected string for attribute 'name', got '{t}'"));
                     }
                 };
@@ -2224,7 +2318,7 @@ impl Rt {
                     name: name.clone(),
                     bzl_file: def.bzl_file.clone(),
                     rule_name: def.name.clone(),
-                    attr_defs: def.attrs.clone(),
+                    attr_defs: def.attrs,
                     kw: attrs,
                 };
                 let call_loc = _ctx.call_location.clone();

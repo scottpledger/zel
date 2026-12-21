@@ -22,6 +22,7 @@
 //!   raw (stored) blocks: a valid zstd stream that any decoder accepts, without compression.
 
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::io::Write;
 use std::sync::Mutex;
 use zel_proto::dynamic::{Msg, Value};
@@ -36,6 +37,8 @@ pub struct ExecLogOptions {
     /// `--execution_log_sort` (default true): sort the JSON/binary logs with `StableSort`.
     pub sort: bool,
     pub hash_function_name: String,
+    /// `--remote_default_exec_properties`, which `PlatformUtils.getPlatformProto` applies.
+    pub default_exec_properties: Vec<(String, String)>,
 }
 
 impl ExecLogOptions {
@@ -58,6 +61,7 @@ impl ExecLogOptions {
             hash_function_name: get("digest_function")
                 .unwrap_or_else(|| "SHA256".to_string())
                 .to_ascii_uppercase(),
+            default_exec_properties: Vec::new(),
         }
     }
 
@@ -162,11 +166,13 @@ pub struct SpawnRecord {
     pub target_label: String,
     pub runner: String,
     pub cache_hit: bool,
-    /// `SpawnResult.Status` name when not `SUCCESS` (e.g. `NON_ZERO_EXIT`), empty on success.
-    pub status: String,
+    /// `SpawnResult.Status` when not `SUCCESS` (e.g. `NON_ZERO_EXIT`), `None` on success.
+    pub status: Option<zel_util::spawn_status::SpawnFailureStatus>,
     pub exit_code: i32,
     pub action_digest: Option<(String, i64)>,
     pub total_time_ms: Option<i64>,
+    /// Host that executed the spawn (`SpawnResult.getExecutorHostName`).
+    pub executor_hostname: String,
 }
 
 /// Derives `(remotable, cacheable, remote_cacheable)` from spawn execution requirements,
@@ -242,7 +248,7 @@ impl SpawnRecord {
             }
             s.set_msg("platform", p);
         }
-        let mut inputs: Vec<SpawnFile> = self.inputs.iter().flat_map(|f| f.expanded()).collect();
+        let mut inputs: Vec<SpawnFile> = self.inputs.iter().flat_map(SpawnFile::expanded).collect();
         inputs.sort_by(|a, b| a.path.cmp(&b.path));
         for f in &inputs {
             s.set_msg("inputs", file_msg(f, &opts.hash_function_name));
@@ -261,7 +267,7 @@ impl SpawnRecord {
         let mut outs: Vec<SpawnFile> = self
             .actual_outputs
             .iter()
-            .flat_map(|f| f.expanded())
+            .flat_map(SpawnFile::expanded)
             .collect();
         outs.sort_by(|a, b| a.path.cmp(&b.path));
         for f in &outs {
@@ -269,12 +275,18 @@ impl SpawnRecord {
         }
         s.set_str("runner", self.runner.clone());
         s.set_bool("cache_hit", self.cache_hit);
-        s.set_str("status", self.status.clone());
+        s.set_str(
+            "status",
+            self.status.map(|s| s.to_string()).unwrap_or_default(),
+        );
         s.set_int("exit_code", self.exit_code as i64);
         s.set_bool("remote_cacheable", self.remote_cacheable);
         s.set_str("target_label", self.target_label.clone());
         if let Some((h, sz)) = &self.action_digest {
             s.set_msg("digest", digest(h, *sz, &opts.hash_function_name));
+        }
+        if !self.executor_hostname.is_empty() {
+            s.set_str("executor_hostname", self.executor_hostname.clone());
         }
         if opts.include_spawn_metrics {
             if let Some(ms) = self.total_time_ms {
@@ -417,6 +429,30 @@ pub struct ExecutionLogWriter {
 }
 
 impl ExecutionLogWriter {
+    /// The execution platform properties of a spawn (`PlatformUtils.getPlatformProto`): the
+    /// `exec-property:` entries of its execution info on top of the default exec properties,
+    /// without the keys that only steer Bazel itself.
+    pub fn platform_for(
+        &self,
+        exec_info: &std::collections::BTreeMap<String, String>,
+    ) -> Vec<(String, String)> {
+        let mut props: std::collections::BTreeMap<String, String> =
+            self.opts.default_exec_properties.iter().cloned().collect();
+        for (k, v) in exec_info {
+            if let Some(name) = k.strip_prefix("exec-property:") {
+                let bazel_only = name.starts_with("no-")
+                    || name.starts_with("supports-")
+                    || name.starts_with("disable-")
+                    || name == "local"
+                    || name == "worker-key-mnemonic";
+                if !bazel_only {
+                    props.insert(name.to_string(), v.clone());
+                }
+            }
+        }
+        props.into_iter().collect()
+    }
+
     /// Opens the configured files (creating parent directories).
     pub fn open(opts: ExecLogOptions, invocation_id: &str) -> Result<Self, String> {
         let open = |p: &Option<String>| -> Result<Option<Box<dyn Write + Send>>, String> {
@@ -613,13 +649,10 @@ impl ExecutionLogWriter {
         let key = {
             let mut k = format!("{}\0{}", tree.workspace, tree.path);
             for (rel, f) in &tree.files {
-                k.push_str(&format!(
-                    "\0{rel}={}={}={}",
-                    f.path, f.hash, f.symlink_target
-                ));
+                let _ = write!(k, "\0{rel}={}={}={}", f.path, f.hash, f.symlink_target);
             }
             for e in &tree.empty_files {
-                k.push_str(&format!("\0empty:{e}"));
+                let _ = write!(k, "\0empty:{e}");
             }
             (tree.path.clone(), k)
         };
@@ -763,6 +796,16 @@ impl ExecutionLogWriter {
         if tool_set != 0 {
             sp.set_uint("tool_set_id", tool_set as u64);
         }
+        if !rec.platform.is_empty() {
+            let mut p = Msg::new("tools.protos.Platform");
+            for (k, v) in &rec.platform {
+                let mut pr = Msg::new("tools.protos.Platform.Property");
+                pr.set_str("name", k.clone());
+                pr.set_str("value", v.clone());
+                p.set_msg("properties", pr);
+            }
+            sp.set_msg("platform", p);
+        }
         let mut outs = rec.actual_outputs.clone();
         outs.sort_by(|a, b| a.path.cmp(&b.path));
         for o in &outs {
@@ -781,17 +824,34 @@ impl ExecutionLogWriter {
         sp.set_str("target_label", rec.target_label.clone());
         sp.set_str("mnemonic", rec.mnemonic.clone());
         sp.set_int("exit_code", rec.exit_code as i64);
-        sp.set_str("status", rec.status.clone());
+        sp.set_str(
+            "status",
+            rec.status.map(|s| s.to_string()).unwrap_or_default(),
+        );
         sp.set_str("runner", rec.runner.clone());
         sp.set_bool("cache_hit", rec.cache_hit);
         sp.set_bool("remotable", rec.remotable);
         sp.set_bool("cacheable", rec.cacheable);
         sp.set_bool("remote_cacheable", rec.remote_cacheable);
         if let Some((h, sz)) = &rec.action_digest {
-            sp.set_msg("digest", digest(h, *sz, &self.opts.hash_function_name));
+            // `CompactSpawnLogContext` clears the hash function name of the action digest.
+            sp.set_msg("digest", digest(h, *sz, ""));
         }
         if rec.timeout_millis != 0 {
             sp.set_int("timeout_millis", rec.timeout_millis);
+        }
+        if self.opts.include_spawn_metrics {
+            if let Some(ms) = rec.total_time_ms {
+                let mut m = Msg::new("tools.protos.SpawnMetrics");
+                let mut d = m.new_child("total_time");
+                d.set_int("seconds", ms.div_euclid(1000));
+                d.set_int("nanos", ms.rem_euclid(1000) * 1_000_000);
+                m.set_msg("total_time", d);
+                sp.set_msg("metrics", m);
+            }
+        }
+        if !rec.executor_hostname.is_empty() {
+            sp.set_str("executor_hostname", rec.executor_hostname.clone());
         }
         let mut e = Msg::new("tools.protos.ExecLogEntry");
         e.set_msg("spawn", sp);
@@ -921,8 +981,9 @@ mod tests {
             include_spawn_metrics: true,
             sort: true,
             hash_function_name: "SHA256".into(),
+            ..Default::default()
         };
-        let w = ExecutionLogWriter::open(opts.clone(), "inv-1").unwrap();
+        let w = ExecutionLogWriter::open(opts, "inv-1").unwrap();
         w.log(&rec("//p:a", "11"));
         w.log(&rec("//p:b", "11"));
         assert!(w.close().is_empty());
@@ -1213,6 +1274,84 @@ mod tests {
     }
 
     #[test]
+    fn platform_comes_from_exec_properties_and_defaults() {
+        let opts = ExecLogOptions {
+            compact_file: Some(tmp("pl.zst")),
+            hash_function_name: "SHA256".into(),
+            default_exec_properties: vec![("pool".into(), "default".into())],
+            ..Default::default()
+        };
+        let w = ExecutionLogWriter::open(opts, "inv-pl").unwrap();
+        let mut info = std::collections::BTreeMap::new();
+        assert_eq!(
+            w.platform_for(&info),
+            [("pool".to_string(), "default".to_string())]
+        );
+        info.insert("exec-property:pool".to_string(), "big".to_string());
+        info.insert("exec-property:OSFamily".to_string(), "linux".to_string());
+        info.insert("exec-property:no-remote".to_string(), "1".to_string());
+        info.insert("timeout".to_string(), "5".to_string());
+        let platform = w.platform_for(&info);
+        assert_eq!(
+            platform,
+            [
+                ("OSFamily".to_string(), "linux".to_string()),
+                ("pool".to_string(), "big".to_string())
+            ]
+        );
+        let mut r = rec("//p:t", "aa");
+        r.platform = platform;
+        w.log(&r);
+        assert!(w.close().is_empty());
+        let mut f = std::fs::File::open(tmp("pl.zst")).unwrap();
+        let recs = zel_proto::exec_log::read_compact(&mut f).unwrap();
+        let props = recs
+            .last()
+            .unwrap()
+            .get_msg("platform")
+            .unwrap()
+            .get_msgs("properties");
+        assert_eq!(props.len(), 2);
+        assert_eq!(props[1].get_str("name"), "pool");
+        assert_eq!(props[1].get_str("value"), "big");
+    }
+
+    #[test]
+    fn compact_spawns_carry_digest_hostname_and_metrics() {
+        let opts = ExecLogOptions {
+            compact_file: Some(tmp("dg.zst")),
+            hash_function_name: "SHA256".into(),
+            include_spawn_metrics: true,
+            ..Default::default()
+        };
+        let w = ExecutionLogWriter::open(opts, "inv-dg").unwrap();
+        let mut r = rec("//p:t", "aa");
+        r.action_digest = Some(("abc".into(), 42));
+        r.executor_hostname = "worker1".into();
+        r.total_time_ms = Some(1500);
+        w.log(&r);
+        assert!(w.close().is_empty());
+        let raw = zstd_unstore(&std::fs::read(tmp("dg.zst")).unwrap()).unwrap();
+        let mut pos = 0;
+        let mut spawn = None;
+        while pos < raw.len() {
+            let len = zel_proto::wire::decode_varint(&raw, &mut pos).unwrap() as usize;
+            let m = Msg::decode("tools.protos.ExecLogEntry", &raw[pos..pos + len]).unwrap();
+            pos += len;
+            if let Some(s) = m.get_msg("spawn") {
+                spawn = Some(s.clone());
+            }
+        }
+        let s = spawn.unwrap();
+        assert_eq!(s.get_str("executor_hostname"), "worker1");
+        let d = s.get_msg("digest").unwrap();
+        assert_eq!(d.get_str("hash"), "abc");
+        assert_eq!(d.get_str("hash_function_name"), "");
+        let t = s.get_msg("metrics").unwrap().get_msg("total_time").unwrap();
+        assert_eq!((t.get_i64("seconds"), t.get_i64("nanos")), (1, 500_000_000));
+    }
+
+    #[test]
     fn canonical_runfiles_paths() {
         assert_eq!(canonical_runfiles_path("pkg/f", "_main"), "_main/pkg/f");
         assert_eq!(
@@ -1254,7 +1393,7 @@ mod tests {
         ]
         .into_iter()
         .collect();
-        let o = ExecLogOptions::from_flags(&|n| m.get(n).map(|s| s.to_string()));
+        let o = ExecLogOptions::from_flags(&|n| m.get(n).map(std::string::ToString::to_string));
         assert_eq!(o.binary_file.as_deref(), Some("/a.bin"));
         assert_eq!(o.compact_file.as_deref(), Some("/c.zst"));
         assert!(o.json_file.is_none() && o.enabled());

@@ -94,11 +94,11 @@ Rows link to the tracking issue; closed issues are removed from this list when t
 | Rules | Java header compilation (Turbine) and persistent JavaBuilder | [#72](https://github.com/scottpledger/zel/issues/72) |
 | Analysis | exec transition, output directory naming, `--allowed_cpu_values` | [#119](https://github.com/scottpledger/zel/issues/119) |
 | Analysis | allowlist checkers, transitive visibility, `check_private_api` | [#120](https://github.com/scottpledger/zel/issues/120) |
-| Analysis | dormant dependencies and materializer rules (`materializer_rule`, `MaterializedDepsInfo`, `attr.dormant_label*` work for the basic flow, but `attr.label(materializer=...)`, `rule(dependency_resolution_rule=...)`/`for_dependency_resolution` checks, the materializer-rule allowlists, real-dependency restrictions, materializers through `alias()`, split transitions and aspects, and query traversal are missing); `--scl_config` / `--enforce_project_configs` are applied for build, test, run and coverage, but `--config` inside project flags always errors (no global rc definitions), user-flag tracking ignores `--config` provenance, targets are matched by package for wildcard patterns, and cquery/aquery/etc. do not apply project flags | [#118](https://github.com/scottpledger/zel/issues/118) |
+| Analysis | dormant dependencies and materializer rules (`materializer_rule`, `MaterializedDepsInfo`, `attr.dormant_label*` work for the basic flow, and `attr.label(materializer=...)` is evaluated after the `for_dependency_resolution` attributes (`ctx.attr` there sees only those and non-label attributes, and only `target[Provider]` indexing is supported on analyzed targets; split transitions, aliases and aspects through materializers are not handled), the `rule(dependency_resolution_rule=...)` definition checks stop at attribute-level ones (no parent/aspect/toolchain/action restrictions), the materializer-rule allowlists, real-dependency restrictions, materializers through `alias()`, split transitions and aspects, and query traversal are missing); `--scl_config` / `--enforce_project_configs` are applied for build, test, run and coverage, but `--config` inside project flags always errors (no global rc definitions), user-flag tracking ignores `--config` provenance, targets are matched by package for wildcard patterns, and cquery/aquery/etc. do not apply project flags | [#118](https://github.com/scottpledger/zel/issues/118) |
 | Analysis / execution | true Skymeld (overlapped analysis and execution) | [#71](https://github.com/scottpledger/zel/issues/71) |
-| Loading / diagnostics | `--toolchain_resolution_debug`, cycle reporters, subpackage label errors, deprecation warnings | [#123](https://github.com/scottpledger/zel/issues/123) |
+| Loading / diagnostics | `--toolchain_resolution_debug` | [#123](https://github.com/scottpledger/zel/issues/123) |
+| Loading / diagnostics | toolchain/Bzlmod cycle reporters, prelude/autoload load-cycle paths, dependency deprecation warnings across configured edges, `is not a package` label errors | [#567](https://github.com/scottpledger/zel/issues/567) |
 | Query | remaining query/cquery/aquery fidelity gaps | [#105](https://github.com/scottpledger/zel/issues/105) |
-| bzlmod | Remote Asset API downloader, remote repo contents cache, remote repository execution | [#115](https://github.com/scottpledger/zel/issues/115) |
 | bzlmod / archives | remaining host CLI subprocess fallbacks | [#60](https://github.com/scottpledger/zel/issues/60) |
 | Execution / test | test strategy, sharding, `--run_under` quoting, `analysis_test` | [#102](https://github.com/scottpledger/zel/issues/102) |
 | Execution | dynamic local cache bypass, local exec flags, action progress phases, BES command coverage | [#142](https://github.com/scottpledger/zel/issues/142) |
@@ -108,13 +108,12 @@ Rows link to the tracking issue; closed issues are removed from this list when t
 | Sandbox | Docker sandbox strategy | [#116](https://github.com/scottpledger/zel/issues/116) |
 | Workers | allowlist, in-memory tracking, lifecycle eviction, hardened sandboxing | [#139](https://github.com/scottpledger/zel/issues/139) |
 | Remote | REAPI client, cache, transport gaps | [#141](https://github.com/scottpledger/zel/issues/141) |
-| Remote | mid-RPC cancellation, leases | [#64](https://github.com/scottpledger/zel/issues/64) |
+| Remote | persisted lease expiry is refreshed on the next action check rather than at each extension; remote repo contents cache downloads eagerly and has no recorded-inputs entry chain | [#64](https://github.com/scottpledger/zel/issues/64) |
 | Events / BEP | BuildToolLogs, OptionsParsed, TestSummary, NamedSetOfFiles and related event fidelity | [#99](https://github.com/scottpledger/zel/issues/99) |
 | Events / UI | terminal UI progress/title/flags, BEP file transport edge cases | [#152](https://github.com/scottpledger/zel/issues/152) |
 | Profiler / metrics | JSON trace profiler schema and collectors | [#151](https://github.com/scottpledger/zel/issues/151) |
 | Profiler / metrics | `BuildMetrics`, critical path, `--progress_report_interval` | [#125](https://github.com/scottpledger/zel/issues/125) |
 | Execution log | compact and expanded exec-log fidelity | [#124](https://github.com/scottpledger/zel/issues/124) |
-| Observability | workspace rules log, execution graph log | [#136](https://github.com/scottpledger/zel/issues/136) |
 | Test infrastructure | upstream shell integration tests and examples as a harness | [#75](https://github.com/scottpledger/zel/issues/75) |
 
 Performance and robustness issues that are not parity gaps: [#54](https://github.com/scottpledger/zel/issues/54) (daemon memory growth),

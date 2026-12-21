@@ -793,7 +793,7 @@ r = rule(implementation = _impl, output_to_genfiles = True)
     assert!(String::from_utf8(content.render())
         .unwrap()
         .contains("/genfiles||"));
-    let mut named = cfg.clone();
+    let mut named = cfg;
     named
         .options
         .insert("experimental_platform_in_output_dir".into(), "yes".into());
@@ -838,7 +838,7 @@ genrule(name = "g", outs = ["out"], cmd = "echo $(TARGET_CPU) > $@")
         "platforms".into(),
         RepositoryName::create_unvalidated("platforms"),
     );
-    let loader = PackageLoader::new(LoaderConfig::new(ws.fs.clone(), Arc::new(repo)));
+    let loader = PackageLoader::new(LoaderConfig::new(ws.fs, Arc::new(repo)));
     let resolver = TargetResolver::new(loader, AnalysisConfig::new());
     let mut cfg = BuildConfigurationKey::target("legacy", "fastbuild");
     cfg.platforms.push("//:target".into());
@@ -1994,7 +1994,7 @@ test_suite(name = "nested", tests = [":all", ":t1"])
     ]);
     let r = ws.resolver();
     let names = |l: &str, f: &[&str]| -> Vec<String> {
-        let f: Vec<String> = f.iter().map(|s| s.to_string()).collect();
+        let f: Vec<String> = f.iter().map(std::string::ToString::to_string).collect();
         let mut v: Vec<String> = r
             .expand_test_suites(&Label::parse_canonical(l).unwrap(), &f)
             .unwrap()
@@ -3147,7 +3147,7 @@ bad = rule(implementation = _bad, subrules = [other], toolchains = ["//:tt"])
     let e = r
         .analyze(&Label::parse_canonical("//:bad").unwrap(), &cfg)
         .unwrap_err();
-    assert!(e.to_string().contains("declared by the subrule"), "{e}");
+    assert!(e.contains("declared by the subrule"), "{e}");
 }
 
 #[test]
@@ -3730,7 +3730,7 @@ alias(name = "a2", actual = ":a1")
         .unwrap()
         .elements
         .iter()
-        .map(|v| v.to_string())
+        .map(std::string::ToString::to_string)
         .collect();
     assert_eq!(chain_labels, vec!["@@//:a2", "@@//:a1"]);
     // Actual's actions remain reachable on the resolved target graph.
@@ -5430,7 +5430,7 @@ probe_bad_unknown_kw(name = "bad_unknown_kw")
     let err_named = ws
         .analyze("//:bad_named_artifact")
         .expect_err("named `artifact = ...` must be rejected as positional-only");
-    let msg_named = err_named.to_string();
+    let msg_named = err_named;
     assert!(
         msg_named.contains(
             "is_tree_artifact() got named argument for positional-only parameter 'artifact'"
@@ -5441,7 +5441,7 @@ probe_bad_unknown_kw(name = "bad_unknown_kw")
     let err_unknown = ws
         .analyze("//:bad_unknown_kw")
         .expect_err("unknown keyword `file = ...` must be rejected");
-    let msg_unknown = err_unknown.to_string();
+    let msg_unknown = err_unknown;
     assert!(
         msg_unknown.contains("is_tree_artifact() got unexpected keyword argument 'file'"),
         "unexpected error for unknown keyword `file`: {msg_unknown}"
@@ -5567,7 +5567,7 @@ rule_with_deps(
         .unwrap();
     let loader = PackageLoader::new(LoaderConfig::new(
         ws.fs.clone(),
-        Arc::new(SimpleRepoResolver::new(ws.root.clone())),
+        Arc::new(SimpleRepoResolver::new(ws.root)),
     ));
     assert!(constraints::check_target_environment(
         &target,
@@ -5627,10 +5627,8 @@ consumer(name = "root", deps = [":wanted_child"])
 "#,
         ),
     ]);
-    let mut loader_config = LoaderConfig::new(
-        ws.fs.clone(),
-        Arc::new(SimpleRepoResolver::new(ws.root.clone())),
-    );
+    let mut loader_config =
+        LoaderConfig::new(ws.fs.clone(), Arc::new(SimpleRepoResolver::new(ws.root)));
     loader_config.lazy_macro_expansion_packages = vec!["*".into()];
     let loader = PackageLoader::new(loader_config);
     let mut analysis_config = AnalysisConfig::new();
@@ -6797,7 +6795,7 @@ shell = rule(implementation = _shell_impl)
     );
 
     // `--noincompatible_run_shell_command_string`: the sequence is the whole command line.
-    let mut cfg = cfg.clone();
+    let mut cfg = cfg;
     cfg.options.insert(
         "incompatible_run_shell_command_string".into(),
         "false".into(),
@@ -6881,7 +6879,7 @@ probe = rule(implementation = _impl)
     let r = TargetResolver::new(
         PackageLoader::new(LoaderConfig::new(
             ws.fs.clone(),
-            Arc::new(SimpleRepoResolver::new(ws.root.clone())),
+            Arc::new(SimpleRepoResolver::new(ws.root)),
         )),
         AnalysisConfig::new(),
     );
@@ -6929,7 +6927,7 @@ bad = rule(implementation = _bad)
     let r = TargetResolver::new(
         PackageLoader::new(LoaderConfig::new(
             ws.fs.clone(),
-            Arc::new(SimpleRepoResolver::new(ws.root.clone())),
+            Arc::new(SimpleRepoResolver::new(ws.root)),
         )),
         AnalysisConfig::new(),
     );
@@ -6984,7 +6982,7 @@ reader = rule(implementation = _read, attrs = {"deps": attr.label_list()})
     let r = TargetResolver::new(
         PackageLoader::new(LoaderConfig::new(
             ws.fs.clone(),
-            Arc::new(SimpleRepoResolver::new(ws.root.clone())),
+            Arc::new(SimpleRepoResolver::new(ws.root)),
         )),
         AnalysisConfig::new(),
     );
@@ -7084,7 +7082,7 @@ probe(name = "bad_no_tool", mode = "no_tool")
         "/usr/bin/strip|no-remote|/usr/bin/clang"
     );
 
-    let err = ws.analyze("//:bad_unconfigured").unwrap_err().to_string();
+    let err = ws.analyze("//:bad_unconfigured").unwrap_err();
     assert!(
         err.contains(
             "Action unregistered-action does not have an enabled configuration in the toolchain."
@@ -7092,7 +7090,7 @@ probe(name = "bad_no_tool", mode = "no_tool")
         "unexpected error: {err}"
     );
 
-    let no_tool_err = ws.analyze("//:bad_no_tool").unwrap_err().to_string();
+    let no_tool_err = ws.analyze("//:bad_no_tool").unwrap_err();
     assert!(
         no_tool_err.contains(
             "Matching tool for action empty-tool not found for given feature configuration"
@@ -7285,7 +7283,7 @@ alias(name = "chain_to_inc_test", actual = ":alias_to_inc_test", testonly = True
     );
 
     // Invalid target type fails eagerly even when coverage is disabled.
-    let err = ws.analyze("//inc:bad").unwrap_err().to_string();
+    let err = ws.analyze("//inc:bad").unwrap_err();
     assert!(
         err.contains("want 'Target or NoneType'"),
         "unexpected error: {err}"
@@ -7358,25 +7356,25 @@ r(name = "bad_param", mode = "bad_param")
         .iter()
         .any(|a| a.mnemonic == "StarlarkMapActionTemplate"));
 
-    let orphan_err = ws.analyze("//:orphan").unwrap_err().to_string();
+    let orphan_err = ws.analyze("//:orphan").unwrap_err();
     assert!(
         orphan_err.contains("have no generating action"),
         "unexpected error: {orphan_err}"
     );
 
-    let in_err = ws.analyze("//:empty_in").unwrap_err().to_string();
+    let in_err = ws.analyze("//:empty_in").unwrap_err();
     assert!(
         in_err.contains("requires at least one input"),
         "unexpected error: {in_err}"
     );
 
-    let out_err = ws.analyze("//:empty_out").unwrap_err().to_string();
+    let out_err = ws.analyze("//:empty_out").unwrap_err();
     assert!(
         out_err.contains("requires at least one output"),
         "unexpected error: {out_err}"
     );
 
-    let param_err = ws.analyze("//:bad_param").unwrap_err().to_string();
+    let param_err = ws.analyze("//:bad_param").unwrap_err();
     assert!(
         param_err.contains("Expected one of [bool, int, string]"),
         "unexpected error: {param_err}"
@@ -7389,8 +7387,7 @@ r(name = "bad_param", mode = "bad_param")
     let (res, cfg) = ws.resolver_with(disabled_cfg, AnalysisConfig::new());
     let flag_err = res
         .analyze(&Label::parse_canonical("//:ok").unwrap(), &cfg)
-        .unwrap_err()
-        .to_string();
+        .unwrap_err();
     assert!(
         flag_err.contains("--experimental_allow_map_directory"),
         "unexpected error: {flag_err}"
@@ -9915,7 +9912,7 @@ starlark_doc_extract(
     repo_resolver
         .apparent
         .insert("my_rules".to_string(), RepositoryName::main());
-    let lc = LoaderConfig::new(ws.fs.clone(), Arc::new(repo_resolver));
+    let lc = LoaderConfig::new(ws.fs, Arc::new(repo_resolver));
     let r = TargetResolver::new(PackageLoader::new(lc), AnalysisConfig::new());
     let cfg = BuildConfigurationKey::target("k8", "fastbuild");
 
@@ -10253,7 +10250,7 @@ r = rule(implementation = _i, executable = True, attrs = {"data": attr.label_lis
     // A repo mapping that points back at the main repository makes `other+` a visible source line.
     repo.apparent
         .insert("mainrepo".into(), RepositoryName::main());
-    let loader = PackageLoader::new(LoaderConfig::new(ws.fs.clone(), Arc::new(repo)));
+    let loader = PackageLoader::new(LoaderConfig::new(ws.fs, Arc::new(repo)));
     let resolver = TargetResolver::new(loader, AnalysisConfig::new());
     let manifest = |ct: &ConfiguredTarget| -> String {
         let a = ct
@@ -10318,7 +10315,7 @@ moved = rule(implementation = _i, executable = True, cfg = t, attrs = {"data": a
         .insert("other".into(), RepositoryName::create_unvalidated("other+"));
     repo.apparent
         .insert("mainrepo".into(), RepositoryName::main());
-    let loader = PackageLoader::new(LoaderConfig::new(ws.fs.clone(), Arc::new(repo)));
+    let loader = PackageLoader::new(LoaderConfig::new(ws.fs, Arc::new(repo)));
     let resolver = TargetResolver::new(loader, AnalysisConfig::new());
     let manifest = |name: &str| -> String {
         let ct = resolver

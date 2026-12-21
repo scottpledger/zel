@@ -612,7 +612,7 @@ mod tests {
             "A.java", "boot.jar", "tool.jar", "a.jar", "b.jar", "c.jar", "d.jar", "a.jdeps",
         ]
         .iter()
-        .map(|s| s.to_string())
+        .map(std::string::ToString::to_string)
         .collect();
         assert_eq!(
             attempt_inputs(&s, &all, &reduced),

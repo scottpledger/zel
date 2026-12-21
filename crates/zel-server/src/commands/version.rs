@@ -93,7 +93,7 @@ impl BlazeRuntime {
         };
         // `--startup_version` is not a `version` option; the client prints the version for
         // `--version` before the server runs, so the server rejects it as an unknown option.
-        let gnu = parsed.get_bool("gnu_format").unwrap_or(false);
+        let gnu = zel_options::typed::VersionOptions::from_parsed(&parsed).gnu_format;
         // `@Command(allowResidue = false)`: `OptionsParser.parse` rejects any residue with
         // "Unrecognized arguments: <residue>" (all of it, space separated).
         if !parsed.targets.is_empty() {
@@ -150,7 +150,8 @@ impl BlazeRuntime {
             );
             return ExitCode::COMMAND_LINE_ERROR;
         }
-        let limit = parsed.get_int("iff_heap_size_greater_than").unwrap_or(0) as i64;
+        let limit =
+            zel_options::typed::ShutdownOptions::from_parsed(&parsed).iff_heap_size_greater_than;
         if limit == 0 || crate::sys::resident_bytes() as i64 > limit * 1000 * 1000 {
             self.shutdown_requested.store(true, Ordering::SeqCst);
             *termination_expected = true;

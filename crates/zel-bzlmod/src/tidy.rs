@@ -5,6 +5,7 @@
 use crate::model::*;
 use crate::session::Session;
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 
 /// Identifies a `use_repo` target: the proxy variable name, or `use_extension@<line>` for an
 /// unnamed `use_repo(use_extension(...), ...)` usage whose call starts at that line.
@@ -105,19 +106,19 @@ pub(crate) fn fixup_for(
     let join = |s: &BTreeSet<String>| s.iter().cloned().collect::<Vec<_>>().join(", ");
     let invalid: BTreeSet<_> = all_actual.difference(all_repos).cloned().collect();
     if !invalid.is_empty() {
-        message += &format!("Imported, but not created by the extension (will cause the build to fail):\n    {}\n\n", join(&invalid));
+        let _ = write!(message, "Imported, but not created by the extension (will cause the build to fail):\n    {}\n\n", join(&invalid));
     }
     let missing: BTreeSet<_> = all_expected.difference(&all_actual).cloned().collect();
     if !missing.is_empty() {
-        message += &format!("Not imported, but reported as direct dependencies by the extension (may cause the build to fail):\n    {}\n\n", join(&missing));
+        let _ = write!(message, "Not imported, but reported as direct dependencies by the extension (may cause the build to fail):\n    {}\n\n", join(&missing));
     }
     let a: BTreeSet<_> = expected_dev.intersection(&actual).cloned().collect();
     if !a.is_empty() {
-        message += &format!("Imported as a regular dependency, but reported as a dev dependency by the extension (may cause the build to fail when used by other modules):\n    {}\n\n", join(&a));
+        let _ = write!(message, "Imported as a regular dependency, but reported as a dev dependency by the extension (may cause the build to fail when used by other modules):\n    {}\n\n", join(&a));
     }
     let b: BTreeSet<_> = expected.intersection(&actual_dev).cloned().collect();
     if !b.is_empty() {
-        message += &format!("Imported as a dev dependency, but reported as a regular dependency by the extension (may cause the build to fail when used by other modules):\n    {}\n\n", join(&b));
+        let _ = write!(message, "Imported as a dev dependency, but reported as a regular dependency by the extension (may cause the build to fail when used by other modules):\n    {}\n\n", join(&b));
     }
     let indirect: BTreeSet<_> = all_actual
         .intersection(all_repos)
@@ -127,7 +128,8 @@ pub(crate) fn fixup_for(
         .cloned()
         .collect();
     if !indirect.is_empty() {
-        message += &format!(
+        let _ = write!(
+            message,
             "Imported, but reported as indirect dependencies by the extension:\n    {}\n\n",
             join(&indirect)
         );
@@ -242,7 +244,7 @@ fn find_use_repo_calls(src: &str, proxy: &str) -> Vec<(usize, usize)> {
         let Some(end) = end else { break };
         let inner = &src[start + 9..end - 1];
         let args = split_args(inner);
-        let first = args.first().map(|a| a.as_str()).unwrap_or("");
+        let first = args.first().map(std::string::String::as_str).unwrap_or("");
         let matched = match proxy.strip_prefix(UNNAMED_PREFIX) {
             Some(line) => {
                 let line: usize = line.parse().unwrap_or(0);
@@ -377,7 +379,7 @@ fn render_call(args: &[String], multiline: bool) -> String {
     if multiline || args.iter().map(|a| a.len() + 2).sum::<usize>() > 60 {
         let mut s = String::from("use_repo(\n");
         for a in args {
-            s.push_str(&format!("    {a},\n"));
+            let _ = writeln!(s, "    {a},");
         }
         s.push(')');
         s
@@ -474,7 +476,7 @@ pub fn run_tidy(session: &Session) -> Result<String, (i32, String)> {
         };
         let all: BTreeSet<String> = result.generated.iter().map(|(n, _)| n.clone()).collect();
         match fixup_for(
-            &id.name.to_string(),
+            &id.name.clone(),
             &id.bzl_file,
             usage,
             result.metadata.as_ref(),
@@ -489,7 +491,7 @@ pub fn run_tidy(session: &Session) -> Result<String, (i32, String)> {
     let mut changed_fixups = Vec::new();
     let mut log = String::new();
     for (idx, f) in fixups.iter().enumerate() {
-        log.push_str(&format!("WARNING: {}\n", f.warning));
+        let _ = writeln!(log, "WARNING: {}", f.warning);
         let mut any_changed = false;
         for (file, cmd, proxy, repos) in &f.commands {
             let path = session.cfg.workspace.join(file);
@@ -514,7 +516,7 @@ pub fn run_tidy(session: &Session) -> Result<String, (i32, String)> {
             .map_err(|e| (2, format!("Failed to write {}: {e}", path.display())))?;
     }
     for idx in changed_fixups {
-        log.push_str(&format!("INFO: {}\n", fixups[idx].success));
+        let _ = writeln!(log, "INFO: {}", fixups[idx].success);
     }
     if !errors.is_empty() {
         return Err((2, errors.join("\n")));
