@@ -49,6 +49,7 @@ pub mod scratch;
 pub mod serialization;
 pub mod singlejar;
 pub mod spawn_status;
+pub mod spellcheck;
 pub mod terminal;
 pub mod zip;
 pub mod zstd;

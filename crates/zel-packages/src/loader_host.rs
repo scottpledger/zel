@@ -5859,7 +5859,7 @@ fn no_such_attribute(label: &Label, k: &str, rc: &RuleClass) -> String {
         if cand.starts_with('$') || cand.starts_with(':') || cand.starts_with("generator_") {
             continue;
         }
-        if let Some(d) = crate::resolve::edit_distance(&input, &cand.to_lowercase(), best_d) {
+        if let Some(d) = zel_util::spellcheck::edit_distance(&input, &cand.to_lowercase(), best_d) {
             if d < best_d {
                 best_d = d;
                 best = Some(cand);
