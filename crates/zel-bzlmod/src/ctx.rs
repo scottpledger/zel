@@ -3624,6 +3624,7 @@ impl Rt {
         d.rewriter = self.opts.downloader_rewriter.clone();
         d.credential_helpers = self.opts.credential_helpers.clone();
         d.client_env = self.opts.client_env.clone();
+        d.remote_downloader = crate::remote_downloader::get(&self.opts.output_base);
         d
     }
 
