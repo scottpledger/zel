@@ -88,8 +88,10 @@ jobs:
       - name: Collect coverage
         run: cargo llvm-cov --workspace --locked --lib --lcov --output-path lcov.info
       - name: Per-file summary
+        shell: bash
         run: |
-          cargo llvm-cov report --summary-only | tee coverage-summary.txt
+          set -o pipefail
+          cargo llvm-cov report | tee coverage-summary.txt
           { echo '### Coverage'; echo '```'; cat coverage-summary.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         with:
