@@ -1991,10 +1991,17 @@ fn copy_input_with(src: &Path, dest: &Path, keep_existing: bool) -> io::Result<(
         } else if !src.exists() && std::fs::symlink_metadata(src).is_ok() {
             // A dangling link stays a link (it dangles in the original as well).
             #[cfg(unix)]
-            if std::fs::symlink_metadata(dest).is_err() {
-                std::os::unix::fs::symlink(std::fs::read_link(src)?, dest)?;
+            {
+                if std::fs::symlink_metadata(dest).is_err() {
+                    std::os::unix::fs::symlink(std::fs::read_link(src)?, dest)?;
+                }
+                Ok(())
             }
-            Ok(())
+            #[cfg(not(unix))]
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                format!("cannot copy dangling symlink {}", src.display()),
+            ))
         } else {
             std::fs::copy(src, dest).map(|_| ())
         }
