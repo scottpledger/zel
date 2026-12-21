@@ -564,6 +564,12 @@ fn convert_rule_attrs(
     let raw_attrs = build_transition_attr_struct(rule, cfg, resolver.as_ref());
     let mut attr_order: Vec<&String> = attrs.keys().collect();
     attr_order.sort_by(|a, b| {
+        // `DependencyMapProducer`: materializers run after the `for_dependency_resolution`
+        // attributes they read have been resolved.
+        let (ma, mb) = (attrs[*a].materializer.is_some(), attrs[*b].materializer.is_some());
+        if ma != mb {
+            return ma.cmp(&mb);
+        }
         match (a.starts_with('_'), b.starts_with('_')) {
             (true, false) => std::cmp::Ordering::Greater,
             (false, true) => std::cmp::Ordering::Less,
@@ -592,6 +598,9 @@ fn convert_rule_attrs(
                         AttrType::LabelList => AttrValue::LabelList(l.into_iter().collect()),
                         _ => AttrValue::Label(l),
                     }
+                }
+                None if attr.materializer.is_some() => {
+                    run_materializer(attr, rule, attrs, &attr_fields, inputs).map_err(wrap)?
                 }
                 None => match &attr.computed_default {
                     Some(Value::UserFunction(_)) => {
@@ -753,6 +762,111 @@ fn convert_rule_attrs(
         }
     }
     Ok(AttrBundle { attr_fields, file_fields, files_fields, exe_fields, outputs_fields, deps_by_attr, predeclared, split_fields, attr_errors })
+}
+
+/// `StarlarkMaterializer.resolve`: runs an attribute materializer with a `ctx` exposing the rule's
+/// label and the attributes that are not dependencies or are marked `for_dependency_resolution`,
+/// and turns the returned `DormantDependency` objects into the attribute's value.
+fn run_materializer(
+    attr: &Attribute,
+    rule: &RuleInstance,
+    attrs: &BTreeMap<String, Attribute>,
+    attr_fields: &BTreeMap<String, Value>,
+    inputs: &AnalysisInputs,
+) -> Result<AttrValue, String> {
+    let Some(func) = &attr.materializer else {
+        return Ok(attr.default_value());
+    };
+    let mut visible: BTreeMap<String, Value> = BTreeMap::new();
+    for (name, a) in attrs {
+        let is_dependency = !a.dormant
+            && matches!(
+                a.ty,
+                AttrType::Label
+                    | AttrType::LabelList
+                    | AttrType::LabelKeyedStringDict
+                    | AttrType::StringKeyedLabelDict
+                    | AttrType::LabelListDict
+            );
+        if (is_dependency && !a.for_dependency_resolution) || a.materializer.is_some() {
+            continue;
+        }
+        let skyname = name
+            .strip_prefix('$')
+            .or_else(|| name.strip_prefix(':'))
+            .map(|r| format!("_{r}"))
+            .unwrap_or_else(|| name.clone());
+        if let Some(v) = attr_fields.get(&skyname) {
+            visible.insert(skyname, v.clone());
+        }
+    }
+    let ctx_value = mk_struct(vec![
+        ("attr", Value::Struct(Arc::new(StructValue::new(visible)))),
+        ("label", Value::Label(rule.label.clone())),
+    ]);
+    let mut ectx = EvalContext::default();
+    ectx.semantics.experimental_sibling_repository_layout = inputs.sibling_repository_layout;
+    ectx.thread.semantics.experimental_sibling_repository_layout = inputs.sibling_repository_layout;
+    // Materializers read providers of analyzed `for_dependency_resolution` dependencies.
+    ectx.host = Some(Arc::new(|_, name, pos, _| match name {
+        "index:target" if pos.len() == 2 => {
+            target_provider_lookup(&pos[0], &pos[1])
+        }
+        other => Err(StarlarkError(format!(
+            "'{other}' is not available in materializers"
+        ))),
+    }));
+    let result = ectx
+        .call_value(func.clone(), vec![ctx_value], BTreeMap::new())
+        .map_err(|e| {
+            format!(
+                "Error while evaluating materializer on attribute '{}' of target '{}': {}",
+                attr.name,
+                rule.label.canonical_form(),
+                e.0
+            )
+        })?;
+    let dormant_label = |v: &Value| -> Result<Label, String> {
+        match v {
+            Value::ProviderInstance { provider_name, fields } if provider_name == "dormant_dependency" => {
+                match fields.get("label") {
+                    Some(Value::Label(l)) => Ok(l.clone()),
+                    _ => Err("malformed DormantDependency".to_string()),
+                }
+            }
+            other => Err(format!(
+                "got {} for return value of materializer, want DormantDependency",
+                type_name(other)
+            )),
+        }
+    };
+    let wrap = |e: String| {
+        format!(
+            "Error while evaluating materializer on attribute '{}' of target '{}': {e}",
+            attr.name,
+            rule.label.canonical_form()
+        )
+    };
+    match attr.ty {
+        AttrType::Label => match &result {
+            Value::None => Ok(AttrValue::Label(None)),
+            other => match dormant_label(other) {
+                Ok(l) => Ok(AttrValue::Label(Some(l))),
+                Err(_) => Err(wrap("Expected a single dormant dependency or None".to_string())),
+            },
+        },
+        AttrType::LabelList => {
+            let items = sequence(&result).ok_or_else(|| {
+                wrap(format!(
+                    "got {} for return value of materializer, want sequence",
+                    type_name(&result)
+                ))
+            })?;
+            let labels = items.iter().map(dormant_label).collect::<Result<Vec<_>, _>>().map_err(wrap)?;
+            Ok(AttrValue::LabelList(labels))
+        }
+        _ => Err("internal error: materializer on a non-label attribute".to_string()),
+    }
 }
 
 /// Builds the Starlark `attr` struct passed to rule-level and attribute-level transitions.
