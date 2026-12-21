@@ -1186,6 +1186,32 @@ fn target_attr(ct: &Arc<ConfiguredTarget>, attr: &str) -> HostResult {
     }
 }
 
+/// `target[Provider]`: the provider instance of a dependency, with Bazel's error when the
+/// target does not declare it.
+pub(crate) fn target_provider_lookup(recv: &Value, key: &Value) -> HostResult {
+    let ct = target_of(recv).ok_or_else(|| StarlarkError("invalid Target".into()))?;
+    let pk = zel_packages::provider::provider_key_of(key).ok_or_else(|| {
+        StarlarkError(format!(
+            "unhashable or invalid provider key of type '{}'; expected a provider",
+            key.type_name()
+        ))
+    })?;
+    let actual = ct.get_actual();
+    let found = if is_alias_override_provider(&ct, &pk) {
+        None
+    } else {
+        actual.providers.get(&pk).cloned()
+    };
+    found.ok_or_else(|| {
+        StarlarkError(format!(
+            "<target {}> (rule '{}') doesn't contain declared provider '{}'",
+            actual.label.canonical_form(),
+            actual.rule_class,
+            zel_packages::provider::provider_display_name(&pk)
+        ))
+    })
+}
+
 fn host_index(
     _st: &Arc<CtxState>,
     ctx: &EvalContext,
@@ -1194,29 +1220,7 @@ fn host_index(
     key: &Value,
 ) -> HostResult {
     match kind {
-        "target" => {
-            let ct = target_of(recv).ok_or_else(|| StarlarkError("invalid Target".into()))?;
-            let pk = zel_packages::provider::provider_key_of(key).ok_or_else(|| {
-                StarlarkError(format!(
-                    "unhashable or invalid provider key of type '{}'; expected a provider",
-                    key.type_name()
-                ))
-            })?;
-            let actual = ct.get_actual();
-            let found = if is_alias_override_provider(&ct, &pk) {
-                None
-            } else {
-                actual.providers.get(&pk).cloned()
-            };
-            found.ok_or_else(|| {
-                StarlarkError(format!(
-                    "<target {}> (rule '{}') doesn't contain declared provider '{}'",
-                    actual.label.canonical_form(),
-                    actual.rule_class,
-                    zel_packages::provider::provider_display_name(&pk)
-                ))
-            })
-        }
+        "target" => target_provider_lookup(recv, key),
         "constraint_collection" => {
             let cc = crate::constraint_collection_of(recv)
                 .ok_or_else(|| StarlarkError("invalid ConstraintCollection".into()))?;
