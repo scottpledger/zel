@@ -2441,6 +2441,9 @@ fn scan_compile_inputs(
     let threshold_extractor = include_scanning::ThresholdIncludeExtractor {
         threshold: threshold.unwrap_or(0),
         remote: &grep,
+        // A remote spawn trusts `grep-includes`; reading a visible remote header here would
+        // download it.
+        parse_readable_locally: spawn_runner.is_none(),
     };
     let extractor: &dyn include_scanning::IncludeExtractor = if threshold.is_some() && grep_declared
     {
