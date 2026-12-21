@@ -476,13 +476,11 @@ pub fn escape_unescape_roundtrip_for_tests(s: &str) -> bool {
 /// invalidates), hashes nested file/symlink targets and resolved file/directory contents, and
 /// guards canonicalized ancestor paths against symlink cycles.
 pub fn compute_dirtree_digest(root: &std::path::Path) -> String {
-    let lmeta = match std::fs::symlink_metadata(root) {
-        Ok(m) => m,
-        Err(_) => return "ENOENT".to_string(),
+    let Ok(lmeta) = std::fs::symlink_metadata(root) else {
+        return "ENOENT".to_string();
     };
-    let meta = match std::fs::metadata(root) {
-        Ok(m) => m,
-        Err(_) => return "ENOENT".to_string(),
+    let Ok(meta) = std::fs::metadata(root) else {
+        return "ENOENT".to_string();
     };
     if !meta.is_dir() {
         return "NOT_DIR".to_string();

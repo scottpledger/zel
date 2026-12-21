@@ -41,17 +41,14 @@ impl Url {
             return Err(format!("Invalid URL scheme: {}", s));
         }
         let scheme = scheme.to_ascii_lowercase();
-        let rest = match rest.strip_prefix("//") {
-            Some(r) => r,
-            None => {
-                return Ok(Url {
-                    scheme,
-                    userinfo: None,
-                    host: String::new(),
-                    port: None,
-                    path_and_query: rest.to_string(),
-                })
-            }
+        let Some(rest) = rest.strip_prefix("//") else {
+            return Ok(Url {
+                scheme,
+                userinfo: None,
+                host: String::new(),
+                port: None,
+                path_and_query: rest.to_string(),
+            });
         };
         let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
         let authority = &rest[..end];
@@ -857,12 +854,9 @@ impl UrlRewriter {
     pub fn amend(&self, urls: &[String]) -> Vec<String> {
         let mut out: Vec<String> = Vec::new();
         for u in urls {
-            let parsed = match Url::parse(u) {
-                Ok(p) => p,
-                Err(_) => {
-                    out.push(u.clone());
-                    continue;
-                }
+            let Ok(parsed) = Url::parse(u) else {
+                out.push(u.clone());
+                continue;
             };
             if parsed.scheme != "http" && parsed.scheme != "https" {
                 out.push(u.clone());
@@ -891,10 +885,7 @@ impl UrlRewriter {
                 candidates.push(u.clone());
             }
             for c in candidates {
-                let cu = match Url::parse(&c) {
-                    Ok(x) => x,
-                    Err(_) => continue,
-                };
+                let Ok(cu) = Url::parse(&c) else { continue };
                 if self.allow.iter().any(|h| Self::host_matches(&cu, h)) {
                     out.push(c);
                     continue;

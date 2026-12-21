@@ -418,14 +418,11 @@ pub(crate) fn genquery(n: &Nctx) -> Result<ConfiguredTarget, String> {
 }
 
 pub(crate) fn alias(n: &Nctx) -> Result<ConfiguredTarget, String> {
-    let actual = match n.value("actual")? {
-        Some(AttrValue::Label(Some(l))) => l,
-        _ => {
-            return Err(n.attr_err(
-                "actual",
-                "missing value for mandatory attribute 'actual' in 'alias' rule",
-            ))
-        }
+    let Some(AttrValue::Label(Some(actual))) = n.value("actual")? else {
+        return Err(n.attr_err(
+            "actual",
+            "missing value for mandatory attribute 'actual' in 'alias' rule",
+        ));
     };
     // `Alias.java`: aliasing into `@bazel_tools//platforms` is not allowed.
     if actual.repository().name() == "bazel_tools"
@@ -629,17 +626,14 @@ fn parse_libc_top_label(raw: &str) -> Result<Option<Label>, String> {
 }
 
 fn label_build_setting(n: &Nctx, is_flag: bool) -> Result<ConfiguredTarget, String> {
-    let default_lbl = match n.value("build_setting_default")? {
-        Some(AttrValue::Label(Some(l))) => l,
-        _ => {
-            return Err(n.err(
-                "build_setting_default",
-                &format!(
-                    "missing value for mandatory attribute 'build_setting_default' in '{}' rule",
-                    n.rule.rule_class
-                ),
-            ))
-        }
+    let Some(AttrValue::Label(Some(default_lbl))) = n.value("build_setting_default")? else {
+        return Err(n.err(
+            "build_setting_default",
+            &format!(
+                "missing value for mandatory attribute 'build_setting_default' in '{}' rule",
+                n.rule.rule_class
+            ),
+        ));
     };
     // `LabelBuildSetting.java`: `scope` is one of `universal`, `target` or `project`.
     if let Some(AttrValue::Str(scope)) = n.value("scope")? {
@@ -2866,9 +2860,8 @@ fn build_attribute_info(attr_name: &str, expr: &Expr, module: &ParsedBzlModule) 
 }
 
 fn extract_provider_name_group(expr: &Expr, file_display: &str) -> Option<Msg> {
-    let items = match expr {
-        Expr::List(v, _) | Expr::Tuple(v, _) => v,
-        _ => return None,
+    let (Expr::List(items, _) | Expr::Tuple(items, _)) = expr else {
+        return None;
     };
     if items.is_empty() {
         return None;
