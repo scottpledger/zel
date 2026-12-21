@@ -166,7 +166,7 @@ fn maybe_stream(opts: &FormatOpts, out: &mut String) {
 fn maybe_stream_bytes(opts: &FormatOpts, out: &mut Vec<u8>) {
     if opts.order != OrderOutput::No
         || out.len() < STREAM_CHUNK
-        || !STREAM_ENABLED.with(|e| e.get())
+        || !STREAM_ENABLED.with(std::cell::Cell::get)
     {
         return;
     }
