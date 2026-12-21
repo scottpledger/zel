@@ -2974,7 +2974,10 @@ impl PackageLoader {
         }
         // `StarlarkAttrModule.createAttributeDescriptor`: a materializer replaces the value, so it
         // excludes the parameters that would also provide one.
-        if let Some(m) = kw.get("materializer").filter(|m| !matches!(m, Value::None)) {
+        if let Some(m) = kw
+            .get("materializer")
+            .filter(|m| !matches!(m, Value::None) && self.cfg.experimental_dormant_deps)
+        {
             if !matches!(m, Value::UserFunction(_)) {
                 return Err(herr(
                     ctx,
@@ -2986,7 +2989,10 @@ impl PackageLoader {
             }
             let default_set = match kw.get("default") {
                 None | Some(Value::None) => false,
-                Some(Value::List(l)) => !l.lock().unwrap().elements.is_empty(),
+                // `attr.label_list` defaults to `[]`; `attr.label` defaults to `None`.
+                Some(Value::List(l)) if kind == "label_list" => {
+                    !l.lock().unwrap().elements.is_empty()
+                }
                 Some(_) => true,
             };
             if default_set {
@@ -4240,7 +4246,10 @@ impl PackageLoader {
                     }
                 }
                 let mut parsed = self.attr_from_value(&k, &v, owner).map_err(|e| herr(ctx, e))?;
-                if let Ok(s) = resolve_attr_struct(&v) {
+                if let Some(s) = resolve_attr_struct(&v)
+                    .ok()
+                    .filter(|_| self.cfg.experimental_dormant_deps)
+                {
                     let materializing = s
                         .fields
                         .get("materializer")
@@ -4295,7 +4304,11 @@ impl PackageLoader {
                 }
             }
         }
-        if !dormant_attrs.is_empty() && !dependency_resolution_rule && !is_materializer_rule {
+        if self.cfg.experimental_dormant_deps
+            && !dormant_attrs.is_empty()
+            && !dependency_resolution_rule
+            && !is_materializer_rule
+        {
             return Err(herr(
                 ctx,
                 format!(

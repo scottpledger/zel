@@ -3270,4 +3270,24 @@ fn dormant_dependency_rule_definition_checks() {
         err.contains("attribute '_m' has a materializer which is not allowed on rules for dependency resolution"),
         "{err}"
     );
+
+    // `attr.label` defaults to `None`, so an empty-list default is still a default.
+    let err = dormant_rule_definition_error(
+        "dormant-materializer-empty-default",
+        "r = rule(implementation = _impl, attrs = {\"_m\": attr.label(materializer = _mat, default = [])})",
+    );
+    assert!(
+        err.contains("The 'materializer' and 'default' parameters are incompatible"),
+        "{err}"
+    );
+
+    // Without the flag these parameters are still accepted and ignored.
+    let w = Ws::new("dormant-flag-off");
+    w.write(
+        "defs.bzl",
+        "def _impl(ctx):\n    return [DefaultInfo()]\n\ndef _mat(*args, **kwargs):\n    return []\n\nr = rule(implementation = _impl, dependency_resolution_rule = True, attrs = {\"dep\": attr.label(for_dependency_resolution = False), \"materialized\": attr.label(materializer = _mat)})\n",
+    );
+    w.write("BUILD", "load(\":defs.bzl\", \"r\")\nr(name = \"r\")\n");
+    let (code, _, err, _) = w.run(&["build", &shell_flag(), "//:r"]);
+    assert_eq!(code, 0, "{err}");
 }
