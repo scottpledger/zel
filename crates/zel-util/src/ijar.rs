@@ -858,7 +858,13 @@ mod tests {
     /// (`ijar` of the compiled classes), or `None` when no JDK is available.
     fn abi_jar_of(tag: &str, source: &str) -> Option<Vec<u8>> {
         let javac = Path::new("/usr/bin/javac");
-        if !javac.exists() {
+        // On macOS `/usr/bin/javac` is a stub that fails when no JDK is installed.
+        let usable = javac.exists()
+            && Command::new(javac)
+                .arg("-version")
+                .output()
+                .is_ok_and(|o| o.status.success());
+        if !usable {
             return None;
         }
         let dir = std::env::temp_dir().join(format!("zel_ijar_abi_{tag}_{}", std::process::id()));
