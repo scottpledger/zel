@@ -682,44 +682,15 @@ impl NameWalker<'_> {
     }
 }
 
-/// Port of `SpellChecker.editDistance`.
-fn edit_distance(s1: &str, s2: &str, max: usize) -> Option<usize> {
-    if s1 == s2 {
-        return Some(0);
-    }
-    let a: Vec<char> = s1.chars().collect();
-    let b: Vec<char> = s2.chars().collect();
-    if a.len().abs_diff(b.len()) > max {
-        return None;
-    }
-    let mut row: Vec<usize> = (0..=b.len()).collect();
-    for i in 1..=a.len() {
-        row[0] = i;
-        let mut best = row[0];
-        let mut previous = i - 1;
-        for j in 1..=b.len() {
-            let old = row[j];
-            row[j] = std::cmp::min(
-                previous + usize::from(a[i - 1] != b[j - 1]),
-                1 + std::cmp::min(row[j - 1], row[j]),
-            );
-            previous = old;
-            best = best.min(row[j]);
-        }
-        if best > max {
-            return None;
-        }
-    }
-    (row[b.len()] <= max).then_some(row[b.len()])
-}
-
 /// Port of `SpellChecker.didYouMean`: `" (did you mean 'x'?)"` or `""`.
 pub fn did_you_mean<'a>(input: &str, words: impl IntoIterator<Item = &'a str>) -> String {
     let mut best: Option<&str> = None;
     let mut best_distance = std::cmp::min(5, input.chars().count().div_ceil(2));
     let lower = input.to_lowercase();
     for cand in words {
-        if let Some(d) = edit_distance(&lower, &cand.to_lowercase(), best_distance) {
+        if let Some(d) =
+            zel_util::spellcheck::edit_distance(&lower, &cand.to_lowercase(), best_distance)
+        {
             if d < best_distance {
                 best_distance = d;
                 best = Some(cand);

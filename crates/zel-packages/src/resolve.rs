@@ -35,7 +35,7 @@ fn suggest_targets(input: &str, words: &[String]) -> String {
     }
     let mut by_dist: BTreeMap<usize, Vec<String>> = BTreeMap::new();
     for w in words {
-        if let Some(d) = edit_distance(&lower, &w.to_lowercase(), max - 1) {
+        if let Some(d) = zel_util::spellcheck::edit_distance(&lower, &w.to_lowercase(), max - 1) {
             by_dist.entry(d).or_default().push(w.clone());
         }
     }
@@ -70,36 +70,6 @@ fn pretty_print_targets(t: &[String]) -> String {
             t[n - 1]
         ),
     }
-}
-
-pub(crate) fn edit_distance(a: &str, b: &str, max: usize) -> Option<usize> {
-    if a == b {
-        return Some(0);
-    }
-    let a: Vec<char> = a.chars().collect();
-    let b: Vec<char> = b.chars().collect();
-    if a.len().abs_diff(b.len()) > max {
-        return None;
-    }
-    let mut row: Vec<usize> = (0..=b.len()).collect();
-    for i in 1..=a.len() {
-        row[0] = i;
-        let mut best = row[0];
-        let mut prev = i - 1;
-        for j in 1..=b.len() {
-            let old = row[j];
-            row[j] = std::cmp::min(
-                prev + usize::from(a[i - 1] != b[j - 1]),
-                1 + std::cmp::min(row[j - 1], row[j]),
-            );
-            prev = old;
-            best = best.min(row[j]);
-        }
-        if best > max {
-            return None;
-        }
-    }
-    (row[b.len()] <= max).then_some(row[b.len()])
 }
 
 impl Package {
