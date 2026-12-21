@@ -395,7 +395,7 @@ impl BlazeRuntime {
             let dirs = self
                 .top_level_output_dirs
                 .lock()
-                .unwrap_or_else(|e| e.into_inner());
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             dirs.get(&requested_label)
                 .cloned()
                 .unwrap_or_else(|| config.mnemonic())
