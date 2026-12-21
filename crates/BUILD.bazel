@@ -571,12 +571,26 @@ rust_binary(
     ],
 )
 
+# `zel.exe` on every platform. On Windows `rust_binary(name = "zel")` already produces
+# `zel.exe`, so copying it to the same path would be a conflicting action.
 copy_file(
-    name = "zel-exe",
+    name = "zel-exe-copy",
     src = ":zel",
     out = "zel.exe",
     allow_symlink = True,
     is_executable = True,
+    target_compatible_with = select({
+        "@platforms//os:windows": ["@platforms//:incompatible"],
+        "//conditions:default": [],
+    }),
+)
+
+alias(
+    name = "zel-exe",
+    actual = select({
+        "@platforms//os:windows": ":zel",
+        "//conditions:default": ":zel-exe-copy",
+    }),
 )
 
 rust_shared_library(

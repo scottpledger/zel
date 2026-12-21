@@ -335,36 +335,6 @@ impl fmt::Display for RepositoryName {
     }
 }
 
-fn edit_distance_bounded(s1: &str, s2: &str, max: usize) -> Option<usize> {
-    if s1 == s2 {
-        return Some(0);
-    }
-    let a: Vec<char> = s1.chars().collect();
-    let b: Vec<char> = s2.chars().collect();
-    if a.len().abs_diff(b.len()) > max {
-        return None;
-    }
-    let mut row: Vec<usize> = (0..=b.len()).collect();
-    for i in 1..=a.len() {
-        row[0] = i;
-        let mut best_in_row = row[0];
-        let mut previous = i - 1;
-        for j in 1..=b.len() {
-            let old = row[j];
-            row[j] = std::cmp::min(
-                previous + usize::from(a[i - 1] != b[j - 1]),
-                1 + std::cmp::min(row[j - 1], row[j]),
-            );
-            previous = old;
-            best_in_row = best_in_row.min(row[j]);
-        }
-        if best_in_row > max {
-            return None;
-        }
-    }
-    (row[b.len()] <= max).then_some(row[b.len()])
-}
-
 /// Port of `SpellChecker.didYouMean` for apparent repository names.
 pub fn did_you_mean_repo<'a>(input: &str, words: impl IntoIterator<Item = &'a str>) -> String {
     let mut best: Option<&'a str> = None;
@@ -374,7 +344,9 @@ pub fn did_you_mean_repo<'a>(input: &str, words: impl IntoIterator<Item = &'a st
     }
     let lower = input.to_lowercase();
     for cand in words {
-        if let Some(d) = edit_distance_bounded(&lower, &cand.to_lowercase(), best_distance - 1) {
+        if let Some(d) =
+            zel_util::spellcheck::edit_distance(&lower, &cand.to_lowercase(), best_distance - 1)
+        {
             if d < best_distance {
                 best_distance = d;
                 best = Some(cand);

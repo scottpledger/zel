@@ -25,12 +25,7 @@ use zel_options::{
 };
 use zel_util::ExitCode;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HelpVerbosity {
-    Short,
-    Medium,
-    Long,
-}
+pub use zel_options::typed::HelpVerbosity;
 
 const DOCUMENTATION_ORDER: &[Cat] = &[
     Cat::BazelClientOptions,
@@ -1297,11 +1292,7 @@ impl BlazeRuntime {
                 return ExitCode::COMMAND_LINE_ERROR;
             }
         };
-        let verbosity = match parsed.get_str("help_verbosity") {
-            Some(v) if v.eq_ignore_ascii_case("long") => HelpVerbosity::Long,
-            Some(v) if v.eq_ignore_ascii_case("short") => HelpVerbosity::Short,
-            _ => HelpVerbosity::Medium,
-        };
+        let verbosity = HelpVerbosity::from_parsed(&parsed);
         let residue = &parsed.targets;
         let put = |out: &mut Vec<u8>, s: &str| out.extend_from_slice(s.as_bytes());
         if residue.is_empty() {

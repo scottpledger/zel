@@ -2216,7 +2216,7 @@ fn show_repo_proto_uses_rule_schema_for_defaults_empties_and_label_types() {
     };
     let attr = |name: &str, kind: &str, default: Option<AttrVal>| RepoRuleAttr {
         name: name.into(),
-        kind: kind.into(),
+        kind: kind.parse().unwrap(),
         default,
     };
     let schema = vec![
@@ -2262,7 +2262,7 @@ fn show_repo_proto_schema_label_list_dict_with_empty_lists() {
     };
     let schema = vec![RepoRuleAttr {
         name: "d".into(),
-        kind: "label_list_dict".into(),
+        kind: crate::model::AttrKind::LabelListDict,
         default: None,
     }];
     let json = super::repo::print_streamed_jsonproto(&[("@r", &def)], "/tmp/ext", &|_| {
@@ -2282,7 +2282,7 @@ fn show_repo_proto_schema_coerces_integer_booleans() {
     };
     let schema = vec![RepoRuleAttr {
         name: "flag".into(),
-        kind: "bool".into(),
+        kind: crate::model::AttrKind::Bool,
         default: None,
     }];
     let json = super::repo::print_streamed_jsonproto(&[("@r", &def)], "/tmp/ext", &|_| {
