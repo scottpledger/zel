@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Bazel Server runtime, `CommandDispatcher`, `BlazeDirectories`, and `CommandServer` RPC daemon.
+//! Bazel Server runtime, `CommandDispatcher`, `ServerDirectories`, and `CommandServer` RPC daemon.
 //! Mirrors `src/main/java/com/google/devtools/build/lib/server` and `build/lib/runtime`.
 
 //! Skyframe introspection: Skyfocus active-directory pruning (`SkyfocusExecutor`), the
