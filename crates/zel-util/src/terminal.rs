@@ -50,18 +50,19 @@ mod sys {
     }
 }
 
-/// Whether the given file descriptor (0 = stdin, 1 = stdout, 2 = stderr) is a terminal.
+/// Whether the given file descriptor (0 = stdin, 1 = stdout, 2 = stderr) is a terminal; any other descriptor reports false.
 pub fn isatty(fd: i32) -> bool {
     #[cfg(unix)]
     {
         use std::io::IsTerminal as _;
-        use std::os::fd::BorrowedFd;
-        if fd < 0 {
-            return false;
+        // Only the standard streams are queried, through std's safe handles, so no raw
+        // descriptor is ever borrowed. Every caller asks about 0, 1 or 2.
+        match fd {
+            0 => std::io::stdin().is_terminal(),
+            1 => std::io::stdout().is_terminal(),
+            2 => std::io::stderr().is_terminal(),
+            _ => false,
         }
-        // SAFETY: the descriptor is only inspected for the duration of this call; a closed or
-        // invalid descriptor makes `is_terminal` return false rather than misbehave.
-        unsafe { BorrowedFd::borrow_raw(fd) }.is_terminal()
     }
     #[cfg(not(unix))]
     {
