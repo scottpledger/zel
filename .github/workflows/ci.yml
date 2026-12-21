@@ -739,11 +739,11 @@ jobs:
           restore-keys: |
             bazel-rules-rs-${{ runner.os }}-
 
-      # A short `--output_user_root` keeps execroot paths under MAX_PATH.
+      # A short `--output_base` keeps execroot paths under MAX_PATH (Bazel would append a workspace hash to `--output_user_root`).
       - name: Build and test //crates/... with Bazel
         shell: pwsh
         run: |
-          bazel --output_user_root=C:\bzl\out test `
+          bazel --output_base=C:\bo test `
             --test_output=errors `
             --repository_cache=C:\bzl\repo `
             --disk_cache=C:\bzl\disk `
