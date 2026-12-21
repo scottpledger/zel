@@ -13211,10 +13211,10 @@ Category rule: Skyframe, analysis, packages, actions, VFS, utilities, concurrenc
 
 ### `src/main/java/com/google/devtools/build/lib/skyframe/toolchains/RegisteredToolchainsCycleReporter.java`
 - Bazel lines: 140
-- Zel counterpart: `none`
-- Verdict: missing
+- Zel counterpart: `crates/zel-rules/src/resolver.rs` (`LoaderExpander::expand_one`, partial)
+- Verdict: partial
 - Differences:
-  - [P2] No reporter claims a cycle that contains a `REGISTERED_TOOLCHAINS`, `SINGLE_TOOLCHAIN_RESOLUTION`, or `TOOLCHAIN_RESOLUTION` key. Bazel returns true with no event when `alreadyReported` is true, returns false (leaving the cycle to a later reporter) when none of those keys are present or when no configured-target key follows a registered-toolchains key, and otherwise consumes the cycle.
+  - [P2] Only the common case is covered: a registered non-`toolchain` rule target whose own rule class requires toolchains now reports the `Misconfigured toolchains: …` message with the cycle diagram (`RegisteredToolchains`, the target, `toolchain types …`, `toolchain type …`). Cycles discovered deeper in the analysis stack still use the generic path. No reporter claims a cycle that contains a `REGISTERED_TOOLCHAINS`, `SINGLE_TOOLCHAIN_RESOLUTION`, or `TOOLCHAIN_RESOLUTION` key. Bazel returns true with no event when `alreadyReported` is true, returns false (leaving the cycle to a later reporter) when none of those keys are present or when no configured-target key follows a registered-toolchains key, and otherwise consumes the cycle.
   - [P2] The consumed report is a location-less error: `Misconfigured toolchains: <configured-target label> is declared as a toolchain but has inappropriate dependencies. Declared toolchains should be created with the 'toolchain' rule and should not have dependencies that themselves require toolchains.` followed only by the cycle diagram. Zel cycle errors stay on the generic `cycle in dependency graph` path, with a rule location and the path to the cycle, and never this text.
   - [P2] Cycle keys are printed as the configured-target label, the literal `RegisteredToolchains`, `toolchain type <type label>`, or `toolchain types ` plus type labels joined by `", "` in key order. Any other key throws `UnsupportedOperationException` and aborts the report. Zel has none of those renderings.
   - [P2] The label in the message is the first configured-target key at or after the first registered-toolchains key, scanning the cycle twice and wrapping with modulo. A configured target that appears only before that key is ignored on the first pass. Zel anchors the message on the analysis-stack entry into the cycle.
