@@ -12,9 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! JNI C-ABI bridge allowing incremental in-tree delegation from `ZelServer_deploy.jar`
-//! (`src/main/java/com/google/devtools/build/lib/...`) into Rust crates (`zel-vfs`,
-//! `zel-cmdline`, `zel-skyframe`, `zel-util`).
+//! Native system helpers for `zel-server` (sleep prevention, system monitors, POSIX file
+//! services, memory pressure, terminal queries), plus a small set of plain C-ABI helpers
+//! (`zel_*` functions below) over `zel-vfs`, `zel-cmdline` and `zel-util`.
+//!
+//! This crate is a leftover of the incremental Java-to-Rust migration. It no longer targets
+//! `ZelServer_deploy.jar`: nothing here exports JNI symbols (`Java_*`), and `zel-server` links
+//! it as an ordinary Rust library. The C-ABI functions are not called by any in-tree code.
 
 pub mod monitors;
 pub mod native;
