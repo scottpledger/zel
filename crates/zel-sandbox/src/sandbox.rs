@@ -1910,30 +1910,55 @@ pub fn resolve_additional_mounts(
 /// to a full file copy when hardlinking fails or `force_copy_for_debug` is true), and recursively
 /// walks directories hardlinking each child.
 /// Copies a sandbox input (a file, or a directory tree) to `dest`, following symlinks. A symlink
-/// that leads back into the directory being copied is an error instead of endless recursion.
+/// to one of the directories being copied is recreated as a symlink (it resolves inside the copy
+/// when relative) instead of being expanded forever. With `keep_existing`, files that already
+/// exist at the destination are left alone.
 fn copy_input(src: &Path, dest: &Path) -> io::Result<()> {
-    fn go(src: &Path, dest: &Path, ancestors: &mut Vec<PathBuf>) -> io::Result<()> {
+    copy_input_with(src, dest, false)
+}
+
+fn copy_input_with(src: &Path, dest: &Path, keep_existing: bool) -> io::Result<()> {
+    fn go(
+        src: &Path,
+        dest: &Path,
+        keep_existing: bool,
+        ancestors: &mut Vec<PathBuf>,
+    ) -> io::Result<()> {
         if src.is_dir() {
             let real = std::fs::canonicalize(src)?;
             if ancestors.contains(&real) {
+                #[cfg(unix)]
+                if std::fs::symlink_metadata(src)?.file_type().is_symlink() {
+                    if std::fs::symlink_metadata(dest).is_err() {
+                        std::os::unix::fs::symlink(std::fs::read_link(src)?, dest)?;
+                    }
+                    return Ok(());
+                }
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
-                    format!("symlink cycle at {}", src.display()),
+                    format!("directory cycle at {}", src.display()),
                 ));
             }
             ancestors.push(real);
             std::fs::create_dir_all(dest)?;
             for entry in std::fs::read_dir(src)? {
                 let entry = entry?;
-                go(&entry.path(), &dest.join(entry.file_name()), ancestors)?;
+                go(
+                    &entry.path(),
+                    &dest.join(entry.file_name()),
+                    keep_existing,
+                    ancestors,
+                )?;
             }
             ancestors.pop();
+            Ok(())
+        } else if keep_existing && std::fs::symlink_metadata(dest).is_ok() {
             Ok(())
         } else {
             std::fs::copy(src, dest).map(|_| ())
         }
     }
-    go(src, dest, &mut Vec::new())
+    go(src, dest, keep_existing, &mut Vec::new())
 }
 
 fn materialize_hardlinked_input(
@@ -2522,7 +2547,7 @@ impl SandboxRunner {
                 let rf_dest = sandbox_exec_root.join(&rf_rel);
                 // Links to the host would dangle inside the Docker container.
                 let staged = if self.kind == SandboxKind::Docker {
-                    copy_input(&rf_src, &rf_dest)
+                    copy_input_with(&rf_src, &rf_dest, true)
                 } else {
                     stage_runfiles_dir(&rf_src, &rf_dest)
                 };
@@ -3468,7 +3493,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn copy_input_copies_trees_and_rejects_symlink_cycles() {
+    fn copy_input_copies_trees_and_handles_cycles_and_existing_files() {
         let root = tmp("copy-input");
         let src = root.join("src");
         std::fs::create_dir_all(src.join("sub")).unwrap();
@@ -3478,9 +3503,29 @@ mod tests {
             std::fs::read_to_string(root.join("dest/sub/f.txt")).unwrap(),
             "x"
         );
-        std::os::unix::fs::symlink(&src, src.join("sub/loop")).unwrap();
-        let err = copy_input(&src, &root.join("dest2")).unwrap_err();
-        assert!(err.to_string().contains("symlink cycle"), "{err}");
+        // A link back to an ancestor is recreated as a link, which resolves inside the copy.
+        std::os::unix::fs::symlink("..", src.join("sub/loop")).unwrap();
+        copy_input(&src, &root.join("dest2")).unwrap();
+        assert!(std::fs::symlink_metadata(root.join("dest2/sub/loop"))
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(
+            std::fs::read_to_string(root.join("dest2/sub/loop/sub/f.txt")).unwrap(),
+            "x"
+        );
+        // Existing (even read-only) destination files are kept when asked.
+        std::fs::write(root.join("dest/sub/f.txt"), "old").unwrap();
+        std::fs::set_permissions(
+            root.join("dest/sub/f.txt"),
+            std::os::unix::fs::PermissionsExt::from_mode(0o444),
+        )
+        .unwrap();
+        copy_input_with(&src, &root.join("dest"), true).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(root.join("dest/sub/f.txt")).unwrap(),
+            "old"
+        );
     }
 
     #[test]
