@@ -3291,3 +3291,70 @@ fn dormant_dependency_rule_definition_checks() {
     let (code, _, err, _) = w.run(&["build", &shell_flag(), "//:r"]);
     assert_eq!(code, 0, "{err}");
 }
+
+#[test]
+fn attribute_materializers_compute_dependencies_from_dependency_resolution_attrs() {
+    let w = Ws::new("attr-materializer");
+    w.write(
+        "defs.bzl",
+        r#"
+ChoicesInfo = provider(fields = ["choices"])
+ComponentInfo = provider(fields = ["output"])
+
+def _component_impl(ctx):
+    f = ctx.actions.declare_file(ctx.label.name + ".txt")
+    ctx.actions.write(f, ctx.label.name)
+    return ComponentInfo(output = f)
+
+component = rule(implementation = _component_impl, provides = [ComponentInfo])
+
+def _choices_impl(ctx):
+    return [ChoicesInfo(choices = ctx.attr.options)]
+
+choices = rule(
+    implementation = _choices_impl,
+    dependency_resolution_rule = True,
+    attrs = {"options": attr.dormant_label_list()},
+)
+
+def _materializer(ctx):
+    print("materializing for " + str(ctx.label))
+    return [c for c in ctx.attr.choices[ChoicesInfo].choices if "yes" in str(c.label)]
+
+def _binary_impl(ctx):
+    files = [dep[ComponentInfo].output for dep in ctx.attr._impls]
+    return DefaultInfo(files = depset(direct = files))
+
+binary = rule(
+    implementation = _binary_impl,
+    attrs = {
+        "choices": attr.label(for_dependency_resolution = True),
+        "_impls": attr.label_list(materializer = _materializer),
+    },
+)
+"#,
+    );
+    w.write(
+        "BUILD",
+        r#"
+load(":defs.bzl", "binary", "choices", "component")
+binary(name = "bin", choices = ":ch")
+choices(name = "ch", options = [":a_yes", ":b_no", ":c_yes"])
+component(name = "a_yes")
+component(name = "b_no")
+component(name = "c_yes")
+"#,
+    );
+    let (code, _, err, _) = w.run(&[
+        "build",
+        &shell_flag(),
+        "--experimental_dormant_deps",
+        "//:bin",
+    ]);
+    assert_eq!(code, 0, "{err}");
+    let bin = w.bin_dir();
+    for f in ["a_yes.txt", "c_yes.txt"] {
+        assert!(bin.join(f).exists(), "{f} missing: {err}");
+    }
+    assert!(!bin.join("b_no.txt").exists(), "b_no must stay dormant");
+}
