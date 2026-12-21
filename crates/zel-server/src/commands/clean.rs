@@ -16,7 +16,7 @@
 //! of the convenience symlinks and server shutdown on expunge.
 
 use super::product_name;
-use crate::{writeln_bytes, BlazeRuntime};
+use crate::{writeln_bytes, ServerRuntime};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use zel_options::ParsedCommandOptions;
@@ -375,7 +375,7 @@ fn make_writable_tree(p: &Path) {
     }
 }
 
-impl BlazeRuntime {
+impl ServerRuntime {
     /// `OutputDirectoryLinksUtils.removeOutputDirectoryLinks`.
     fn remove_convenience_symlinks(&self, prefix: &str, stderr: &mut Vec<u8>) {
         if prefix.starts_with('/')

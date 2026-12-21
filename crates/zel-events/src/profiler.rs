@@ -288,7 +288,7 @@ pub struct ProfilerOptions {
 }
 
 impl ProfilerOptions {
-    /// The default task set when profiling is on (`BlazeRuntime.initProfiler`): everything
+    /// The default task set when profiling is on (`ServerRuntime.initProfiler`): everything
     /// except VFS tasks, `CRITICAL_PATH` and `SKYFUNCTION`, plus `additional` and, if
     /// `record_full`, all tasks.
     pub fn default_tasks(additional: &[ProfilerTask], record_full: bool) -> HashSet<ProfilerTask> {

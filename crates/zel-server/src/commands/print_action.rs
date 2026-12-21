@@ -14,7 +14,7 @@
 
 //! `print_action` (`PrintActionCommand`) and `mobile-install` (`MobileInstallCommand`).
 
-use crate::{writeln_bytes, BlazeRuntime};
+use crate::{writeln_bytes, ServerRuntime};
 use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::sync::Arc;
@@ -22,7 +22,7 @@ use zel_analysis::ActionAnalysisMetadata;
 use zel_options::ParsedCommandOptions;
 use zel_util::ExitCode;
 
-impl BlazeRuntime {
+impl ServerRuntime {
     pub(crate) fn cmd_print_action(
         &self,
         args: &[String],

@@ -1,14 +1,14 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 use zel_proto::command_server::{ExecRequest, RunRequest};
-use zel_server::{BlazeRuntime, ServerDirectories};
+use zel_server::{ServerDirectories, ServerRuntime};
 use zel_vfs::{FileSystem, LocalFileSystem, PathFragment};
 
 mod common;
 
 struct Ws {
     ws: PathBuf,
-    rt: BlazeRuntime,
+    rt: ServerRuntime,
     root: PathBuf,
 }
 
@@ -33,7 +33,7 @@ impl Ws {
         };
         Self {
             ws: ws_dir,
-            rt: BlazeRuntime::new(dirs, fs, 1),
+            rt: ServerRuntime::new(dirs, fs, 1),
             root,
         }
     }

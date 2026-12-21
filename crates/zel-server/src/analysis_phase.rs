@@ -292,7 +292,7 @@ thread_local! {
     pub(crate) static TEST_COMMAND: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-impl BlazeRuntime {
+impl ServerRuntime {
     fn platform_mapping(
         &self,
         parsed: &ParsedCommandOptions,
@@ -2286,7 +2286,7 @@ fn collect_extra_actions(
 
 pub(crate) use zel_rules::starlark_options::ValidatedStarlarkOptions;
 
-impl BlazeRuntime {
+impl ServerRuntime {
     pub(crate) fn parse_and_validate_starlark_options(
         &self,
         parsed: &ParsedCommandOptions,
