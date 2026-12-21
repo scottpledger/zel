@@ -489,7 +489,7 @@ fn toolchain_debug(msg: impl FnOnce() -> String) {
     if toolchain_debug_enabled() {
         let mut log = TOOLCHAIN_DEBUG_LOG
             .lock()
-            .unwrap_or_else(|e| e.into_inner());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if log.len() < 400 {
             log.push(msg());
         }
@@ -521,7 +521,9 @@ static RESOLUTION_DEBUG: std::sync::Mutex<Option<ResolutionDebug>> = std::sync::
 /// Enables (or, with `None`, disables) `--toolchain_resolution_debug`: `filter` decides, for a
 /// toolchain type label, whether resolutions involving it are traced.
 pub fn set_resolution_debug(filter: Option<ResolutionDebugFilter>) {
-    *RESOLUTION_DEBUG.lock().unwrap_or_else(|e| e.into_inner()) =
+    *RESOLUTION_DEBUG
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) =
         filter.map(|filter| ResolutionDebug {
             filter,
             events: Vec::new(),
@@ -533,7 +535,7 @@ pub fn set_resolution_debug(filter: Option<ResolutionDebugFilter>) {
 pub fn take_resolution_debug_events() -> Vec<String> {
     RESOLUTION_DEBUG
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .as_mut()
         .map(|d| std::mem::take(&mut d.events))
         .unwrap_or_default()
@@ -544,7 +546,7 @@ pub fn take_resolution_debug_events() -> Vec<String> {
 fn resolution_debug_matches(label: &str) -> bool {
     RESOLUTION_DEBUG
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .as_ref()
         .is_some_and(|d| (d.filter)(label))
 }
@@ -564,14 +566,16 @@ fn resolution_debug_wanted(owner: &Label, types: &[ToolchainTypeRequest]) -> boo
 
 /// Records `key` as reported; false when it already was.
 fn resolution_debug_first(key: String) -> bool {
-    let mut guard = RESOLUTION_DEBUG.lock().unwrap_or_else(|e| e.into_inner());
+    let mut guard = RESOLUTION_DEBUG
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     guard.as_mut().is_some_and(|d| d.seen.insert(key))
 }
 
 fn resolution_debug_emit(message: String) {
     if let Some(d) = RESOLUTION_DEBUG
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .as_mut()
     {
         d.events.push(message);
@@ -1345,7 +1349,7 @@ fn resolve_toolchains_lazy_impl(
     if toolchain_debug_enabled() {
         let log = TOOLCHAIN_DEBUG_LOG
             .lock()
-            .unwrap_or_else(|e| e.into_inner());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         missing_descriptions.push_str(&format!(
             "\nZEL_TOOLCHAIN_DEBUG ({} entries):\n{}",
             log.len(),
@@ -1519,7 +1523,7 @@ pub fn resolve_toolchains(
     if toolchain_debug_enabled() {
         let log = TOOLCHAIN_DEBUG_LOG
             .lock()
-            .unwrap_or_else(|e| e.into_inner());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         missing_descriptions.push_str(&format!(
             "\nZEL_TOOLCHAIN_DEBUG ({} entries):\n{}",
             log.len(),
