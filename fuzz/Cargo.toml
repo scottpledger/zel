@@ -1,0 +1,37 @@
+[package]
+name = "zel-fuzz"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+# Standalone workspace: fuzzing needs nightly + libFuzzer and must not affect the main
+# workspace's lockfile or `cargo build --workspace`.
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+zel-bzlmod = { path = "../crates/zel-bzlmod" }
+
+[[bin]]
+name = "archive_extract"
+path = "fuzz_targets/archive_extract.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "codecs"
+path = "fuzz_targets/codecs.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "netrc"
+path = "fuzz_targets/netrc.rs"
+test = false
+doc = false
+bench = false

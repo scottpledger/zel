@@ -545,6 +545,9 @@ pub struct RemoteOptions {
     /// `--remote_download_symlink_template`: when non-empty, downloaded output files are replaced
     /// by symlinks to this template (`{hash}` / `{size_bytes}` expanded).
     pub download_symlink_template: String,
+    /// `--experimental_remote_mark_tool_inputs`: mark persistent-worker tool inputs with the
+    /// `bazel_tool_input` node property and send a `persistentWorkerKey` platform property.
+    pub mark_tool_inputs: bool,
     /// `--remote_print_execution_messages`.
     pub print_execution_messages: ExecutionMessagePrintMode,
     pub download_mode: DownloadMode,
@@ -631,6 +634,7 @@ impl Default for RemoteOptions {
             accept_cached: true,
             require_cached: false,
             download_symlink_template: String::new(),
+            mark_tool_inputs: false,
             print_execution_messages: ExecutionMessagePrintMode::Failure,
             download_mode: DownloadMode::TopLevel,
             headers: vec![],
@@ -856,6 +860,7 @@ impl RemoteOptions {
             o.download_symlink_template = v;
         }
         o.require_cached = b("experimental_remote_require_cached", false)?;
+        o.mark_tool_inputs = b("experimental_remote_mark_tool_inputs", false)?;
         if let Some(v) = src.last("remote_print_execution_messages") {
             o.print_execution_messages = match v.to_ascii_lowercase().as_str() {
                 "failure" => ExecutionMessagePrintMode::Failure,
@@ -1771,6 +1776,20 @@ mod tests {
         assert_eq!(o.digest_fn, DigestFn::Blake3);
         assert_eq!(o.default_exec_properties["OSFamily"], "linux");
         assert_eq!(o.disk_cache.as_deref(), Some("/tmp/dc"));
+    }
+
+    #[test]
+    fn mark_tool_inputs_flag() {
+        let o = RemoteOptions::from_source(&options_from_args(&[
+            "--experimental_remote_mark_tool_inputs",
+        ]))
+        .unwrap();
+        assert!(o.mark_tool_inputs);
+        assert!(
+            !RemoteOptions::from_source(&options_from_args(&[]))
+                .unwrap()
+                .mark_tool_inputs
+        );
     }
 
     #[test]
