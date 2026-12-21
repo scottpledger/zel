@@ -78,6 +78,8 @@ pub struct SandboxOptions {
     /// (`WindowsSandboxUtil`). When unset, the Windows runner isolates through its sandbox
     /// directory and the Job Object of the in-process wrapper only.
     pub windows_sandbox_path: Option<String>,
+    /// The Docker client and `--experimental_docker_*` options of the `docker` runner.
+    pub docker: Option<crate::docker::DockerOptions>,
 }
 
 impl Default for SandboxOptions {
@@ -105,6 +107,7 @@ impl Default for SandboxOptions {
             process_wrapper_path: None,
             linux_sandbox_path: None,
             windows_sandbox_path: None,
+            docker: None,
         }
     }
 }
@@ -158,6 +161,8 @@ pub enum SandboxKind {
     Linux,
     /// `WindowsSandboxedSpawnRunner` (`--experimental_use_windows_sandbox`).
     Windows,
+    /// `DockerSandboxedSpawnRunner` (`--experimental_enable_docker_sandbox`).
+    Docker,
 }
 
 impl SandboxKind {
@@ -167,6 +172,7 @@ impl SandboxKind {
             SandboxKind::Darwin => "darwin-sandbox",
             SandboxKind::Linux => "linux-sandbox",
             SandboxKind::Windows => "windows-sandbox",
+            SandboxKind::Docker => "docker",
         }
     }
 }
@@ -1903,6 +1909,20 @@ pub fn resolve_additional_mounts(
 /// `HardlinkedSandboxedSpawn.copyFile`: resolves symlinks, hardlinks regular files (falling back
 /// to a full file copy when hardlinking fails or `force_copy_for_debug` is true), and recursively
 /// walks directories hardlinking each child.
+/// Copies a sandbox input (a file, or a directory tree) to `dest`.
+fn copy_input(src: &Path, dest: &Path) -> io::Result<()> {
+    if src.is_dir() {
+        std::fs::create_dir_all(dest)?;
+        for entry in std::fs::read_dir(src)? {
+            let entry = entry?;
+            copy_input(&entry.path(), &dest.join(entry.file_name()))?;
+        }
+        Ok(())
+    } else {
+        std::fs::copy(src, dest).map(|_| ())
+    }
+}
+
 fn materialize_hardlinked_input(
     src: &Path,
     dest: &Path,
@@ -2299,12 +2319,15 @@ impl SandboxRunner {
         )?;
 
         let mut writable = self.always_writable.clone();
-        let extra = io_context(
-            self.writable_dirs(&sandbox_exec_root, &env),
-            "resolving writable sandbox directories",
-            &sandbox_exec_root,
-        )?;
-        writable.extend(extra.iter().cloned());
+        // The Docker runner mounts only the sandbox execroot: it has no writable directories.
+        if self.kind != SandboxKind::Docker {
+            let extra = io_context(
+                self.writable_dirs(&sandbox_exec_root, &env),
+                "resolving writable sandbox directories",
+                &sandbox_exec_root,
+            )?;
+            writable.extend(extra.iter().cloned());
+        }
 
         let input_map = spawn
             .build_input_mapping(&PathFragment::empty())
@@ -2393,6 +2416,9 @@ impl SandboxRunner {
                                 }
                             }
                             materialize_hardlinked_input(src, &dest, self.options.debug)?;
+                        } else if self.kind == SandboxKind::Docker {
+                            // `CopyingSandboxedSpawn`: links would not resolve inside the container.
+                            io_context(copy_input(src, &dest), "copying sandbox input", &dest)?;
                         } else {
                             #[cfg(unix)]
                             io_context(
@@ -2618,13 +2644,17 @@ impl SandboxRunner {
             .clone()
             .or_else(|| spawn.process_wrapper_path.clone())
             .or_else(|| {
-                if matches!(self.kind, SandboxKind::ProcessWrapper | SandboxKind::Darwin) {
+                if matches!(
+                    self.kind,
+                    SandboxKind::ProcessWrapper | SandboxKind::Darwin | SandboxKind::Docker
+                ) {
                     find_process_wrapper_binary(&self.exec_root)
                 } else {
                     None
                 }
             });
         let mut external_pw_used = false;
+        let mut docker_container: Option<String> = None;
         if self.kind == SandboxKind::ProcessWrapper {
             if let Some(pw) = pw_bin.as_deref() {
                 let b = PwCommandLineBuilder {
@@ -2679,6 +2709,95 @@ impl SandboxRunner {
             ];
             full.extend(argv);
             argv = full;
+        } else if self.kind == SandboxKind::Docker {
+            let fail = |msg: String| {
+                if !self.options.debug {
+                    let _ = self.delete_sandbox_tree(&layout.sandbox_path);
+                }
+                let mut r = mk(
+                    SpawnStatus::ExecutionFailed,
+                    1,
+                    Vec::new(),
+                    format!("{msg}\n").into_bytes(),
+                );
+                r.failure_message = Some(msg);
+                Ok(r)
+            };
+            let Some(docker) = self.options.docker.as_ref() else {
+                return fail("docker sandboxing is not configured".to_string());
+            };
+            let image = crate::docker::docker_container_from_spawn(
+                &spawn.execution_info,
+                &docker.default_exec_properties,
+            )
+            .unwrap_or_else(|| docker.default_image.clone());
+            if image.is_empty() {
+                return fail(format!(
+                    "Cannot execute {} mnemonic with Docker, because no image could be found in the remote_execution_properties of the platform and no default image was set via --experimental_docker_image",
+                    spawn.mnemonic
+                ));
+            }
+            let (uid, gid) = crate::docker::current_uid_gid();
+            let workspace = self
+                .exec_root
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "_main".into());
+            let image = match crate::docker::get_or_create_customized_image(
+                docker,
+                &image,
+                &workspace,
+                uid,
+                gid,
+                &self.client_env,
+                &self.exec_root,
+            ) {
+                Ok(i) => i,
+                Err(e) => return fail(e),
+            };
+            let container = format!(
+                "zel-{}-{id}-{:x}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_nanos())
+            );
+            let builder = crate::docker::DockerCommandLineBuilder {
+                docker_client: docker.client.to_string_lossy().into_owned(),
+                image_name: image,
+                command_arguments: argv.clone(),
+                sandbox_exec_root: layout.sandbox_exec_root.clone(),
+                environment_variables: env.clone(),
+                create_network_namespace: !self.allow_network(spawn),
+                uuid: Some(container.clone()),
+                uid,
+                gid,
+                command_id: String::new(),
+                privileged: docker.privileged,
+                additional_mounts: self.options.mount_pairs.clone(),
+            };
+            let docker_argv = match builder.build() {
+                Ok(a) => a,
+                Err(e) => return fail(e),
+            };
+            // Without an external process-wrapper binary the in-process wrapper supervises the
+            // client (timeout, kill delay and statistics).
+            if let Some(pw) = pw_bin.as_deref() {
+                argv = PwCommandLineBuilder {
+                    wrapper: pw.to_string(),
+                    args: docker_argv,
+                    timeout: timeout_dur,
+                    kill_delay: Some(spawn.kill_delay.unwrap_or(self.kill_delay)),
+                    stats_path: Some(stats_path.to_string_lossy().into_owned()),
+                    graceful_sigterm: graceful,
+                    ..Default::default()
+                }
+                .build();
+                external_pw_used = true;
+            } else {
+                argv = docker_argv;
+            }
+            docker_container = Some(container);
         } else if self.kind == SandboxKind::Linux {
             let user_mounts = match resolve_additional_mounts(
                 &self.options.mount_pairs,
@@ -2940,7 +3059,26 @@ impl SandboxRunner {
             ..Default::default()
         };
         let cwd = layout.sandbox_exec_root.to_string_lossy().into_owned();
-        let outcome = process_wrapper::run(&opt, Some(&env), Some(&cwd));
+        // Docker gets the spawn's environment through `-e`; the client itself runs with the
+        // client environment (it may need `HOME` and `PATH` for credentials).
+        let run_env = if self.kind == SandboxKind::Docker {
+            &self.client_env
+        } else {
+            &env
+        };
+        let outcome = process_wrapper::run(&opt, Some(run_env), Some(&cwd));
+        // A cancelled or failed `docker run` can leave a container that was created but never
+        // started; `--rm` does not remove those.
+        if let (Some(container), Some(docker)) = (&docker_container, &self.options.docker) {
+            if !matches!(&outcome, Ok(o) if !o.cancelled) {
+                crate::docker::remove_containers(
+                    &docker.client,
+                    std::slice::from_ref(container),
+                    &self.client_env,
+                    &self.exec_root,
+                );
+            }
+        }
         // `verifyPostCondition`: remove the spawn's cgroup right away (Linux caps the number of
         // memory controllers at 65535).
         if let Some(f) = &self.cgroup_factory {

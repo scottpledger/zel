@@ -104,7 +104,6 @@ Rows link to the tracking issue; closed issues are removed from this list when t
 | Sandbox | cgroups, async tree deletion, sandbox base and network | [#140](https://github.com/scottpledger/zel/issues/140) |
 | Sandbox | `process-wrapper` and `linux-sandbox` CLI parsing, mount order | [#138](https://github.com/scottpledger/zel/issues/138) |
 | Sandbox | `--reuse_sandbox_directories`, hermetic Linux sandbox | [#65](https://github.com/scottpledger/zel/issues/65) |
-| Sandbox | Docker sandbox strategy | [#116](https://github.com/scottpledger/zel/issues/116) |
 | Workers | allowlist, in-memory tracking, lifecycle eviction, hardened sandboxing | [#139](https://github.com/scottpledger/zel/issues/139) |
 | Remote | REAPI client, cache, transport gaps | [#141](https://github.com/scottpledger/zel/issues/141) |
 | Remote | persisted lease expiry is refreshed on the next action check rather than at each extension; remote repo contents cache downloads eagerly and has no recorded-inputs entry chain | [#64](https://github.com/scottpledger/zel/issues/64) |

@@ -16473,7 +16473,7 @@ Category rule: `src/test/` unit, integration, shell, Python, native, and test-su
 - Zel counterpart: `none`
 - Verdict: missing
 - Differences:
-  - [P2] With `--experimental_enable_docker_sandbox`, `--experimental_docker_verbose`, and `--spawn_strategy=docker`, Bazel registers a Docker spawn strategy (after `docker info` succeeds) and runs the genrule in that image. Zel never registers a `docker` strategy, so `--spawn_strategy=docker` fails as an unknown strategy. `--experimental_enable_docker_sandbox` and `--experimental_docker_verbose` are parsed and then ignored.
+  - [P2] With `--experimental_enable_docker_sandbox`, `--experimental_docker_verbose`, and `--spawn_strategy=docker`, Bazel registers a Docker spawn strategy (after `docker info` succeeds) and runs the genrule in that image. Zel does the same.
   - [P2] When the execution platform’s `remote_execution_properties` includes `container-image: docker://bad_platform_container`, that image is used and `--remote_default_exec_properties=container-image=docker://bad_flag_container` is ignored. The build fails, and the log contains `bad_platform_container` (the `docker://` prefix is stripped before Docker is invoked). Zel does not read a platform’s `remote_execution_properties` for a container image, so this override never happens.
   - [P2] With no platform container, the same `--remote_default_exec_properties` value supplies `bad_flag_container`, the build fails, and the log contains that name. Zel applies `--remote_default_exec_properties` only as remote-execution platform properties, not as the image for a local Docker sandbox.
 

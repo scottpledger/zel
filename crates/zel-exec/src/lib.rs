@@ -633,6 +633,12 @@ impl ExecRuntime {
                     None => return Err("windows-sandbox is not available".into()),
                 }
             }
+            strategy::StrategyKind::Docker => {
+                match self.sandbox_runner(zel_sandbox::sandbox::SandboxKind::Docker) {
+                    Some(r) => r.exec_with(spawn, hooks),
+                    None => return Err("docker is not available".into()),
+                }
+            }
             strategy::StrategyKind::ProcessWrapperSandbox => {
                 match self.sandbox_runner(zel_sandbox::sandbox::SandboxKind::ProcessWrapper) {
                     Some(r) => r.exec_with(spawn, hooks),

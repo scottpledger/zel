@@ -27,6 +27,7 @@ use zel_options::ParsedCommandOptions;
 use zel_packages::{AttrValue, Target};
 use zel_remote::options::{DownloadMode, OptionSource, RemoteOptions};
 use zel_remote::spawn_runner::{LocalSpawnRunner, RemoteSpawnRunner};
+use zel_sandbox::docker as sandbox_docker;
 use zel_sandbox::sandbox::{self, SandboxKind, SandboxOptions, SandboxRunner};
 use zel_sandbox::worker::{self as worker, WorkerOptions, WorkerPool, WorkerSpawnRunner};
 use zel_vfs::{FileSystem, PathFragment};
@@ -241,6 +242,44 @@ fn resolve_windows_sandbox(
     Ok(should_use_windows_sandbox(mode, &path)?.then_some(path))
 }
 
+/// `SandboxModule`: the Docker sandbox is enabled by `--experimental_enable_docker_sandbox` when
+/// a `docker` client is on the client's `PATH` and `docker info` works.
+fn resolve_docker(
+    parsed: &ParsedCommandOptions,
+    client_env: Option<&BTreeMap<String, String>>,
+    default_exec_properties: &BTreeMap<String, String>,
+) -> Option<sandbox_docker::DockerOptions> {
+    if !opt_bool(parsed, "experimental_enable_docker_sandbox", false) {
+        return None;
+    }
+    let verbose = opt_bool(parsed, "experimental_docker_verbose", false);
+    let mut options = sandbox_docker::DockerOptions {
+        client: PathBuf::new(),
+        default_image: opt_last(parsed, "experimental_docker_image").unwrap_or_default(),
+        privileged: opt_bool(parsed, "experimental_docker_privileged", false),
+        use_customized_images: opt_bool(parsed, "experimental_docker_use_customized_images", true),
+        verbose,
+        default_exec_properties: default_exec_properties.clone(),
+    };
+    // Without a client environment (flag validation only) the client cannot be located: assume
+    // it exists so that `--spawn_strategy=docker` is not rejected before the real lookup.
+    let Some(env) = client_env else {
+        return Some(options);
+    };
+    let Some(client) = zel_exec::strategy::find_docker_client(env) else {
+        if verbose {
+            eprintln!("ERROR: Docker sandboxing is disabled, because no docker client was found on the PATH");
+        }
+        return None;
+    };
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    if !sandbox_docker::is_supported(&client, env, &cwd, verbose) {
+        return None;
+    }
+    options.client = client;
+    Some(options)
+}
+
 pub(crate) fn exec_config_with_env(
     parsed: &ParsedCommandOptions,
     client_env: Option<&BTreeMap<String, String>>,
@@ -335,6 +374,8 @@ pub(crate) fn exec_config_with_env(
             .then(PathBuf::new),
     };
     av.windows_sandbox = windows_sandbox.is_some();
+    let docker = resolve_docker(parsed, client_env, &remote.default_exec_properties);
+    av.docker = docker.is_some();
     let any_sandbox =
         av.linux_sandbox || av.darwin_sandbox || av.process_wrapper_sandbox || av.windows_sandbox;
     if !any_sandbox && strategy_opts.spawn_strategy.is_empty() {
@@ -490,6 +531,7 @@ pub(crate) fn exec_config_with_env(
             false,
         ),
         windows_sandbox_path: windows_sandbox.map(|p| p.to_string_lossy().into_owned()),
+        docker,
         ..Default::default()
     };
     for p in sandbox_opts
@@ -986,6 +1028,21 @@ pub(crate) fn build_runtime(
                 Some(cfg.kill_delay),
             ));
         }
+    }
+    if cfg
+        .sandbox
+        .docker
+        .as_ref()
+        .is_some_and(|d| !d.client.as_os_str().is_empty())
+    {
+        runners.push(SandboxRunner::new(
+            SandboxKind::Docker,
+            &exec_root,
+            &sandbox_base,
+            cfg.sandbox.clone(),
+            client_env.clone(),
+            Some(cfg.kill_delay),
+        ));
     }
     let host = HostResources::detect();
     let resources = ResourceManager::from_options(&cfg.local_resources, cfg.local_test_jobs, &host)
@@ -6786,6 +6843,55 @@ mod remote_setup_error_tests {
         );
         // Flag validation without a client environment does not probe for the binary.
         assert!(exec_config(&parse(&["--experimental_use_windows_sandbox=yes"])).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn docker_sandbox_requires_the_flag_and_a_working_client() {
+        use super::{exec_config, exec_config_with_env};
+        use std::collections::BTreeMap;
+        use std::os::unix::fs::PermissionsExt;
+        use zel_options::ParsedCommandOptions;
+        let parse = |args: &[&str]| {
+            let a: Vec<String> = args.iter().map(std::string::ToString::to_string).collect();
+            ParsedCommandOptions::parse_for_command("build", &a).unwrap()
+        };
+        // Without the flag `docker` is not a registered strategy.
+        let err = exec_config(&parse(&["--spawn_strategy=docker"]))
+            .err()
+            .expect("docker is unavailable without the flag");
+        assert!(err.contains("docker"), "{err}");
+        // Flag validation alone does not probe for the client.
+        assert!(exec_config(&parse(&[
+            "--experimental_enable_docker_sandbox",
+            "--spawn_strategy=docker"
+        ]))
+        .is_ok());
+
+        // A client whose `docker info` fails disables the sandbox; a working one enables it with
+        // the `--experimental_docker_*` options.
+        let dir = std::env::temp_dir().join(format!("zel-docker-cfg-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let client = dir.join("docker");
+        let env = BTreeMap::from([("PATH".to_string(), dir.to_string_lossy().into_owned())]);
+        let flags = [
+            "--experimental_enable_docker_sandbox",
+            "--experimental_docker_image=img:1",
+            "--experimental_docker_privileged",
+            "--noexperimental_docker_use_customized_images",
+        ];
+        std::fs::write(&client, "#!/bin/sh\nexit 1\n").unwrap();
+        std::fs::set_permissions(&client, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let cfg = exec_config_with_env(&parse(&flags), Some(&env)).unwrap();
+        assert!(cfg.sandbox.docker.is_none());
+        std::fs::write(&client, "#!/bin/sh\nexit 0\n").unwrap();
+        let cfg = exec_config_with_env(&parse(&flags), Some(&env)).unwrap();
+        let docker = cfg.sandbox.docker.expect("docker sandbox enabled");
+        assert_eq!(docker.client, client);
+        assert_eq!(docker.default_image, "img:1");
+        assert!(docker.privileged);
+        assert!(!docker.use_customized_images);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
