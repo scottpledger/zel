@@ -717,6 +717,22 @@ fn cc_create_compile_action(st: &Arc<CtxState>, pos: &[Value], kw: &BTreeMap<Str
         return err("create_cc_compile_action: no outputs");
     }
 
+    // `CppCompileAction.createSpawn`: the `.d` file is parsed in-process after the compile, so with
+    // `--experimental_inmemory_dotd_files` (default true) a remote strategy must hand back its
+    // contents in memory (`ExecutionRequirements.REMOTE_EXECUTION_INLINE_OUTPUTS`).
+    if let Some(dotd) = cc_kw(pos, kw, 100, "dotd_file").and_then(artifact_of) {
+        let inmemory = st
+            .cfg
+            .options
+            .get("experimental_inmemory_dotd_files")
+            .is_none_or(|v| v == "true" || v == "1");
+        if inmemory {
+            exec_reqs
+                .entry("internal-inline-outputs".to_string())
+                .or_insert_with(|| dotd.exec_path.path_string().to_string());
+        }
+    }
+
     let param_file = if fc.is_enabled("compiler_param_file") {
         let primary = output_file.as_ref().unwrap_or(&outputs[0]);
         Some(crate::action::ParamFileInfo {
@@ -2716,6 +2732,58 @@ mod cc_native_tests {
                 "windows mismatch for {path}"
             );
         }
+    }
+
+    #[test]
+    fn inmemory_dotd_files_ask_remote_strategies_to_inline_the_dotd_file() {
+        let label = Label::parse_canonical("//pkg:dotd").unwrap();
+        let tool = test_struct(vec![("path", Value::String("toolchain/clang".into()))]);
+        let compile_ac = test_struct(vec![
+            ("action_name", Value::String("c++-compile".into())),
+            ("enabled", Value::Bool(true)),
+            ("tools", mk_list(vec![tool])),
+        ]);
+        let tf = Arc::new(ToolchainFeatures::new(&[], &[compile_ac], &[], "", &|_| None).unwrap());
+        let fc = cc_features::register(
+            cc_features::KIND_FEATURE_CONFIGURATION,
+            tf.configure(&tf.default_features_and_action_configs()).unwrap(),
+        );
+        let vars = cc_features::make_variables(None, BTreeMap::new());
+        let src_file = Artifact::source(PathFragment::create("pkg/a.cc"), label.clone());
+        let object = Artifact::derived("k8-fastbuild", PathFragment::create("pkg/a.o"), label.clone());
+        let dotd = Artifact::derived("k8-fastbuild", PathFragment::create("pkg/a.d"), label.clone());
+
+        let requirements = |option: Option<&str>, with_dotd: bool| {
+            let mut cfg = BuildConfigurationKey::target("k8", "fastbuild");
+            if let Some(value) = option {
+                cfg.options
+                    .insert("experimental_inmemory_dotd_files".into(), value.into());
+            }
+            let mut st_inner = Arc::try_unwrap(cc_test_ctx_state(&label)).ok().unwrap();
+            st_inner.cfg = cfg;
+            let st = Arc::new(st_inner);
+            let mut kw = BTreeMap::from([
+                ("feature_configuration".to_string(), fc.clone()),
+                ("compile_build_variables".to_string(), vars.clone()),
+                ("source".to_string(), file_value(&src_file)),
+                ("output_file".to_string(), file_value(&object)),
+            ]);
+            if with_dotd {
+                kw.insert("dotd_file".to_string(), file_value(&dotd));
+            }
+            cc_create_compile_action(&st, &[], &kw).unwrap();
+            let actions = st.actions.lock().unwrap().clone();
+            actions[0].execution_requirements.clone()
+        };
+
+        // Default (true): the `.d` file is inlined.
+        assert_eq!(
+            requirements(None, true).get("internal-inline-outputs").map(String::as_str),
+            Some(dotd.exec_path.path_string())
+        );
+        // Explicitly off, or no `.d` file: nothing is requested.
+        assert!(!requirements(Some("false"), true).contains_key("internal-inline-outputs"));
+        assert!(!requirements(None, false).contains_key("internal-inline-outputs"));
     }
 
     #[test]
