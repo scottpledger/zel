@@ -717,10 +717,21 @@ jobs:
       github.event_name != 'pull_request' ||
       github.event.pull_request.draft == false ||
       contains(github.event.pull_request.labels.*.name, 'windows-compat')
-    runs-on: windows-latest
+    # Opt-in self-hosted Windows runner (labels: self-hosted, Windows, X64, zel-windows): set the
+    # repository variable WINDOWS_RUNNER=self to use it. Fork PRs always use the hosted runner (see the
+    # macOS security note above: this is routing, not a security boundary).
+    runs-on: ${{ (vars.WINDOWS_RUNNER == 'self' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && fromJSON('["self-hosted","Windows","zel-windows"]') || 'windows-latest' }}
     continue-on-error: true
     timeout-minutes: 60
     steps:
+      - name: Clean up stale Bazel servers (self-hosted)
+        if: runner.environment == 'self-hosted'
+        shell: pwsh
+        run: |
+          Get-Process bazel,java -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+          Remove-Item -Recurse -Force C:\bo -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force C:\bo | Out-Null
+
       - name: Checkout repository
         uses: actions/checkout@v4
 
