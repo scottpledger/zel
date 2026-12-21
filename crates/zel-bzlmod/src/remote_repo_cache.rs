@@ -48,6 +48,27 @@ pub type Factory =
     fn(&ParsedCommandOptions) -> Result<Option<Arc<dyn RemoteRepoContentsCache>>, String>;
 
 static FACTORY: OnceLock<Factory> = OnceLock::new();
+static ENABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Records `--experimental_remote_repo_contents_cache`, a startup option, from the server's
+/// startup arguments (`--flag`, `--flag=<bool>` or `--noflag`; the last one wins).
+pub fn set_enabled_from_startup_options(startup: &[String]) {
+    let mut on = false;
+    for a in startup {
+        match a.as_str() {
+            "--experimental_remote_repo_contents_cache"
+            | "--experimental_remote_repo_contents_cache=true"
+            | "--experimental_remote_repo_contents_cache=yes"
+            | "--experimental_remote_repo_contents_cache=1" => on = true,
+            "--noexperimental_remote_repo_contents_cache"
+            | "--experimental_remote_repo_contents_cache=false"
+            | "--experimental_remote_repo_contents_cache=no"
+            | "--experimental_remote_repo_contents_cache=0" => on = false,
+            _ => {}
+        }
+    }
+    ENABLED.store(on, std::sync::atomic::Ordering::SeqCst);
+}
 
 fn registry() -> &'static Mutex<HashMap<PathBuf, Arc<dyn RemoteRepoContentsCache>>> {
     static R: OnceLock<Mutex<HashMap<PathBuf, Arc<dyn RemoteRepoContentsCache>>>> = OnceLock::new();
@@ -61,7 +82,7 @@ pub fn set_factory(f: Factory) {
 /// Records (or clears) the cache of `output_base` for the command with `parsed` options.
 pub(crate) fn configure(output_base: &Path, parsed: &ParsedCommandOptions) {
     let cache = match (
-        parsed.get_bool("experimental_remote_repo_contents_cache") == Some(true),
+        ENABLED.load(std::sync::atomic::Ordering::SeqCst),
         FACTORY.get(),
     ) {
         (true, Some(f)) => f(parsed).ok().flatten(),
@@ -81,4 +102,26 @@ pub(crate) fn configure(output_base: &Path, parsed: &ParsedCommandOptions) {
 
 pub fn get(output_base: &Path) -> Option<Arc<dyn RemoteRepoContentsCache>> {
     registry().lock().ok()?.get(output_base).cloned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn startup_flag_last_occurrence_wins() {
+        let enabled = |a: &[&str]| {
+            let v: Vec<String> = a.iter().map(ToString::to_string).collect();
+            set_enabled_from_startup_options(&v);
+            ENABLED.load(std::sync::atomic::Ordering::SeqCst)
+        };
+        assert!(!enabled(&[]));
+        assert!(enabled(&["--experimental_remote_repo_contents_cache"]));
+        assert!(!enabled(&[
+            "--experimental_remote_repo_contents_cache",
+            "--noexperimental_remote_repo_contents_cache"
+        ]));
+        assert!(enabled(&["--experimental_remote_repo_contents_cache=true"]));
+        assert!(!enabled(&[]));
+    }
 }

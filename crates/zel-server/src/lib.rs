@@ -853,6 +853,7 @@ impl BlazeRuntime {
             .iter()
             .map(|o| String::from_utf8_lossy(&o.option).into_owned())
             .collect();
+        zel_bzlmod::remote_repo_cache::set_enabled_from_startup_options(&startup);
         // `CommandLogModule`: tee the command's output into `command.log` while it runs.
         // The log file itself is created lazily (output base layout is ensured at the end of the
         // command, as before): creating `execroot` & co. before the command ran changes how the
