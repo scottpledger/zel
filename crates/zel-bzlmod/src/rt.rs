@@ -40,6 +40,10 @@ pub struct ExternalOptions {
     pub experimental_repository_ctx_execute_wasm: bool,
     pub isolated_extension_usages: bool,
     pub experimental_sibling_repository_layout: bool,
+    /// `--experimental_repo_remote_exec`.
+    pub experimental_repo_remote_exec: bool,
+    /// The remote executor of `--experimental_repo_remote_exec`, when one is configured.
+    pub repo_remote_executor: Option<Arc<dyn crate::repo_remote_exec::RepoRemoteExecutor>>,
     pub incompatible_enable_deprecated_label_apis: bool,
     pub incompatible_stop_exporting_language_modules: bool,
     pub incompatible_enable_proto_toolchain_resolution: bool,
@@ -74,6 +78,8 @@ impl Default for ExternalOptions {
             experimental_repository_ctx_execute_wasm: false,
             isolated_extension_usages: false,
             experimental_sibling_repository_layout: false,
+            experimental_repo_remote_exec: false,
+            repo_remote_executor: None,
             incompatible_enable_deprecated_label_apis: true,
             incompatible_stop_exporting_language_modules: false,
             incompatible_enable_proto_toolchain_resolution: true,
@@ -117,6 +123,8 @@ pub struct RuleDef {
     pub local: bool,
     pub environ: Vec<String>,
     pub configure: bool,
+    /// `repository_rule(remotable = True)`.
+    pub remotable: bool,
     /// Canonical label of the defining bzl file and exported symbol name.
     pub bzl_file: String,
     pub name: String,
@@ -2004,10 +2012,20 @@ impl Rt {
         let Some(implementation) = implementation else {
             return err("repository_rule() missing 1 required positional argument: implementation");
         };
-        // `@Param(name = "remotable", enableOnlyWithFlag = EXPERIMENTAL_REPO_REMOTE_EXEC)`; the flag is off.
-        if kw.contains_key("remotable") {
-            return err("in call to repository_rule(), parameter 'remotable' is experimental and thus unavailable with the current flags. It may be enabled by setting --experimental_repo_remote_exec");
-        }
+        // `@Param(name = "remotable", enableOnlyWithFlag = EXPERIMENTAL_REPO_REMOTE_EXEC)`.
+        let remotable = match kw.get("remotable") {
+            None => false,
+            Some(_) if !self.opts.experimental_repo_remote_exec => {
+                return err("in call to repository_rule(), parameter 'remotable' is experimental and thus unavailable with the current flags. It may be enabled by setting --experimental_repo_remote_exec");
+            }
+            Some(Value::Bool(b)) => *b,
+            Some(other) => {
+                return err(format!(
+                    "in call to repository_rule(), parameter 'remotable' got value of type '{}', want 'bool'",
+                    other.type_name()
+                ))
+            }
+        };
         let mut attrs = self.attrs_from_kw(kw.get("attrs"))?;
         for (n, _) in &attrs {
             if matches!(n.as_str(), "name" | "tags" | "deprecation" | "visibility") {
@@ -2020,6 +2038,19 @@ impl Rt {
         if !user_has_repo_mapping {
             attrs.push((
                 "repo_mapping".into(),
+                AttrDef {
+                    kind: "string_dict".into(),
+                    default: None,
+                    mandatory: false,
+                    values: vec![],
+                    allow_empty: true,
+                },
+            ));
+        }
+        if remotable && !attrs.iter().any(|(n, _)| n == "exec_properties") {
+            // `BaseRuleClasses.execPropertiesAttribute`: where the remote platform comes from.
+            attrs.push((
+                "exec_properties".into(),
                 AttrDef {
                     kind: "string_dict".into(),
                     default: None,
@@ -2059,6 +2090,7 @@ impl Rt {
                 .map(zel_starlark::Value::to_string_list)
                 .unwrap_or_default(),
             configure,
+            remotable,
             bzl_file: String::new(),
             name: String::new(),
         };
