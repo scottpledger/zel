@@ -204,7 +204,7 @@ pub(crate) const MAX_OVERLAPPED_ROOTS: usize = 256;
 /// Whether this build may overlap execution with analysis. Skymeld itself must be effective, and
 /// the build must not use a feature that needs the whole analysis result before any action runs:
 /// top-level aspects, extra actions, remote execution or caching, workspace status commands,
-/// `--check_up_to_date`, `--subcommands`, per-test/coverage post-processing, or several package
+/// `--check_up_to_date`, `--subcommands`, coverage, or several package
 /// roots, or more than [`MAX_OVERLAPPED_ROOTS`] top-level targets. Everything else keeps the
 /// sequential path.
 pub(crate) fn can_overlap(
@@ -215,7 +215,7 @@ pub(crate) fn can_overlap(
     root_count: usize,
 ) -> bool {
     if !skymeld_effective
-        || command != "build"
+        || !matches!(command, "build" | "test" | "run")
         || !workspace_is_only_package_root
         || root_count > MAX_OVERLAPPED_ROOTS
     {
@@ -599,11 +599,13 @@ mod tests {
     #[test]
     fn plain_builds_overlap() {
         assert!(overlap("build", &["//a:b"], true));
+        assert!(overlap("test", &["//a:b"], true));
+        assert!(overlap("run", &["//a:b"], true));
     }
 
     #[test]
     fn features_needing_the_whole_analysis_do_not_overlap() {
-        assert!(!overlap("test", &["//a:b"], true));
+        assert!(!overlap("coverage", &["//a:b"], true));
         assert!(!overlap("build", &["//a:b"], false));
         assert!(!overlap("build", &["--nobuild", "//a:b"], true));
         assert!(!overlap("build", &["--subcommands", "//a:b"], true));

@@ -16,7 +16,7 @@
 //! `google.bytestream`, `google.longrunning` and `google.rpc` messages used by Bazel's remote
 //! client. Field numbers follow `remote_execution.proto` in `third_party/remoteapis`.
 //!
-//! Messages are declared with the [`message!`] macro, which derives a proto3 encoder/decoder
+//! Messages are declared with the `message!` macro, which derives a proto3 encoder/decoder
 //! from a `number name: type` field list. Default-valued scalar fields are omitted on encode
 //! (canonical proto3 serialization, which is what Bazel's Java protobuf emits and therefore what
 //! Action/Command digests are computed over). Unknown fields are skipped on decode.
@@ -51,7 +51,7 @@ pub trait Message: Default + Sized {
     }
 }
 
-/// A protobuf field type usable inside [`message!`].
+/// A protobuf field type usable inside `message!`.
 pub trait Field {
     fn encode_field(&self, num: u32, buf: &mut Vec<u8>);
     fn decode_field(

@@ -1,5 +1,6 @@
 #![cfg(unix)]
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::sync::Arc;
 use zel_proto::command_server::{ExecRequest, RunRequest};
@@ -31,9 +32,7 @@ fn shell_loads(rel: &str, content: &str) -> String {
     let mut out = String::new();
     for name in ["sh_binary", "sh_test", "sh_library"] {
         if content.contains(&format!("{name}(")) && !content.contains(&format!("\"{name}\")")) {
-            out.push_str(&format!(
-                "load(\"@rules_shell//shell:{name}.bzl\", \"{name}\")\n"
-            ));
+            let _ = writeln!(out, "load(\"@rules_shell//shell:{name}.bzl\", \"{name}\")");
         }
     }
     out.push_str(content);

@@ -1310,7 +1310,7 @@ pub struct DownloadRequest {
     pub auth: BTreeMap<String, BTreeMap<String, String>>,
     pub executable: bool,
     pub canonical_id: String,
-    /// Used in error messages ("Failed to download <context>: download is disabled.").
+    /// Used in error messages ("Failed to download `<context>`: download is disabled.").
     pub context: String,
     /// Optional archive type (`gz`, `tgz`, `tar.gz`, ...) used to suppress double gunzip.
     pub archive_type: String,

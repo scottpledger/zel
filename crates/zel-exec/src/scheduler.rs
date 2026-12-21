@@ -1977,7 +1977,7 @@ fn action_result_info(
             stdout: o.stdout.clone(),
             stderr: o.stderr.clone(),
             error: None,
-            spawn_status: o.spawn_status.unwrap_or_default().to_string(),
+            spawn_status: o.spawn_status,
             spawn_digest: o.spawn_digest.clone(),
             executor_hostname: o.executor_hostname.clone(),
         },

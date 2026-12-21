@@ -3,6 +3,7 @@
 //! and prints Bazel's test summary.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use zel_analysis::{Artifact, ConfiguredTarget, Runfiles};
@@ -759,9 +760,9 @@ fn format_worker_memory_and_recency(memory_kb: u64, now_ms: u64, last_start_ms: 
     let minutes = diff_seconds / 60;
     let mut s = format!("{}MB, last action ", memory_kb / 1024);
     if minutes > 0 {
-        s.push_str(&format!("{minutes}m "));
+        let _ = write!(s, "{minutes}m ");
     }
-    s.push_str(&format!("{}s ago, ", diff_seconds - 60 * minutes));
+    let _ = write!(s, "{}s ago, ", diff_seconds - 60 * minutes);
     s
 }
 
@@ -779,24 +780,25 @@ pub fn worker_metrics_text(output_base: &str) -> String {
     let now_ms = zel_events::now_millis().max(0) as u64;
     let mut out = String::new();
     for r in rows {
-        out.push_str(&format!(
+        let _ = write!(
+            out,
             "- pid {}, {} (hash: {:x}), ",
             r.pid, r.mnemonic, r.key_hash
-        ));
+        );
         if let (Some(rss), Some(start)) = (
             crate::sys::process_resident_bytes(r.pid),
             r.last_action_start_ms,
         ) {
             out.push_str(&format_worker_memory_and_recency(rss / 1024, now_ms, start));
         }
-        out.push_str(&format!("executed {} actions, ", r.actions_executed));
+        let _ = write!(out, "executed {} actions, ", r.actions_executed);
         if r.sandboxed {
             out.push_str("sandboxed, ");
         }
         if r.multiplex {
             out.push_str("multiplexed, ");
         }
-        out.push_str(&format!("id {}\n", r.worker_id));
+        let _ = writeln!(out, "id {}", r.worker_id);
     }
     out
 }
@@ -1226,7 +1228,7 @@ pub(crate) fn action_execution_salt(parsed: &ParsedCommandOptions) -> String {
     }
     let mut salt = format!("remote_cache_enabled={cache_enabled}");
     for (k, v) in &props {
-        salt.push_str(&format!(";{k}={v}"));
+        let _ = write!(salt, ";{k}={v}");
     }
     salt
 }
@@ -3469,7 +3471,7 @@ pub(crate) fn run_tests(
                     .join("baseline_coverage.dat");
             let mut content = String::new();
             for src in &sources {
-                content.push_str(&format!("SF:{src}\nend_of_record\n"));
+                let _ = write!(content, "SF:{src}\nend_of_record\n");
             }
             baseline_content.push_str(&content);
             let rel = baseline_file
@@ -4196,7 +4198,7 @@ pub(crate) fn run_tests(
             }
             let mut s = format!("FLAKY: {} (Summary)\n", j.label);
             for log in &logs {
-                s.push_str(&format!("      {}\n", log.display()));
+                let _ = writeln!(s, "      {}", log.display());
             }
             err_buf.extend_from_slice(s.as_bytes());
         } else if !r.status.is_passed() {
@@ -4208,13 +4210,14 @@ pub(crate) fn run_tests(
                 );
                 if j.spec.runs_per_test <= 1 {
                     for idx in 1..r.attempts.len() {
-                        s.push_str(&format!(
-                            "      {}\n",
+                        let _ = writeln!(
+                            s,
+                            "      {}",
                             j.spec
                                 .test_log_dir
                                 .join(format!("test_attempts/attempt_{idx}.log"))
                                 .display()
-                        ));
+                        );
                     }
                 }
                 err_buf.extend_from_slice(s.as_bytes());
@@ -4278,23 +4281,23 @@ pub(crate) fn run_tests(
                                 .spec
                                 .test_log_dir
                                 .join(format!("run_{run_idx}_of_{}", j.spec.runs_per_test));
-                            s.push_str(&format!("      {}\n", run_dir.join("test.log").display()));
+                            let _ = writeln!(s, "      {}", run_dir.join("test.log").display());
                             for att in 1..j.spec.flaky_attempts {
                                 let att_log =
                                     run_dir.join(format!("test_attempts/attempt_{att}.log"));
                                 if att_log.exists() {
-                                    s.push_str(&format!("      {}\n", att_log.display()));
+                                    let _ = writeln!(s, "      {}", att_log.display());
                                 }
                             }
                         }
                     } else {
-                        s.push_str(&format!("      {}\n", r.log_path.display()));
+                        let _ = writeln!(s, "      {}", r.log_path.display());
                         for idx in 1..r.attempts.len() {
                             let att_log = j
                                 .spec
                                 .test_log_dir
                                 .join(format!("test_attempts/attempt_{idx}.log"));
-                            s.push_str(&format!("      {}\n", att_log.display()));
+                            let _ = writeln!(s, "      {}", att_log.display());
                         }
                     }
                     err_buf.extend_from_slice(s.as_bytes());
@@ -4941,7 +4944,7 @@ pub(crate) fn run_tests(
                 .and_then(|sc| sc.materialization_error.as_ref())
             {
                 report_failed = true;
-                gen_msgs.push_str(&format!("ERROR: {err}\n"));
+                let _ = writeln!(gen_msgs, "ERROR: {err}");
                 true
             } else {
                 false
@@ -4958,7 +4961,7 @@ pub(crate) fn run_tests(
                     if let Some(res) = res {
                         if let Some(e) = &res.io_error {
                             report_failed = true;
-                            gen_msgs.push_str(&format!("ERROR: {loc}: {e}\n"));
+                            let _ = writeln!(gen_msgs, "ERROR: {loc}: {e}");
                             continue;
                         }
                         if let Some(o) = &res.outcome {
@@ -4998,13 +5001,13 @@ pub(crate) fn run_tests(
                         out_file.to_string_lossy().into_owned(),
                     ));
                 }
-                gen_msgs.push_str(&format!("INFO: LCOV coverage report is located at {}/bazel-out/_coverage/{rep}\n and execpath is bazel-out/_coverage/{rep}\n", input.execroot.path_string()));
+                let _ = write!(gen_msgs, "INFO: LCOV coverage report is located at {}/bazel-out/_coverage/{rep}\n and execpath is bazel-out/_coverage/{rep}\n", input.execroot.path_string());
                 if gen_ct.is_none()
                     && std::fs::metadata(out_file)
                         .map(|m| m.len() == 0)
                         .unwrap_or(true)
                 {
-                    gen_msgs.push_str(&format!("INFO: From Coverage report generation:\n{}\nWARNING: There was no coverage found.\n", java_log_header("com.google.devtools.coverageoutputgenerator.Main runWithArgs", false)));
+                    let _ = write!(gen_msgs, "INFO: From Coverage report generation:\n{}\nWARNING: There was no coverage found.\n", java_log_header("com.google.devtools.coverageoutputgenerator.Main runWithArgs", false));
                 }
             }
             live_out.extend_from_slice(gen_msgs.as_bytes());
@@ -5283,7 +5286,7 @@ pub(crate) fn run_tests(
             }
             let mut shown_label = display_label(canonical_label, input.main_mapping);
             if with_config {
-                shown_label.push_str(&format!(" ({})", mnemonic_of(canonical_label, nth)));
+                let _ = write!(shown_label, " ({})", mnemonic_of(canonical_label, nth));
             }
             let label: &String = canonical_label;
             match r {

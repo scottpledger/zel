@@ -7,6 +7,7 @@
 
 use crate::exec_phase::{opt_last, ParsedSource};
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::sync::{Arc, Mutex};
 use zel_analysis::BuildConfigurationKey;
 use zel_options::ParsedCommandOptions;
@@ -259,10 +260,10 @@ impl CacheSession {
                 summary.failed
             );
             for (label, bytes) in &summary.entries {
-                report.push_str(&format!("{bytes}\t{label}\n"));
+                let _ = writeln!(report, "{bytes}\t{label}");
             }
             for note in &summary.notes {
-                report.push_str(&format!("# {note}\n"));
+                let _ = writeln!(report, "# {note}");
             }
             let _ = std::fs::write(path, report);
         }

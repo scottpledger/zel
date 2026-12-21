@@ -17,6 +17,7 @@
 
 use crate::{writeln_bytes, BlazeRuntime};
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use zel_options::ParsedCommandOptions;
 use zel_util::ExitCode;
 
@@ -116,9 +117,11 @@ fn json_str(s: &str) -> String {
             '\u{c}' => o.push_str("\\f"),
             // Gson's HTML-safe escaping (`GsonBuilder.disableHtmlEscaping` is not used).
             '<' | '>' | '&' | '=' | '\'' | '\u{2028}' | '\u{2029}' => {
-                o.push_str(&format!("\\u{:04x}", c as u32))
+                let _ = write!(o, "\\u{:04x}", c as u32);
             }
-            c if (c as u32) < 0x20 => o.push_str(&format!("\\u{:04x}", c as u32)),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(o, "\\u{:04x}", c as u32);
+            }
             c => o.push(c),
         }
     }
@@ -265,7 +268,7 @@ impl BlazeRuntime {
             );
             let mut frags = String::new();
             for (f, opts) in zel_analysis::build_options::CONFIG_FRAGMENTS {
-                frags.push_str(&format!("{f}: [{}], ", opts.join(",")));
+                let _ = write!(frags, "{f}: [{}], ", opts.join(","));
             }
             writeln_bytes(out, &format!("Fragments: {frags}"));
             for (f, opts) in &c.fragments {

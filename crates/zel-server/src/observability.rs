@@ -18,6 +18,7 @@
 
 use crate::exec_phase::{opt_all, opt_last};
 use std::collections::HashSet;
+use std::fmt::Write as _;
 use std::sync::Arc;
 use std::time::Instant;
 use zel_analysis::ConfiguredTarget;
@@ -865,12 +866,12 @@ impl ActionListener for ActionObserver {
                     _ => "local".into(),
                 },
                 cache_hit: r.cache_hit,
-                status: if !r.spawn_status.is_empty() {
-                    r.spawn_status.clone()
+                status: if r.spawn_status.is_some() {
+                    r.spawn_status
                 } else if r.exit_code == 0 {
-                    String::new()
+                    None
                 } else {
-                    "NON_ZERO_EXIT".into()
+                    Some(zel_util::spawn_status::SpawnFailureStatus::NonZeroExit)
                 },
                 exit_code: r.exit_code,
                 total_time_ms: Some(r.wall_time_ms as i64),
@@ -1219,6 +1220,27 @@ impl BuildObserver {
         let critical_path_profiling =
             parse_bool("experimental_enable_critical_path_profiling", true);
         let stats_summary = parse_bool("experimental_stats_summary", false);
+        // `WorkspaceRuleModule.beforeCommand`: the log of repository / extension operations is
+        // created up front, relative to the client's working directory.
+        {
+            let log_path = get("experimental_workspace_rules_log_file").filter(|p| !p.is_empty());
+            let opened = match log_path {
+                Some(p) => {
+                    let base = if working_dir.is_empty() {
+                        workspace_dir
+                    } else {
+                        working_dir
+                    };
+                    // `PathFragmentConverter` already expanded a leading `~` with the client's home.
+                    let full = std::path::Path::new(base).join(p);
+                    zel_bzlmod::workspace_log::set_log_file(Some(&full)).map_err(|e| e.to_string())
+                }
+                None => zel_bzlmod::workspace_log::set_log_file(None).map_err(|e| e.to_string()),
+            };
+            if let Err(e) = opened {
+                setup_errors.push(e);
+            }
+        }
         // `ExecutionGraphModule` (build only): the log is written to the output base unless
         // `--experimental_execution_graph_log_path` names another file.
         let execution_graph = if command == "build" {
@@ -2117,11 +2139,12 @@ impl BuildObserver {
                 if let Some(i) = rest.rfind(", ") {
                     let tail = &rest[i + 2..];
                     if tail.ends_with(" total action") || tail.ends_with(" total actions") {
-                        out.push_str(&format!(
+                        let _ = write!(
+                            out,
                             "INFO: Build completed{}{}",
                             &rest[..i],
                             &line[body.len()..]
-                        ));
+                        );
                         continue;
                     }
                 }
@@ -2288,6 +2311,7 @@ impl BuildObserver {
         }
         // Stop collecting once loading is over; the recorder is read for the BEP below.
         crate::package_metrics::remove_listener();
+        let _ = zel_bzlmod::workspace_log::set_log_file(None);
         // `PackageMetricsModule.afterCommand` -> `ExtremaPackageMetricsRecorder.loadingFinished`.
         for line in self.package_metrics.lock().unwrap().log_lines() {
             let _ = zel_exec::layout::append_server_log(

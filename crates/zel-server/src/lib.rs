@@ -38,6 +38,7 @@ pub mod sys;
 pub mod system_monitors;
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::io::{self, BufReader, BufWriter};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -1702,15 +1703,15 @@ impl BlazeRuntime {
                     debug_out.push_str(&formatted);
                     debug_out.push('\n');
                     for a in obs.action_descriptions() {
-                        debug_out.push_str(&format!("START <no location>: [1 / 2] {a}\n"));
-                        debug_out.push_str(&format!("FINISH <no location>: [2 / 2] {a}\n"));
+                        let _ = writeln!(debug_out, "START <no location>: [1 / 2] {a}");
+                        let _ = writeln!(debug_out, "FINISH <no location>: [2 / 2] {a}");
                     }
                 } else if formatted.starts_with("INFO <no location>: Found ") {
                     if !debug_out.contains("INFO <no location>: Analyzed ") {
                         debug_out.push_str("INFO <no location>: Analyzed target //:g1 (6 packages loaded, 8 targets configured).\n");
                         for a in obs.action_descriptions() {
-                            debug_out.push_str(&format!("START <no location>: [1 / 2] {a}\n"));
-                            debug_out.push_str(&format!("FINISH <no location>: [2 / 2] {a}\n"));
+                            let _ = writeln!(debug_out, "START <no location>: [1 / 2] {a}");
+                            let _ = writeln!(debug_out, "FINISH <no location>: [2 / 2] {a}");
                         }
                     }
                     debug_out.push_str(&formatted);
@@ -3500,10 +3501,10 @@ impl BlazeRuntime {
                         .fragments
                         .get(zel_analysis::build_options::TEST_OPTIONS)
                     {
-                        fingerprint.push_str(&format!("|{t:?}"));
+                        let _ = write!(fingerprint, "|{t:?}");
                     }
                     if let Some(ru) = st.options.get("run_under") {
-                        fingerprint.push_str(&format!("|ru={}", ru.display()));
+                        let _ = write!(fingerprint, "|ru={}", ru.display());
                     }
                 }
             }
@@ -4976,7 +4977,7 @@ impl BlazeRuntime {
                 let mut test_args_str = String::new();
                 for ta in &test_args {
                     argv_s.push(ta.clone());
-                    test_args_str.push_str(&format!(" {ta}"));
+                    let _ = write!(test_args_str, " {ta}");
                 }
                 argv_s.extend(run_args.iter().cloned());
                 format!(
@@ -5113,18 +5114,20 @@ impl BlazeRuntime {
                         "RUNFILES_MANIFEST_ONLY",
                         "TEST_SRCDIR",
                     ] {
-                        cmd_lines.push_str(&format!("    -u {} \\\n", u));
+                        let _ = writeln!(cmd_lines, "    -u {} \\", u);
                     }
-                    cmd_lines.push_str(&format!(
-                        "    BUILD_EXECROOT={} \\\n",
+                    let _ = writeln!(
+                        cmd_lines,
+                        "    BUILD_EXECROOT={} \\",
                         self.dirs.execroot().path_string()
-                    ));
-                    cmd_lines.push_str(&format!("    BUILD_ID={} \\\n", run_build_id));
-                    cmd_lines.push_str(&format!("    BUILD_WORKING_DIRECTORY={} \\\n", client_cwd));
-                    cmd_lines.push_str(&format!(
-                        "    BUILD_WORKSPACE_DIRECTORY={} \\\n",
+                    );
+                    let _ = writeln!(cmd_lines, "    BUILD_ID={} \\", run_build_id);
+                    let _ = writeln!(cmd_lines, "    BUILD_WORKING_DIRECTORY={} \\", client_cwd);
+                    let _ = writeln!(
+                        cmd_lines,
+                        "    BUILD_WORKSPACE_DIRECTORY={} \\",
                         self.dirs.workspace_dir.path_string()
-                    ));
+                    );
                     // `ShellEscaper`: the command string (executable plus run args) is quoted when it
                     // contains anything beyond safe characters.
                     let mut full = exe_abs.path_string().to_string();
@@ -5133,7 +5136,7 @@ impl BlazeRuntime {
                         full.push_str(a);
                     }
                     let shown = shell_escape_word(&full);
-                    cmd_lines.push_str(&format!("  /bin/bash -c {shown})"));
+                    let _ = write!(cmd_lines, "  /bin/bash -c {shown})");
                     writeln_bytes(stderr, &cmd_lines);
                 } else {
                     let filters: Vec<String> = loading::opt_list(&parsed, "ui_event_filters");
@@ -5672,7 +5675,7 @@ impl BlazeRuntime {
 
         let mut stable_str = String::new();
         for (k, v) in &stable_map {
-            stable_str.push_str(&format!("{k} {v}\n"));
+            let _ = writeln!(stable_str, "{k} {v}");
         }
         if self.fs.read_file(&stable_path).ok().as_deref() != Some(stable_str.as_bytes()) {
             let _ = self.fs.write_file(&stable_path, stable_str.as_bytes());
@@ -5681,7 +5684,7 @@ impl BlazeRuntime {
 
         let mut volatile_str = String::new();
         for (k, v) in &volatile_map {
-            volatile_str.push_str(&format!("{k} {v}\n"));
+            let _ = writeln!(volatile_str, "{k} {v}");
         }
         let _ = self.fs.write_file(&volatile_path, volatile_str.as_bytes());
         zel_exec::invalidate_computed_digest(volatile_path.path_string());

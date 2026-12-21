@@ -493,6 +493,7 @@ pub(crate) fn exit_from_code(code: i32) -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fmt::Write as _;
     use zel_vfs::InMemoryFileSystem;
 
     fn runtime(files: &[(&str, &str)]) -> BlazeRuntime {
@@ -1078,7 +1079,7 @@ mod tests {
     fn order_output_no_streams_through_live_sink() {
         let mut build = String::new();
         for i in 0..400 {
-            build.push_str(&format!("filegroup(name = 'a_long_target_name_{i:04}')\n"));
+            let _ = writeln!(build, "filegroup(name = 'a_long_target_name_{i:04}')");
         }
         let rt = runtime(&[("pkg/BUILD", &build)]);
         let baseline = run(&rt, &["query", "--order_output=no", "//pkg:all"]);
