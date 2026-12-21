@@ -2660,6 +2660,8 @@ pub struct BepOptions {
     pub tls_client_certificate: Option<String>,
     pub tls_client_key: Option<String>,
     pub tls_authority_override: Option<String>,
+    /// `--grpc_tcp_keepalive*` (`None` when `--nogrpc_tcp_keepalive`).
+    pub tcp_keepalive: Option<zel_remote::transport::TcpKeepalive>,
     pub google_default_credentials: bool,
     pub google_credentials: Option<String>,
     pub google_auth_scopes: Vec<String>,
@@ -2839,6 +2841,22 @@ impl BepOptions {
             tls_client_certificate: nonempty(get("tls_client_certificate")),
             tls_client_key: nonempty(get("tls_client_key")),
             tls_authority_override: nonempty(get("tls_authority_override")),
+            tcp_keepalive: b("grpc_tcp_keepalive", true).then(|| {
+                let mut ka = zel_remote::transport::TcpKeepalive::default();
+                if let Some(d) = get("grpc_tcp_keepalive_time").and_then(|v| parse_bes_duration(&v))
+                {
+                    ka.time = d;
+                }
+                if let Some(d) =
+                    get("grpc_tcp_keepalive_interval").and_then(|v| parse_bes_duration(&v))
+                {
+                    ka.interval = d;
+                }
+                if let Some(n) = get("grpc_tcp_keepalive_count").and_then(|v| v.parse().ok()) {
+                    ka.count = n;
+                }
+                ka
+            }),
             google_default_credentials: b("google_default_credentials", false),
             google_credentials: nonempty(get("google_credentials")),
             google_auth_scopes: split_comma_keywords(get_all("google_auth_scopes")),

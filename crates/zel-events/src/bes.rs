@@ -773,6 +773,7 @@ impl BesConfig {
                 client_certificate: o.tls_client_certificate.as_ref().map(PathBuf::from),
                 client_key: o.tls_client_key.as_ref().map(PathBuf::from),
                 authority_override: o.tls_authority_override.clone(),
+                tcp_keepalive: o.tcp_keepalive,
             },
             google_default_credentials: o.google_default_credentials,
             google_credentials: o.google_credentials.clone(),

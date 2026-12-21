@@ -1387,6 +1387,7 @@ dependencies = [
 name = "zel-remote"
 version = "0.0.1"
 dependencies = [
+ "libc",
  "rsa",
  "rustls",
  "rustls-native-certs",

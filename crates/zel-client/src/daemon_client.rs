@@ -854,6 +854,7 @@ fn channel_for(addr: &str, timeout: Duration) -> Option<Channel> {
             port: port.parse().ok()?,
             connect_timeout: timeout,
             authority_override: None,
+            tcp_keepalive: None,
         }),
         1,
         vec![],
