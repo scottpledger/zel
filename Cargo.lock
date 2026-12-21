@@ -1593,6 +1593,7 @@ dependencies = [
 name = "zel-exec"
 version = "0.0.1"
 dependencies = [
+ "criterion",
  "zel-analysis",
  "zel-bzlmod",
  "zel-cmdline",
