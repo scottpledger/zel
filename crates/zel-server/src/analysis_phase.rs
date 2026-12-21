@@ -1659,6 +1659,7 @@ impl BlazeRuntime {
                                 ) {
                                     out_roots.push(Some(ct));
                                 }
+                                flush_toolchain_resolution_debug(stderr);
                             }
                         }
                         let execroot = self.dirs.execroot();

@@ -1134,6 +1134,22 @@ fn resolve_toolchains_lazy_impl(
         })
         .collect::<Result<_, _>>()?;
 
+    if wanted {
+        // `PlatformKeys.filterPlatform`: execution platforms removed by `exec_compatible_with`
+        // (also for requests that name no toolchain types).
+        for ep in exec_platforms.iter().filter(|_| trace) {
+            for cv in &ecw {
+                if !platform_has_value(ep, cv) {
+                    resolution_debug_emit(format!(
+                        "ToolchainResolution: Removed execution platform {} from available execution platforms, it is missing constraint {}",
+                        platform_label(ep).canonical_form(),
+                        cv.label.canonical_form()
+                    ));
+                }
+            }
+        }
+    }
+
     if types.is_empty() {
         for ep in &exec_platforms {
             if platform_allows_toolchain(ep, None) && satisfies(ep, &ecw) {
@@ -1177,18 +1193,6 @@ fn resolve_toolchains_lazy_impl(
         .collect();
 
     if wanted {
-        // `PlatformKeys.filterPlatform`: execution platforms removed by `exec_compatible_with`.
-        for ep in exec_platforms.iter().filter(|_| trace) {
-            for cv in &ecw {
-                if !platform_has_value(ep, cv) {
-                    resolution_debug_emit(format!(
-                        "ToolchainResolution: Removed execution platform {} from available execution platforms, it is missing constraint {}",
-                        platform_label(ep).canonical_form(),
-                        cv.label.canonical_form()
-                    ));
-                }
-            }
-        }
         let available: Vec<Arc<ConfiguredTarget>> = exec_platforms
             .iter()
             .filter(|ep| satisfies(ep, &ecw))
