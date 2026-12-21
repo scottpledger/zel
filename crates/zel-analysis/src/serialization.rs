@@ -508,6 +508,7 @@ impl Encode for ConfiguredTarget {
         self.actual_testonly.encode(w)?;
         self.is_late_bound_alias.encode(w)?;
         self.created_in_symbolic_macro.encode(w)?;
+        self.for_dependency_resolution.encode(w)?;
         self.warnings.encode(w)?;
         self.required_defines.encode(w)?;
         self.alias_targets.encode(w)?;
@@ -616,6 +617,7 @@ impl Decode for ConfiguredTarget {
             actual_testonly: Decode::decode(r)?,
             is_late_bound_alias: Decode::decode(r)?,
             created_in_symbolic_macro: Decode::decode(r)?,
+            for_dependency_resolution: Decode::decode(r)?,
             warnings: Decode::decode(r)?,
             required_defines: Decode::decode(r)?,
             alias_targets: Decode::decode(r)?,
