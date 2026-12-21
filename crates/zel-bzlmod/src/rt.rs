@@ -108,7 +108,7 @@ impl ExternalOptions {
 
 #[derive(Clone)]
 pub struct AttrDef {
-    pub kind: String,
+    pub kind: crate::model::AttrKind,
     pub default: Option<AttrVal>,
     pub mandatory: bool,
     pub values: Vec<AttrVal>,
@@ -479,25 +479,6 @@ pub fn opaque_struct_value(fields: Vec<(&str, Value)>, class: &str) -> Value {
         m.insert(k.to_string(), v);
     }
     Value::Struct(Arc::new(StructValue::new_opaque(m, class)))
-}
-
-fn attr_kinds() -> &'static [&'static str] {
-    &[
-        "string",
-        "int",
-        "bool",
-        "string_list",
-        "int_list",
-        "string_dict",
-        "string_list_dict",
-        "label",
-        "label_list",
-        "label_keyed_string_dict",
-        "output",
-        "output_list",
-        "string_keyed_label_dict",
-        "label_list_dict",
-    ]
 }
 
 fn host_globals() -> Vec<&'static str> {
@@ -1015,7 +996,7 @@ impl Rt {
                 .insert(n.to_string(), Value::BuiltinFunction(format!("host:{n}")));
         }
         let mut attr_fields = BTreeMap::new();
-        for k in attr_kinds() {
+        for k in crate::model::AttrKind::ALL {
             attr_fields.insert(
                 k.to_string(),
                 Value::BuiltinFunction(format!("host:attr.{k}")),
@@ -1964,8 +1945,11 @@ impl Rt {
             let Some(kind) = s.fields.get("_attr_type").and_then(|k| k.as_str()) else {
                 return err("attrs must be created with attr.*()");
             };
+            let Ok(kind) = kind.parse() else {
+                return err("attrs must be created with attr.*()");
+            };
             let def = AttrDef {
-                kind: kind.to_string(),
+                kind,
                 default: match s.fields.get("default") {
                     Some(Value::None) | None => None,
                     Some(x) => Some(AttrVal::from_value(x)),
@@ -2094,7 +2078,7 @@ impl Rt {
             attrs.push((
                 "repo_mapping".into(),
                 AttrDef {
-                    kind: "string_dict".into(),
+                    kind: crate::model::AttrKind::StringDict,
                     default: None,
                     mandatory: false,
                     values: vec![],
@@ -2107,7 +2091,7 @@ impl Rt {
             attrs.push((
                 "exec_properties".into(),
                 AttrDef {
-                    kind: "string_dict".into(),
+                    kind: crate::model::AttrKind::StringDict,
                     default: None,
                     mandatory: false,
                     values: vec![],

@@ -443,6 +443,81 @@ impl RepoSpec {
     }
 }
 
+/// The `attr.<kind>` constructors available to repository rules and module extensions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AttrKind {
+    String,
+    Int,
+    Bool,
+    StringList,
+    IntList,
+    StringDict,
+    StringListDict,
+    Label,
+    LabelList,
+    LabelKeyedStringDict,
+    Output,
+    OutputList,
+    StringKeyedLabelDict,
+    LabelListDict,
+}
+
+impl AttrKind {
+    pub const ALL: [AttrKind; 14] = [
+        Self::String,
+        Self::Int,
+        Self::Bool,
+        Self::StringList,
+        Self::IntList,
+        Self::StringDict,
+        Self::StringListDict,
+        Self::Label,
+        Self::LabelList,
+        Self::LabelKeyedStringDict,
+        Self::Output,
+        Self::OutputList,
+        Self::StringKeyedLabelDict,
+        Self::LabelListDict,
+    ];
+
+    /// The `attr.<name>` function name.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::String => "string",
+            Self::Int => "int",
+            Self::Bool => "bool",
+            Self::StringList => "string_list",
+            Self::IntList => "int_list",
+            Self::StringDict => "string_dict",
+            Self::StringListDict => "string_list_dict",
+            Self::Label => "label",
+            Self::LabelList => "label_list",
+            Self::LabelKeyedStringDict => "label_keyed_string_dict",
+            Self::Output => "output",
+            Self::OutputList => "output_list",
+            Self::StringKeyedLabelDict => "string_keyed_label_dict",
+            Self::LabelListDict => "label_list_dict",
+        }
+    }
+}
+
+impl std::fmt::Display for AttrKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for AttrKind {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, String> {
+        Self::ALL
+            .into_iter()
+            .find(|k| k.as_str() == s)
+            .ok_or_else(|| format!("unknown attr kind '{s}'"))
+    }
+}
+
 pub const HTTP_BZL: &str = "@bazel_tools//tools/build_defs/repo:http.bzl";
 pub const GIT_BZL: &str = "@bazel_tools//tools/build_defs/repo:git.bzl";
 pub const LOCAL_BZL: &str = "@bazel_tools//tools/build_defs/repo:local.bzl";
