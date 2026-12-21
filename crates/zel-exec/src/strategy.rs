@@ -699,6 +699,11 @@ impl SpawnStrategyRegistry {
         })
     }
 
+    /// Whether a remote executor is configured (`RemoteModule.shouldEnableRemoteExecution`).
+    pub fn remote_exec_enabled(&self) -> bool {
+        self.remote_exec
+    }
+
     /// `SpawnStrategy.canExec` including the registry-dependent `remote`, `worker`, and `dynamic` ones.
     pub fn can_exec(&self, kind: StrategyKind, spawn: &Spawn) -> bool {
         match kind {

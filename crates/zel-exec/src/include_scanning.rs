@@ -582,19 +582,23 @@ fn resolve_include(
         } else {
             execroot.get_relative(&candidate)
         };
-        match cache.exists(&absolute) {
-            Ok(false) => continue,
-            Err(error) => {
-                return Err(IncludeScanError(format!(
-                    "cannot check include {}: {error}",
-                    candidate
-                )))
-            }
-            Ok(true) => {}
-        }
         let relative = candidate
             .relative_to(execroot)
             .unwrap_or_else(|_| candidate.clone());
+        // A declared input always exists for the action, even when it lives only in the remote
+        // cache and is not visible on the local file system.
+        if !declared.contains(&relative) {
+            match cache.exists(&absolute) {
+                Ok(false) => continue,
+                Err(error) => {
+                    return Err(IncludeScanError(format!(
+                        "cannot check include {}: {error}",
+                        candidate
+                    )))
+                }
+                Ok(true) => {}
+            }
+        }
         if !declared.contains(&relative) {
             return Err(IncludeScanError(format!(
                 "include resolves outside declared inputs: {candidate}"
@@ -686,6 +690,10 @@ pub fn should_extract_remotely(size: Option<u64>, threshold: u64) -> bool {
 pub struct ThresholdIncludeExtractor<'a> {
     pub threshold: u64,
     pub remote: &'a dyn IncludeExtractor,
+    /// Also parse files that are readable locally, so a computed include still forces the full
+    /// input set. Off when extraction runs as a remote spawn: reading a generated header locally
+    /// would download it, which is what remote extraction avoids (Bazel trusts `grep-includes`).
+    pub parse_readable_locally: bool,
 }
 
 impl IncludeExtractor for ThresholdIncludeExtractor<'_> {
@@ -702,7 +710,7 @@ impl IncludeExtractor for ThresholdIncludeExtractor<'_> {
         if should_extract_remotely(size, self.threshold) {
             // grep-includes only reports literal includes. When the file is readable locally,
             // keep the conservative check so computed includes still force the full input set.
-            let mut directives = if size.is_some() {
+            let mut directives = if size.is_some() && self.parse_readable_locally {
                 LocalIncludeExtractor.extract(fs, execroot, path)?
             } else {
                 Vec::new()
@@ -1425,6 +1433,7 @@ mod tests {
         let extractor = ThresholdIncludeExtractor {
             threshold: 8,
             remote: &remote,
+            parse_readable_locally: true,
         };
         let found = scan_transitive_includes_with(
             &fs,
@@ -1438,6 +1447,60 @@ mod tests {
         .unwrap();
         assert!(found.contains(&PathFragment::create("remote.h")));
         assert!(found.contains(&PathFragment::create("local.h")));
+    }
+
+    struct RemoteOnlyExtractor;
+    impl IncludeExtractor for RemoteOnlyExtractor {
+        fn extract(
+            &self,
+            _: &dyn FileSystem,
+            _: &PathFragment,
+            path: &PathFragment,
+        ) -> Result<Vec<IncludeDirective>, IncludeScanError> {
+            // Only `src.cc` has includes; a local read of anything would be a bug.
+            if path.path_string() == "src.cc" {
+                parse_grep_includes_output("\"a.h\n")
+            } else {
+                Ok(Vec::new())
+            }
+        }
+    }
+
+    #[test]
+    fn declared_remote_only_headers_win_over_later_local_candidates() {
+        // `first/a.h` exists only in the remote cache (declared, not on disk); a same-named
+        // local header on a later search path must not take its place.
+        let fs = InMemoryFileSystem::default();
+        for dir in ["/workspace/first", "/workspace/second"] {
+            fs.create_directory_and_parents(&PathFragment::create(dir))
+                .unwrap();
+        }
+        fs.write_file(&PathFragment::create("/workspace/second/a.h"), b"")
+            .unwrap();
+        let root = PathFragment::create("/workspace");
+        let roots = vec![PathFragment::create("src.cc")];
+        let inputs = vec![
+            roots[0].clone(),
+            PathFragment::create("first/a.h"),
+            PathFragment::create("second/a.h"),
+        ];
+        let extractor = ThresholdIncludeExtractor {
+            threshold: 0,
+            remote: &RemoteOnlyExtractor,
+            parse_readable_locally: false,
+        };
+        let found = scan_transitive_includes_with(
+            &fs,
+            &root,
+            &["cc".into(), "-Ifirst".into(), "-Isecond".into()],
+            &roots,
+            &inputs,
+            &IncludeHints::empty(),
+            &extractor,
+        )
+        .unwrap();
+        assert!(found.contains(&PathFragment::create("first/a.h")));
+        assert!(!found.contains(&PathFragment::create("second/a.h")));
     }
 
     #[test]
@@ -1719,6 +1782,7 @@ mod tests {
         let extractor = ThresholdIncludeExtractor {
             threshold: 0,
             remote: &remote,
+            parse_readable_locally: true,
         };
         assert!(scan_transitive_includes_with(
             &fs,
