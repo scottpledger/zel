@@ -678,7 +678,9 @@ fn trace_single_resolution(
         let mut unresolvable = false;
         for setting in list_labels(f.get("target_settings")) {
             let Ok(st) = resolver.configured_target(&setting, cfg) else {
-                unresolvable = true;
+                // Selection stops at the first mismatch, so a later broken setting does not hide
+                // an earlier rejection.
+                unresolvable = non_matching.is_empty();
                 break;
             };
             if let Some(Value::ProviderInstance { fields, .. }) =
@@ -686,8 +688,9 @@ fn trace_single_resolution(
             {
                 if matches!(fields.get("errors"), Some(Value::List(e)) if !e.lock().unwrap().elements.is_empty())
                 {
-                    // Selection fails on this `config_setting`; there is nothing to trace.
-                    unresolvable = true;
+                    // Selection fails on this `config_setting`; there is nothing to trace
+                    // unless an earlier setting already rejected the toolchain.
+                    unresolvable = non_matching.is_empty();
                     break;
                 }
             }
@@ -1014,7 +1017,7 @@ pub(crate) fn resolve_toolchains_lazy(
     // `ToolchainResolutionFunction`: debugging is decided per resolution key and reported once.
     let trace = resolution_debug_wanted(owner, types)
         && resolution_debug_first(format!(
-            "{}|{}|{}|{}",
+            "{}|{}|{}|{}|{}",
             types
                 .iter()
                 .map(|t| format!(
@@ -1034,7 +1037,14 @@ pub(crate) fn resolve_toolchains_lazy(
                 .map(Label::canonical_form)
                 .collect::<Vec<_>>()
                 .join(","),
-            cfg.checksum()
+            cfg.checksum(),
+            // A requesting target selected by the debug filter traces every type, so it must not
+            // be suppressed by an earlier resolution that only matched by toolchain type.
+            if resolution_debug_matches(&owner.canonical_form()) {
+                owner.canonical_form()
+            } else {
+                String::new()
+            }
         ));
     let resolved = resolve_toolchains_lazy_impl(
         owner,
