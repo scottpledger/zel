@@ -429,18 +429,12 @@ impl BlazeRuntime {
                 return ExitCode::COMMAND_LINE_ERROR;
             }
         };
-        let for_command = parsed_cmd
-            .get_str("for_command")
-            .unwrap_or("build")
-            .to_string();
-        let policy_arg = parsed_cmd
-            .get_str("invocation_policy")
-            .unwrap_or("")
-            .to_string();
-        let canonicalize_policy = parsed_cmd.get_bool("canonicalize_policy").unwrap_or(false);
-        let include_defaults = parsed_cmd
-            .get_bool("experimental_include_default_values")
-            .unwrap_or(true);
+        let zel_options::typed::CanonicalizeFlagsOptions {
+            for_command,
+            invocation_policy: policy_arg,
+            canonicalize_policy,
+            include_default_values: include_defaults,
+        } = zel_options::typed::CanonicalizeFlagsOptions::from_parsed(&parsed_cmd);
         const BAZEL_COMMAND_ORDER: &[&str] = &[
             "mobile-install",
             "fetch",
