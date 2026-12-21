@@ -172,7 +172,9 @@ pub(crate) fn materialize() -> Result<PathFragment, String> {
     if dir.join("exports.bzl").exists() {
         return Ok(PathFragment::create(&dir.to_string_lossy()));
     }
-    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if !dir.join("exports.bzl").exists() {
         let seq = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let tmp = std::env::temp_dir().join(format!(

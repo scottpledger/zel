@@ -379,7 +379,7 @@ pub fn resolve_profile_path(
     command_is_build_like: bool,
 ) -> Option<(String, bool)> {
     let enabled = match generate_json_trace_profile
-        .map(|s| s.to_ascii_lowercase())
+        .map(str::to_ascii_lowercase)
         .as_deref()
     {
         Some("true" | "yes" | "1" | "t" | "y") => true,
@@ -493,7 +493,7 @@ fn thread_sort_index(name: &str) -> i64 {
     let digits: String = name
         .chars()
         .skip_while(|c| !c.is_ascii_digit())
-        .take_while(|c| c.is_ascii_digit())
+        .take_while(char::is_ascii_digit)
         .collect();
     let Ok(n) = digits.parse::<i64>() else {
         return 1_000_000;
@@ -1974,7 +1974,7 @@ mod tests {
                 .into_iter()
                 .collect();
         let o = ProfilerOptions::from_flags(
-            &|n| m.get(n).map(|s| s.to_string()),
+            &|n| m.get(n).map(std::string::ToString::to_string),
             &|n| {
                 if n == "experimental_profile_additional_tasks" {
                     vec!["vfs_stat,skyfunction".into()]
@@ -2035,7 +2035,7 @@ mod tests {
         .into_iter()
         .collect();
         let opts = ProfilerOptions::from_flags(
-            &|n| m.get(n).map(|s| s.to_string()),
+            &|n| m.get(n).map(std::string::ToString::to_string),
             &|_| vec![],
             "id",
             "/ob",

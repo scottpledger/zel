@@ -4,7 +4,7 @@ use zel_options::{
 };
 
 fn canon(args: &[&str]) -> Result<Vec<String>, String> {
-    let v: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+    let v: Vec<String> = args.iter().map(std::string::ToString::to_string).collect();
     canonicalize_flags(&v).map_err(|e| e.message)
 }
 

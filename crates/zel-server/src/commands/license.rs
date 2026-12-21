@@ -186,8 +186,8 @@ fn policy_for_command(p: &InvocationPolicy, command: &str) -> InvocationPolicy {
 
 fn walk_license_files(dir: &std::path::Path, file_names: &[&str], stdout: &mut Vec<u8>) {
     if let Ok(entries) = std::fs::read_dir(dir) {
-        let mut sorted_entries: Vec<_> = entries.filter_map(|e| e.ok()).collect();
-        sorted_entries.sort_by_key(|e| e.file_name());
+        let mut sorted_entries: Vec<_> = entries.filter_map(std::result::Result::ok).collect();
+        sorted_entries.sort_by_key(std::fs::DirEntry::file_name);
         for entry in sorted_entries {
             let path = entry.path();
             // Don't follow directory symlinks (cycle risk); `DirEntry::file_type` doesn't follow them.

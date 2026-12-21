@@ -121,8 +121,10 @@ pub fn analyze_target_with(
             let cycle_err = ACTIVE_PKG_GROUPS.with(|stack| {
                 let mut st = stack.borrow_mut();
                 if let Some(pos) = st.iter().position(|x| x == label) {
-                    let mut cyc: Vec<String> =
-                        st[pos..].iter().map(|l| l.canonical_form()).collect();
+                    let mut cyc: Vec<String> = st[pos..]
+                        .iter()
+                        .map(zel_cmdline::Label::canonical_form)
+                        .collect();
                     cyc.push(label.canonical_form());
                     return Some(format!("cycle in dependency graph: {}", cyc.join(" -> ")));
                 }
@@ -168,7 +170,7 @@ pub fn analyze_target_with(
                             .events
                             .iter()
                             .filter(|ev| ev.kind == zel_packages::lookup::EventKind::Error)
-                            .map(|ev| ev.render())
+                            .map(zel_packages::PackageEvent::render)
                             .collect();
                         lines.push(e.message);
                         lines.join("\n")
@@ -178,7 +180,7 @@ pub fn analyze_target_with(
                         .events
                         .iter()
                         .filter(|ev| ev.kind == zel_packages::lookup::EventKind::Error)
-                        .map(|ev| ev.render())
+                        .map(zel_packages::PackageEvent::render)
                         .collect();
                     return Err(format!(
                         "error loading package '{}': {}",
@@ -1021,7 +1023,7 @@ fn analyze_output_file(
             generator
                 .actions
                 .iter()
-                .flat_map(|a| a.outputs())
+                .flat_map(zel_analysis::ActionAnalysisMetadata::outputs)
                 .find(|a| {
                     a.root_relative_path == rel
                         || a.exec_path

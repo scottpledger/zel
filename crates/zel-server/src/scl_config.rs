@@ -199,7 +199,11 @@ mod tests {
 
     #[test]
     fn flags_go_before_the_residue_separator() {
-        let a = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let a = |v: &[&str]| {
+            v.iter()
+                .map(std::string::ToString::to_string)
+                .collect::<Vec<_>>()
+        };
         assert_eq!(
             splice_flags(&a(&["-c", "opt", "--", "//x"]), &a(&["--stamp"])),
             a(&["-c", "opt", "--stamp", "--", "//x"])

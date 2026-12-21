@@ -410,7 +410,9 @@ pub fn eval_universal_function_with_semantics(
         }
         "bool" => {
             let x = bind_1pos("bool", "x", pos_args, kw_args, true)?;
-            let b = x.map(|v| v.is_truthy()).unwrap_or(false);
+            let b = x
+                .map(crate::types::value::Value::is_truthy)
+                .unwrap_or(false);
             Ok(Some(Value::Bool(b)))
         }
         "dict" => {
@@ -639,7 +641,8 @@ pub fn eval_universal_function_with_semantics(
                     None => match default {
                         Some(d) => Ok(Some(d)),
                         None => {
-                            let dym = did_you_mean(name, fields.keys().map(|s| s.as_str()));
+                            let dym =
+                                did_you_mean(name, fields.keys().map(std::string::String::as_str));
                             Err(StarlarkError(format!(
                                 "'{}' value has no field or method '{name}'{dym}",
                                 x.type_name()
@@ -672,7 +675,8 @@ pub fn eval_universal_function_with_semantics(
                         Some(d) => Ok(Some(d)),
                         None => {
                             let attrs = dir_attrs(x);
-                            let dym = did_you_mean(name, attrs.iter().map(|s| s.as_str()));
+                            let dym =
+                                did_you_mean(name, attrs.iter().map(std::string::String::as_str));
                             Err(StarlarkError(format!(
                                 "'Label' value has no field or method '{name}'{dym}"
                             )))
@@ -684,7 +688,7 @@ pub fn eval_universal_function_with_semantics(
                         Ok(Some(def))
                     } else {
                         let attrs = dir_attrs(x);
-                        let dym = did_you_mean(name, attrs.iter().map(|s| s.as_str()));
+                        let dym = did_you_mean(name, attrs.iter().map(std::string::String::as_str));
                         Err(StarlarkError(format!(
                             "'{}' value has no field or method '{name}'{dym}",
                             x.type_name()
@@ -1105,7 +1109,7 @@ pub fn eval_universal_function_with_semantics(
             for arg in pos_args {
                 seqs.push(value_to_sequence(arg)?);
             }
-            let min_len = seqs.iter().map(|s| s.len()).min().unwrap_or(0);
+            let min_len = seqs.iter().map(std::vec::Vec::len).min().unwrap_or(0);
             let mut out = Vec::with_capacity(min_len);
             for i in 0..min_len {
                 let tuple_items: Vec<Value> = seqs.iter().map(|s| s[i].clone()).collect();
@@ -1159,8 +1163,8 @@ fn parse_starlark_int_str(raw: &str, explicit_base: Option<i32>) -> Result<BigIn
     let base = explicit_base.unwrap_or(10);
     // Bazel StarlarkInt.parse rejects surrounding whitespace.
     if raw.is_empty()
-        || raw.chars().next().is_some_and(|c| c.is_whitespace())
-        || raw.chars().last().is_some_and(|c| c.is_whitespace())
+        || raw.chars().next().is_some_and(char::is_whitespace)
+        || raw.chars().last().is_some_and(char::is_whitespace)
     {
         let b_disp = if base == 0 { 10 } else { base };
         return Err(StarlarkError(format!(
@@ -1384,7 +1388,7 @@ pub fn parse_dotted_version(raw: &str) -> Result<Vec<(i32, String, i32)>, String
         {
             return Err(illegal());
         }
-        let lead_len = comp.bytes().take_while(|c| c.is_ascii_digit()).count();
+        let lead_len = comp.bytes().take_while(u8::is_ascii_digit).count();
         let first_num = comp[..lead_len].parse::<i32>().map_err(|_| illegal())?;
         let rem = &comp[lead_len..];
         let (alpha, second_num) = if rem.is_empty() {
@@ -1424,7 +1428,7 @@ pub fn dotted_version_canonical_components(v: &str) -> Vec<(i32, String, i32)> {
     let mut fallback: Vec<(i32, String, i32)> = v
         .split('.')
         .map(|c| {
-            let digits: String = c.chars().take_while(|ch| ch.is_ascii_digit()).collect();
+            let digits: String = c.chars().take_while(char::is_ascii_digit).collect();
             let rest: String = c.chars().skip(digits.len()).collect();
             (digits.parse().unwrap_or(0), rest, 0)
         })

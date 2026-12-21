@@ -198,7 +198,7 @@ pub struct ActionExecutionOutcome {
     /// Progress message of the spawn (`Executing genrule //:x`), for `INFO: From <progress>:`.
     pub progress: String,
     /// Status of the spawn that ran the action, if one ran (`SpawnResult.status`).
-    pub spawn_status: Option<&'static str>,
+    pub spawn_status: Option<zel_util::spawn_status::SpawnFailureStatus>,
     /// Digest of the remote action of the spawn (`SpawnResult.getDigest`).
     pub spawn_digest: Option<(String, i64)>,
     /// Host that ran the spawn remotely (`SpawnResult.getExecutorHostName`).
@@ -375,7 +375,9 @@ struct RaceOutcome {
 
 impl Race {
     fn is_outer_cancelled(&self) -> bool {
-        self.outer_cancel.as_ref().is_some_and(|c| c.is_cancelled())
+        self.outer_cancel
+            .as_ref()
+            .is_some_and(zel_sandbox::process_wrapper::CancelFlag::is_cancelled)
     }
 
     fn cancel_all(&self) {
@@ -790,7 +792,7 @@ impl ExecRuntime {
         let progress = resolved_progress.or_else(|| {
             progress_event
                 .filter(|p| !p.is_empty())
-                .map(|p| p.to_string())
+                .map(std::string::ToString::to_string)
         });
         if let Some(p) = progress {
             reporter.handle(Event::progress(p));
@@ -1034,7 +1036,7 @@ impl ExecRuntime {
         if let Some(n) = self
             .sandbox_runners
             .iter()
-            .map(|r| r.async_tree_delete_idle_threads())
+            .map(zel_sandbox::sandbox::SandboxRunner::async_tree_delete_idle_threads)
             .max()
         {
             zel_sandbox::tree_deleter::ramp_up_after_command(n);
@@ -1194,7 +1196,7 @@ impl<V: Clone> SharedMap<V> {
     pub fn get(&self, key: &str) -> Option<V> {
         self.0
             .read()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(key)
             .cloned()
     }
@@ -1202,7 +1204,7 @@ impl<V: Clone> SharedMap<V> {
     pub fn insert(&self, key: String, value: V) {
         self.0
             .write()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(key, value);
     }
 
@@ -1211,7 +1213,7 @@ impl<V: Clone> SharedMap<V> {
         if let Some(v) = self
             .0
             .write()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get_mut(key)
         {
             f(v);
@@ -1219,7 +1221,10 @@ impl<V: Clone> SharedMap<V> {
     }
 
     pub fn len(&self) -> usize {
-        self.0.read().unwrap_or_else(|e| e.into_inner()).len()
+        self.0
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -3164,7 +3169,8 @@ fn execute_action_with_rewind(
     let owner = action.owner();
     let loc = build_file_location(opts.workspace_dir.as_ref(), owner);
     let mut outcome = ActionExecutionOutcome::ok(false);
-    let spawn_status: std::cell::Cell<Option<&'static str>> = std::cell::Cell::new(None);
+    let spawn_status: std::cell::Cell<Option<zel_util::spawn_status::SpawnFailureStatus>> =
+        std::cell::Cell::new(None);
     let spawn_digest: std::cell::RefCell<Option<(String, i64)>> = std::cell::RefCell::new(None);
     let executor_hostname: std::cell::RefCell<Option<String>> = std::cell::RefCell::new(None);
 
@@ -3939,7 +3945,7 @@ fn execute_action_with_rewind(
                         };
                         let _rf_guard = zel_sandbox::TOOL_RUNFILES_LOCK
                             .write()
-                            .unwrap_or_else(|e| e.into_inner());
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
                         let _ = crate::runfiles_tree::build_runfiles_tree(
                             er_path,
                             &exe_abs,
@@ -4178,9 +4184,9 @@ fn execute_action_with_rewind(
                     }
                     Err(error) => return Err(error),
                 };
-                let status_name = res.status.bazel_name(res.catastrophic);
-                spawn_status.set(Some(status_name));
-                outcome.spawn_status = Some(status_name);
+                let failure = res.status.failure_status(res.catastrophic);
+                spawn_status.set(failure);
+                outcome.spawn_status = failure;
                 outcome.spawn_digest = res.digest.clone();
                 outcome.executor_hostname = res.executor_hostname.clone();
                 *spawn_digest.borrow_mut() = res.digest.clone();

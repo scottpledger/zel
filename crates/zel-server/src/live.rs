@@ -64,14 +64,20 @@ impl LiveSink {
         let (mut out, mut err) = (Vec::new(), Vec::new());
         // Hold the log lock across take + write so `finish_command_log` can never close the log
         // between the two and lose the bytes.
-        let mut log = self.command_log.lock().unwrap_or_else(|e| e.into_inner());
+        let mut log = self
+            .command_log
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         out.extend(std::mem::take(
-            &mut *self.raw_out.lock().unwrap_or_else(|e| e.into_inner()),
+            &mut *self
+                .raw_out
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
         ));
         for b in self
             .buffers
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .iter()
         {
             out.extend(b.take_out());
@@ -84,7 +90,10 @@ impl LiveSink {
                 let _ = f.write_all(&out);
             }
             drop(log);
-            let mut h = self.history.lock().unwrap_or_else(|e| e.into_inner());
+            let mut h = self
+                .history
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             h.0.extend_from_slice(&out);
             h.1.extend_from_slice(&err);
         }
@@ -97,8 +106,15 @@ impl LiveSink {
         if columns == 0 {
             return;
         }
-        *self.terminal_size.lock().unwrap_or_else(|e| e.into_inner()) = Some((columns, rows));
-        let uis = self.uis.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        *self
+            .terminal_size
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((columns, rows));
+        let uis = self
+            .uis
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
         for ui in uis {
             ui.terminal_size_changed(columns);
         }
@@ -106,24 +122,30 @@ impl LiveSink {
 
     /// Last `(columns, rows)` delivered via `UpdateTerminalSize`, if any.
     pub fn terminal_size(&self) -> Option<(usize, usize)> {
-        *self.terminal_size.lock().unwrap_or_else(|e| e.into_inner())
+        *self
+            .terminal_size
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Current terminal width reported by the first registered `UiEventHandler`, if any.
     pub fn ui_terminal_width(&self) -> Option<usize> {
         self.uis
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .first()
             .map(|u| u.terminal_width())
     }
 
     /// Registers a `UiEventHandler` on this sink, immediately replaying any stored terminal size.
     pub fn add_ui(&self, ui: Arc<UiEventHandler>) {
-        let stored = *self.terminal_size.lock().unwrap_or_else(|e| e.into_inner());
+        let stored = *self
+            .terminal_size
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.uis
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push(Arc::clone(&ui));
         if let Some((cols, _)) = stored {
             if cols > 0 {
@@ -149,7 +171,7 @@ pub fn push_stdout(chunk: &[u8]) -> bool {
         Some(s) => {
             s.raw_out
                 .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .extend_from_slice(chunk);
             true
         }
@@ -161,7 +183,12 @@ pub fn push_stdout(chunk: &[u8]) -> bool {
 /// prepend it to its final response (it would otherwise be lost, and miss `command.log`).
 pub fn take_pending_stdout() -> Vec<u8> {
     CURRENT.with(|c| match c.borrow().as_ref() {
-        Some(s) => std::mem::take(&mut *s.raw_out.lock().unwrap_or_else(|e| e.into_inner())),
+        Some(s) => std::mem::take(
+            &mut *s
+                .raw_out
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        ),
         None => Vec::new(),
     })
 }
@@ -175,7 +202,9 @@ pub fn is_active() -> bool {
 pub fn start_command_log(path: &std::path::Path) {
     CURRENT.with(|c| {
         if let Some(s) = c.borrow().as_ref() {
-            *s.command_log.lock().unwrap_or_else(|e| e.into_inner()) =
+            *s.command_log
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) =
                 CommandLog::Pending(path.to_path_buf());
         }
     });
@@ -188,7 +217,10 @@ pub fn finish_command_log(stderr: &[u8], stdout: &[u8]) -> bool {
         let Some(s) = c.borrow().as_ref().cloned() else {
             return false;
         };
-        let mut guard = s.command_log.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = s
+            .command_log
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if matches!(*guard, CommandLog::Off) {
             return false;
         }
@@ -210,7 +242,12 @@ pub fn finish_command_log(stderr: &[u8], stdout: &[u8]) -> bool {
 /// Takes any output already drained for live streaming on the current command thread.
 pub fn take_history() -> (Vec<u8>, Vec<u8>) {
     CURRENT.with(|c| match c.borrow().as_ref() {
-        Some(s) => std::mem::take(&mut *s.history.lock().unwrap_or_else(|e| e.into_inner())),
+        Some(s) => std::mem::take(
+            &mut *s
+                .history
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        ),
         None => (Vec::new(), Vec::new()),
     })
 }
@@ -221,7 +258,7 @@ pub fn register(buf: Arc<BufferOutErr>) {
         if let Some(s) = c.borrow().as_ref() {
             s.buffers
                 .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .push(buf);
         }
     });

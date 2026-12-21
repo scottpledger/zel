@@ -113,8 +113,8 @@ fn java_native(
         }
         "expand_java_opts" => (|| {
             let attr = a(1, "attr").and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default();
-            let tokenize = a(2, "tokenize").map(|v| v.is_truthy()).unwrap_or(false);
-            let exec_paths = a(3, "exec_paths").map(|v| v.is_truthy()).unwrap_or(false);
+            let tokenize = a(2, "tokenize").map(zel_starlark::Value::is_truthy).unwrap_or(false);
+            let exec_paths = a(3, "exec_paths").map(zel_starlark::Value::is_truthy).unwrap_or(false);
             let raw: Vec<String> = match &st.attr_struct {
                 Value::Struct(s) => match s.fields.get(&attr) {
                     Some(Value::List(l)) => {
@@ -646,7 +646,7 @@ fn java_create_header_action(st: &Arc<CtxState>, pos: &[Value], kw: &BTreeMap<St
         _ => None,
     };
     let injecting = g(14, "injecting_rule_kind").and_then(|v| v.as_str().map(str::to_string));
-    let enable_direct = g(15, "enable_direct_classpath").map(|v| v.is_truthy()).unwrap_or(true);
+    let enable_direct = g(15, "enable_direct_classpath").map(zel_starlark::Value::is_truthy).unwrap_or(true);
     let additional_inputs = cc_artifacts(g(16, "additional_inputs"));
     let header_compilation_jar = g(17, "header_compilation_jar").and_then(artifact_of);
     let hdr_direct = cc_artifacts(g(18, "header_compilation_direct_deps"));
@@ -1040,8 +1040,8 @@ fn java_create_jvm_compile_action(st: &Arc<CtxState>, pos: &[Value], kw: &BTreeM
     };
     let deps_proto = g(13, "output_deps_proto").and_then(artifact_of);
     let mut dep_artifacts = cc_artifacts(g(14, "dependency_artifacts"));
-    let enable_direct = g(16, "enable_direct_classpath").map(|v| v.is_truthy()).unwrap_or(false);
-    let reduce_incompatible = g(17, "reduce_classpath_incompatible").map(|v| v.is_truthy()).unwrap_or(false);
+    let enable_direct = g(16, "enable_direct_classpath").map(zel_starlark::Value::is_truthy).unwrap_or(false);
+    let reduce_incompatible = g(17, "reduce_classpath_incompatible").map(zel_starlark::Value::is_truthy).unwrap_or(false);
     let config_mode = java_classpath_mode(st);
     let mode: String;
     if enable_direct {
@@ -1843,6 +1843,133 @@ mod java_compile_lowering_tests {
         assert_eq!(&args[..2], ["-runtype", "LOCAL_ONLY"]);
         assert!(args.contains(&"@tools/proguard.cfg".to_string()));
         assert_eq!(opt.progress_message.as_deref(), Some("Optimizing jar //pkg:lib"));
+    }
+
+    fn header_test_toolchain(label: &Label, with_workers: bool) -> Value {
+        let tool = |path: &str| {
+            let exe = Artifact::source(PathFragment::create(path), label.clone());
+            let ftr = Value::ProviderInstance {
+                provider_name: "FilesToRunProvider".into(),
+                fields: BTreeMap::from([("executable".into(), file_value(&exe))]),
+            };
+            Value::Struct(Arc::new(StructValue::new(BTreeMap::from([("tool".into(), ftr)]))))
+        };
+        let mut f = BTreeMap::from([
+            ("_javabuilder".to_string(), tool("tools/JavaBuilder")),
+            ("_header_compiler".to_string(), tool("tools/Turbine")),
+        ]);
+        if with_workers {
+            f.insert("_javac_supports_workers".into(), Value::Bool(true));
+            f.insert("_javac_supports_multiplex_workers".into(), Value::Bool(true));
+        }
+        Value::Struct(Arc::new(StructValue::new(f)))
+    }
+
+    #[test]
+    fn header_compilation_without_processors_is_a_turbine_action_producing_hjar_and_deps() {
+        let label = Label::parse_canonical("//pkg:lib").unwrap();
+        let src = Artifact::source(PathFragment::create("pkg/A.java"), label.clone());
+        let dep = Artifact::derived("k8-fastbuild", PathFragment::create("dep/libdep-hjar.jar"), label.clone());
+        let hjar = Artifact::derived("k8-fastbuild", PathFragment::create("pkg/liblib-hjar.jar"), label.clone());
+        let deps = Artifact::derived("k8-fastbuild", PathFragment::create("pkg/liblib-hjar.jdeps"), label.clone());
+        let st = test_ctx_state(&label);
+        let kw = BTreeMap::from([
+            ("java_toolchain".into(), header_test_toolchain(&label, true)),
+            ("header_jar".into(), file_value(&hjar)),
+            ("header_deps_proto".into(), file_value(&deps)),
+            ("source_files".into(), mk_list(vec![file_value(&src)])),
+            ("compile_time_classpath".into(), mk_list(vec![file_value(&dep)])),
+            ("direct_jars".into(), mk_list(vec![file_value(&dep)])),
+        ]);
+        java_create_header_action(&st, &[], &kw).unwrap();
+        let actions = st.actions.lock().unwrap();
+        let turbine = actions.iter().find(|a| a.mnemonic == "Turbine").unwrap();
+        assert_eq!(turbine.outputs, vec![hjar.clone(), deps.clone()]);
+        assert!(turbine.inputs.contains(&src) && turbine.inputs.contains(&dep));
+        let ActionKind::Spawn { arguments, .. } = &turbine.kind else { panic!("expected spawn") };
+        let args = &arguments[0].args;
+        let i = args.iter().position(|a| a == "--output").unwrap();
+        assert_eq!(args[i + 1], jpath(&hjar));
+        let i = args.iter().position(|a| a == "--output_deps").unwrap();
+        assert_eq!(args[i + 1], jpath(&deps));
+        let i = args.iter().position(|a| a == "--reduce_classpath_mode").unwrap();
+        assert_eq!(args[i + 1], "NONE");
+        // Header actions never run as persistent workers.
+        assert!(!turbine.execution_requirements.contains_key("supports-workers"));
+        assert!(!turbine.execution_requirements.contains_key("supports-multiplex-workers"));
+    }
+
+    #[test]
+    fn header_compilation_with_processors_falls_back_to_javac_turbine_action() {
+        let label = Label::parse_canonical("//pkg:lib").unwrap();
+        let src = Artifact::source(PathFragment::create("pkg/A.java"), label.clone());
+        let hjar = Artifact::derived("k8-fastbuild", PathFragment::create("pkg/liblib-hjar.jar"), label.clone());
+        let deps = Artifact::derived("k8-fastbuild", PathFragment::create("pkg/liblib-hjar.jdeps"), label.clone());
+        let plugin_info = Value::Struct(Arc::new(StructValue::new(BTreeMap::from([(
+            "api_generating_plugins".into(),
+            Value::Struct(Arc::new(StructValue::new(BTreeMap::from([(
+                "processor_classes".into(),
+                mk_list(vec![Value::String("a.b.Proc".into())]),
+            )])))),
+        )]))));
+        let st = test_ctx_state(&label);
+        let kw = BTreeMap::from([
+            ("java_toolchain".into(), header_test_toolchain(&label, false)),
+            ("header_jar".into(), file_value(&hjar)),
+            ("header_deps_proto".into(), file_value(&deps)),
+            ("plugin_info".into(), plugin_info),
+            ("source_files".into(), mk_list(vec![file_value(&src)])),
+        ]);
+        java_create_header_action(&st, &[], &kw).unwrap();
+        let actions = st.actions.lock().unwrap();
+        assert!(actions.iter().all(|a| a.mnemonic != "Turbine"));
+        assert!(actions.iter().any(|a| a.mnemonic == "JavacTurbine"));
+    }
+
+    #[test]
+    fn javac_compile_action_advertises_worker_support_from_toolchain() {
+        let label = Label::parse_canonical("//pkg:lib").unwrap();
+        let src = Artifact::source(PathFragment::create("pkg/A.java"), label.clone());
+        let output = Artifact::derived("k8-fastbuild", PathFragment::create("pkg/lib.jar"), label.clone());
+        for workers in [false, true] {
+            let st = test_ctx_state(&label);
+            let kw = BTreeMap::from([
+                ("java_toolchain".into(), header_test_toolchain(&label, workers)),
+                ("output".into(), file_value(&output)),
+                ("sources".into(), mk_list(vec![file_value(&src)])),
+            ]);
+            java_create_compile_action(&st, &[], &kw).unwrap();
+            let actions = st.actions.lock().unwrap();
+            let javac = actions.iter().find(|a| a.mnemonic == "Javac").unwrap();
+            assert_eq!(javac.execution_requirements.contains_key("supports-workers"), workers);
+            assert_eq!(javac.execution_requirements.contains_key("supports-multiplex-workers"), workers);
+            assert!(javac.execution_requirements.contains_key("supports-path-mapping"));
+        }
+    }
+
+    #[test]
+    fn compile_action_maps_default_strict_deps_to_error() {
+        let label = Label::parse_canonical("//pkg:lib").unwrap();
+        let src = Artifact::source(PathFragment::create("pkg/A.java"), label.clone());
+        let output = Artifact::derived("k8-fastbuild", PathFragment::create("pkg/lib.jar"), label.clone());
+        for (given, expected) in [(None, "ERROR"), (Some("DEFAULT"), "ERROR"), (Some("WARN"), "WARN")] {
+            let st = test_ctx_state(&label);
+            let mut kw = BTreeMap::from([
+                ("java_toolchain".into(), header_test_toolchain(&label, false)),
+                ("output".into(), file_value(&output)),
+                ("sources".into(), mk_list(vec![file_value(&src)])),
+            ]);
+            if let Some(m) = given {
+                kw.insert("strict_deps_mode".into(), Value::String(m.into()));
+            }
+            java_create_compile_action(&st, &[], &kw).unwrap();
+            let actions = st.actions.lock().unwrap();
+            let javac = actions.iter().find(|a| a.mnemonic == "Javac").unwrap();
+            let ActionKind::Spawn { arguments, .. } = &javac.kind else { panic!("expected spawn") };
+            let args = &arguments[0].args;
+            let i = args.iter().position(|a| a == "--strict_java_deps").unwrap();
+            assert_eq!(args[i + 1], expected);
+        }
     }
 
     #[test]

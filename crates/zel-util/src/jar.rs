@@ -342,7 +342,7 @@ impl JarCreator {
 
     fn walk_dir(&mut self, current: &Path, prefix: &str) -> io::Result<()> {
         let mut entries: Vec<_> = std::fs::read_dir(current)?.collect::<io::Result<Vec<_>>>()?;
-        entries.sort_by_key(|e| e.file_name());
+        entries.sort_by_key(std::fs::DirEntry::file_name);
         for entry in entries {
             let name_os = entry.file_name();
             let name = name_os.to_string_lossy();

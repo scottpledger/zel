@@ -265,7 +265,7 @@ fn gen_default(d: &D, ty: AttrType) -> Option<AttrValue> {
         (D::Tristate(t), AttrType::Tristate) => AttrValue::Tristate(*t),
         (D::Label(s), AttrType::Label) => AttrValue::Label(parse_gen_label(s)),
         (D::List(l), AttrType::StringList) => {
-            AttrValue::StrList(l.iter().map(|s| s.to_string()).collect())
+            AttrValue::StrList(l.iter().map(std::string::ToString::to_string).collect())
         }
         (D::List(l), AttrType::LabelList) => {
             AttrValue::LabelList(l.iter().filter_map(|s| parse_gen_label(s)).collect())

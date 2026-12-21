@@ -76,7 +76,10 @@ impl PlatformMapping {
                 if i == start {
                     return Err("Expected a flag after platform label".to_string());
                 }
-                let raw: Vec<String> = lines[start..i].iter().map(|s| s.to_string()).collect();
+                let raw: Vec<String> = lines[start..i]
+                    .iter()
+                    .map(std::string::ToString::to_string)
+                    .collect();
                 if result.platforms.insert(label, parse_flags(&raw)?).is_some() {
                     return Err(
                         "Got duplicate platform entries but each platform key must be unique"
@@ -98,7 +101,10 @@ impl PlatformMapping {
                 if i == lines.len() {
                     return Err("Expected platform label but got end of file".to_string());
                 }
-                let raw: Vec<String> = lines[start..i].iter().map(|s| s.to_string()).collect();
+                let raw: Vec<String> = lines[start..i]
+                    .iter()
+                    .map(std::string::ToString::to_string)
+                    .collect();
                 let flags = parse_flags(&raw)?;
                 let label = parse_label(lines[i])?;
                 i += 1;

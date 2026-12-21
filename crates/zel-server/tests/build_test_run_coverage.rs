@@ -1138,7 +1138,10 @@ fn test_run_test_env_vars() {
             )
         })
         .collect();
-    assert_eq!(env.get("TEST_TARGET").map(|s| s.as_str()), Some("//pkg:t"));
+    assert_eq!(
+        env.get("TEST_TARGET").map(std::string::String::as_str),
+        Some("//pkg:t")
+    );
     assert!(env.contains_key("TEST_TMPDIR"), "{:?}", env);
     assert!(env.contains_key("TEST_SRCDIR"), "{:?}", env);
     assert!(env.contains_key("TEST_WORKSPACE"), "{:?}", env);
@@ -1503,8 +1506,14 @@ fn test_run_test_target_full_env_and_setup_script() {
             )
         })
         .collect();
-    assert_eq!(env.get("TEST_TARGET").map(|s| s.as_str()), Some("//pkg:t"));
-    assert_eq!(env.get("TEST_BINARY").map(|s| s.as_str()), Some("pkg/t"));
+    assert_eq!(
+        env.get("TEST_TARGET").map(std::string::String::as_str),
+        Some("//pkg:t")
+    );
+    assert_eq!(
+        env.get("TEST_BINARY").map(std::string::String::as_str),
+        Some("pkg/t")
+    );
     assert!(
         env.get("TEST_TMPDIR").unwrap().contains("_tmp"),
         "{:?}",
@@ -1899,7 +1908,7 @@ fn top_level_aspect_bep_events() {
             .unwrap()
             .lines()
             .filter(|l| l.contains(filter))
-            .map(|l| l.to_string())
+            .map(std::string::ToString::to_string)
             .collect()
     };
 
@@ -2462,6 +2471,32 @@ genrule(name = "so", outs = ["so.out"], cmd = "echo hello-stdout; echo warn >&2;
     assert!(
         res.err
             .contains("INFO: From Executing genrule //pkg:so:\nwarn\n"),
+        "{}",
+        res.err
+    );
+}
+
+#[test]
+fn package_default_deprecation_is_not_reported_for_requested_target() {
+    let w = make_ws("pkg-default-deprecation");
+    w.write(
+        "dep/BUILD",
+        r#"
+package(default_deprecation = "pkg default")
+genrule(name = "old", outs = ["old.out"], cmd = "echo o > $@")
+genrule(name = "explicit", outs = ["e.out"], cmd = "echo e > $@", deprecation = "own")
+"#,
+    );
+    let res = w.run(&["build", "//dep:old", "//dep:explicit"]);
+    assert_eq!(res.code, 0, "{}", res.err);
+    assert!(
+        !res.err.contains("target '//dep:old' is deprecated"),
+        "{}",
+        res.err
+    );
+    assert!(
+        res.err
+            .contains("target '//dep:explicit' is deprecated: own"),
         "{}",
         res.err
     );

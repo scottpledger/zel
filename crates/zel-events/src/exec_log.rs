@@ -166,8 +166,8 @@ pub struct SpawnRecord {
     pub target_label: String,
     pub runner: String,
     pub cache_hit: bool,
-    /// `SpawnResult.Status` name when not `SUCCESS` (e.g. `NON_ZERO_EXIT`), empty on success.
-    pub status: String,
+    /// `SpawnResult.Status` when not `SUCCESS` (e.g. `NON_ZERO_EXIT`), `None` on success.
+    pub status: Option<zel_util::spawn_status::SpawnFailureStatus>,
     pub exit_code: i32,
     pub action_digest: Option<(String, i64)>,
     pub total_time_ms: Option<i64>,
@@ -248,7 +248,7 @@ impl SpawnRecord {
             }
             s.set_msg("platform", p);
         }
-        let mut inputs: Vec<SpawnFile> = self.inputs.iter().flat_map(|f| f.expanded()).collect();
+        let mut inputs: Vec<SpawnFile> = self.inputs.iter().flat_map(SpawnFile::expanded).collect();
         inputs.sort_by(|a, b| a.path.cmp(&b.path));
         for f in &inputs {
             s.set_msg("inputs", file_msg(f, &opts.hash_function_name));
@@ -267,7 +267,7 @@ impl SpawnRecord {
         let mut outs: Vec<SpawnFile> = self
             .actual_outputs
             .iter()
-            .flat_map(|f| f.expanded())
+            .flat_map(SpawnFile::expanded)
             .collect();
         outs.sort_by(|a, b| a.path.cmp(&b.path));
         for f in &outs {
@@ -275,7 +275,10 @@ impl SpawnRecord {
         }
         s.set_str("runner", self.runner.clone());
         s.set_bool("cache_hit", self.cache_hit);
-        s.set_str("status", self.status.clone());
+        s.set_str(
+            "status",
+            self.status.map(|s| s.to_string()).unwrap_or_default(),
+        );
         s.set_int("exit_code", self.exit_code as i64);
         s.set_bool("remote_cacheable", self.remote_cacheable);
         s.set_str("target_label", self.target_label.clone());
@@ -821,7 +824,10 @@ impl ExecutionLogWriter {
         sp.set_str("target_label", rec.target_label.clone());
         sp.set_str("mnemonic", rec.mnemonic.clone());
         sp.set_int("exit_code", rec.exit_code as i64);
-        sp.set_str("status", rec.status.clone());
+        sp.set_str(
+            "status",
+            rec.status.map(|s| s.to_string()).unwrap_or_default(),
+        );
         sp.set_str("runner", rec.runner.clone());
         sp.set_bool("cache_hit", rec.cache_hit);
         sp.set_bool("remotable", rec.remotable);
@@ -1387,7 +1393,7 @@ mod tests {
         ]
         .into_iter()
         .collect();
-        let o = ExecLogOptions::from_flags(&|n| m.get(n).map(|s| s.to_string()));
+        let o = ExecLogOptions::from_flags(&|n| m.get(n).map(std::string::ToString::to_string));
         assert_eq!(o.binary_file.as_deref(), Some("/a.bin"));
         assert_eq!(o.compact_file.as_deref(), Some("/c.zst"));
         assert!(o.json_file.is_none() && o.enabled());

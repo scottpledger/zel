@@ -1253,7 +1253,7 @@ fn dispatch_inner(
             let at = if at_assignment {
                 ctx.assign_stmt_location
                     .as_ref()
-                    .map(|l| l.to_string())
+                    .map(std::string::ToString::to_string)
                     .unwrap_or_else(|| loc.clone())
             } else {
                 loc
@@ -1524,7 +1524,7 @@ fn dispatch_inner(
                         let at = ctx
                             .assign_stmt_location
                             .as_ref()
-                            .map(|l| l.to_string())
+                            .map(std::string::ToString::to_string)
                             .unwrap_or_else(|| loc.clone());
                         return tb_err(&at, fname, "in call to use_extension(), parameter 'isolate' is experimental and thus unavailable with the current flags. It may be enabled by setting --experimental_isolated_extension_usages");
                     }
@@ -2711,7 +2711,8 @@ single_version_override(
         match ov_a {
             ModuleOverride::NonRegistry(spec) => {
                 assert_eq!(
-                    spec.attr("patches").map(|v| v.str_list()),
+                    spec.attr("patches")
+                        .map(super::super::model::AttrVal::str_list),
                     Some(vec![
                         "@@bazel_tools//tools/build_defs/repo:fix.patch".to_string(),
                         "@@other_repo//:ext.patch".to_string(),

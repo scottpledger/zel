@@ -642,7 +642,7 @@ fn apply_to_file(
             )
         })?;
     }
-    let output = if old.map(|o| o.exists()).unwrap_or(false) && !renaming {
+    let output = if old.map(std::path::Path::exists).unwrap_or(false) && !renaming {
         old
     } else {
         new

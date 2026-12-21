@@ -542,7 +542,10 @@ impl BlazeRuntime {
         }
         self.repo_resolver.invalidate_cache();
         self.invalidate_analysis_cache();
-        *self.eval_memo.lock().unwrap_or_else(|e| e.into_inner()) =
+        *self
+            .eval_memo
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
             (String::new(), Default::default(), false);
 
         // `--experimental_remote_output_service`: the service owns the output tree, so it must be

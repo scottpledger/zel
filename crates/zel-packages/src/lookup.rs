@@ -152,12 +152,18 @@ impl RepoResolverSlot {
 
     /// Installs (or clears) the resolver.
     pub fn set(&self, resolver: Option<Arc<dyn RepoResolver>>) {
-        *self.0.write().unwrap_or_else(|e| e.into_inner()) = resolver;
+        *self
+            .0
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = resolver;
     }
 
     /// The installed resolver, if any.
     pub fn get(&self) -> Option<Arc<dyn RepoResolver>> {
-        self.0.read().unwrap_or_else(|e| e.into_inner()).clone()
+        self.0
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 }
 
@@ -269,11 +275,17 @@ pub fn find_build_file_checked(
                 }
             }
             Err(zel_vfs::SymlinkError::Cycle { chain, .. }) => {
-                let s: Vec<&str> = chain.iter().map(|x| x.path_string()).collect();
+                let s: Vec<&str> = chain
+                    .iter()
+                    .map(zel_vfs::PathFragment::path_string)
+                    .collect();
                 return Err(format!("Symlink cycle: {}", s.join("- > ")));
             }
             Err(zel_vfs::SymlinkError::InfiniteExpansion { chain, .. }) => {
-                let s: Vec<&str> = chain.iter().map(|x| x.path_string()).collect();
+                let s: Vec<&str> = chain
+                    .iter()
+                    .map(zel_vfs::PathFragment::path_string)
+                    .collect();
                 return Err(format!("Infinite symlink expansion: {}", s.join("- > ")));
             }
             Err(zel_vfs::SymlinkError::Io(e)) => {
@@ -548,7 +560,11 @@ impl PackageLookupConfig {
     /// if the label's package is the closest containing package of the label's path.
     pub fn label_crossing_subpackage_error(&self, label: &Label) -> Option<String> {
         let name_path = PathFragment::create(label.name());
-        let segs: Vec<String> = name_path.segments().iter().map(|s| s.to_string()).collect();
+        let segs: Vec<String> = name_path
+            .segments()
+            .iter()
+            .map(std::string::ToString::to_string)
+            .collect();
         if segs.len() < 2 {
             return None;
         }
