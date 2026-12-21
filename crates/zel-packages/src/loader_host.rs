@@ -4338,7 +4338,8 @@ impl PackageLoader {
                     "Rules that can be required for materializers cannot have subrules",
                 ));
             }
-            let group_toolchains = match rest_kwargs.get("exec_groups") {
+            // The user-declared groups: `rest_kwargs` also holds the implicit default `test` group.
+            let group_toolchains = match kw.get("exec_groups") {
                 Some(Value::Dict(d)) => d.lock().unwrap().items().iter().any(|(_, g)| {
                     matches!(g, Value::Struct(st) if st.fields.get("toolchains").is_some_and(|t| {
                         zel_starlark::eval::builtins::value_to_sequence(t).is_ok_and(|l| !l.is_empty())
