@@ -808,7 +808,7 @@ impl UrlRewriter {
         workspace: &Path,
         configs: &[String],
     ) -> Result<Option<UrlRewriter>, String> {
-        if configs.is_empty() || configs.iter().any(|c| c.is_empty()) {
+        if configs.is_empty() || configs.iter().any(std::string::String::is_empty) {
             return Ok(None);
         }
         let abs: Vec<PathBuf> = configs
@@ -1099,7 +1099,7 @@ pub(crate) fn resume_partial(
     // recovery; the shared count only limits the extra ones.
     let budget = (cfg.retries + 1)
         .saturating_sub(attempt)
-        .saturating_sub(RESUME_FAILURES.with(|c| c.get()))
+        .saturating_sub(RESUME_FAILURES.with(std::cell::Cell::get))
         .max(u32::from(cfg.retries > 0));
     let mut failures = 0u32;
     let mut hops = 0u32;
@@ -1226,7 +1226,7 @@ pub(crate) fn reset_resume_failures() {
 }
 
 fn resume_failures() -> u32 {
-    RESUME_FAILURES.with(|c| c.get())
+    RESUME_FAILURES.with(std::cell::Cell::get)
 }
 
 fn set_resume_failures(n: u32) {
@@ -1831,7 +1831,7 @@ impl Downloader {
         if let Some(a) = matched_auth {
             let login = a.get("login").cloned().unwrap_or_default();
             let password = a.get("password").cloned().unwrap_or_default();
-            match a.get("type").map(|s| s.as_str()) {
+            match a.get("type").map(std::string::String::as_str) {
                 Some("basic") => set_header(
                     &mut h,
                     "Authorization".into(),

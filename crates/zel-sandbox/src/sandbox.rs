@@ -124,7 +124,12 @@ pub fn parse_mount_pair(input: &str) -> Result<(String, String), String> {
     }
     parts.push(cur);
     // Java's split drops trailing empty strings.
-    while parts.len() > 1 && parts.last().map(|p| p.is_empty()).unwrap_or(false) {
+    while parts.len() > 1
+        && parts
+            .last()
+            .map(std::string::String::is_empty)
+            .unwrap_or(false)
+    {
         parts.pop();
     }
     let mut paths = Vec::new();
@@ -762,7 +767,7 @@ pub fn validate_dotted_version(version: &str) -> Result<(), String> {
                 "Invalid Xcode version '{version}': empty component"
             ));
         }
-        let digit_len = comp.bytes().take_while(|b| b.is_ascii_digit()).count();
+        let digit_len = comp.bytes().take_while(u8::is_ascii_digit).count();
         if digit_len == 0 {
             return Err(format!(
                 "Invalid Xcode version '{version}': component '{comp}' must start with digits"
@@ -2077,9 +2082,9 @@ impl SandboxRunner {
             let Some(stash) = self
                 .stashes
                 .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .get_mut(mnemonic)
-                .and_then(|v| v.pop())
+                .and_then(std::vec::Vec::pop)
             else {
                 return false;
             };
@@ -2123,7 +2128,7 @@ impl SandboxRunner {
         if moved {
             self.stashes
                 .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .entry(mnemonic.to_string())
                 .or_default()
                 .push(stash);
@@ -2267,7 +2272,7 @@ impl SandboxRunner {
         // take it again below.
         let _rf_guard = crate::TOOL_RUNFILES_LOCK
             .read()
-            .unwrap_or_else(|e| e.into_inner());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let sandbox_path = self.sandbox_base.join(self.name()).join(id.to_string());
         let reused = self.take_stashed_sandbox(&spawn.mnemonic, &sandbox_path);
         io_context(
@@ -2279,7 +2284,7 @@ impl SandboxRunner {
         let ws_name = self
             .exec_root
             .file_name()
-            .map(|s| s.to_os_string())
+            .map(std::ffi::OsStr::to_os_string)
             .unwrap_or_else(|| "_main".into());
         let sandbox_exec_root = sandbox_path.join("execroot").join(ws_name);
         io_context(
@@ -3128,7 +3133,7 @@ impl SandboxRunner {
         }
         self.stashes
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clear();
         if self.cgroup_factory.is_some() {
             // `cleanupSandboxBase`: `VirtualCgroup.deleteInstance()`.

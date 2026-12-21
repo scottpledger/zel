@@ -338,7 +338,7 @@ mod tests {
     use super::*;
 
     fn ok(files: &[&str]) -> Outcome {
-        Outcome::Succeeded(files.iter().map(|f| f.to_string()).collect())
+        Outcome::Succeeded(files.iter().map(std::string::ToString::to_string).collect())
     }
 
     fn target(label: &str, outcome: Outcome) -> (String, Outcome) {

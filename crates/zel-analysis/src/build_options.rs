@@ -773,7 +773,7 @@ impl BuildOptions {
         // PlatformOptions: an empty `--platforms` means the host platform.
         let host = b
             .get("host_platform")
-            .map(|v| v.display())
+            .map(ConfigValue::display)
             .unwrap_or_default();
         if b.get("platforms") == Some(&ConfigValue::List(vec![])) {
             b.set("platforms", ConfigValue::List(vec![host]));
@@ -958,7 +958,7 @@ impl BuildOptions {
         }
         if src
             .get("experimental_exclude_defines_from_exec_config")
-            .map(|v| v.display())
+            .map(ConfigValue::display)
             != Some("true".into())
         {
             if let Some(d) = src.get("define") {
@@ -967,7 +967,7 @@ impl BuildOptions {
         }
         let exclude_starlark_flags = src
             .get("incompatible_exclude_starlark_flags_from_exec_config")
-            .map(|v| v.display())
+            .map(ConfigValue::display)
             == Some("true".into());
         for (label, value) in &src.starlark {
             let keep = match src.scopes.get(label).map(String::as_str) {

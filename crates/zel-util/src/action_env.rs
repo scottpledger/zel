@@ -566,7 +566,7 @@ pub fn run_environment(
     clear.extend(
         RUN_ENV_VARIABLES_TO_CLEAR_UNCONDITIONALLY
             .iter()
-            .map(|s| s.to_string()),
+            .map(std::string::ToString::to_string),
     );
     (env, clear)
 }

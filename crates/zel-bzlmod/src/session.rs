@@ -407,11 +407,13 @@ impl BzlmodConfig {
         };
         let check = |n: &str, d: &str| -> Result<CheckMode, String> {
             let s = mode_str(n, d);
-            CheckMode::parse(&s).ok_or_else(|| format!("Invalid value '{s}' for --{n}"))
+            str::parse::<CheckMode>(&s)
+                .ok()
+                .ok_or_else(|| format!("Invalid value '{s}' for --{n}"))
         };
         let lockfile_mode = {
             let s = mode_str("lockfile_mode", "update");
-            LockfileMode::parse(&s).ok_or_else(|| format!("While parsing option --lockfile_mode={s}: Not a valid Lockfile mode: '{s}' (should be off, update, refresh or error)"))?
+            str::parse::<LockfileMode>(&s).ok().ok_or_else(|| format!("While parsing option --lockfile_mode={s}: Not a valid Lockfile mode: '{s}' (should be off, update, refresh or error)"))?
         };
         let mut override_repository = BTreeMap::new();
         for v in raw(parsed, "override_repository") {
@@ -2190,7 +2192,7 @@ mod repo_env_tests {
     use super::*;
 
     fn env_of(client: &[(&str, &str)], args: &[&str]) -> BTreeMap<String, String> {
-        let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+        let args: Vec<String> = args.iter().map(std::string::ToString::to_string).collect();
         let parsed = ParsedCommandOptions::parse_for_command("build", &args).unwrap();
         let client = client
             .iter()
@@ -2344,7 +2346,7 @@ mod repo_env_tests {
     #[test]
     fn tilde_paths_expand_home_and_windows_userprofile() {
         let cfg_of = |client: &[(&str, &str)], args: &[&str]| -> BzlmodConfig {
-            let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+            let args: Vec<String> = args.iter().map(std::string::ToString::to_string).collect();
             let parsed = ParsedCommandOptions::parse_for_command("build", &args).unwrap();
             let client = client
                 .iter()
@@ -2682,7 +2684,7 @@ mod info_repository_cache_tests {
     use super::*;
 
     fn run(args: &[&str]) -> Option<PathBuf> {
-        let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+        let args: Vec<String> = args.iter().map(std::string::ToString::to_string).collect();
         let parsed = ParsedCommandOptions::parse_for_command("info", &args).unwrap();
         info_repository_cache(
             &parsed,
@@ -2708,7 +2710,7 @@ mod allow_yanked_tests {
     use super::parse_allowed_yanked_versions as parse;
 
     fn flags(v: &[&str]) -> Vec<String> {
-        v.iter().map(|s| s.to_string()).collect()
+        v.iter().map(std::string::ToString::to_string).collect()
     }
 
     #[test]

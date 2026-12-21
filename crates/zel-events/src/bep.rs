@@ -1129,7 +1129,11 @@ impl BuildEventStreamer {
             f.remove(&key(id));
         }
         Self::register(st, &node.children);
-        let last = st.frontier.as_ref().map(|f| f.is_empty()).unwrap_or(false);
+        let last = st
+            .frontier
+            .as_ref()
+            .map(std::collections::HashSet::is_empty)
+            .unwrap_or(false);
         for l in &link {
             self.send_all(&l.to_proto(false));
         }
@@ -2452,13 +2456,17 @@ pub enum OutputGroupMode {
     Both,
 }
 
-impl OutputGroupMode {
-    pub fn parse(s: &str) -> Option<Self> {
+impl OutputGroupMode {}
+
+impl std::str::FromStr for OutputGroupMode {
+    type Err = zel_util::invalid_value::InvalidValue;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s.trim().to_ascii_lowercase().as_str() {
-            "named_set_of_files_only" => Some(Self::NamedSetOfFilesOnly),
-            "inline_only" => Some(Self::InlineOnly),
-            "both" => Some(Self::Both),
-            _ => None,
+            "named_set_of_files_only" => Ok(Self::NamedSetOfFilesOnly),
+            "inline_only" => Ok(Self::InlineOnly),
+            "both" => Ok(Self::Both),
+            _ => Err(zel_util::invalid_value::InvalidValue),
         }
     }
 }
@@ -2472,13 +2480,17 @@ pub enum BepUploadMode {
     FullyAsync,
 }
 
-impl BepUploadMode {
-    pub fn parse(s: &str) -> Option<Self> {
+impl BepUploadMode {}
+
+impl std::str::FromStr for BepUploadMode {
+    type Err = zel_util::invalid_value::InvalidValue;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s.trim().to_ascii_lowercase().as_str() {
-            "wait_for_upload_complete" => Some(Self::WaitForUploadComplete),
-            "nowait_for_upload_complete" => Some(Self::NowaitForUploadComplete),
-            "fully_async" => Some(Self::FullyAsync),
-            _ => None,
+            "wait_for_upload_complete" => Ok(Self::WaitForUploadComplete),
+            "nowait_for_upload_complete" => Ok(Self::NowaitForUploadComplete),
+            "fully_async" => Ok(Self::FullyAsync),
+            _ => Err(zel_util::invalid_value::InvalidValue),
         }
     }
 }
@@ -2771,7 +2783,7 @@ impl BepOptions {
         let mut output_group_modes = vec![("baseline.lcov".to_string(), OutputGroupMode::Both)];
         for entry in get_all("experimental_build_event_output_group_mode") {
             if let Some((grp, mode_str)) = entry.split_once('=') {
-                if let Some(mode) = OutputGroupMode::parse(mode_str) {
+                if let Ok(mode) = str::parse::<OutputGroupMode>(mode_str) {
                     if let Some(existing) = output_group_modes
                         .iter_mut()
                         .find(|(k, _)| k.eq_ignore_ascii_case(grp))
@@ -2785,7 +2797,7 @@ impl BepOptions {
         }
         let upload_mode = |n: &str| {
             get(n)
-                .and_then(|s| BepUploadMode::parse(&s))
+                .and_then(|s| str::parse::<BepUploadMode>(&s).ok())
                 .unwrap_or_default()
         };
         let (bes_upload_mode, bes_upload_mode_error) = match get("bes_upload_mode") {
@@ -3375,7 +3387,9 @@ mod tests {
             aborted.len(),
             1,
             "{:?}",
-            evs.iter().map(|e| e.to_json()).collect::<Vec<_>>()
+            evs.iter()
+                .map(zel_proto::dynamic::Msg::to_json)
+                .collect::<Vec<_>>()
         );
         assert_eq!(
             aborted[0]
@@ -3622,13 +3636,16 @@ mod tests {
             [("build_event_json_file_path_conversion", "false")]
                 .into_iter()
                 .collect();
-        let opts = BepOptions::from_flags(&|k| flags.get(k).map(|v| v.to_string()), &|k| {
-            if k == "experimental_build_event_output_group_mode" {
-                vec!["default=inline_only".into(), "default=both".into()]
-            } else {
-                vec![]
-            }
-        });
+        let opts = BepOptions::from_flags(
+            &|k| flags.get(k).map(std::string::ToString::to_string),
+            &|k| {
+                if k == "experimental_build_event_output_group_mode" {
+                    vec!["default=inline_only".into(), "default=both".into()]
+                } else {
+                    vec![]
+                }
+            },
+        );
         assert!(!opts.json_path_conversion);
         assert_eq!(opts.output_group_mode("default"), OutputGroupMode::Both);
         assert_eq!(
@@ -3672,8 +3689,10 @@ mod tests {
         ]
         .into_iter()
         .collect();
-        let opts =
-            BepOptions::from_flags(&|k| remote_flags.get(k).map(|v| v.to_string()), &|_| vec![]);
+        let opts = BepOptions::from_flags(
+            &|k| remote_flags.get(k).map(std::string::ToString::to_string),
+            &|_| vec![],
+        );
         assert_eq!(
             opts.remote_bytestream_uri_prefix.as_deref(),
             Some("cas.example.com:9092/main")

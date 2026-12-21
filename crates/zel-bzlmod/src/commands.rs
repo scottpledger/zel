@@ -513,7 +513,7 @@ mod tests {
             format!("--registry={}", f.reg),
             "--check_direct_dependencies=off".into(),
         ];
-        a.extend(args.iter().map(|s| s.to_string()));
+        a.extend(args.iter().map(std::string::ToString::to_string));
         run_bzlmod_command(cmd, &a, &f.ws, &f.ob)
     }
 
@@ -990,7 +990,7 @@ my_ext = use_extension("//:ext.bzl", "ext")
         let cache = crate::repo_contents_cache::RepoContentsCache::new(&rcc);
         let entries: Vec<_> = std::fs::read_dir(&rcc)
             .unwrap()
-            .filter_map(|e| e.ok())
+            .filter_map(std::result::Result::ok)
             .collect();
         assert!(!entries.is_empty(), "rcc must contain entries");
 

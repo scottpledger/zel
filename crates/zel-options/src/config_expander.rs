@@ -517,7 +517,7 @@ mod tests {
             "--config=alpha",
         ]
         .iter()
-        .map(|s| s.to_string())
+        .map(std::string::ToString::to_string)
         .collect();
         let (_, warnings) = expand_command_args(&config, "build", &args).unwrap();
         assert!(
@@ -544,7 +544,7 @@ mod tests {
         );
         let args: Vec<String> = ["--config=a", "--", "--config=b"]
             .iter()
-            .map(|s| s.to_string())
+            .map(std::string::ToString::to_string)
             .collect();
         let (expanded, _) = expand_command_args(&config, "build", &args).unwrap();
         assert_eq!(

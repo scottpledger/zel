@@ -96,7 +96,7 @@ fn errors(p: &Package) -> Vec<String> {
     p.events
         .iter()
         .filter(|e| e.kind == EventKind::Error)
-        .map(|e| e.render())
+        .map(super::lookup::PackageEvent::render)
         .collect()
 }
 
@@ -110,7 +110,7 @@ fn load_errors(ws: &Ws, pkg: &str) -> Vec<String> {
             .events
             .iter()
             .filter(|ev| ev.kind == EventKind::Error)
-            .map(|ev| ev.render())
+            .map(super::lookup::PackageEvent::render)
             .chain(std::iter::once(format!("ERROR: {}", e.message)))
             .collect(),
     }
@@ -1038,7 +1038,7 @@ my_macro = macro(
     assert_eq!(
         p.macro_namespace_violating_targets
             .get("stray")
-            .map(|s| s.as_str()),
+            .map(std::string::String::as_str),
         Some("foo")
     );
     assert!(!p.macro_namespace_violating_targets.contains_key("foo_gen"));
@@ -1244,7 +1244,7 @@ genrule(name = "g", outs = select({"//conditions:default": ["o"]}), cmd = "")
     let labels: Vec<String> = a.extra.attr_values["srcs"]
         .labels()
         .iter()
-        .map(|l| l.canonical_form())
+        .map(zel_cmdline::Label::canonical_form)
         .collect();
     let mut sorted = labels;
     sorted.sort();
@@ -1749,7 +1749,7 @@ fn order_independent_tags_and_implicit_tests() {
         rule(n).extra.attr_values["$implicit_tests"]
             .labels()
             .iter()
-            .map(|l| l.canonical_form())
+            .map(zel_cmdline::Label::canonical_form)
             .collect()
     };
     assert_eq!(labels("all"), vec!["//:t1"]);
@@ -1806,7 +1806,7 @@ fn load_failures_abort_package_loading() {
         "error loading package '': malformed load statements"
     );
     assert_eq!(
-        e.events.iter().map(|ev| ev.render()).collect::<Vec<_>>(),
+        e.events.iter().map(super::lookup::PackageEvent::render).collect::<Vec<_>>(),
         vec!["ERROR: /ws/BUILD:1:6: in load statement: The label must reference a file with extension \".bzl\" or \".scl\"".to_string()]
     );
     // Resolver errors (private symbol) are reported before any load is attempted.
@@ -3132,7 +3132,7 @@ fn nested_bzl_load_chain_preserves_missing_file_eval_and_compile_errors() {
     let rendered = e_eval
         .events
         .iter()
-        .map(|ev| ev.render())
+        .map(super::lookup::PackageEvent::render)
         .collect::<Vec<_>>()
         .join("\n");
     assert!(
@@ -3507,7 +3507,7 @@ fn attr_mandatory_with_non_empty_default_rejected() {
         let errs = err
             .events
             .iter()
-            .map(|e| e.render())
+            .map(super::lookup::PackageEvent::render)
             .collect::<Vec<_>>()
             .join("\n");
         let expected = format!("attribute '{attr_name}' has mandatory=True and a default value");
@@ -3542,7 +3542,11 @@ fn recursive_pattern_emits_leaf_bzl_compile_error_events_once_and_drains_failed_
     // `drain_new_events()` does not duplicate it.
     let r_single = make_resolver();
     let single = r_single.resolve_patterns(&["//bad1:all".to_string()]);
-    let single_rendered: Vec<String> = single.events.iter().map(|e| e.render()).collect();
+    let single_rendered: Vec<String> = single
+        .events
+        .iter()
+        .map(super::lookup::PackageEvent::render)
+        .collect();
     assert_eq!(
         single_rendered
             .iter()
@@ -3561,7 +3565,11 @@ fn recursive_pattern_emits_leaf_bzl_compile_error_events_once_and_drains_failed_
     let r_rec = make_resolver();
     let rec = r_rec.resolve_patterns_with_options(&["//...".to_string()], false, false);
     assert!(!rec.errors.is_empty());
-    let rec_rendered: Vec<String> = rec.events.iter().map(|e| e.render()).collect();
+    let rec_rendered: Vec<String> = rec
+        .events
+        .iter()
+        .map(super::lookup::PackageEvent::render)
+        .collect();
     assert_eq!(
         rec_rendered
             .iter()
@@ -3582,7 +3590,11 @@ fn recursive_pattern_emits_leaf_bzl_compile_error_events_once_and_drains_failed_
         .map(|t| t.label().canonical_form())
         .collect();
     assert_eq!(kg_targets, vec!["//good:g1"]);
-    let kg_rendered: Vec<String> = kg.events.iter().map(|e| e.render()).collect();
+    let kg_rendered: Vec<String> = kg
+        .events
+        .iter()
+        .map(super::lookup::PackageEvent::render)
+        .collect();
     assert_eq!(
         kg_rendered
             .iter()
@@ -3600,7 +3612,7 @@ fn recursive_pattern_emits_leaf_bzl_compile_error_events_once_and_drains_failed_
     let drained: Vec<String> = r_direct
         .drain_new_events()
         .iter()
-        .map(|e| e.render())
+        .map(super::lookup::PackageEvent::render)
         .collect();
     assert_eq!(
         drained
@@ -3648,7 +3660,7 @@ mod utf8_enforcement {
         p.events
             .iter()
             .filter(|e| e.kind == EventKind::Warning)
-            .map(|e| e.render())
+            .map(super::super::lookup::PackageEvent::render)
             .collect()
     }
 
@@ -3738,7 +3750,7 @@ static METRICS_LISTENER_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 fn package_load_metrics_report_targets_steps_and_transitive_loads() {
     let _guard = METRICS_LISTENER_LOCK
         .lock()
-        .unwrap_or_else(|e| e.into_inner());
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let ws = Ws::new(&[
         ("BUILD", ""),
         ("c.bzl", "C = 1\n"),
@@ -3772,7 +3784,7 @@ fn package_load_metrics_report_targets_steps_and_transitive_loads() {
 fn package_load_metrics_report_unique_glob_filesystem_operation_cost() {
     let _guard = METRICS_LISTENER_LOCK
         .lock()
-        .unwrap_or_else(|e| e.into_inner());
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let ws = Ws::new(&[
         ("BUILD", ""),
         (
@@ -3806,7 +3818,7 @@ fn package_load_metrics_report_unique_glob_filesystem_operation_cost() {
 fn package_load_metrics_skip_partial_lazy_pieces_but_report_full_loads() {
     let _guard = METRICS_LISTENER_LOCK
         .lock()
-        .unwrap_or_else(|e| e.into_inner());
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let ws = Ws::new(&[
         (
             "lazy_metrics_pkg/BUILD",

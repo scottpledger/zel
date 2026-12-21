@@ -36,14 +36,18 @@ pub enum OrderOutput {
     Full,
 }
 
-impl OrderOutput {
-    pub fn parse(s: &str) -> Option<Self> {
+impl OrderOutput {}
+
+impl std::str::FromStr for OrderOutput {
+    type Err = zel_util::invalid_value::InvalidValue;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s {
-            "no" => Some(Self::No),
-            "deps" => Some(Self::Deps),
-            "auto" => Some(Self::Auto),
-            "full" => Some(Self::Full),
-            _ => None,
+            "no" => Ok(Self::No),
+            "deps" => Ok(Self::Deps),
+            "auto" => Ok(Self::Auto),
+            "full" => Ok(Self::Full),
+            _ => Err(zel_util::invalid_value::InvalidValue),
         }
     }
 }
@@ -147,13 +151,29 @@ const STREAM_CHUNK: usize = 4096;
 fn maybe_stream(opts: &FormatOpts, out: &mut String) {
     if opts.order != OrderOutput::No
         || out.len() < STREAM_CHUNK
-        || !STREAM_ENABLED.with(|e| e.get())
+        || !STREAM_ENABLED.with(std::cell::Cell::get)
     {
         return;
     }
     STREAM_SINK.with(|s| {
         if let Some(sink) = s.borrow_mut().as_mut() {
             sink(out.as_bytes());
+            out.clear();
+        }
+    });
+}
+
+/// [`maybe_stream`] for formatters that accumulate bytes (length-delimited protos).
+fn maybe_stream_bytes(opts: &FormatOpts, out: &mut Vec<u8>) {
+    if opts.order != OrderOutput::No
+        || out.len() < STREAM_CHUNK
+        || !STREAM_ENABLED.with(std::cell::Cell::get)
+    {
+        return;
+    }
+    STREAM_SINK.with(|s| {
+        if let Some(sink) = s.borrow_mut().as_mut() {
+            sink(out);
             out.clear();
         }
     });
@@ -468,7 +488,11 @@ pub fn format_targets(
             for n in nodes {
                 {
                     let id = lp_pkg(&n.label);
-                    set.insert(id.strip_prefix("//").map(|s| s.to_string()).unwrap_or(id));
+                    set.insert(
+                        id.strip_prefix("//")
+                            .map(std::string::ToString::to_string)
+                            .unwrap_or(id),
+                    );
                 }
             }
             let mut out = String::new();
@@ -482,6 +506,7 @@ pub fn format_targets(
             let mut out = String::new();
             let mut printed: BTreeSet<Label> = BTreeSet::new();
             for n in order_nodes(env, nodes, opts, top_somepath) {
+                maybe_stream(opts, &mut out);
                 let info = env.info(&n.label)?;
                 if let Target::PackageGroup { label, packages } = &info.target {
                     if !printed.insert(label.clone()) {
@@ -586,6 +611,7 @@ pub fn format_targets(
                 let info = env.info(&n.label)?;
                 let tp = try_target_proto_ex(env, &info, opts, false, &mut seen_rule_classes)?;
                 out.extend(tp.encode_delimited());
+                maybe_stream_bytes(opts, &mut out);
             }
             Ok(out)
         }
@@ -597,6 +623,7 @@ pub fn format_targets(
                 let tp = try_target_proto_ex(env, &info, opts, false, &mut seen_rule_classes)?;
                 out.push_str(&tp.to_json_compact());
                 out.push('\n');
+                maybe_stream(opts, &mut out);
             }
             Ok(out.into_bytes())
         }
@@ -640,7 +667,7 @@ pub fn repr_value(v: &AttrValue) -> String {
         AttrValue::Bool(b) => if *b { "True" } else { "False" }.to_string(),
         AttrValue::Tristate(t) => t.to_string(),
         AttrValue::StrList(l) => repr_list(l, |s| starlark_quote(s)),
-        AttrValue::IntList(l) => repr_list(l, |i| i.to_string()),
+        AttrValue::IntList(l) => repr_list(l, std::string::ToString::to_string),
         AttrValue::StrDict(d) => format!(
             "{{{}}}",
             d.iter()
@@ -1407,7 +1434,9 @@ fn xml_value_element(e: &AttrEntry, values: &[AttrValue]) -> XmlEl {
             for v in values {
                 let items: Vec<String> = match v {
                     AttrValue::StrList(l) => l.clone(),
-                    AttrValue::IntList(l) => l.iter().map(|i| i.to_string()).collect(),
+                    AttrValue::IntList(l) => {
+                        l.iter().map(std::string::ToString::to_string).collect()
+                    }
                     AttrValue::LabelList(l) | AttrValue::OutputList(l) => {
                         l.iter().map(lp).collect()
                     }

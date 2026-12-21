@@ -1781,7 +1781,7 @@ impl Rt {
                     .resolution
                     .extension_unique_names
                     .get(id)
-                    .map(|s| s.as_str())
+                    .map(std::string::String::as_str)
                     .unwrap_or(""),
                 root_repo_name: &root_repo_name,
                 abridged_modules,

@@ -88,7 +88,9 @@ fn global_cancel_interrupts_a_running_worker_request(
     opts: WorkerOptions,
     info: &[(&str, &str)],
 ) {
-    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _serial = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let env = setup(name);
     let r = runner(&env, opts);
     let spawn = worker_spawn(

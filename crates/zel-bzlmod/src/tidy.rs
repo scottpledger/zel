@@ -244,7 +244,7 @@ fn find_use_repo_calls(src: &str, proxy: &str) -> Vec<(usize, usize)> {
         let Some(end) = end else { break };
         let inner = &src[start + 9..end - 1];
         let args = split_args(inner);
-        let first = args.first().map(|a| a.as_str()).unwrap_or("");
+        let first = args.first().map(std::string::String::as_str).unwrap_or("");
         let matched = match proxy.strip_prefix(UNNAMED_PREFIX) {
             Some(line) => {
                 let line: usize = line.parse().unwrap_or(0);

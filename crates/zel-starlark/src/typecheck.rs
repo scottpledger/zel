@@ -887,7 +887,10 @@ mod tests {
             .with_type_syntax(true)
             .parse_module()
             .unwrap();
-        check_module(&stmts).iter().map(|e| e.to_string()).collect()
+        check_module(&stmts)
+            .iter()
+            .map(std::string::ToString::to_string)
+            .collect()
     }
 
     #[test]

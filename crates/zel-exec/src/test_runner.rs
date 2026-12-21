@@ -1402,6 +1402,7 @@ fn run_attempt(
                     tool_inputs: Default::default(),
                     symlink: None,
                     runfiles_trees: Vec::new(),
+                    unresolved_symlinks: Default::default(),
                 };
                 let res_info = zel_events::ActionResultInfo {
                     cache_hit: false,
@@ -1860,7 +1861,7 @@ pub fn run_test_in(spec: &TestSpec, exec: Option<&TestExec>) -> std::io::Result<
     }
     if let Ok(rd) = std::fs::read_dir(spec.test_log_dir.join("test_attempts")) {
         let mut v: Vec<String> = rd
-            .filter_map(|e| e.ok())
+            .filter_map(std::result::Result::ok)
             .map(|e| e.path())
             .filter(|p| p.extension().is_some_and(|x| x == "log"))
             .map(|p| s(&p))
@@ -1977,7 +1978,7 @@ pub fn write_cache_status(dir: &Path, r: &TestResult) -> std::io::Result<()> {
         }
         if let Ok(rd) = std::fs::read_dir(dir.join("test_attempts")) {
             let mut v: Vec<String> = rd
-                .filter_map(|e| e.ok())
+                .filter_map(std::result::Result::ok)
                 .map(|e| e.path())
                 .filter(|p| p.extension().is_some_and(|x| x == "log"))
                 .map(|p| s(&p))

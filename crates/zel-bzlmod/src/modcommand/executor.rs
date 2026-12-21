@@ -226,7 +226,7 @@ impl Explanation {
         let reason = match &self.requested_by_modules {
             Some(mods) => mods
                 .iter()
-                .map(|m| m.to_string())
+                .map(std::string::ToString::to_string)
                 .collect::<Vec<_>>()
                 .join(", "),
             None => self.resolution_reason.lower_name().to_string(),
@@ -635,7 +635,7 @@ impl<'a> ModExecutor<'a> {
                 .insp
                 .dep_graph
                 .get(key)
-                .map(|m| m.is_used())
+                .map(super::inspector::AugmentedModule::is_used)
                 .unwrap_or(false)
     }
 
@@ -695,7 +695,7 @@ impl<'a> ModExecutor<'a> {
                 "  - {} (imported by {})\n",
                 repo,
                 mods.iter()
-                    .map(|m| m.to_string())
+                    .map(std::string::ToString::to_string)
                     .collect::<Vec<_>>()
                     .join(", ")
             );

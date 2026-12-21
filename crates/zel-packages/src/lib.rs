@@ -194,7 +194,7 @@ impl RuleInstance {
             };
             return Some(AttrValue::Str(timeout.to_string()));
         }
-        rc.attr(name).map(|a| a.default_value())
+        rc.attr(name).map(attr::Attribute::default_value)
     }
 
     /// All rule tags (`Rule.getRuleTags()`): `tags` list, plus for taggable attributes `size`,
@@ -479,7 +479,7 @@ impl Package {
                 .events
                 .iter()
                 .filter(|e| e.kind == lookup::EventKind::Error)
-                .map(|e| e.render())
+                .map(lookup::PackageEvent::render)
                 .collect::<Vec<_>>()
                 .join("\n"));
         }

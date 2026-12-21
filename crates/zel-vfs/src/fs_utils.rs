@@ -404,7 +404,7 @@ impl SearchPath {
         raw.split(sep)
             .filter(|entry| !entry.is_empty())
             .map(|entry| PathFragment::create_for_os(entry, policy))
-            .filter(|pf| pf.is_absolute())
+            .filter(super::PathFragment::is_absolute)
             .collect()
     }
 

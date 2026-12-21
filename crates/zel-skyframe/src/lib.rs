@@ -1591,7 +1591,7 @@ impl SkyFunction for PackageLoadFunction {
             .lock()
             .unwrap()
             .as_ref()
-            .and_then(|w| w.upgrade())
+            .and_then(std::sync::Weak::upgrade)
             .ok_or_else(|| {
                 SkyFunctionError::persistent("no PackageLoader installed for PACKAGE_LOAD")
             })?;
@@ -1654,7 +1654,7 @@ impl SkyFunction for PackagePieceFunction {
             .lock()
             .unwrap()
             .as_ref()
-            .and_then(|weak| weak.upgrade())
+            .and_then(std::sync::Weak::upgrade)
             .ok_or_else(|| {
                 SkyFunctionError::persistent("no PackageLoader installed for PACKAGE_PIECE")
             })?;

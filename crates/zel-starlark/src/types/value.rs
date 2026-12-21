@@ -286,15 +286,15 @@ impl Value {
             Self::List(l) => l.lock().unwrap().is_frozen(),
             Self::Dict(d) => d.lock().unwrap().is_frozen(),
             Self::Set(s) => s.lock().unwrap().is_frozen(),
-            Self::Tuple(items) => items.iter().all(|x| x.is_immutable()),
-            Self::Struct(s) => s.fields.values().all(|x| x.is_immutable()),
+            Self::Tuple(items) => items.iter().all(Value::is_immutable),
+            Self::Struct(s) => s.fields.values().all(Value::is_immutable),
             // Unexported (anonymous) provider instances stay mutable/unhashable (StarlarkInfo).
             Self::ProviderInstance {
                 provider_name,
                 fields,
             } => {
                 !resolve_provider_instance_key(provider_name).starts_with("%anonymous#")
-                    && fields.values().all(|x| x.is_immutable())
+                    && fields.values().all(Value::is_immutable)
             }
             Self::Host(k, id) => {
                 !host_kind_is_mutable(k)
@@ -315,18 +315,18 @@ impl Value {
             | Self::UserFunction(_)
             | Self::Provider { .. }
             | Self::RuleCallable { .. } => true,
-            Self::Tuple(items) => items.iter().all(|x| x.is_hashable()),
+            Self::Tuple(items) => items.iter().all(Value::is_hashable),
             Self::Struct(s) => {
                 // `SymlinkEntry` is immutable in Bazel (`isImmutable() == true`), hence hashable.
                 matches!(s.builtin_type(), None | Some("SymlinkEntry"))
-                    && s.fields.values().all(|x| x.is_hashable())
+                    && s.fields.values().all(Value::is_hashable)
             }
             Self::ProviderInstance {
                 provider_name,
                 fields,
             } => {
                 !resolve_provider_instance_key(provider_name).starts_with("%anonymous#")
-                    && fields.values().all(|x| x.is_hashable())
+                    && fields.values().all(Value::is_hashable)
             }
             Self::Host(k, id) => {
                 k != "repo_metadata"
@@ -1214,7 +1214,7 @@ impl fmt::Display for Value {
             Self::Float(fl) => write!(f, "{}", format_float(*fl)),
             Self::String(s) => f.write_str(s),
             Self::Label(l) => {
-                if AMBIGUOUS_LABEL_STR.with(|c| c.get()) {
+                if AMBIGUOUS_LABEL_STR.with(std::cell::Cell::get) {
                     // `--noincompatible_unambiguous_label_stringification`: the main repository
                     // has no prefix.
                     if l.repository().is_main() {

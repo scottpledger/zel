@@ -212,7 +212,7 @@ impl OptionValue {
             Self::ByteSize(b) => b.to_string(),
             Self::Label(l) => l.clone(),
             Self::List(items) => {
-                let parts: Vec<String> = items.iter().map(|item| item.to_string_repr()).collect();
+                let parts: Vec<String> = items.iter().map(OptionValue::to_string_repr).collect();
                 parts.join(",")
             }
             Self::Map(m) => {

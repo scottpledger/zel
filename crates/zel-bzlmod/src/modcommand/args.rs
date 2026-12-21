@@ -25,7 +25,7 @@ pub fn list_string<T: fmt::Display>(items: &[T]) -> String {
         "[{}]",
         items
             .iter()
-            .map(|i| i.to_string())
+            .map(std::string::ToString::to_string)
             .collect::<Vec<_>>()
             .join(", ")
     )
@@ -280,7 +280,12 @@ fn throw_if_nonexistent(
             )));
         }
     }
-    if m.is_none() || (!include_unused && !m.map(|m| m.is_used()).unwrap_or(false)) {
+    if m.is_none()
+        || (!include_unused
+            && !m
+                .map(super::inspector::AugmentedModule::is_used)
+                .unwrap_or(false))
+    {
         let Some(existing) = insp.modules_index.get(&key.name) else {
             return Err(invalid(format!(
                 "Module {} does not exist in the dependency graph.",
@@ -290,7 +295,12 @@ fn throw_if_nonexistent(
         let filtered: Vec<&ModuleKey> = existing
             .iter()
             .filter(|k| {
-                include_unused || insp.dep_graph.get(*k).map(|m| m.is_used()).unwrap_or(false)
+                include_unused
+                    || insp
+                        .dep_graph
+                        .get(*k)
+                        .map(super::inspector::AugmentedModule::is_used)
+                        .unwrap_or(false)
             })
             .collect();
         return Err(invalid(format!(
@@ -314,7 +324,14 @@ fn resolve_all_versions(
     };
     let filtered: Vec<ModuleKey> = existing
         .iter()
-        .filter(|k| include_unused || insp.dep_graph.get(*k).map(|m| m.is_used()).unwrap_or(false))
+        .filter(|k| {
+            include_unused
+                || insp
+                    .dep_graph
+                    .get(*k)
+                    .map(super::inspector::AugmentedModule::is_used)
+                    .unwrap_or(false)
+        })
         .cloned()
         .collect();
     if filtered.is_empty() {

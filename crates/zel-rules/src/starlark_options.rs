@@ -419,7 +419,7 @@ pub fn parse_and_validate_starlark_options(
             Some(AttrValue::LabelList(ls)) => Some(format!(
                 "[{}]",
                 ls.iter()
-                    .map(|l| l.canonical_form())
+                    .map(zel_cmdline::Label::canonical_form)
                     .collect::<Vec<_>>()
                     .join(", ")
             )),
@@ -453,7 +453,7 @@ pub fn parse_and_validate_starlark_options(
                     Some(AttrValue::StrList(d)) => Some(d),
                     Some(AttrValue::Label(Some(l))) if is_multi => Some(vec![l.canonical_form()]),
                     Some(AttrValue::LabelList(ls)) => {
-                        Some(ls.iter().map(|l| l.canonical_form()).collect())
+                        Some(ls.iter().map(zel_cmdline::Label::canonical_form).collect())
                     }
                     _ => None,
                 };

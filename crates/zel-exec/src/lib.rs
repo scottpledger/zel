@@ -376,7 +376,9 @@ struct RaceOutcome {
 
 impl Race {
     fn is_outer_cancelled(&self) -> bool {
-        self.outer_cancel.as_ref().is_some_and(|c| c.is_cancelled())
+        self.outer_cancel
+            .as_ref()
+            .is_some_and(zel_sandbox::process_wrapper::CancelFlag::is_cancelled)
     }
 
     fn cancel_all(&self) {
@@ -791,7 +793,7 @@ impl ExecRuntime {
         let progress = resolved_progress.or_else(|| {
             progress_event
                 .filter(|p| !p.is_empty())
-                .map(|p| p.to_string())
+                .map(std::string::ToString::to_string)
         });
         if let Some(p) = progress {
             reporter.handle(Event::progress(p));
@@ -1035,7 +1037,7 @@ impl ExecRuntime {
         if let Some(n) = self
             .sandbox_runners
             .iter()
-            .map(|r| r.async_tree_delete_idle_threads())
+            .map(zel_sandbox::sandbox::SandboxRunner::async_tree_delete_idle_threads)
             .max()
         {
             zel_sandbox::tree_deleter::ramp_up_after_command(n);
@@ -1195,7 +1197,7 @@ impl<V: Clone> SharedMap<V> {
     pub fn get(&self, key: &str) -> Option<V> {
         self.0
             .read()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(key)
             .cloned()
     }
@@ -1203,7 +1205,7 @@ impl<V: Clone> SharedMap<V> {
     pub fn insert(&self, key: String, value: V) {
         self.0
             .write()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(key, value);
     }
 
@@ -1212,7 +1214,7 @@ impl<V: Clone> SharedMap<V> {
         if let Some(v) = self
             .0
             .write()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get_mut(key)
         {
             f(v);
@@ -1220,7 +1222,10 @@ impl<V: Clone> SharedMap<V> {
     }
 
     pub fn len(&self) -> usize {
-        self.0.read().unwrap_or_else(|e| e.into_inner()).len()
+        self.0
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -3942,7 +3947,7 @@ fn execute_action_with_rewind(
                         };
                         let _rf_guard = zel_sandbox::TOOL_RUNFILES_LOCK
                             .write()
-                            .unwrap_or_else(|e| e.into_inner());
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
                         let _ = crate::runfiles_tree::build_runfiles_tree(
                             er_path,
                             &exe_abs,

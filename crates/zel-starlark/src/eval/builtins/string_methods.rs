@@ -145,7 +145,7 @@ pub fn eval_string_method_in(
             }
         }
         "isalnum" => {
-            let b = !s.is_empty() && s.chars().all(|c| c.is_alphanumeric());
+            let b = !s.is_empty() && s.chars().all(char::is_alphanumeric);
             Ok(Value::Bool(b))
         }
         "isalpha" => {

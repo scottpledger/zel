@@ -1327,7 +1327,7 @@ fn pool_counters() -> std::sync::MutexGuard<'static, HashMap<u64, WorkerPoolCoun
     POOL_COUNTERS
         .get_or_init(|| Mutex::new(HashMap::new()))
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// `SandboxedWorker.createProcess` (hardened): `linux-sandbox` command line for a sandboxed
@@ -2179,14 +2179,20 @@ impl WorkerPool {
 
     /// A snapshot of the pool's current options.
     pub fn options(&self) -> WorkerOptions {
-        self.opts.read().unwrap_or_else(|e| e.into_inner()).clone()
+        self.opts
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     /// Replaces the options of a pool that is being kept across commands. Only options outside
     /// `WorkerOptions::pool_signature` may differ (`WorkerPool` recycles on `WorkerPoolConfig` /
     /// `WorkerFactory` equality, not on every worker flag).
     pub fn set_options(&self, opts: WorkerOptions) {
-        *self.opts.write().unwrap_or_else(|e| e.into_inner()) = opts;
+        *self
+            .opts
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = opts;
     }
 
     fn limit(&self, key: &WorkerKey) -> usize {
@@ -2500,13 +2506,18 @@ impl WorkerPool {
 
     /// Takes the warnings the lifecycle manager recorded since the last call.
     pub fn take_warnings(&self) -> Vec<String> {
-        std::mem::take(&mut *self.warnings.lock().unwrap_or_else(|e| e.into_inner()))
+        std::mem::take(
+            &mut *self
+                .warnings
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
     }
 
     fn warn(&self, msg: String) {
         self.warnings
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push(msg);
     }
 
@@ -2526,10 +2537,12 @@ impl WorkerPool {
                     .max(Duration::from_secs(1));
                 drop(p);
                 let (lock, cv) = &*stopped;
-                let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                let guard = lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 let (guard, _) = cv
                     .wait_timeout_while(guard, interval, |s| !*s)
-                    .unwrap_or_else(|e| e.into_inner());
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 if *guard {
                     return;
                 }
@@ -2619,7 +2632,9 @@ impl WorkerPool {
     pub fn shutdown(&self) {
         {
             let (lock, cv) = &*self.stopped;
-            *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+            *lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
             cv.notify_all();
         }
         let mut st = self.state.lock().unwrap();
@@ -3313,7 +3328,7 @@ mod tests {
     fn sp(args: &[&str]) -> Spawn {
         Spawn {
             mnemonic: "Javac".into(),
-            argv: args.iter().map(|s| s.to_string()).collect(),
+            argv: args.iter().map(std::string::ToString::to_string).collect(),
             ..Default::default()
         }
     }
@@ -3919,7 +3934,7 @@ mod tests {
 
         s.tool_inputs.push(PathFragment::create("missing.jar"));
         let err =
-            WorkerFilesHash::get_worker_files_with_digests(&s, &er, |b| b.to_vec()).unwrap_err();
+            WorkerFilesHash::get_worker_files_with_digests(&s, &er, <[u8]>::to_vec).unwrap_err();
         assert!(
             err.contains("Missing input metadata for: 'missing.jar'"),
             "{err}"

@@ -620,7 +620,7 @@ pub fn execute_cli_with_exec<O: Write + Send, E: Write + Send>(
     let client_start = std::time::Instant::now();
 
     // Internal flag used when spawning the background server process
-    if raw_args.first().map(|s| s.as_str()) == Some("--internal_server_daemon") {
+    if raw_args.first().map(std::string::String::as_str) == Some("--internal_server_daemon") {
         return run_background_daemon(&raw_args[1..]);
     }
 
@@ -1469,8 +1469,11 @@ fn run_background_daemon(args: &[String]) -> i32 {
     match zel_server::daemon::serve_grpc(listener, runtime, cfg) {
         Ok(()) => 0,
         Err(e)
-            if e.get_ref()
-                .is_some_and(|i| i.is::<zel_server::daemon::PidFileLost>()) =>
+            if e.get_ref().is_some_and(
+                <dyn std::error::Error + std::marker::Send + std::marker::Sync + 'static>::is::<
+                    zel_server::daemon::PidFileLost,
+                >,
+            ) =>
         {
             eprintln!("FATAL: {e}");
             ExitCode::BLAZE_INTERNAL_ERROR.numeric_exit_code()

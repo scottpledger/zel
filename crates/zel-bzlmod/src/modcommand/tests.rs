@@ -653,12 +653,15 @@ fn extension_fixture() -> (Inspector, ExtensionId, ExtensionId) {
             maven.clone(),
             ["repo6", "repo1", "repo2", "repo3", "repo4", "repo5"]
                 .iter()
-                .map(|s| s.to_string())
+                .map(std::string::ToString::to_string)
                 .collect(),
         ),
         (
             gradle.clone(),
-            ["repo1", "repo2"].iter().map(|s| s.to_string()).collect(),
+            ["repo1", "repo2"]
+                .iter()
+                .map(std::string::ToString::to_string)
+                .collect(),
         ),
     ];
     (
@@ -1187,7 +1190,7 @@ fn mvs_resolution(tag: &str) -> Resolution {
 }
 
 fn run(res: &Resolution, sub: &str, args: &[&str], opts: &ModOptions) -> Result<String, ModError> {
-    let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+    let args: Vec<String> = args.iter().map(std::string::ToString::to_string).collect();
     run_mod(res, sub, &args, opts, &NoRepoSpecs, &NoExtensionInfo)
 }
 
@@ -1607,7 +1610,7 @@ fn e2e_show_extension_and_extension_info() {
     let innate = res
         .extension_ids()
         .into_iter()
-        .find(|i| i.is_innate())
+        .find(super::super::resolve::ExtensionId::is_innate)
         .unwrap();
     assert_eq!(innate.name, "@b//:r.bzl myrule");
     let iarg = format!("//:MODULE.bazel%{}", innate.name);
@@ -1953,7 +1956,7 @@ fn mod_options_from_parsed_flags() {
         "--extension_usages=a",
     ]
     .iter()
-    .map(|s| s.to_string())
+    .map(std::string::ToString::to_string)
     .collect();
     let parsed = zel_options::ParsedCommandOptions::parse_for_command("mod", &args).unwrap();
     let o = ModOptions::from_parsed(&parsed).unwrap();

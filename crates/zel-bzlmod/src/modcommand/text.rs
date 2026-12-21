@@ -223,7 +223,9 @@ impl TextFormatter<'_, '_> {
             self.out.push_str("# ");
         }
         let module = ctx.insp.dep_graph.get(key);
-        let used = module.map(|m| m.is_used()).unwrap_or(false);
+        let used = module
+            .map(super::inspector::AugmentedModule::is_used)
+            .unwrap_or(false);
         if !opts.verbose && !used {
             self.out.push_str("(unused) ");
         }

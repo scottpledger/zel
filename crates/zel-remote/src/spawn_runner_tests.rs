@@ -49,7 +49,7 @@ fn spawn(argv: &[&str], inputs: &[&str], outputs: &[&str]) -> Spawn {
     Spawn {
         mnemonic: "Gen".into(),
         owner_label: "//t:t".into(),
-        argv: argv.iter().map(|s| s.to_string()).collect(),
+        argv: argv.iter().map(std::string::ToString::to_string).collect(),
         env: BTreeMap::from([("LANG".to_string(), "C".to_string())]),
         inputs: inputs.iter().map(|s| PathFragment::create(s)).collect(),
         outputs: outputs.iter().map(|s| PathFragment::create(s)).collect(),

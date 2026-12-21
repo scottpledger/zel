@@ -248,7 +248,7 @@ impl SpawnRecord {
             }
             s.set_msg("platform", p);
         }
-        let mut inputs: Vec<SpawnFile> = self.inputs.iter().flat_map(|f| f.expanded()).collect();
+        let mut inputs: Vec<SpawnFile> = self.inputs.iter().flat_map(SpawnFile::expanded).collect();
         inputs.sort_by(|a, b| a.path.cmp(&b.path));
         for f in &inputs {
             s.set_msg("inputs", file_msg(f, &opts.hash_function_name));
@@ -267,7 +267,7 @@ impl SpawnRecord {
         let mut outs: Vec<SpawnFile> = self
             .actual_outputs
             .iter()
-            .flat_map(|f| f.expanded())
+            .flat_map(SpawnFile::expanded)
             .collect();
         outs.sort_by(|a, b| a.path.cmp(&b.path));
         for f in &outs {
@@ -1393,7 +1393,7 @@ mod tests {
         ]
         .into_iter()
         .collect();
-        let o = ExecLogOptions::from_flags(&|n| m.get(n).map(|s| s.to_string()));
+        let o = ExecLogOptions::from_flags(&|n| m.get(n).map(std::string::ToString::to_string));
         assert_eq!(o.binary_file.as_deref(), Some("/a.bin"));
         assert_eq!(o.compact_file.as_deref(), Some("/c.zst"));
         assert!(o.json_file.is_none() && o.enabled());
