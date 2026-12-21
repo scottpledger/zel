@@ -312,6 +312,8 @@ impl BlazeRuntime {
         }
         // `getActual()`: unwrap alias targets to the configured target they point at.
         let loader = Arc::clone(resolver.loader());
+        // The label analyzed as the top-level target (before alias unwrapping).
+        let requested_label = targets[0].label().to_string();
         let mut target = targets[0].clone();
         for _ in 0..100 {
             let actual = match &target {
@@ -394,8 +396,7 @@ impl BlazeRuntime {
                 .top_level_output_dirs
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            dirs.get(&label.to_string())
-                .or_else(|| patterns.first().and_then(|p| dirs.get(p)))
+            dirs.get(&requested_label)
                 .cloned()
                 .unwrap_or_else(|| config.mnemonic())
         };
