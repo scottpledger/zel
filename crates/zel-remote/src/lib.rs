@@ -35,6 +35,7 @@ pub mod output_service;
 pub mod reapi_client;
 pub mod remote_downloader;
 pub mod repo_contents_cache;
+pub mod repo_remote_exec;
 pub mod service_config;
 pub mod spawn_runner;
 #[cfg(test)]
