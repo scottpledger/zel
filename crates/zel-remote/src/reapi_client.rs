@@ -585,6 +585,28 @@ impl ReapiClient {
         Ok(R::decode(&resp)?)
     }
 
+    /// A unary call on a channel other than the cache's (for example the Remote Asset endpoint),
+    /// with this client's retry policy and request metadata plus `extra_metadata`.
+    pub fn call_unary<M: Message, R: Message>(
+        &self,
+        ch: &Channel,
+        method: &str,
+        req: &M,
+        meta: &ActionMeta,
+        extra_metadata: &[(String, String)],
+    ) -> Result<R> {
+        let bytes = req.encode_to_vec();
+        let mut opts = self.opts(meta, true);
+        opts.metadata.extend(extra_metadata.iter().cloned());
+        let resp = self.cfg.retry.run(|| ch.unary(method, &bytes, &opts))?;
+        Ok(R::decode(&resp)?)
+    }
+
+    /// The channel of the cache endpoint.
+    pub fn cache_channel(&self) -> &Arc<Channel> {
+        &self.cache
+    }
+
     fn exec_channel(&self) -> Result<&Arc<Channel>> {
         self.executor
             .as_ref()
