@@ -1109,7 +1109,7 @@ impl BuildObserver {
             match ProfilerOptions::from_flags(&get, &get_all, &invocation_id, output_base) {
                 Ok(o) => o,
                 Err(e) => {
-                    setup_errors.push(e);
+                    setup_errors.push(e.to_string());
                     ProfilerOptions::new(&invocation_id, output_base)
                 }
             };
