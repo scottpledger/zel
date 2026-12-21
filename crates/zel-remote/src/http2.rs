@@ -102,6 +102,17 @@ pub struct LocalSettings {
     pub max_concurrent_streams: u32,
     /// Extra connection-level window granted right after the preface.
     pub connection_window: u32,
+    /// Client-side keep-alive pings (`--grpc_keepalive_time` / `--grpc_keepalive_timeout`).
+    pub keepalive: Option<Keepalive>,
+}
+
+/// HTTP/2 PING keep-alive schedule, as grpc-java's `KeepAliveManager` configured by Bazel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Keepalive {
+    /// Idle time (no frames read) before a PING is sent.
+    pub time: Duration,
+    /// How long to wait for any frame after a PING before the connection is torn down.
+    pub timeout: Duration,
 }
 
 impl Default for LocalSettings {
@@ -111,6 +122,7 @@ impl Default for LocalSettings {
             max_frame: 16384,
             max_concurrent_streams: 1000,
             connection_window: 16 << 20,
+            keepalive: None,
         }
     }
 }
@@ -171,6 +183,8 @@ struct Shared {
     /// Connection-level receive window as seen by the peer (decremented by DATA, restored by
     /// our WINDOW_UPDATE frames).
     recv_conn_window: AtomicI64,
+    /// When the reader last received a frame (keep-alive liveness).
+    last_read: Mutex<Instant>,
 }
 
 impl Shared {
@@ -380,7 +394,14 @@ impl Conn {
             shutdown,
             incoming: Mutex::new(incoming),
             recv_conn_window: AtomicI64::new(65535 + local.connection_window as i64),
+            last_read: Mutex::new(Instant::now()),
         });
+        if let (Role::Client, Some(ka)) = (role, local.keepalive) {
+            let weak = Arc::downgrade(&sh);
+            std::thread::Builder::new()
+                .name("zel-h2-keepalive".into())
+                .spawn(move || keepalive_loop(weak, ka))?;
+        }
         let sh2 = sh.clone();
         std::thread::Builder::new()
             .name("zel-h2-reader".into())
@@ -688,6 +709,48 @@ fn conn_error(sh: &Shared, code: u32, msg: &str) -> io::Error {
     )
 }
 
+/// grpc-java `KeepAliveManager` semantics: after `time` without reading any frame while calls
+/// are active, send a PING; if nothing arrives within `timeout`, fail the connection.
+fn keepalive_loop(weak: std::sync::Weak<Shared>, ka: Keepalive) {
+    loop {
+        let Some(sh) = weak.upgrade() else { return };
+        let (closed, active) = {
+            let st = sh.state.lock().unwrap();
+            (st.closed.is_some(), st.active_local > 0)
+        };
+        if closed {
+            return;
+        }
+        let last = *sh.last_read.lock().unwrap();
+        let due = last + ka.time;
+        let now = Instant::now();
+        if !active || now < due {
+            // Re-check once the idle window could have elapsed; poll while no call is active.
+            let wait = if active { due - now } else { ka.time }.min(Duration::from_secs(1));
+            drop(sh);
+            std::thread::sleep(wait.max(Duration::from_millis(1)));
+            continue;
+        }
+        sh.send_control(encode_frame(T_PING, 0, 0, &[0; 8]));
+        let sent = Instant::now();
+        let deadline = sent + ka.timeout;
+        loop {
+            if *sh.last_read.lock().unwrap() > sent {
+                break;
+            }
+            if sh.state.lock().unwrap().closed.is_some() {
+                return;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                sh.fail("keepalive watchdog timeout".into());
+                return;
+            }
+            std::thread::sleep((deadline - now).min(Duration::from_millis(20)));
+        }
+    }
+}
+
 fn reader_loop(sh: Arc<Shared>, mut r: Box<dyn Read + Send>) {
     let res = (|| -> io::Result<()> {
         if sh.role == Role::Server {
@@ -706,6 +769,7 @@ fn reader_loop(sh: Arc<Shared>, mut r: Box<dyn Read + Send>) {
         let mut hb: Option<(u32, Vec<u8>, bool)> = None;
         loop {
             let f = read_frame(&mut r, max_frame)?;
+            *sh.last_read.lock().unwrap() = Instant::now();
             if let Some((sid, _, _)) = &hb {
                 if f.ty != T_CONTINUATION || f.stream != *sid {
                     return Err(conn_error(&sh, ERR_PROTOCOL, "expected CONTINUATION"));
@@ -1045,6 +1109,7 @@ mod tests {
             max_frame: 16384,
             max_concurrent_streams: 100,
             connection_window: 0,
+            keepalive: None,
         };
         let (client, _server, rx) = pair(small.clone(), small);
         std::thread::spawn(move || {
@@ -1217,6 +1282,55 @@ mod tests {
         assert!(client
             .open_stream(&hdrs(&[(":method", "GET")]), true)
             .is_err());
+    }
+
+    fn ka_settings(time_ms: u64, timeout_ms: u64) -> LocalSettings {
+        LocalSettings {
+            keepalive: Some(Keepalive {
+                time: Duration::from_millis(time_ms),
+                timeout: Duration::from_millis(timeout_ms),
+            }),
+            ..LocalSettings::default()
+        }
+    }
+
+    fn open_idle(c: &Conn) -> Stream {
+        c.open_stream(
+            &hdrs(&[
+                (":method", "POST"),
+                (":path", "/"),
+                (":scheme", "http"),
+                (":authority", "x"),
+            ]),
+            false,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn keepalive_closes_connection_when_peer_stops_responding() {
+        // Nobody serves the other end of the pipe: no SETTINGS, no PING ack.
+        let (c, _silent) = crate::transport::memory_pair();
+        let client = Conn::client_from(c, ka_settings(50, 100)).unwrap();
+        let _s = open_idle(&client);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !client.is_closed() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(client.is_closed(), "watchdog must tear the connection down");
+    }
+
+    #[test]
+    fn keepalive_keeps_responsive_connection_open_and_ignores_idle_connections() {
+        let (client, _server, _rx) = pair(ka_settings(30, 100), LocalSettings::default());
+        let _s = open_idle(&client);
+        std::thread::sleep(Duration::from_millis(600));
+        assert!(!client.is_closed());
+        // Without active calls nothing is pinged, so even a silent peer is left alone.
+        let (c, _silent) = crate::transport::memory_pair();
+        let idle = Conn::client_from(c, ka_settings(30, 50)).unwrap();
+        std::thread::sleep(Duration::from_millis(400));
+        assert!(!idle.is_closed());
     }
 
     #[test]

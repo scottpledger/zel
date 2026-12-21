@@ -2674,6 +2674,8 @@ pub struct BepOptions {
     pub tls_authority_override: Option<String>,
     /// `--grpc_tcp_keepalive*` (`None` when `--nogrpc_tcp_keepalive`).
     pub tcp_keepalive: Option<zel_remote::transport::TcpKeepalive>,
+    /// `--grpc_keepalive_time` / `--grpc_keepalive_timeout` (`None` when the time is zero).
+    pub grpc_keepalive: Option<zel_remote::http2::Keepalive>,
     pub google_default_credentials: bool,
     pub google_credentials: Option<String>,
     pub google_auth_scopes: Vec<String>,
@@ -2853,6 +2855,16 @@ impl BepOptions {
             tls_client_certificate: nonempty(get("tls_client_certificate")),
             tls_client_key: nonempty(get("tls_client_key")),
             tls_authority_override: nonempty(get("tls_authority_override")),
+            grpc_keepalive: {
+                let secs = |n: &str, d: u64| {
+                    get(n)
+                        .and_then(|v| parse_bes_duration(&v))
+                        .unwrap_or(std::time::Duration::from_secs(d))
+                };
+                let time = secs("grpc_keepalive_time", 60);
+                let timeout = secs("grpc_keepalive_timeout", 20);
+                (!time.is_zero()).then_some(zel_remote::http2::Keepalive { time, timeout })
+            },
             tcp_keepalive: b("grpc_tcp_keepalive", true).then(|| {
                 let mut ka = zel_remote::transport::TcpKeepalive::default();
                 if let Some(d) = get("grpc_tcp_keepalive_time").and_then(|v| parse_bes_duration(&v))
