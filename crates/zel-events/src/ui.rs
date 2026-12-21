@@ -105,8 +105,9 @@ pub fn parse_event_filters(values: &[String]) -> Result<HashSet<EventKind>, Stri
                     continue;
                 }
                 let name = part.trim_start_matches(['+', '-']);
-                let kind = EventKind::from_name(name)
-                    .ok_or_else(|| format!("Not a valid event kind: '{name}'"))?;
+                let kind = name
+                    .parse::<EventKind>()
+                    .map_err(|_| format!("Not a valid event kind: '{name}'"))?;
                 if part.starts_with('-') {
                     f.insert(kind);
                     unf.remove(&kind);
@@ -2056,7 +2057,7 @@ impl UiEventHandler {
                     t.raw(&self.timestamp());
                 }
                 Self::set_kind_color(&mut t, event.kind);
-                t.raw(&format!("{}: ", event.kind.name()));
+                t.raw(&format!("{}: ", event.kind));
                 t.reset();
                 if let Some(loc) = &event.location {
                     t.raw(&format!("{}: ", self.format_location(loc)));

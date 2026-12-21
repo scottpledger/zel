@@ -900,23 +900,20 @@ impl PatternResolver {
                     }
                 }
             }
-            let cst = match lookup.fs.stat(&child_abs, true) {
-                Ok(s) => s,
-                Err(_) => {
-                    if e.dirent_type == DirentType::Symlink
-                        && Self::resolve_real_dir(lookup.fs.as_ref(), &child_abs).is_none()
-                        && lookup.fs.read_symbolic_link(&child_abs).is_ok()
-                    {
-                        events.push(PackageEvent::error(
-                            None,
-                            format!(
-                                "Failed to get information about path, for {}, skipping: Symlink cycle",
-                                child_rel.path_string()
-                            ),
-                        ));
-                    }
-                    continue;
+            let Ok(cst) = lookup.fs.stat(&child_abs, true) else {
+                if e.dirent_type == DirentType::Symlink
+                    && Self::resolve_real_dir(lookup.fs.as_ref(), &child_abs).is_none()
+                    && lookup.fs.read_symbolic_link(&child_abs).is_ok()
+                {
+                    events.push(PackageEvent::error(
+                        None,
+                        format!(
+                            "Failed to get information about path, for {}, skipping: Symlink cycle",
+                            child_rel.path_string()
+                        ),
+                    ));
                 }
+                continue;
             };
             if !cst.is_directory {
                 continue;
