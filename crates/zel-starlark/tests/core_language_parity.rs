@@ -354,3 +354,53 @@ fn step_limit_doc_comments_raw_bytes_and_cpu_profiler() {
     );
     let _ = BTreeMap::<String, Value>::new();
 }
+
+#[test]
+fn find_family_offsets_are_utf16_and_scale_linearly() {
+    let ctx = eval_ok(
+        r#"
+e = "😀"
+a = "abcabc"
+u = "x" + e + "yz" + e + "yz"
+r = [
+    a.find("c"), a.find("c", 3), a.find("c", -2), a.find("c", 0, 2), a.find("", 6), a.find("", 7),
+    a.rfind("a"), a.rfind("a", 0, 3), a.rfind(""), a.index("b", 2), a.rindex("b", 0, 4),
+    u.find("y"), u.find("y", 4), u.rfind("y"), u.rfind("y", 0, 4), u.find(e, 2), u.find("yz", -4),
+    u.rfind(e), u.index("z", 6),
+    u.find("", 2), u.rfind("", 0, 2), u.find("", 9),
+]
+# A scan over a large (non-ASCII) string must not re-encode the whole string per call.
+big = ("é" * 1000 + "\n") * 200
+count = 0
+pos = 0
+for _ in range(100000):
+    i = big.find("\n", pos)
+    if i < 0:
+        break
+    count += 1
+    pos = i + 1
+"#,
+    );
+    let ints = |name: &str| -> Vec<i64> {
+        let Some(Value::List(l)) = ctx.globals.get(name) else {
+            panic!("{name} is not a list")
+        };
+        l.lock()
+            .unwrap()
+            .elements
+            .iter()
+            .map(|v| match v {
+                Value::Int(i) => i.to_i64().unwrap(),
+                other => panic!("{other:?}"),
+            })
+            .collect()
+    };
+    assert_eq!(
+        ints("r"),
+        vec![2, 5, 5, -1, 6, 6, 3, 0, 6, 4, 1, 3, 7, 7, 3, 5, 7, 5, 8, 2, 2, 9]
+    );
+    assert_eq!(
+        ctx.globals.get("count"),
+        Some(&Value::Int(zel_starlark::BigInt::from_i64(200)))
+    );
+}

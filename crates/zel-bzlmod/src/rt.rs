@@ -511,6 +511,7 @@ fn host_globals() -> Vec<&'static str> {
         "exec_result",
         "watch_marker",
         "rule",
+        "provider",
         "__do_not_use_fail_with_incompatible_use_cc_configure_from_rules_cc",
     ]
 }
@@ -1112,6 +1113,7 @@ impl Rt {
             "native".into(),
             Value::Struct(Arc::new(StructValue::new_native(native_fields))),
         );
+        zel_packages::loader::install_platform_common(&mut ctx);
         for n in ["AnalysisFailureInfo", "AnalysisTestResultInfo"] {
             ctx.globals
                 .entry(n.to_string())
@@ -1269,6 +1271,38 @@ impl Rt {
                 FileStamp::capture_with_sha256(&path, sha.clone()),
             );
             st.bzl_deps.insert(key.to_string(), (sha, children));
+        }
+        // Provider symbols bound at module scope get their exported key (`<bzl label>%<name>`), also
+        // when assigned inside a top-level `if`/`for` (not recorded in `exported_assignments`), so
+        // instances created before the export resolve to the same key. Names are visited in
+        // assignment order so an aliased provider keeps its first name, and the label matches the
+        // package loader's `Label::canonical_form()` (e.g. `//pkg:f.bzl` in the main repo).
+        {
+            let bzl_label = zel_cmdline::Label::parse_canonical(key)
+                .map(|l| l.canonical_form())
+                .unwrap_or_else(|_| key.to_string());
+            let mut names: Vec<String> = ctx
+                .exported_assignments
+                .iter()
+                .map(|(n, _)| n.clone())
+                .collect();
+            names.extend(ctx.globals.keys().cloned());
+            let mut seen = std::collections::HashSet::new();
+            for n in names {
+                if !seen.insert(n.clone()) {
+                    continue;
+                }
+                if let Some(Value::Host(kind, id)) = ctx.globals.get(&n) {
+                    if kind == "provider" {
+                        if let Ok(idx) = id.parse::<usize>() {
+                            // Pre-registered builtin provider symbols only exist for plain `.bzl` files
+                            // loaded through the package loader, never for this path, so the shared
+                            // symbol returned for them is not needed here.
+                            let _ = zel_packages::provider::export_provider(idx, &n, &bzl_label);
+                        }
+                    }
+                }
+            }
         }
         for pass_private in [false, true] {
             for (n, v) in &ctx.exported_assignments {
@@ -1437,6 +1471,8 @@ impl Rt {
                     | "json"
                     | "proto"
                     | "rule"
+                    | "provider"
+                    | "platform_common"
             ) && matches!(v, Value::BuiltinFunction(_) | Value::Struct(_));
             if predeclared
                 && pristine
@@ -1491,6 +1527,25 @@ impl Rt {
         pos: Vec<Value>,
         kw: BTreeMap<String, Value>,
     ) -> Result<Value, StarlarkError> {
+        // `.bzl` files without extension/repo-rule machinery are loaded through the package loader,
+        // whose `native` binds the BUILD-file functions as bare `host:<fn>` names. Closures from such
+        // files may later run inside a module extension or repository rule (e.g. rules_ruby's
+        // `native.existing_rules()` guard), so route them to the `native.<fn>` handlers below.
+        let native_alias;
+        let name = if matches!(
+            name,
+            "existing_rule" | "existing_rules" | "package_name" | "glob"
+        ) {
+            native_alias = format!("native.{name}");
+            native_alias.as_str()
+        } else {
+            name
+        };
+        // Starlark-defined providers (`provider()`), e.g. rules_android's `AndroidRevisionInfo`
+        // constructed from an extension: the same registry the package loader uses.
+        if matches!(name, "provider" | "call:provider" | "call:provider_raw") {
+            return zel_packages::provider::host_dispatch(ctx, name, pos, kw);
+        }
         if let Some(kind) = name.strip_prefix("attr.") {
             return self.make_attr(kind, pos, kw);
         }
