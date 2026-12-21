@@ -383,10 +383,9 @@ impl BlazeRuntime {
     fn collect_info_items(&self, parsed: &ParsedCommandOptions) -> BTreeMap<String, InfoItem> {
         let p = product_name();
         let desc: BTreeMap<String, String> = info_key_descriptions().into_iter().collect();
-        let cpu = parsed
-            .get_str("cpu")
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
+        let info_opts = zel_options::typed::InfoOptions::from_parsed(parsed);
+        let cpu = info_opts
+            .cpu
             .unwrap_or_else(|| Self::host_cpu().to_string());
         let mode = parsed.compilation_mode.clone();
         let cfg_mnemonic = self
@@ -785,9 +784,7 @@ impl BlazeRuntime {
             }
         }
         let print_keys = residue.len() != 1;
-        let is_proto_output = parsed
-            .get_str("info_output_type")
-            .is_some_and(|s| s.eq_ignore_ascii_case("response_proto"));
+        let is_proto_output = zel_options::typed::InfoOptions::from_parsed(&parsed).response_proto;
 
         let (mut unknown, mut unsupported) = (Vec::<String>::new(), Vec::<String>::new());
         if is_proto_output {
@@ -825,10 +822,9 @@ impl BlazeRuntime {
                     }
                 }
             }
-            let client_cwd = parsed
-                .get_str("client_cwd")
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| self.dirs.workspace_dir.path_string());
+            let client_cwd = zel_options::typed::InfoOptions::from_parsed(&parsed)
+                .client_cwd
+                .unwrap_or_else(|| self.dirs.workspace_dir.path_string().to_string());
             let mut path_to_replace = vec![
                 zel_proto::command_server::PathToReplace {
                     r#type: zel_proto::command_server::PathToReplaceType::OutputBase,
