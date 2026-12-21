@@ -527,24 +527,21 @@ impl Ctx<'_> {
         if let Some(ModuleOverride::NonRegistry(spec)) = &ov {
             let dir = self.non_registry_module_dir(&key.name, spec)?;
             let mf = dir.join("MODULE.bazel");
-            let content = match read_file(&mf) {
-                Some(c) => c,
-                None => {
-                    // The repository fetch of the override fails first when the directory is not a repo at all.
-                    let is_repo = ["MODULE.bazel", "REPO.bazel", "WORKSPACE", "WORKSPACE.bazel"]
-                        .iter()
-                        .any(|f| dir.join(f).exists());
-                    if !is_repo {
-                        return Err(format!(
+            let Some(content) = read_file(&mf) else {
+                // The repository fetch of the override fails first when the directory is not a repo at all.
+                let is_repo = ["MODULE.bazel", "REPO.bazel", "WORKSPACE", "WORKSPACE.bazel"]
+                    .iter()
+                    .any(|f| dir.join(f).exists());
+                if !is_repo {
+                    return Err(format!(
                             "fetching {n}+: java.io.IOException: No MODULE.bazel, REPO.bazel, or WORKSPACE file found in {{OUTPUT_BASE}}/external/{n}+",
                             n = key.name
                         ));
-                    }
-                    return Err(format!(
-                        "MODULE.bazel expected but not found at {}",
-                        mf.display()
-                    ));
                 }
+                return Err(format!(
+                    "MODULE.bazel expected but not found at {}",
+                    mf.display()
+                ));
             };
             let dir2 = dir;
             let opts = ModuleFileOptions {
@@ -1318,9 +1315,8 @@ fn select(
             break;
         }
     }
-    let choice_map = match winning_choices {
-        Some(c) => c,
-        None => return Err(first_err.unwrap()),
+    let Some(choice_map) = winning_choices else {
+        return Err(first_err.unwrap());
     };
     let pruned = walk(true, &choice_map)?;
     let mut unpruned = OrderedMap::new();

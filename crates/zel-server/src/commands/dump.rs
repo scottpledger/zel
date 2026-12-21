@@ -301,6 +301,23 @@ impl Regex {
     }
 }
 
+/// Java string concatenation of an attribute value, as `Package.dump` prints it: booleans are
+/// `true`/`false` and tristates are the `TriState` constant names.
+fn dump_attr_value(v: &zel_packages::AttrValue) -> Option<String> {
+    match v {
+        zel_packages::AttrValue::Bool(b) => Some(b.to_string()),
+        zel_packages::AttrValue::Tristate(t) => Some(
+            match *t {
+                t if t < 0 => "AUTO",
+                0 => "NO",
+                _ => "YES",
+            }
+            .to_string(),
+        ),
+        other => zel_query::target_env::java_string(other),
+    }
+}
+
 const MAX_RULE_NAME_WIDTH: usize = 30;
 
 /// `DumpCommand.truncateName`: names longer than 30 UTF-16 code units keep their tail
@@ -342,13 +359,47 @@ impl BlazeRuntime {
                 .map(|v| &v.0)
             {
                 Some(Ok(pkg)) => {
-                    let _ = writeln!(out, "  Package {} ({})", pkg.id, pkg.build_file);
+                    // `Package.dump`: the repository-less package name, each rule with
+                    // every possible value of every attribute, then the file targets.
+                    let _ = writeln!(
+                        out,
+                        "  Package {} ({})",
+                        pkg.id.package_fragment().path_string(),
+                        pkg.build_file
+                    );
                     let _ = writeln!(out, "    Rules");
                     let mut files = Vec::new();
                     for t in pkg.targets.values() {
                         match t {
-                            zel_packages::Target::Rule(_) => {
+                            zel_packages::Target::Rule(r) => {
                                 let _ = writeln!(out, "      {} {}", t.target_kind(), t.label());
+                                for attr in zel_query::target_env::rule_attributes(r) {
+                                    if attr.null_default && !attr.explicit {
+                                        continue;
+                                    }
+                                    // A computed default contributes every value its
+                                    // lookup table can produce.
+                                    let computed = attr
+                                        .name
+                                        .strip_prefix(['$', ':'])
+                                        // Native, not a private Starlark attribute.
+                                        .filter(|rest| *rest != "config_dependencies")
+                                        .map(|rest| format!("_{rest}"))
+                                        .and_then(|n| r.extra.computed_defaults.get(&n));
+                                    let values: Vec<zel_packages::AttrValue> = match computed {
+                                        Some(cases) if !attr.explicit => {
+                                            cases.iter().map(|(_, v)| v.clone()).collect()
+                                        }
+                                        _ => zel_query::target_env::visit_attribute_values(
+                                            &attr.value,
+                                        ),
+                                    };
+                                    for value in values {
+                                        if let Some(v) = dump_attr_value(&value) {
+                                            let _ = writeln!(out, "        {} = {v}", attr.name);
+                                        }
+                                    }
+                                }
                             }
                             zel_packages::Target::OutputFile {
                                 label,
@@ -359,7 +410,11 @@ impl BlazeRuntime {
                                     t.target_kind()
                                 ));
                             }
-                            _ => files.push(format!("      {} {}", t.target_kind(), t.label())),
+                            zel_packages::Target::InputFile { .. } => {
+                                files.push(format!("      {} {}", t.target_kind(), t.label()));
+                            }
+                            // Package and environment groups are not `FileTarget`s.
+                            _ => {}
                         }
                     }
                     let _ = writeln!(out, "    Files");

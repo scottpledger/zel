@@ -1117,14 +1117,14 @@ fn add_native_validations(ct: &mut ConfiguredTarget, validations: Vec<zel_analys
             .into_iter()
             .filter(|a| seen.insert(a.exec_path.clone())),
     );
-    let fields = match ct
+    let Value::ProviderInstance { fields, .. } = ct
         .providers
         .entry("OutputGroupInfo".into())
         .or_insert_with(|| {
             zel_analysis::starlark_rule::provider_instance("OutputGroupInfo", vec![])
-        }) {
-        Value::ProviderInstance { fields, .. } => fields,
-        _ => unreachable!("OutputGroupInfo must be a provider"),
+        })
+    else {
+        unreachable!("OutputGroupInfo must be a provider")
     };
     fields.insert(
         "_validation".into(),

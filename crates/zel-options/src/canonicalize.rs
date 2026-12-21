@@ -120,14 +120,11 @@ pub fn canonicalize_flags(raw_args: &[String]) -> Result<Vec<String>, OptionsPar
     }
 
     if !cmd_opts.invocation_policy.is_empty() {
-        let policy = match InvocationPolicy::parse(&cmd_opts.invocation_policy) {
-            Ok(p) => p,
-            Err(_) => {
-                return Err(OptionsParsingError::new(format!(
-                    "Malformed value of --invocation_policy: {}",
-                    cmd_opts.invocation_policy
-                )));
-            }
+        let Ok(policy) = InvocationPolicy::parse(&cmd_opts.invocation_policy) else {
+            return Err(OptionsParsingError::new(format!(
+                "Malformed value of --invocation_policy: {}",
+                cmd_opts.invocation_policy
+            )));
         };
         parsed.apply_invocation_policy(&policy, &cmd_opts.for_command)?;
     }
