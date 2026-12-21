@@ -1967,7 +1967,11 @@ impl BlazeRuntime {
                 listener_targets.push(listener);
             }
         }
-        Self::report_deprecated_deps(&reachable, loader, stderr);
+        // Rule warnings reported during analysis (`ruleContext.ruleWarning`, deprecated
+        // prerequisites), in the order they were reported.
+        for w in resolver.take_warnings() {
+            writeln_bytes(stderr, &w);
+        }
         let conflicts = zel_analysis::collect_action_conflicts(
             reachable
                 .iter()
@@ -2568,92 +2572,6 @@ impl BlazeRuntime {
             }
         }
         Ok(skipped)
-    }
-}
-
-impl BlazeRuntime {
-    /// `target '<x>' depends on deprecated target '<dep>': <deprecation>` (a rule warning for every
-    /// analysed rule depending, from another package, on a rule that sets `deprecation`; rules
-    /// that are deprecated themselves stay quiet).
-    fn report_deprecated_deps(
-        reachable: &[Arc<ConfiguredTarget>],
-        loader: &Arc<PackageLoader>,
-        stderr: &mut Vec<u8>,
-    ) {
-        use zel_packages::attr::AttrValue;
-        let mut seen: HashSet<String> = HashSet::new();
-        for ct in reachable {
-            if ct.aspect_name.is_some()
-                || !ct.label.repository().is_main()
-                || !seen.insert(ct.label.canonical_form())
-            {
-                continue;
-            }
-            let Ok(pkg) = loader.load_package(ct.label.package_identifier()) else {
-                continue;
-            };
-            let Some(PkgTarget::Rule(rule)) = pkg.targets.get(ct.label.name()) else {
-                continue;
-            };
-            let deprecated =
-                |r: &zel_packages::RuleInstance| match r.extra.attr_values.get("deprecation") {
-                    Some(AttrValue::Str(d)) => Some(d.clone()),
-                    _ => None,
-                };
-            if deprecated(rule).is_some() {
-                continue;
-            }
-            let mut deps: Vec<Label> = Vec::new();
-            for (name, v) in &rule.extra.attr_values {
-                if name == "visibility" || name == "tests" {
-                    continue;
-                }
-                match v {
-                    AttrValue::Label(Some(l)) => deps.push(l.clone()),
-                    AttrValue::LabelList(ls) => deps.extend(ls.iter().cloned()),
-                    AttrValue::LabelKeyedStrDict(kv) => {
-                        deps.extend(kv.iter().map(|(l, _)| l.clone()))
-                    }
-                    AttrValue::StrKeyedLabelDict(kv) => {
-                        deps.extend(kv.iter().map(|(_, l)| l.clone()))
-                    }
-                    _ => {}
-                }
-            }
-            let mut warned: HashSet<String> = HashSet::new();
-            for dep in deps {
-                if !dep.repository().is_main()
-                    || dep.package_identifier() == ct.label.package_identifier()
-                    || !warned.insert(dep.canonical_form())
-                {
-                    continue;
-                }
-                let Ok(dpkg) = loader.load_package(dep.package_identifier()) else {
-                    continue;
-                };
-                let Some(PkgTarget::Rule(drule)) = dpkg.targets.get(dep.name()) else {
-                    continue;
-                };
-                if let Some(msg) = deprecated(drule) {
-                    let loc = rule
-                        .extra
-                        .location
-                        .clone()
-                        .map(|l| format!("{l}: "))
-                        .unwrap_or_default();
-                    writeln_bytes(
-                        stderr,
-                        &format!(
-                            "WARNING: {loc}in {} rule {}: target '{}' depends on deprecated target '{}': {msg}",
-                            ct.rule_class,
-                            ct.label.canonical_form(),
-                            ct.label.canonical_form(),
-                            dep.canonical_form()
-                        ),
-                    );
-                }
-            }
-        }
     }
 }
 

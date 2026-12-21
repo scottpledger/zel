@@ -2534,6 +2534,33 @@ genrule(name = "user", srcs = ["//dep:old"], outs = ["u.out"], cmd = "cat $< > $
 }
 
 #[test]
+fn deprecation_warning_follows_output_files_and_skips_deprecated_consumers() {
+    let w = make_ws("deprecation-edges");
+    w.write(
+        "dep/BUILD",
+        r#"
+genrule(name = "old", outs = ["old.out"], cmd = "echo o > $@", deprecation = "use new", visibility = ["//visibility:public"])
+alias(name = "old_alias", actual = ":old", visibility = ["//visibility:public"])
+"#,
+    );
+    w.write(
+        "pkg/BUILD",
+        r#"
+genrule(name = "file_user", srcs = ["//dep:old.out"], outs = ["f.out"], cmd = "cat $< > $@")
+genrule(name = "quiet", srcs = ["//dep:old"], outs = ["q.out"], cmd = "cat $< > $@", deprecation = "mine")
+"#,
+    );
+    let res = w.run(&["build", "//pkg:file_user", "//pkg:quiet"]);
+    assert_eq!(res.code, 0, "{}", res.err);
+    assert!(res.err.contains("target '//pkg:file_user' depends on the output file //dep:old.out of a deprecated rule //dep:old': use new"), "{}", res.err);
+    assert!(
+        !res.err.contains("target '//pkg:quiet' depends on"),
+        "{}",
+        res.err
+    );
+}
+
+#[test]
 fn round7_invalid_test_strategy_and_directory_output() {
     let w = make_ws("r7-strategy");
     w.write("pkg/BUILD", "sh_test(name = \"t\", srcs = [\"t.sh\"])\ngenrule(name = \"d\", outs = [\"dout\"], cmd = \"mkdir $@\")\n");
