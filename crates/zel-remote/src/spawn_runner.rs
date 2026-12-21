@@ -633,6 +633,23 @@ enum CacheHit {
     Remote(ActionResult),
 }
 
+/// A remote-only output as stored in the persisted action cache: its digest and the time (Unix
+/// epoch milliseconds) until which the remote cache is trusted to still hold it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PersistedRemoteOutput {
+    pub hash: String,
+    pub size_bytes: i64,
+    pub executable: bool,
+    pub expires_at_ms: u64,
+}
+
+fn epoch_millis() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
 pub struct RemoteSpawnRunner {
     pub opts: RemoteOptions,
     client: Option<Arc<ReapiClient>>,
@@ -910,6 +927,82 @@ impl RemoteSpawnRunner {
                     .map(|rel| (rel.to_string(), o.digest.hash.clone(), now < o.expires_at))
             })
             .collect()
+    }
+
+    /// The remote-only outputs at or under the exec-root-relative `paths` in the form stored in
+    /// the persisted action cache (`ActionCache.Entry.outputFile/outputTrees` with their
+    /// expiration time).
+    pub fn persisted_remote_outputs<'a>(
+        &self,
+        paths: impl IntoIterator<Item = &'a str>,
+    ) -> BTreeMap<String, PersistedRemoteOutput> {
+        let paths: Vec<(&str, String)> = paths.into_iter().map(|p| (p, format!("{p}/"))).collect();
+        let (now, now_ms) = (Instant::now(), epoch_millis());
+        let lazy = self.lazy.lock().unwrap();
+        let mut out = BTreeMap::new();
+        for (k, o) in lazy.iter() {
+            if paths
+                .iter()
+                .any(|(p, prefix)| k == p || k.starts_with(prefix.as_str()))
+            {
+                let remaining = o.expires_at.saturating_duration_since(now).as_millis() as u64;
+                out.insert(
+                    k.clone(),
+                    PersistedRemoteOutput {
+                        hash: o.digest.hash.clone(),
+                        size_bytes: o.digest.size_bytes,
+                        executable: o.executable,
+                        expires_at_ms: now_ms + remaining,
+                    },
+                );
+            }
+        }
+        out
+    }
+
+    /// Re-learns outputs recorded in the persisted action cache by an earlier server (or run) that
+    /// are not on disk, as long as their lease has not expired (`ActionCacheChecker` trusting a
+    /// `RemoteFileArtifactValue` with a future expiration time). Existing entries are kept.
+    /// Returns how many outputs were restored.
+    pub fn restore_remote_outputs(
+        &self,
+        entries: &BTreeMap<String, PersistedRemoteOutput>,
+    ) -> usize {
+        let (now, now_ms) = (Instant::now(), epoch_millis());
+        let mut restored = 0;
+        {
+            let mut lazy = self.lazy.lock().unwrap();
+            for (path, o) in entries {
+                if o.expires_at_ms <= now_ms || lazy.contains_key(path) {
+                    continue;
+                }
+                lazy.insert(
+                    path.clone(),
+                    RemoteOutput {
+                        digest: Digest {
+                            hash: o.hash.clone(),
+                            size_bytes: o.size_bytes,
+                        },
+                        executable: o.executable,
+                        expires_at: now
+                            + std::time::Duration::from_millis(o.expires_at_ms - now_ms),
+                    },
+                );
+                restored += 1;
+            }
+        }
+        // `LeaseService`: restored outputs are known to the build, so their leases are extended
+        // right away.
+        if restored > 0 && self.opts.remote_cache_lease_extension {
+            if let Some(client) = &self.client {
+                self.lease_extension.start(
+                    self.lazy.clone(),
+                    client.clone(),
+                    self.opts.remote_cache_ttl,
+                );
+            }
+        }
+        restored
     }
 
     /// Number of outputs currently known only by digest (not downloaded).
