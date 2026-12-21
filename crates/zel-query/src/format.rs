@@ -162,6 +162,22 @@ fn maybe_stream(opts: &FormatOpts, out: &mut String) {
     });
 }
 
+/// [`maybe_stream`] for formatters that accumulate bytes (length-delimited protos).
+fn maybe_stream_bytes(opts: &FormatOpts, out: &mut Vec<u8>) {
+    if opts.order != OrderOutput::No
+        || out.len() < STREAM_CHUNK
+        || !STREAM_ENABLED.with(|e| e.get())
+    {
+        return;
+    }
+    STREAM_SINK.with(|s| {
+        if let Some(sink) = s.borrow_mut().as_mut() {
+            sink(out);
+            out.clear();
+        }
+    });
+}
+
 thread_local! {
     static PRINTER: std::cell::RefCell<LabelPrinter> = std::cell::RefCell::new(LabelPrinter::default());
 }
@@ -484,6 +500,7 @@ pub fn format_targets(
             let mut out = String::new();
             let mut printed: BTreeSet<Label> = BTreeSet::new();
             for n in order_nodes(env, nodes, opts, top_somepath) {
+                maybe_stream(opts, &mut out);
                 let info = env.info(&n.label)?;
                 if let Target::PackageGroup { label, packages } = &info.target {
                     if !printed.insert(label.clone()) {
@@ -585,6 +602,7 @@ pub fn format_targets(
                 let info = env.info(&n.label)?;
                 let tp = try_target_proto_ex(env, &info, opts, false, &mut seen_rule_classes)?;
                 out.extend(tp.encode_delimited());
+                maybe_stream_bytes(opts, &mut out);
             }
             Ok(out)
         }
@@ -596,6 +614,7 @@ pub fn format_targets(
                 let tp = try_target_proto_ex(env, &info, opts, false, &mut seen_rule_classes)?;
                 out.push_str(&tp.to_json_compact());
                 out.push('\n');
+                maybe_stream(opts, &mut out);
             }
             Ok(out.into_bytes())
         }

@@ -3735,3 +3735,41 @@ fn order_output_no_streams_chunks_to_sink() {
     assert_eq!(ordered.stdout.len(), baseline.stdout.len());
     assert!(!ordered.stdout.is_empty());
 }
+
+/// The build, streamed_proto and streamed_jsonproto formatters also flush to the stream sink
+/// under `--order_output=no`.
+#[test]
+fn order_output_no_streams_build_and_proto_formatters() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    let mut build = String::new();
+    for i in 0..300 {
+        build.push_str(&format!(
+            "filegroup(name = \"a_long_target_name_{i:04}\")\n"
+        ));
+    }
+    let ws = Ws::new(&[("pkg/BUILD", &build)]);
+    for output in ["build", "streamed_proto", "streamed_jsonproto"] {
+        let set = |_: &mut QueryOpts, f: &mut FormatOpts| {
+            f.order = OrderOutput::No;
+            f.output = output.to_string();
+        };
+        let baseline = q(&ws, "//pkg:all", set);
+        assert_eq!(baseline.exit_code, 0, "{output}");
+        let chunks: Rc<RefCell<Vec<Vec<u8>>>> = Rc::default();
+        let sink_chunks = chunks.clone();
+        crate::format::set_stream_sink(Some(Box::new(move |c| {
+            sink_chunks.borrow_mut().push(c.to_vec());
+        })));
+        let streamed = {
+            let _g = crate::format::StreamGuard::enable();
+            q(&ws, "//pkg:all", set)
+        };
+        crate::format::set_stream_sink(None);
+        let chunks = chunks.borrow();
+        assert!(chunks.len() >= 2, "{output}: got {} chunks", chunks.len());
+        let mut all: Vec<u8> = chunks.concat();
+        all.extend_from_slice(&streamed.stdout);
+        assert_eq!(all, baseline.stdout, "{output}");
+    }
+}
