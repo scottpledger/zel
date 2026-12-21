@@ -707,3 +707,47 @@ jobs:
             --disk_cache=~/.cache/bazel-disk \
             --strategy=TestRunner=local \
             //crates/...
+
+  # Evaluation of the same Bazel build on Windows (#63). Non-blocking (`continue-on-error`) until it
+  # is known to pass reliably; the result shows as a failed-but-ignored job. Gated like the macOS
+  # job: skipped on draft PRs.
+  bazel-rules-rs-windows:
+    name: Build & Test via Bazel (@rules_rs, windows)
+    if: >-
+      github.event_name != 'pull_request' ||
+      github.event.pull_request.draft == false ||
+      contains(github.event.pull_request.labels.*.name, 'windows-compat')
+    runs-on: windows-latest
+    continue-on-error: true
+    timeout-minutes: 60
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install pinned tools via mise (JDK, Python, Go, Bazelisk)
+        uses: ./.github/actions/setup-deps
+        with:
+          tools: java python go bazelisk
+
+      - name: Cache Bazel disk & repository cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            C:\bzl\repo
+            C:\bzl\disk
+          key: bazel-rules-rs-${{ runner.os }}-${{ hashFiles('MODULE.bazel', 'MODULE.bazel.lock', 'crates/BUILD.bazel') }}
+          restore-keys: |
+            bazel-rules-rs-${{ runner.os }}-
+
+      # A short `--output_user_root` keeps execroot paths under MAX_PATH.
+      - name: Build and test //crates/... with Bazel
+        shell: pwsh
+        run: |
+          bazel --output_user_root=C:\bzl\out test `
+            --test_output=errors `
+            --repository_cache=C:\bzl\repo `
+            --disk_cache=C:\bzl\disk `
+            --platforms=//:windows_x86_64_msvc `
+            --host_platform=//:windows_x86_64_msvc `
+            //crates/...
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
