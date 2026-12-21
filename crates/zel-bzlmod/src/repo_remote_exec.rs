@@ -42,6 +42,24 @@ pub trait RepoRemoteExecutor: Send + Sync + std::fmt::Debug {
     ) -> Result<RemoteExecOutput, String>;
 }
 
+/// Stands in for an executor whose options could not be parsed: every execution fails.
+#[derive(Debug)]
+struct MisconfiguredExecutor(String);
+
+impl RepoRemoteExecutor for MisconfiguredExecutor {
+    fn execute(
+        &self,
+        _arguments: &[String],
+        _input_files: &BTreeMap<String, PathBuf>,
+        _execution_properties: &BTreeMap<String, String>,
+        _environment: &BTreeMap<String, String>,
+        _working_directory: &str,
+        _timeout: Duration,
+    ) -> Result<RemoteExecOutput, String> {
+        Err(self.0.clone())
+    }
+}
+
 /// Builds the executor for a command (`None` without a remote executor); must be cheap.
 pub type Factory = fn(&ParsedCommandOptions) -> Result<Option<Arc<dyn RepoRemoteExecutor>>, String>;
 
@@ -62,7 +80,11 @@ pub(crate) fn configure(output_base: &Path, parsed: &ParsedCommandOptions) {
         .get_bool("experimental_repo_remote_exec")
         .unwrap_or(false);
     let executor = match (enabled, FACTORY.get()) {
-        (true, Some(f)) => f(parsed).ok().flatten(),
+        // A bad remote option must fail the command rather than silently run it locally.
+        (true, Some(f)) => match f(parsed) {
+            Ok(e) => e,
+            Err(e) => Some(Arc::new(MisconfiguredExecutor(e)) as Arc<dyn RepoRemoteExecutor>),
+        },
         _ => None,
     };
     if let Ok(mut m) = registry().lock() {

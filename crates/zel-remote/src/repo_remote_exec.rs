@@ -34,6 +34,20 @@ pub struct RemoteExecResult {
     pub stderr: Vec<u8>,
 }
 
+/// Whether `path` has an execute bit (always false where there is none to read).
+fn is_executable(path: &std::path::Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path).is_ok_and(|m| m.permissions().mode() & 0o100 != 0)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        false
+    }
+}
+
 /// Runs repository-rule commands remotely.
 pub struct RepoRemoteExecutor {
     client: Arc<ReapiClient>,
@@ -102,7 +116,7 @@ impl RepoRemoteExecutor {
 
         let inputs: Vec<MerkleInput> = input_files
             .iter()
-            .map(|(remote, local)| MerkleInput::file(remote, local.clone(), false))
+            .map(|(remote, local)| MerkleInput::file(remote, local.clone(), is_executable(local)))
             .collect();
         let tree = MerkleTreeComputer::new(self.digest_fn)
             .build(&inputs)
@@ -133,12 +147,14 @@ impl RepoRemoteExecutor {
 
         // Check the action cache first; a cached failure is retried by actually executing.
         let mut result = None;
+        let mut cached_failure = false;
         if self.accept_cached {
-            result = self
+            let cached = self
                 .client
                 .get_action_result_inlined(&action_digest, &[], &meta)
-                .map_err(|e| fail("action cache lookup", e))?
-                .filter(|r| r.exit_code == 0);
+                .map_err(|e| fail("action cache lookup", e))?;
+            cached_failure = cached.as_ref().is_some_and(|r| r.exit_code != 0);
+            result = cached.filter(|r| r.exit_code == 0);
         }
         let result = match result {
             Some(r) => r,
@@ -147,7 +163,7 @@ impl RepoRemoteExecutor {
                 blobs.insert(command_digest, BlobSource::Bytes(command_bytes));
                 blobs.insert(action_digest.clone(), BlobSource::Bytes(action_bytes));
                 self.client
-                    .ensure_blobs_present(&blobs, &meta)
+                    .ensure_blobs_present_ext(&blobs, &meta, cached_failure)
                     .map_err(|e| fail("upload", e))?;
                 let response = self
                     .client
