@@ -250,7 +250,9 @@ fn resolve_docker_client(
     if !opt_bool(parsed, "experimental_enable_docker_sandbox", false) {
         return None;
     }
-    let docker = zel_exec::strategy::find_docker_client(client_env)?;
+    // The runner executes the client from the sandbox directory, so the path must be absolute.
+    let found = zel_exec::strategy::find_docker_client(client_env)?;
+    let docker = std::path::absolute(&found).unwrap_or(found);
     let ok = std::process::Command::new(&docker)
         .arg("info")
         .envs(client_env)

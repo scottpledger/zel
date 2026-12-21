@@ -1923,6 +1923,30 @@ pub fn resolve_additional_mounts(
         .collect())
 }
 
+/// Replaces every symlink below `dir` that resolves outside `root` by a copy of its target.
+/// Links that stay inside `root` and dangling links are left alone.
+fn copy_external_symlinks(dir: &Path, root: &Path) -> io::Result<()> {
+    let root_canon = std::fs::canonicalize(root)?;
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        let ft = entry.file_type()?;
+        if ft.is_symlink() {
+            let Ok(target) = std::fs::canonicalize(&path) else {
+                continue;
+            };
+            if target.starts_with(&root_canon) {
+                continue;
+            }
+            std::fs::remove_file(&path)?;
+            materialize_hardlinked_input(&target, &path, true)?;
+        } else if ft.is_dir() {
+            copy_external_symlinks(&path, root)?;
+        }
+    }
+    Ok(())
+}
+
 /// `HardlinkedSandboxedSpawn.copyFile`: resolves symlinks, hardlinks regular files (falling back
 /// to a full file copy when hardlinking fails or `force_copy_for_debug` is true), and recursively
 /// walks directories hardlinking each child.
@@ -2203,12 +2227,20 @@ impl SandboxRunner {
         gid: u64,
     ) -> Result<String, String> {
         use std::io::Write;
-        static IMAGES: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
-        let images = IMAGES.get_or_init(Default::default);
-        let mut images = images
+        type ImageSlot = Arc<Mutex<Option<String>>>;
+        static IMAGES: OnceLock<Mutex<HashMap<String, ImageSlot>>> = OnceLock::new();
+        let slot = IMAGES
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(image.to_string())
+            .or_default()
+            .clone();
+        // Only builds of the same base image wait for each other.
+        let mut built_slot = slot
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(built) = images.get(image) {
+        if let Some(built) = built_slot.as_ref() {
             return Ok(built.clone());
         }
         let cmd = crate::docker::customized_image_build_command(docker, image, base_name, uid, gid);
@@ -2235,7 +2267,7 @@ impl SandboxRunner {
             ));
         }
         let built = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        images.insert(image.to_string(), built.clone());
+        *built_slot = Some(built.clone());
         Ok(built)
     }
 
@@ -2578,6 +2610,15 @@ impl SandboxRunner {
                     let _ = std::fs::copy(&mf_src, &mf_dest);
                 }
             }
+        }
+        if self.kind == SandboxKind::Docker {
+            // The container only mounts the sandbox exec root, so links to host paths (symlink
+            // inputs, tool runfiles, manifests) would dangle; replace them by copies.
+            io_context(
+                copy_external_symlinks(&sandbox_exec_root, &sandbox_exec_root),
+                "copying symlinked sandbox inputs",
+                &sandbox_exec_root,
+            )?;
         }
         Ok((
             SandboxLayout {
@@ -3079,7 +3120,31 @@ impl SandboxRunner {
                 gid: if cfg!(target_os = "linux") { gid } else { 0 },
                 command_id: String::new(),
                 privileged: self.options.docker_privileged,
-                additional_mounts: self.options.mount_pairs.clone(),
+                additional_mounts: self
+                    .options
+                    .mount_pairs
+                    .iter()
+                    .map(|(source, target)| {
+                        let source = if Path::new(source).is_absolute() {
+                            source.clone()
+                        } else {
+                            layout
+                                .sandbox_exec_root
+                                .join(source)
+                                .to_string_lossy()
+                                .into_owned()
+                        };
+                        let target = if target.starts_with('/') {
+                            target.clone()
+                        } else {
+                            format!(
+                                "{}/{target}",
+                                crate::docker::exec_root_inside_docker(&base_name)
+                            )
+                        };
+                        (source, target)
+                    })
+                    .collect(),
             };
             argv = b.build();
             external_pw_used = pw_bin.is_some();
@@ -3748,6 +3813,31 @@ mod tests {
             logged.lines().any(|l| l.starts_with("rm -fv zel-")),
             "{logged}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn external_symlinks_are_copied_and_internal_ones_kept() {
+        let root = tmp("extlinks");
+        let sb = root.join("sb");
+        std::fs::create_dir_all(sb.join("d")).unwrap();
+        let host = root.join("host.txt");
+        std::fs::write(&host, "x").unwrap();
+        std::fs::write(sb.join("inner.txt"), "i").unwrap();
+        std::os::unix::fs::symlink(&host, sb.join("d/ext")).unwrap();
+        std::os::unix::fs::symlink(sb.join("inner.txt"), sb.join("int")).unwrap();
+        std::os::unix::fs::symlink("/no/such/target", sb.join("dangling")).unwrap();
+        copy_external_symlinks(&sb, &sb).unwrap();
+        assert!(!std::fs::symlink_metadata(sb.join("d/ext"))
+            .unwrap()
+            .is_symlink());
+        assert_eq!(std::fs::read_to_string(sb.join("d/ext")).unwrap(), "x");
+        assert!(std::fs::symlink_metadata(sb.join("int"))
+            .unwrap()
+            .is_symlink());
+        assert!(std::fs::symlink_metadata(sb.join("dangling"))
+            .unwrap()
+            .is_symlink());
     }
 
     #[cfg(unix)]
