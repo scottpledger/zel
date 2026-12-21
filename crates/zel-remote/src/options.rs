@@ -595,6 +595,14 @@ pub struct RemoteOptions {
     pub remote_cache_ttl: Duration,
     /// `--experimental_remote_cache_lease_extension`.
     pub remote_cache_lease_extension: bool,
+    /// `--experimental_remote_downloader`: the Remote Asset API endpoint.
+    pub remote_downloader: Option<String>,
+    /// `--experimental_remote_downloader_local_fallback`.
+    pub remote_downloader_local_fallback: bool,
+    /// `--experimental_remote_downloader_propagate_credentials`.
+    pub remote_downloader_propagate_credentials: bool,
+    /// `--remote_downloader_header`.
+    pub downloader_headers: Vec<Header>,
     pub scrubbing_config: Option<String>,
     pub grpc_log: Option<String>,
     pub capture_corrupted_outputs: Option<String>,
@@ -665,6 +673,10 @@ impl Default for RemoteOptions {
             build_event_upload_mode: BuildEventUploadMode::All,
             remote_cache_ttl: Duration::from_secs(3 * 3600),
             remote_cache_lease_extension: false,
+            remote_downloader: None,
+            remote_downloader_local_fallback: false,
+            remote_downloader_propagate_credentials: false,
+            downloader_headers: Vec::new(),
             scrubbing_config: None,
             grpc_log: None,
             capture_corrupted_outputs: None,
@@ -855,6 +867,17 @@ impl RemoteOptions {
         }
         o.local_fallback = b("remote_local_fallback", false)?;
         o.remote_cache_lease_extension = b("experimental_remote_cache_lease_extension", false)?;
+        o.remote_downloader = nonempty(src.last("experimental_remote_downloader"));
+        o.remote_downloader_local_fallback =
+            b("experimental_remote_downloader_local_fallback", false)?;
+        o.remote_downloader_propagate_credentials = b(
+            "experimental_remote_downloader_propagate_credentials",
+            false,
+        )?;
+        for v in src.all("remote_downloader_header") {
+            o.downloader_headers
+                .push(parse_header("remote_downloader_header", &v)?);
+        }
         o.local_fallback_for_remote_cache =
             b("incompatible_remote_local_fallback_for_remote_cache", false)?;
         o.cache_compression = b("remote_cache_compression", false)?
@@ -1440,6 +1463,29 @@ impl RemoteOptions {
                 verify_downloads: self.verify_downloads,
             },
         ))))
+    }
+
+    /// Builds the Remote Asset API downloader for `--experimental_remote_downloader`. Returns
+    /// `Ok(None)` when the flag is unset or there is no gRPC remote cache to read the fetched
+    /// blobs from.
+    pub fn build_downloader(
+        &self,
+        tool_invocation_id: &str,
+    ) -> Result<Option<crate::remote_downloader::RemoteDownloader>, String> {
+        let Some(endpoint) = &self.remote_downloader else {
+            return Ok(None);
+        };
+        let Some(client) = self.build_client(tool_invocation_id)? else {
+            return Ok(None);
+        };
+        let asset = self.channel_for(endpoint, &self.downloader_headers)?;
+        Ok(Some(crate::remote_downloader::RemoteDownloader::new(
+            asset,
+            Arc::new(client),
+            self.remote_instance_name.clone(),
+            self.digest_fn,
+            self.remote_downloader_propagate_credentials,
+        )))
     }
 
     /// Builds the gRPC REAPI client for `--remote_cache` / `--remote_executor` (the executor also
@@ -2366,5 +2412,24 @@ mod socket_tests {
             .map(|(_, v)| v.as_str())
             .collect();
         assert_eq!(auth_vals, vec!["Bearer override-tok"]);
+    }
+
+    #[test]
+    fn remote_downloader_flags_are_parsed() {
+        let o = RemoteOptions::from_source(&options_from_args(&[
+            "--experimental_remote_downloader=grpc://dl:1",
+            "--experimental_remote_downloader_local_fallback",
+            "--experimental_remote_downloader_propagate_credentials",
+            "--remote_downloader_header=X-A=1",
+            "--remote_downloader_header=x-a=2",
+        ]))
+        .unwrap();
+        assert_eq!(o.remote_downloader.as_deref(), Some("grpc://dl:1"));
+        assert!(o.remote_downloader_local_fallback);
+        assert!(o.remote_downloader_propagate_credentials);
+        assert_eq!(o.downloader_headers.len(), 2);
+        // Without a gRPC remote cache there is nothing to read blobs from.
+        assert!(o.build_downloader("t").unwrap().is_none());
+        assert!(RemoteOptions::default().remote_downloader.is_none());
     }
 }
