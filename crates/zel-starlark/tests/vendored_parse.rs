@@ -33,9 +33,8 @@ fn parse_all_vendored() {
     }
     let mut fails = Vec::new();
     for f in &files {
-        let src = match std::fs::read_to_string(f) {
-            Ok(s) => s,
-            Err(_) => continue,
+        let Ok(src) = std::fs::read_to_string(f) else {
+            continue;
         };
         let name = f.to_string_lossy().to_string();
         // Bazel's own scanner/parser (ported in `bazel_syntax`) must accept everything Bazel
