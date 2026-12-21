@@ -469,6 +469,7 @@ ext = module_extension(implementation = _ext_impl)
             output_base: ob2,
             workspace_root: ws.clone(),
             experimental_sibling_repository_layout: true,
+            experimental_repo_remote_exec: false,
             ..Default::default()
         },
         Arc::clone(&graph),

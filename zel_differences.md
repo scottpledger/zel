@@ -98,7 +98,6 @@ Rows link to the tracking issue; closed issues are removed from this list when t
 | Analysis / execution | true Skymeld (overlapped analysis and execution) | [#71](https://github.com/scottpledger/zel/issues/71) |
 | Loading / diagnostics | `--toolchain_resolution_debug`, cycle reporters, subpackage label errors, deprecation warnings | [#123](https://github.com/scottpledger/zel/issues/123) |
 | Query | remaining query/cquery/aquery fidelity gaps | [#105](https://github.com/scottpledger/zel/issues/105) |
-| bzlmod | remote repository execution (`--experimental_repo_remote_exec`) | [#115](https://github.com/scottpledger/zel/issues/115) |
 | bzlmod / archives | remaining host CLI subprocess fallbacks | [#60](https://github.com/scottpledger/zel/issues/60) |
 | Execution / test | test strategy, sharding, `--run_under` quoting, `analysis_test` | [#102](https://github.com/scottpledger/zel/issues/102) |
 | Execution | dynamic local cache bypass, local exec flags, action progress phases, BES command coverage | [#142](https://github.com/scottpledger/zel/issues/142) |

@@ -1198,6 +1198,19 @@ impl Rt {
             }
             _ => attr_struct,
         };
+        let exec_properties: BTreeMap<String, String> = match &attr_struct {
+            Value::Struct(sv) if def.remotable => match sv.fields.get("exec_properties") {
+                Some(Value::Dict(d)) => d
+                    .lock()
+                    .unwrap()
+                    .entries
+                    .iter()
+                    .map(|(k, v)| (k.to_string(), v.to_string()))
+                    .collect(),
+                _ => BTreeMap::new(),
+            },
+            _ => BTreeMap::new(),
+        };
         let reproducible_flag = Arc::new(Mutex::new(false));
         let rec = Arc::new(Mutex::new(Vec::new()));
         let data = CtxData {
@@ -1224,6 +1237,8 @@ impl Rt {
             facts: Value::None,
             is_isolated: false,
             extension_id: None,
+            remotable: def.remotable,
+            exec_properties,
         };
         let idx = self.register_ctx(data);
         crate::ctx::CTX_CACHE_HITS.with(|h| h.borrow_mut().clear());
@@ -2238,6 +2253,8 @@ impl Rt {
             facts: facts_value,
             is_isolated: id.isolation_key.is_some(),
             extension_id: Some(lock_key.clone()),
+            remotable: false,
+            exec_properties: BTreeMap::new(),
         };
         let env_seen = data.env_seen.clone();
         let file_inputs = data.file_inputs.clone();
