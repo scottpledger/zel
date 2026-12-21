@@ -19,3 +19,6 @@ rsa = { workspace = true }
 sha2 = { workspace = true }
 webpki-roots = { workspace = true }
 
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }
+

@@ -26,7 +26,7 @@ use crate::grpc::{Channel, ChannelConfig, RetryPolicy};
 use crate::hpack::Header;
 use crate::http_cache::{HttpCacheClient, HttpCacheConfig};
 use crate::reapi_client::{ReapiClient, ReapiConfig};
-use crate::transport::{Connector, TcpConnector, TlsConfig, TlsConnector};
+use crate::transport::{Connector, TcpConnector, TcpKeepalive, TlsConfig, TlsConnector};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -421,6 +421,7 @@ impl Endpoint {
                     port: *port,
                     connect_timeout: timeout,
                     authority_override: tls_cfg.authority_override.clone(),
+                    tcp_keepalive: tls_cfg.tcp_keepalive,
                 }))
             }
             #[cfg(unix)]
@@ -464,6 +465,7 @@ impl Endpoint {
                     port: *port,
                     connect_timeout: timeout,
                     authority_override: tls_cfg.authority_override.clone(),
+                    tcp_keepalive: tls_cfg.tcp_keepalive,
                 }))
             }
         }
@@ -1038,6 +1040,26 @@ impl RemoteOptions {
                 .and_then(|v| normalize_path_option(&v))
                 .map(PathBuf::from),
             authority_override: nonempty(src.last("tls_authority_override")),
+            // `AuthAndTLSOptions`: `--grpc_tcp_keepalive` (default true) with time/interval/count.
+            tcp_keepalive: if b("grpc_tcp_keepalive", true)? {
+                let mut ka = TcpKeepalive::default();
+                if let Some(v) = src.last("grpc_tcp_keepalive_time") {
+                    ka.time = parse_duration(&v)?;
+                }
+                if let Some(v) = src.last("grpc_tcp_keepalive_interval") {
+                    ka.interval = parse_duration(&v)?;
+                }
+                if let Some(v) = src.last("grpc_tcp_keepalive_count") {
+                    ka.count = v.parse().map_err(|_| {
+                        format!(
+                            "While parsing option --grpc_tcp_keepalive_count: '{v}' is not an int"
+                        )
+                    })?;
+                }
+                Some(ka)
+            } else {
+                None
+            },
         };
 
         o.remote_proxy =
@@ -1684,6 +1706,28 @@ mod tests {
         assert_eq!(o.download_symlink_template, "/cas/{hash}-{size_bytes}");
         let o = RemoteOptions::from_source(&options_from_args(&[])).unwrap();
         assert!(o.download_symlink_template.is_empty());
+    }
+
+    #[test]
+    fn grpc_tcp_keepalive_options() {
+        let parse_opts = |a: &[&str]| RemoteOptions::from_source(&options_from_args(a)).unwrap();
+        let o = parse_opts(&[]);
+        assert_eq!(o.tls_config.tcp_keepalive, Some(TcpKeepalive::default()));
+        let o = parse_opts(&[
+            "--grpc_tcp_keepalive_time=30s",
+            "--grpc_tcp_keepalive_interval=5s",
+            "--grpc_tcp_keepalive_count=7",
+        ]);
+        assert_eq!(
+            o.tls_config.tcp_keepalive,
+            Some(TcpKeepalive {
+                time: Duration::from_secs(30),
+                interval: Duration::from_secs(5),
+                count: 7
+            })
+        );
+        let o = parse_opts(&["--nogrpc_tcp_keepalive"]);
+        assert_eq!(o.tls_config.tcp_keepalive, None);
     }
 
     #[test]
