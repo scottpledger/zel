@@ -33,6 +33,7 @@ pub mod merkle;
 pub mod options;
 pub mod output_service;
 pub mod reapi_client;
+pub mod repo_contents_cache;
 pub mod spawn_runner;
 #[cfg(test)]
 mod spawn_runner_tests;
