@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 use zel_proto::command_server::{ExecRequest, RunRequest};
-use zel_server::{BlazeDirectories, BlazeRuntime};
+use zel_server::{BlazeRuntime, ServerDirectories};
 use zel_vfs::{FileSystem, LocalFileSystem, PathFragment};
 
 mod common;
@@ -25,7 +25,7 @@ impl Ws {
         std::fs::write(ws_dir.join("BUILD"), "").unwrap();
         let fs: Arc<dyn FileSystem> = Arc::new(LocalFileSystem::default());
         let p = |s: &str| PathFragment::create(root.join(s).to_str().unwrap());
-        let dirs = BlazeDirectories {
+        let dirs = ServerDirectories {
             workspace_dir: PathFragment::create(ws_dir.to_str().unwrap()),
             output_base: p("ob"),
             install_base: p("ib"),

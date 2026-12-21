@@ -522,7 +522,7 @@ mod tests {
                 .unwrap();
             fs.write_file(&path, c.as_bytes()).unwrap();
         }
-        let dirs = BlazeDirectories {
+        let dirs = ServerDirectories {
             workspace_dir: ws,
             output_base: ob,
             install_base: PathFragment::create(&format!("/tmp/ib-query-cmd-{uniq}")),
