@@ -1997,9 +1997,8 @@ mod socket_tests {
         let mut env_bad = BTreeMap::new();
         env_bad.insert("NETRC".into(), bad_netrc.to_string_lossy().into_owned());
         o_bad.set_client_env(env_bad);
-        let err = match o_bad.build_credentials_provider(None) {
-            Err(e) => e,
-            Ok(_) => panic!("expected malformed client_env NETRC to error"),
+        let Err(err) = o_bad.build_credentials_provider(None) else {
+            panic!("expected malformed client_env NETRC to error")
         };
         assert!(err.contains("Failed to parse"), "unexpected error: {err}");
 

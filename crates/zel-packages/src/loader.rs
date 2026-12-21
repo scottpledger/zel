@@ -3597,9 +3597,8 @@ fn apply_package_args(
         match k.as_str() {
             "default_visibility" => {
                 let a = Attribute::new(k, AttrType::LabelList);
-                let labels = match convert_plain(v, a.ty, k, cctx)? {
-                    AttrValue::LabelList(l) => l,
-                    _ => unreachable!(),
+                let AttrValue::LabelList(labels) = convert_plain(v, a.ty, k, cctx)? else {
+                    unreachable!()
                 };
                 let simplified = crate::pkg_spec::validate_and_simplify_visibility(&labels)?;
                 args.default_visibility = Some(simplified);

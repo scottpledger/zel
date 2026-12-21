@@ -86,9 +86,8 @@ fn wait_pending_download(rt: &Arc<Rt>, id_str: &str) -> Result<Value, StarlarkEr
     let Some(rx) = pd.receiver.take() else {
         return err("pending_download has no receiver");
     };
-    let (r, warnings) = match rx.recv() {
-        Ok(x) => x,
-        Err(_) => return err("Download thread terminated unexpectedly"),
+    let Ok((r, warnings)) = rx.recv() else {
+        return err("Download thread terminated unexpectedly");
     };
     finish_download(rt, pd, r, warnings)
 }

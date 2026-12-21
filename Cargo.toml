@@ -38,6 +38,7 @@ match_bool = "warn"
 implicit_clone = "warn"
 redundant_clone = "warn"
 redundant_closure_for_method_calls = "warn"
+manual_let_else = "warn"
 
 [workspace.dependencies]
 zel-proto = { path = "crates/zel-proto" }

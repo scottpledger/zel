@@ -1430,9 +1430,8 @@ mod tests {
             unix_proxy: None,
         };
         let start = Instant::now();
-        let err = match conn.connect_with_timeout(Duration::from_millis(250)) {
-            Ok(_) => panic!("expected handshake against hanging server to time out"),
-            Err(e) => e,
+        let Err(err) = conn.connect_with_timeout(Duration::from_millis(250)) else {
+            panic!("expected handshake against hanging server to time out")
         };
         let elapsed = start.elapsed();
         let _ = done_tx.send(());
@@ -1835,13 +1834,10 @@ mod tests {
                         let wants_write = {
                             let mut c = srv_tls_r.lock().unwrap();
                             let mut slice = &raw[pos..n];
-                            let fed = match c.read_tls(&mut slice) {
-                                Ok(fed) => fed,
-                                Err(_) => {
-                                    drop(c);
-                                    (bridge_tr.shutdown)();
-                                    return;
-                                }
+                            let Ok(fed) = c.read_tls(&mut slice) else {
+                                drop(c);
+                                (bridge_tr.shutdown)();
+                                return;
                             };
                             pos += fed;
                             if c.process_new_packets().is_err() {

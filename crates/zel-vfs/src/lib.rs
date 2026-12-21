@@ -2604,9 +2604,8 @@ fn collect_package_files_recursive(
     out: &mut Vec<String>,
 ) -> io::Result<()> {
     let abs_dir = package_dir.get_relative(rel_dir);
-    let entries = match fs.readdir(&abs_dir) {
-        Ok(e) => e,
-        Err(_) => return Ok(()),
+    let Ok(entries) = fs.readdir(&abs_dir) else {
+        return Ok(());
     };
     for entry in entries {
         let child_rel = rel_dir.get_relative_str(&entry.name);

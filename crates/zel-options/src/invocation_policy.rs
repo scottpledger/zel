@@ -672,9 +672,8 @@ fn tokenize_proto_text(input: &str) -> Result<Vec<Tok>, OptionsParsingError> {
                         bytes.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
                     }
                     'x' | 'X' => {
-                        let mut v = match chars.get(i).and_then(|d| d.to_digit(16)) {
-                            Some(d) => d,
-                            None => return Err(malformed()),
+                        let Some(mut v) = chars.get(i).and_then(|d| d.to_digit(16)) else {
+                            return Err(malformed());
                         };
                         i += 1;
                         if let Some(d) = chars.get(i).and_then(|d| d.to_digit(16)) {

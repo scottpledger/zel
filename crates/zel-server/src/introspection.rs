@@ -73,9 +73,8 @@ pub fn parse_active_directories(raw: &str) -> Vec<String> {
 
 /// Whether `key` is a file-system node of the workspace beneath one of `dirs`.
 pub fn is_active_leaf(key: &SkyKey, workspace: &str, dirs: &[String]) -> bool {
-    let rp = match key {
-        SkyKey::FileState(rp) | SkyKey::File(rp) | SkyKey::DirectoryListingState(rp) => rp,
-        _ => return false,
+    let (SkyKey::FileState(rp) | SkyKey::File(rp) | SkyKey::DirectoryListingState(rp)) = key else {
+        return false;
     };
     if rp.root().path_string() != workspace {
         return false;

@@ -366,10 +366,7 @@ fn java_tool_command(tool: &Value, toolchain: &Value) -> Result<(Vec<String>, Ve
     let mut cmd: Vec<String> = Vec::new();
     if exe.exec_path.path_string().ends_with(".jar") {
         let rt = jf(toolchain, "java_runtime").ok_or_else(|| StarlarkError("java_toolchain has no java_runtime".into()))?;
-        let java = match jf(&rt, "java_executable_exec_path") {
-            Some(Value::String(s)) => s,
-            _ => return err("java_runtime has no java_executable_exec_path"),
-        };
+        let Some(Value::String(java)) = jf(&rt, "java_executable_exec_path") else { return err("java_runtime has no java_executable_exec_path") };
         cmd.push(java);
         cmd.extend(jstrs(jf(toolchain, "jvm_opt").as_ref()));
         cmd.extend(jvm_opts);
@@ -1638,10 +1635,7 @@ fn java_gen_jar_action(
         .and_then(artifact_of)
         .ok_or_else(|| StarlarkError("java_toolchain has no genclass jar".into()))?;
     let rt = jf(toolchain, "java_runtime").ok_or_else(|| StarlarkError("java_toolchain has no java_runtime".into()))?;
-    let java = match jf(&rt, "java_executable_exec_path") {
-        Some(Value::String(s)) => s,
-        _ => return err("java_runtime has no java_executable_exec_path"),
-    };
+    let Some(Value::String(java)) = jf(&rt, "java_executable_exec_path") else { return err("java_runtime has no java_executable_exec_path") };
     let mut args: Vec<String> = jstrs(jf(toolchain, "jvm_opt").as_ref());
     args.push("-jar".into());
     args.push(jpath(&genclass));

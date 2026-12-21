@@ -613,9 +613,8 @@ impl JParser<'_> {
                         self.i += 1;
                         self.ws();
                     }
-                    let k = match self.value()? {
-                        Json::Str(s) => s,
-                        _ => return Err("expected string key".into()),
+                    let Json::Str(k) = self.value()? else {
+                        return Err("expected string key".into());
                     };
                     self.ws();
                     if self.b.get(self.i) != Some(&b':') {

@@ -2550,9 +2550,8 @@ impl QueryEnv for TargetEnv<'_> {
         n: &Node,
         diag: &mut Diag,
     ) -> Result<Vec<Node>, QueryError> {
-        let info = match self.info(&n.label) {
-            Ok(i) => i,
-            Err(_) => return Ok(Vec::new()),
+        let Ok(info) = self.info(&n.label) else {
+            return Ok(Vec::new());
         };
         let mut raw: Vec<(Label, Option<Label>)> = Vec::new();
         match &info.target {
@@ -3193,9 +3192,8 @@ impl QueryEnv for TargetEnv<'_> {
     }
 
     fn unfiltered_direct_deps(&mut self, n: &Node) -> Option<Vec<Node>> {
-        let info = match self.info(&n.label) {
-            Ok(i) => i,
-            Err(_) => return Some(Vec::new()),
+        let Ok(info) = self.info(&n.label) else {
+            return Some(Vec::new());
         };
         let mut raw: Vec<Label> = Vec::new();
         match &info.target {

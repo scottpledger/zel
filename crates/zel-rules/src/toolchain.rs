@@ -526,9 +526,8 @@ fn check_toolchain_candidate(
     else {
         return Ok(None);
     };
-    let raw_ty = match f.get("toolchain_type") {
-        Some(Value::Label(tl)) => tl,
-        _ => return Ok(None),
+    let Some(Value::Label(raw_ty)) = f.get("toolchain_type") else {
+        return Ok(None);
     };
     let resolved_ty = resolve_toolchain_type_label(raw_ty, core_cfg, resolver, acfg);
     if resolved_ty != *wanted_ty {

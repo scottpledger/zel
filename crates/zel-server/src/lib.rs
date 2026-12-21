@@ -6316,10 +6316,7 @@ pub fn serve_command_server(
     )?;
 
     for stream in listener.incoming() {
-        let stream = match stream {
-            Ok(s) => s,
-            Err(_) => continue,
-        };
+        let Ok(stream) = stream else { continue };
         handle_client_stream(stream, &runtime, &request_cookie, &response_cookie)?;
         if runtime.shutdown_requested.load(Ordering::SeqCst) {
             break;
