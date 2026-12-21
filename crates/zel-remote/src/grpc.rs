@@ -783,6 +783,13 @@ impl Channel {
     }
 
     /// Logs the REAPI/ByteStream calls made on this channel to `log` (`--remote_grpc_log`).
+    /// Enables HTTP/2 PING keep-alive on connections opened after this call
+    /// (`--grpc_keepalive_time` / `--grpc_keepalive_timeout`).
+    pub fn with_keepalive(mut self, ka: Option<crate::http2::Keepalive>) -> Self {
+        self.settings.keepalive = ka;
+        self
+    }
+
     pub fn with_grpc_log(mut self, log: Option<Arc<crate::grpc_log::GrpcLog>>) -> Self {
         self.grpc_log = log;
         self
