@@ -994,9 +994,9 @@ impl BuildObserver {
                 Some((k.to_string(), v.to_string()))
             })
             .collect();
-        let include_run_residue = parsed
-            .and_then(|p| p.get_bool("experimental_run_bep_event_include_residue"))
-            .unwrap_or(false);
+        let include_run_residue = parsed.is_some_and(|p| {
+            zel_options::typed::BuildInvocationOptions::from_parsed(p).run_bep_event_include_residue
+        });
         let workspace_path =
             (!workspace_dir.is_empty()).then(|| std::path::PathBuf::from(workspace_dir));
         let mut bes_t = None;
