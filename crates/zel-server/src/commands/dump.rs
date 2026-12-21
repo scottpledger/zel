@@ -377,9 +377,22 @@ impl BlazeRuntime {
                                     if attr.null_default && !attr.explicit {
                                         continue;
                                     }
-                                    for value in
-                                        zel_query::target_env::visit_attribute_values(&attr.value)
-                                    {
+                                    // A computed default contributes every value its
+                                    // lookup table can produce.
+                                    let computed = attr
+                                        .name
+                                        .strip_prefix(['$', ':'])
+                                        .map(|rest| format!("_{rest}"))
+                                        .and_then(|n| r.extra.computed_defaults.get(&n));
+                                    let values: Vec<zel_packages::AttrValue> = match computed {
+                                        Some(cases) if !attr.explicit => {
+                                            cases.iter().map(|(_, v)| v.clone()).collect()
+                                        }
+                                        _ => zel_query::target_env::visit_attribute_values(
+                                            &attr.value,
+                                        ),
+                                    };
+                                    for value in values {
                                         if let Some(v) = dump_attr_value(&value) {
                                             let _ = writeln!(out, "        {} = {v}", attr.name);
                                         }
