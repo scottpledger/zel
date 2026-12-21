@@ -1938,7 +1938,8 @@ fn copy_external_symlinks(dir: &Path, root: &Path) -> io::Result<()> {
             if target.starts_with(&root_canon) {
                 continue;
             }
-            std::fs::remove_file(&path)?;
+            // Windows directory symlinks are removed with `remove_dir`.
+            std::fs::remove_file(&path).or_else(|_| std::fs::remove_dir(&path))?;
             materialize_hardlinked_input(&target, &path, true)?;
         } else if ft.is_dir() {
             copy_external_symlinks(&path, root)?;
@@ -1955,6 +1956,17 @@ fn materialize_hardlinked_input(
     dest: &Path,
     force_copy_for_debug: bool,
 ) -> io::Result<()> {
+    materialize_hardlinked_input_in(src, dest, force_copy_for_debug, &mut Vec::new())
+}
+
+/// `ancestors` holds the resolved directories being copied, so a link back to one of them (a
+/// cycle) is skipped instead of recursing forever.
+fn materialize_hardlinked_input_in(
+    src: &Path,
+    dest: &Path,
+    force_copy_for_debug: bool,
+    ancestors: &mut Vec<PathBuf>,
+) -> io::Result<()> {
     let resolved = io_context(std::fs::canonicalize(src), "resolving sandbox input", src)?;
     let md = io_context(
         std::fs::metadata(&resolved),
@@ -1962,13 +1974,23 @@ fn materialize_hardlinked_input(
         &resolved,
     )?;
     if md.is_dir() {
+        if ancestors.contains(&resolved) {
+            return Ok(());
+        }
         std::fs::create_dir_all(dest)?;
+        ancestors.push(resolved.clone());
         for entry in std::fs::read_dir(&resolved)? {
             let entry = entry?;
             let child_src = entry.path();
             let child_dst = dest.join(entry.file_name());
-            materialize_hardlinked_input(&child_src, &child_dst, force_copy_for_debug)?;
+            materialize_hardlinked_input_in(
+                &child_src,
+                &child_dst,
+                force_copy_for_debug,
+                ancestors,
+            )?;
         }
+        ancestors.pop();
         Ok(())
     } else if md.is_file() {
         if force_copy_for_debug || std::fs::hard_link(&resolved, dest).is_err() {
@@ -3827,7 +3849,14 @@ mod tests {
         std::os::unix::fs::symlink(&host, sb.join("d/ext")).unwrap();
         std::os::unix::fs::symlink(sb.join("inner.txt"), sb.join("int")).unwrap();
         std::os::unix::fs::symlink("/no/such/target", sb.join("dangling")).unwrap();
+        let ext_dir = root.join("extdir");
+        std::fs::create_dir_all(&ext_dir).unwrap();
+        std::fs::write(ext_dir.join("f"), "f").unwrap();
+        // A link back to the directory itself must not recurse forever.
+        std::os::unix::fs::symlink(&ext_dir, ext_dir.join("loop")).unwrap();
+        std::os::unix::fs::symlink(&ext_dir, sb.join("dirlink")).unwrap();
         copy_external_symlinks(&sb, &sb).unwrap();
+        assert_eq!(std::fs::read_to_string(sb.join("dirlink/f")).unwrap(), "f");
         assert!(!std::fs::symlink_metadata(sb.join("d/ext"))
             .unwrap()
             .is_symlink());
