@@ -38,9 +38,9 @@ pub trait RemoteDownloader: Send + Sync + std::fmt::Debug {
     /// Fetches the file through the remote downloader and returns its content.
     fn download(&self, fetch: &RemoteFetch) -> Result<Vec<u8>, String>;
     /// `--experimental_remote_downloader_local_fallback`.
-    fn local_fallback(&self) -> bool;
+    fn falls_back_locally(&self) -> bool;
     /// `--experimental_remote_downloader_propagate_credentials`.
-    fn propagate_credentials(&self) -> bool;
+    fn sends_credentials(&self) -> bool;
 }
 
 pub type Factory = fn(&ParsedCommandOptions) -> Result<Option<Arc<dyn RemoteDownloader>>, String>;

@@ -1655,9 +1655,9 @@ impl Downloader {
                                 );
                             }
                         }
-                        return finish(&data, main_url.clone(), false);
+                        return finish(&data, main_url, false);
                     }
-                    Err(e) if rd.local_fallback() => {
+                    Err(e) if rd.falls_back_locally() => {
                         eprintln!("WARNING: Remote Cache: {e}");
                     }
                     Err(e) => {
@@ -1794,7 +1794,7 @@ impl Downloader {
             context: context.to_string(),
             ..Default::default()
         };
-        if rd.propagate_credentials() {
+        if rd.sends_credentials() {
             for url in urls {
                 let credentials = match Url::parse(url) {
                     Ok(parsed) => self
@@ -3021,10 +3021,10 @@ mod tests {
             self.seen.lock().unwrap().push(f.clone());
             self.result.clone()
         }
-        fn local_fallback(&self) -> bool {
+        fn falls_back_locally(&self) -> bool {
             self.fallback
         }
-        fn propagate_credentials(&self) -> bool {
+        fn sends_credentials(&self) -> bool {
             self.propagate
         }
     }

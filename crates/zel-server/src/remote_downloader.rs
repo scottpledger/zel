@@ -80,11 +80,11 @@ impl RemoteDownloader for LazyDownloader {
             .map_err(|e| e.to_string())
     }
 
-    fn local_fallback(&self) -> bool {
+    fn falls_back_locally(&self) -> bool {
         self.options.remote_downloader_local_fallback
     }
 
-    fn propagate_credentials(&self) -> bool {
+    fn sends_credentials(&self) -> bool {
         self.options.remote_downloader_propagate_credentials
     }
 }
