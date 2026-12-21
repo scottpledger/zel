@@ -453,6 +453,10 @@ pub struct TargetResolver {
     all_deps: Mutex<HashMap<(String, String), Vec<(String, String)>>>,
     /// Analysis-time rule warnings (`ruleContext.ruleWarning`), in the order they were reported.
     warnings: Mutex<Vec<String>>,
+    /// Deprecated-prerequisite warnings reported while a consumer's edges were validated, keyed by
+    /// the consumer's label; folded into that configured target's `warnings` so cached and
+    /// remotely restored analysis replays them.
+    edge_warnings: Mutex<HashMap<String, Vec<String>>>,
     me: Weak<TargetResolver>,
 }
 
@@ -783,6 +787,7 @@ impl TargetResolver {
             prerequisite_edges: Mutex::new(HashMap::new()),
             all_deps: Mutex::new(HashMap::new()),
             warnings: Mutex::new(Vec::new()),
+            edge_warnings: Mutex::new(HashMap::new()),
             me: me.clone(),
         })
     }
@@ -2096,6 +2101,18 @@ impl TargetResolver {
             }
             _ => {}
         }
+        if let Some(w) = self
+            .edge_warnings
+            .lock()
+            .unwrap()
+            .remove(&label.canonical_form())
+        {
+            for w in w {
+                if !ct.warnings.contains(&w) {
+                    ct.warnings.push(w);
+                }
+            }
+        }
         if !ct.warnings.is_empty() {
             self.warnings
                 .lock()
@@ -2698,7 +2715,10 @@ impl TargetResolver {
                 target_label.canonical_form()
             ),
         };
-        let mut warnings = self.warnings.lock().unwrap();
+        let mut edge_warnings = self.edge_warnings.lock().unwrap();
+        let warnings = edge_warnings
+            .entry(consumer.label.canonical_form())
+            .or_default();
         if !warnings.contains(&warning) {
             warnings.push(warning);
         }
