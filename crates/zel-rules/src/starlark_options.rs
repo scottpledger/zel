@@ -15,6 +15,7 @@
 //! Shared Starlark build-setting option parsing.
 
 use std::collections::{BTreeMap, HashMap};
+use std::fmt::Write as _;
 use std::sync::Arc;
 use zel_cmdline::{Label, RepositoryName};
 use zel_options::ParsedCommandOptions;
@@ -215,7 +216,7 @@ pub fn parse_and_validate_starlark_options(
                 } else {
                     let mut msg = format!("Expected value after {}", occ.raw_arg);
                     if let Some(ref nxt) = occ.next_non_flag_token {
-                        msg.push_str(&format!(". Did you mean {}={nxt}?", occ.raw_arg));
+                        let _ = write!(msg, ". Did you mean {}={nxt}?", occ.raw_arg);
                     }
                     return Err(msg);
                 }

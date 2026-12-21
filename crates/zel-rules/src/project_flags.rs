@@ -18,6 +18,7 @@
 //! targets, the user's flags and the hooks that need the rest of the server.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 
 use zel_cmdline::Label;
 
@@ -284,15 +285,15 @@ fn supported_configs_desc(project_file_path: &str, configs: &[BuildableUnit]) ->
     let mut ans = String::from("\nThis project supports:\n");
     let longest = configs.iter().map(|c| c.name.len()).max().unwrap_or(0);
     for c in configs {
-        ans += &format!("  --scl_config={:<longest$} -> ", c.name);
+        let _ = write!(ans, "  --scl_config={:<longest$} -> ", c.name);
         if c.description.is_empty() || c.description == c.name {
-            ans += &format!("[{}]", c.flags.join(" "));
+            let _ = write!(ans, "[{}]", c.flags.join(" "));
         } else {
             ans += &c.description;
         }
         ans += "\n";
     }
-    ans += &format!("\nThis policy is defined in {project_file_path}.\n");
+    let _ = write!(ans, "\nThis policy is defined in {project_file_path}.\n");
     ans
 }
 

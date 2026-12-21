@@ -15,6 +15,7 @@
 //! Remote Execution API v2 (REAPI) client, Disk Cache (`--disk_cache`), and Chrome Trace Profiler (`--profile`).
 //! Mirrors `src/main/java/com/google/devtools/build/lib/remote` and `profiler`.
 
+use std::fmt::Write as _;
 pub mod action_filesystem;
 pub mod chunking;
 pub mod circuit_breaker;
@@ -88,10 +89,10 @@ impl Profiler {
             if i > 0 {
                 json.push_str(",\n");
             }
-            json.push_str(&format!(
+            let _ = write!(json,
                 "{{\"name\":\"{}\",\"cat\":\"{}\",\"ph\":\"X\",\"ts\":{},\"dur\":{},\"pid\":1,\"tid\":{}}}",
                 ev.name, ev.category, ev.start_us, ev.duration_us, ev.tid
-            ));
+            );
         }
         json.push_str("\n]}\n");
         fs.write_file(path, json.as_bytes())

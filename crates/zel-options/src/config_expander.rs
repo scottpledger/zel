@@ -17,6 +17,7 @@
 use crate::error::OptionsParsingError;
 use crate::parser::split_unsupported_common_args;
 use crate::rc::{get_command_ancestry, BazelrcConfig};
+use std::fmt::Write as _;
 use zel_util::Os;
 
 /// Returns host platform identifier matching Bazel's `ConfigExpander.getPlatformName()`.
@@ -333,10 +334,11 @@ fn collect_config_definition(
                 if *cmd == "common" {
                     let (kept, ignored) = split_unsupported_common_args(command, &chunk_toks);
                     if !ignored.is_empty() {
-                        note.push_str(&format!(
+                        let _ = write!(
+                            note,
                             "\n  Ignored as unsupported by '{command}': {}",
                             ignored.join(" ")
-                        ));
+                        );
                     }
                     cfg_opts.extend(kept);
                 } else {

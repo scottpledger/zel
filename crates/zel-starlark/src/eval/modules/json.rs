@@ -16,6 +16,7 @@ use crate::bigint::BigInt;
 use crate::types::dict::StarlarkDict;
 use crate::types::list::{StarlarkError, StarlarkList};
 use crate::types::value::{format_float, Value};
+use std::fmt::Write as _;
 use std::sync::{Arc, Mutex};
 
 pub fn json_encode(x: &Value) -> Result<String, StarlarkError> {
@@ -190,7 +191,7 @@ fn append_quoted_json(s: &str, out: &mut String) {
             '\x08' => out.push_str("\\b"),
             '\x0c' => out.push_str("\\f"),
             c if (c as u32) < 0x20 => {
-                out.push_str(&format!("\\u{:04x}", c as u32));
+                let _ = write!(out, "\\u{:04x}", c as u32);
             }
             other => out.push(other),
         }

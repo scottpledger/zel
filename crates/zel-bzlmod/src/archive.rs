@@ -9,6 +9,7 @@
 //! case-insensitive, but archive autodetection still requires a lowercase suffix or an explicit type.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 use std::fs;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
@@ -765,7 +766,7 @@ fn prefix_not_found(prefix: &str, available: &BTreeSet<String>) -> String {
     } else {
         msg.push_str("Here are possible prefixes for this archive: ");
         let v: Vec<&str> = available.iter().map(|s| s.as_str()).collect();
-        msg.push_str(&format!("\"{}\".", v.join("\", \"")));
+        let _ = write!(msg, "\"{}\".", v.join("\", \""));
     }
     msg
 }
@@ -4421,10 +4422,11 @@ pub fn frame_repo_bzl_failure(
     let last = frames.last().expect("at least one frame");
     let mut tb = String::new();
     for (file, line, col, func, snippet) in frames {
-        tb.push_str(&format!(
+        let _ = write!(
+            tb,
             "\tFile \"{}\", line {line}, column {col}, in {func}\n\t\t{snippet}\n",
             base.join(file).display()
-        ));
+        );
     }
     let located = format!(
         "{}:{}:{}: Traceback (most recent call last):\n{tb}Error in {call}: {msg}\n",
@@ -4449,9 +4451,10 @@ pub fn frame_http_fail(
     let last = frames.last().expect("at least one frame");
     let mut tb = String::new();
     for (line, col, func, snippet) in frames {
-        tb.push_str(&format!(
+        let _ = write!(
+            tb,
             "\tFile \"{http}\", line {line}, column {col}, in {func}\n\t\t{snippet}\n"
-        ));
+        );
     }
     let located = format!(
         "{http}:{}:{}: Traceback (most recent call last):\n{tb}Error in fail: {msg}\n",

@@ -3678,13 +3678,13 @@ fn format_bzl_load_cycle(path_to_cycle: &[String], cycle: &[String]) -> String {
     }
     let first = &cycle[0];
     if cycle.len() == 1 {
-        msg.push_str(&format!("\n.-> {first} [self-edge]\n`--"));
+        let _ = write!(msg, "\n.-> {first} [self-edge]\n`--");
         return msg;
     }
-    msg.push_str(&format!("\n.-> {first}"));
+    let _ = write!(msg, "\n.-> {first}");
     for k in &cycle[1..] {
-        msg.push_str(&format!("\n|   {k}"));
+        let _ = write!(msg, "\n|   {k}");
     }
-    msg.push_str(&format!("\n`-- {first}"));
+    let _ = write!(msg, "\n`-- {first}");
     msg
 }

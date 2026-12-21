@@ -10,6 +10,7 @@ use crate::registry::testutil::*;
 use crate::resolve::{resolve, CheckMode, ResolveOptions};
 use crate::version::Version;
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::path::Path;
 
 fn key(n: &str, v: &str) -> ModuleKey {
@@ -103,9 +104,10 @@ fn root() -> ModuleKey {
 fn dump(g: &ResultGraph) -> String {
     let mut s = String::new();
     for (k, n) in g {
-        s.push_str(&format!("{k}{}:", if n.target { " #" } else { "" }));
+        let _ = write!(s, "{k}{}:", if n.target { " #" } else { "" });
         for (c, m) in n.children_sorted_by_edge_type() {
-            s.push_str(&format!(
+            let _ = write!(
+                s,
                 " {c}[{}{}{}]",
                 if m.expanded == IsExpanded::True {
                     "E"
@@ -118,7 +120,7 @@ fn dump(g: &ResultGraph) -> String {
                     "-"
                 },
                 if m.cycle == IsCycle::True { "C" } else { "-" }
-            ));
+            );
         }
         s.push('\n');
     }
@@ -1754,7 +1756,7 @@ fn e2e_show_repo() {
         "load(\"@@bazel_tools//tools/build_defs/repo:http.bzl\", \"http_archive\")\nhttp_archive(\n  name = \"a+\",\n",
     );
     for (k, v) in &spec.attrs {
-        expected.push_str(&format!("  {k} = {},\n", v.repr()));
+        let _ = writeln!(expected, "  {k} = {},", v.repr());
     }
     expected.push_str(")\n\n");
     assert_eq!(out, expected);

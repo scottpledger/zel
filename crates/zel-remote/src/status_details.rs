@@ -2,6 +2,7 @@
 //! `executionStatusExceptionErrorMessage`): the status name, the localized message, and every
 //! `google.rpc` error detail attached to the `ExecuteResponse` status.
 
+use std::fmt::Write as _;
 use zel_proto::reapi::{
     AnyMsg, BadRequest, DebugInfo, Duration, Help, LocalizedMessage, Message, PreconditionFailure,
     QuotaFailure, RequestInfo, ResourceInfo, RetryInfo, RpcStatus,
@@ -75,7 +76,8 @@ fn detail_message(any: &AnyMsg) -> Result<String, String> {
         let d = DebugInfo::decode(&any.value[..]).map_err(bad)?;
         let mut m = String::new();
         if !d.stack_entries.is_empty() {
-            m += &format!(
+            let _ = write!(
+                m,
                 "Debug Stack Information:\n  {}",
                 d.stack_entries.join("\n  ")
             );
@@ -84,7 +86,7 @@ fn detail_message(any: &AnyMsg) -> Result<String, String> {
             if !d.stack_entries.is_empty() {
                 m.push('\n');
             }
-            m += &format!("Debug Details: {}", d.detail);
+            let _ = write!(m, "Debug Details: {}", d.detail);
         }
         return Ok(m);
     }
@@ -95,7 +97,7 @@ fn detail_message(any: &AnyMsg) -> Result<String, String> {
             m.push(':');
         }
         for v in &q.violations {
-            m += &format!("\n    {}: {}", v.subject, v.description);
+            let _ = write!(m, "\n    {}: {}", v.subject, v.description);
         }
         return Ok(m);
     }
@@ -106,7 +108,7 @@ fn detail_message(any: &AnyMsg) -> Result<String, String> {
             m.push(':');
         }
         for v in &p.violations {
-            m += &format!("\n    ({}) {}: {}", v.r#type, v.subject, v.description);
+            let _ = write!(m, "\n    ({}) {}: {}", v.r#type, v.subject, v.description);
         }
         return Ok(m);
     }
@@ -117,7 +119,7 @@ fn detail_message(any: &AnyMsg) -> Result<String, String> {
             m.push(':');
         }
         for v in &b.field_violations {
-            m += &format!("\n    {}: {}", v.field, v.description);
+            let _ = write!(m, "\n    {}: {}", v.field, v.description);
         }
         return Ok(m);
     }
@@ -135,7 +137,7 @@ fn detail_message(any: &AnyMsg) -> Result<String, String> {
             r.resource_type, r.resource_name, r.owner
         );
         if !r.description.is_empty() {
-            m += &format!(", description: {}", r.description);
+            let _ = write!(m, ", description: {}", r.description);
         }
         return Ok(m);
     }
@@ -146,7 +148,7 @@ fn detail_message(any: &AnyMsg) -> Result<String, String> {
             m.push(':');
         }
         for l in &h.links {
-            m += &format!("\n    {}: {}", l.description, l.url);
+            let _ = write!(m, "\n    {}: {}", l.description, l.url);
         }
         return Ok(m);
     }
@@ -199,7 +201,9 @@ pub(crate) fn format_execution_status_for_locale(status: &RpcStatus, language_ta
     );
     for any in &status.details {
         match detail_message(any) {
-            Ok(m) => out += &format!("  {m}\n"),
+            Ok(m) => {
+                let _ = writeln!(out, "  {m}");
+            }
             Err(e) => {
                 return format!(
                     "Error occurred attempting to format an error message for {}: {e}",

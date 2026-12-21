@@ -22,6 +22,7 @@ use crate::target_env::{
     target_location, visibility_group_labels, AttrEntry, TInfo, TargetEnv,
 };
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 use zel_cmdline::Label;
 use zel_packages::attr::{AttrType, AttrValue, SelectPart};
 use zel_packages::Target;
@@ -450,13 +451,14 @@ pub fn format_targets(
                 } else {
                     target_location(&info, opts.relative_locations)
                 };
-                out.push_str(&format!(
+                let _ = write!(
+                    out,
                     "{}: {} {}{}",
                     loc,
                     info.target.target_kind(),
                     lp(&n.label),
                     lt
-                ));
+                );
                 maybe_stream(opts, &mut out);
             }
             Ok(out.into_bytes())
@@ -485,11 +487,12 @@ pub fn format_targets(
                     if !printed.insert(label.clone()) {
                         continue;
                     }
-                    out.push_str(&format!("# {}{lt}", target_location(&info, false)));
-                    out.push_str(&format!(
+                    let _ = write!(out, "# {}{lt}", target_location(&info, false));
+                    let _ = write!(
+                        out,
                         "package_group({lt}  name = {},{lt}",
                         starlark_quote(label.name())
-                    ));
+                    );
                     let pk: Vec<String> = if opts.package_group_build_output {
                         contained_packages(
                             &info,
@@ -501,16 +504,17 @@ pub fn format_targets(
                     };
                     if !pk.is_empty() {
                         if opts.package_group_build_output {
-                            out.push_str(&format!("  packages = [{lt}"));
+                            let _ = write!(out, "  packages = [{lt}");
                             for p in pk {
-                                out.push_str(&format!("    {},{lt}", starlark_quote(&p)));
+                                let _ = write!(out, "    {},{lt}", starlark_quote(&p));
                             }
-                            out.push_str(&format!("  ],{lt}"));
+                            let _ = write!(out, "  ],{lt}");
                         } else {
-                            out.push_str(&format!(
+                            let _ = write!(
+                                out,
                                 "  packages = {},{lt}",
                                 repr_list(&pk, |p| starlark_quote(p))
-                            ));
+                            );
                         }
                     }
                     let inc = info
@@ -521,22 +525,23 @@ pub fn format_targets(
                         .unwrap_or_default();
                     if !inc.is_empty() {
                         if opts.package_group_build_output {
-                            out.push_str(&format!("  includes = [{lt}"));
+                            let _ = write!(out, "  includes = [{lt}");
                             for i in inc {
-                                out.push_str(&format!("    {},{lt}", starlark_quote(&lp(&i))));
+                                let _ = write!(out, "    {},{lt}", starlark_quote(&lp(&i)));
                             }
-                            out.push_str(&format!("  ],{lt}"));
+                            let _ = write!(out, "  ],{lt}");
                         } else {
-                            out.push_str(&format!(
+                            let _ = write!(
+                                out,
                                 "  includes = {},{lt}",
                                 repr_list(&inc, |i| starlark_quote(&lp(i)))
-                            ));
+                            );
                         }
                     }
                     if opts.package_group_build_output {
-                        out.push_str(&format!("){lt}{lt}"));
+                        let _ = write!(out, "){lt}{lt}");
                     } else {
-                        out.push_str(&format!("){lt}"));
+                        let _ = write!(out, "){lt}");
                     }
                     continue;
                 }
@@ -612,7 +617,7 @@ pub fn starlark_quote(s: &str) -> String {
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
             c if (c as u32) < 0x20 || c as u32 == 0x7f => {
-                out.push_str(&format!("\\x{:02x}", c as u32))
+                let _ = write!(out, "\\x{:02x}", c as u32);
             }
             c => out.push(c),
         }
@@ -744,11 +749,12 @@ fn build_rule(info: &TInfo, rule: &zel_packages::RuleInstance, lt: &str) -> Stri
         }
         let shown = public_attr_name(&a.name);
         if a.value.is_select() {
-            out.push_str(&format!(
+            let _ = write!(
+                out,
                 "  {} = {},{lt}",
                 shown,
                 reconstruct_select(select_parts(&a.value))
-            ));
+            );
             continue;
         }
         if !a.explicit {
@@ -758,9 +764,9 @@ fn build_rule(info: &TInfo, rule: &zel_packages::RuleInstance, lt: &str) -> Stri
         if vals.len() != 1 {
             continue;
         }
-        out.push_str(&format!("  {} = {},{lt}", shown, repr_value(&vals[0])));
+        let _ = write!(out, "  {} = {},{lt}", shown, repr_value(&vals[0]));
     }
-    out.push_str(&format!("){lt}"));
+    let _ = write!(out, "){lt}");
     // Call stack comments.
     let (_, inst_frames) = instantiation_stack(rule);
     append_stack(
@@ -964,7 +970,7 @@ fn rank_output(env: &TargetEnv<'_>, nodes: &[Node], opts: &FormatOpts, min: bool
     }
     let mut out = String::new();
     for (r, l) in items {
-        out.push_str(&format!("{r} {}{lt}", lp(&l)));
+        let _ = write!(out, "{r} {}{lt}", lp(&l));
     }
     out
 }
@@ -1104,20 +1110,21 @@ pub fn write_dot(
     if !factored {
         let order = g.topological_order(if sort { Some(cmp) } else { None });
         for i in order {
-            out.push_str(&format!("  \"{}\"{lt}", label(&g.nodes[i])));
+            let _ = write!(out, "  \"{}\"{lt}", label(&g.nodes[i]));
             let mut succ = g.succ[i].clone();
             if sort {
                 succ.sort_by(|&a, &b| cmp(&g.nodes[a], &g.nodes[b]));
             }
             for j in succ {
-                out.push_str(&format!(
+                let _ = write!(
+                    out,
                     "  \"{}\" -> \"{}\"{lt}",
                     label(&g.nodes[i]),
                     label(&g.nodes[j])
-                ));
+                );
                 let l = cond_fn(&[i], &[j]);
                 if !l.is_empty() {
-                    out.push_str(&format!("  [label=\"{l}\"];{lt}"));
+                    let _ = write!(out, "  [label=\"{l}\"];{lt}");
                 }
             }
         }
@@ -1222,10 +1229,8 @@ pub fn write_dot(
                     if max != -1
                         && (buf.encode_utf16().count() + s.encode_utf16().count()) as i64 > actual
                     {
-                        buf.push_str(&format!(
-                            "...and {} more items",
-                            sorted_classes[c].len() - count
-                        ));
+                        let _ =
+                            write!(buf, "...and {} more items", sorted_classes[c].len() - count);
                         break;
                     }
                 }
@@ -1264,19 +1269,19 @@ pub fn write_dot(
         }
         post.reverse();
         for c in post {
-            out.push_str(&format!("  \"{}\"{lt}", label_of(c)));
+            let _ = write!(out, "  \"{}\"{lt}", label_of(c));
             let mut succ = csucc[c].clone();
             succ.sort_unstable();
             for d in succ {
-                out.push_str(&format!("  \"{}\" -> \"{}\"{lt}", label_of(c), label_of(d)));
+                let _ = write!(out, "  \"{}\" -> \"{}\"{lt}", label_of(c), label_of(d));
                 let l = cond_fn(&sorted_classes[c], &sorted_classes[d]);
                 if !l.is_empty() {
-                    out.push_str(&format!("  [label=\"{l}\"];{lt}"));
+                    let _ = write!(out, "  [label=\"{l}\"];{lt}");
                 }
             }
         }
     }
-    out.push_str(&format!("}}{lt}"));
+    let _ = write!(out, "}}{lt}");
     out
 }
 
@@ -1320,7 +1325,7 @@ fn xml_escape_attr(s: &str) -> String {
             '\r' => out.push_str("&#13;"),
             '\t' => out.push_str("&#9;"),
             c if (c as u32) < 0x20 || matches!(c as u32, 0x7f..=0x84 | 0x86..=0x9f) => {
-                out.push_str(&format!("&#{};", c as u32));
+                let _ = write!(out, "&#{};", c as u32);
             }
             c => out.push(c),
         }
@@ -1334,7 +1339,7 @@ fn xml_write(el: &XmlEl, depth: usize, out: &mut String) {
     out.push('<');
     out.push_str(&el.name);
     for (k, v) in &el.attrs {
-        out.push_str(&format!(" {k}=\"{}\"", xml_escape_attr(v)));
+        let _ = write!(out, " {k}=\"{}\"", xml_escape_attr(v));
     }
     if el.children.is_empty() {
         out.push_str("/>\n");
@@ -1343,7 +1348,7 @@ fn xml_write(el: &XmlEl, depth: usize, out: &mut String) {
         for c in &el.children {
             xml_write(c, depth + 1, out);
         }
-        out.push_str(&format!("{pad}</{}>\n", el.name));
+        let _ = writeln!(out, "{pad}</{}>", el.name);
     }
 }
 

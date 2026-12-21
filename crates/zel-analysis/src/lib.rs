@@ -18,6 +18,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::fmt::Write as _;
 use std::sync::Arc;
 use zel_cmdline::Label;
 use zel_util::Fingerprint;
@@ -1291,10 +1292,7 @@ impl BuildConfigurationKey {
                     .first()
                     .map(String::as_str)
                     .unwrap_or("@@platforms//host:host");
-                base.push_str(&format!(
-                    "-{:X}",
-                    build_options::java_string_hash(plat) as u32
-                ));
+                let _ = write!(base, "-{:X}", build_options::java_string_hash(plat) as u32);
             } else if distinguisher.as_deref() == Some("FULL_HASH") {
                 // `ExecutionTransitionFactory`: `platform_suffix = exec-<hash of the whole
                 // configuration>`; the suffix is already `exec-...` so drop the `-exec` pushed above.
@@ -2784,28 +2782,29 @@ impl ActionAnalysisMetadata {
 
     pub fn format_aquery_text(&self, config: &BuildConfigurationKey) -> String {
         let mut out = String::new();
-        out.push_str(&format!("action '{}'\n", self.pretty_print()));
-        out.push_str(&format!("  Mnemonic: {}\n", self.mnemonic()));
-        out.push_str(&format!("  Target: {}\n", self.owner().canonical_form()));
-        out.push_str(&format!(
-            "  Configuration: {} ({})\n",
+        let _ = writeln!(out, "action '{}'", self.pretty_print());
+        let _ = writeln!(out, "  Mnemonic: {}", self.mnemonic());
+        let _ = writeln!(out, "  Target: {}", self.owner().canonical_form());
+        let _ = writeln!(
+            out,
+            "  Configuration: {} ({})",
             config.mnemonic(),
             config.short_hash()
-        ));
-        out.push_str(&format!("  ActionKey: {}\n", self.action_key()));
+        );
+        let _ = writeln!(out, "  ActionKey: {}", self.action_key());
         let inputs = self.inputs();
         if !inputs.is_empty() {
             let list: Vec<String> = inputs.iter().map(|a| a.exec_path.to_string()).collect();
-            out.push_str(&format!("  Inputs: [{}]\n", list.join(", ")));
+            let _ = writeln!(out, "  Inputs: [{}]", list.join(", "));
         }
         let outputs = self.outputs();
         if !outputs.is_empty() {
             let list: Vec<String> = outputs.iter().map(|a| a.exec_path.to_string()).collect();
-            out.push_str(&format!("  Outputs: [{}]\n", list.join(", ")));
+            let _ = writeln!(out, "  Outputs: [{}]", list.join(", "));
         }
         let argv = self.argv();
         if !argv.is_empty() {
-            out.push_str(&format!("  Command Line: ({})\n", argv.join(" \\\n    ")));
+            let _ = writeln!(out, "  Command Line: ({})", argv.join(" \\\n    "));
         }
         out.push('\n');
         out
@@ -3101,7 +3100,7 @@ impl ConfiguredTarget {
                 .iter()
                 .map(|l| l.canonical_form())
                 .collect();
-            s.push_str(&format!(" through '{}'", mid.join("' -> '")));
+            let _ = write!(s, " through '{}'", mid.join("' -> '"));
         }
         s
     }

@@ -8,6 +8,7 @@ use crate::registry::KnownHashesMode;
 use crate::resolve::*;
 use crate::rt::{ExternalOptions, Rt};
 use std::collections::{BTreeMap, HashSet};
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use zel_options::parser::ParsedCommandOptions;
@@ -1217,7 +1218,7 @@ impl Session {
                     Some(s) => crate::ctx::escape_input(s),
                     None => "\\0".to_string(),
                 };
-                marker_text.push_str(&format!("{k} {val}\n"));
+                let _ = writeln!(marker_text, "{k} {val}");
             }
             std::fs::write(&marker, &marker_text).map_err(|e| e.to_string())?;
             if is_reproducible && !is_local {
@@ -1460,9 +1461,9 @@ fn warn_lines(ws: &[String]) -> String {
 fn session_error(e: SessionError) -> CmdOutput {
     let mut s = warn_lines(&e.warnings);
     if e.message.starts_with("ERROR: ") || e.message.starts_with("INFO: ") {
-        s.push_str(&format!("{}\n", e.message));
+        let _ = writeln!(s, "{}", e.message);
     } else {
-        s.push_str(&format!("ERROR: {}\n", e.message));
+        let _ = writeln!(s, "ERROR: {}", e.message);
     }
     CmdOutput::fail(e.exit_code, s)
 }
@@ -1639,19 +1640,19 @@ pub fn run_fetch(cfg: BzlmodConfig, parsed: &ParsedCommandOptions) -> CmdOutput 
         Ok("All external dependencies fetched successfully.".into())
     })();
     for l in rt.take_log() {
-        err.push_str(&format!("{l}\n"));
+        let _ = writeln!(err, "{l}");
     }
     let _ = session.finish();
     match result {
         Ok(msg) => {
-            err.push_str(&format!("INFO: {msg}\n"));
+            let _ = writeln!(err, "INFO: {msg}");
             CmdOutput::ok(err)
         }
         Err((code, e)) => {
             if e.starts_with("ERROR: ") || e.starts_with("INFO: ") || e.starts_with("WARNING: ") {
-                err.push_str(&format!("{e}\n"));
+                let _ = writeln!(err, "{e}");
             } else {
-                err.push_str(&format!("ERROR: {e}\n"));
+                let _ = writeln!(err, "ERROR: {e}");
             }
             CmdOutput::fail(code, err)
         }
@@ -1734,17 +1735,19 @@ fn fetch_targets(
         // `FetchCommand` reports `QUERY_EVALUATION_ERROR` (exit 2).
         let mut m = String::from("WARNING: Target pattern parsing failed.\n");
         for err in &outcome.errors {
-            m.push_str(&format!(
+            let _ = write!(
+                m,
                 "ERROR: Skipping '{}': {}\nERROR: {}\n",
                 err.pattern, err.message, err.message
-            ));
+            );
         }
         m.push_str("INFO: Elapsed time: 0.050s\nINFO: 0 processes.\nERROR: Build did NOT complete successfully");
         if let Some(err) = outcome.errors.first() {
-            m.push_str(&format!(
+            let _ = write!(
+                m,
                 "\nERROR: Fetching some target dependencies failed with errors: {}",
                 err.message
-            ));
+            );
         }
         return Err(m);
     }
@@ -1905,7 +1908,7 @@ pub fn run_vendor(cfg: BzlmodConfig, parsed: &ParsedCommandOptions) -> CmdOutput
             };
             *ok_msg.borrow_mut() =
                 format!("INFO: All external dependencies for {subject} vendored successfully.");
-            err.push_str(&format!("INFO: Vendoring dependencies for {subject}...\n"));
+            let _ = writeln!(err, "INFO: Vendoring dependencies for {subject}...");
             fetch_targets(&session, &targets, &working_dir_rel)?;
             names = rt.state_fetched();
             if lockfile_deps {
@@ -2021,19 +2024,19 @@ pub fn run_vendor(cfg: BzlmodConfig, parsed: &ParsedCommandOptions) -> CmdOutput
     })();
     let _ = vd;
     for l in rt.take_log() {
-        err.push_str(&format!("{l}\n"));
+        let _ = writeln!(err, "{l}");
     }
     let _ = session.finish();
     match result {
         Ok(_) => {
-            err.push_str(&format!("{}\n", ok_msg.borrow()));
+            let _ = writeln!(err, "{}", ok_msg.borrow());
             CmdOutput::ok(err)
         }
         Err(e) => {
             if e.starts_with("ERROR: ") || e.starts_with("INFO: ") || e.starts_with("WARNING: ") {
-                err.push_str(&format!("{e}\n"));
+                let _ = writeln!(err, "{e}");
             } else {
-                err.push_str(&format!("ERROR: {e}\n"));
+                let _ = writeln!(err, "ERROR: {e}");
             }
             CmdOutput::fail(EXIT_FETCH_FAILED, err)
         }

@@ -17,6 +17,7 @@
 //! Mirrors `src/main/java/com/google/devtools/build/lib/exec` and `actions/cache`.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -1318,15 +1319,15 @@ fn describe_command_pretty(
         shell_quote(execroot.path_string())
     );
     for (k, v) in env {
-        s.push_str(&format!("    {}={} \\\n", shell_quote(k), shell_quote(v)));
+        let _ = writeln!(s, "    {}={} \\", shell_quote(k), shell_quote(v));
     }
     let quoted: Vec<String> = argv.iter().map(|a| shell_quote(a)).collect();
     for (i, a) in quoted.iter().enumerate() {
         let indent = if i == 0 { "  " } else { "    " };
         if i + 1 == quoted.len() {
-            s.push_str(&format!("{indent}{a})"));
+            let _ = write!(s, "{indent}{a})");
         } else {
-            s.push_str(&format!("{indent}{a} \\\n"));
+            let _ = writeln!(s, "{indent}{a} \\");
         }
     }
     s
@@ -1349,10 +1350,11 @@ fn describe_command(
             // Java `String.length()` counts UTF-16 code units.
             let utf16_len = |t: &str| t.encode_utf16().count();
             if utf16_len(&message) + utf16_len(a) > APPROXIMATE_MAXIMUM_MESSAGE_LENGTH {
-                message.push_str(&format!(
+                let _ = write!(
+                    message,
                     " ... (remaining {remaining} argument{} skipped)",
                     if remaining == 1 { "" } else { "s" }
-                ));
+                );
                 break;
             }
             if remaining < size {
@@ -1369,9 +1371,9 @@ fn describe_command(
         shell_quote(execroot.path_string())
     );
     for (k, v) in env {
-        s.push_str(&format!("    {}={} \\\n", shell_quote(k), shell_quote(v)));
+        let _ = writeln!(s, "    {}={} \\", shell_quote(k), shell_quote(v));
     }
-    s.push_str(&format!("  {})", quoted.join(" ")));
+    let _ = write!(s, "  {})", quoted.join(" "));
     s
 }
 

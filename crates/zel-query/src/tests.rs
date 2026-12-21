@@ -18,6 +18,7 @@ use crate::format::{FormatOpts, OrderOutput};
 use crate::post_analysis::{run_post_analysis, PostOpts, PostOutcome};
 use crate::target_env::QueryOpts;
 use crate::{run_query, QueryOutcome};
+use std::fmt::Write as _;
 use std::sync::Arc;
 use zel_analysis::BuildConfigurationKey;
 use zel_packages::{LoaderConfig, PackageLoader, PatternResolver, SimpleRepoResolver};
@@ -3700,9 +3701,7 @@ fn order_output_no_streams_chunks_to_sink() {
     use std::rc::Rc;
     let mut build = String::new();
     for i in 0..400 {
-        build.push_str(&format!(
-            "filegroup(name = \"a_long_target_name_{i:04}\")\n"
-        ));
+        let _ = writeln!(build, "filegroup(name = \"a_long_target_name_{i:04}\")");
     }
     let ws = Ws::new(&[("pkg/BUILD", &build)]);
     let baseline = q(&ws, "//pkg:all", |_, f| f.order = OrderOutput::No);
