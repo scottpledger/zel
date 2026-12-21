@@ -18,6 +18,7 @@
 
 use crate::analyze_target_with;
 use std::collections::{BTreeMap, HashMap};
+use std::fmt::Write as _;
 use std::sync::{Arc, Mutex, Weak};
 use zel_analysis::starlark_rule::DepResolver;
 use zel_analysis::{Artifact, BuildConfigurationKey, ConfiguredTarget, DefaultInfo};
@@ -533,6 +534,36 @@ impl std::fmt::Debug for LoaderExpander {
     }
 }
 
+/// The toolchain types a registered non-`toolchain` rule target requires, when it requires any.
+fn misconfigured_toolchain_types(t: &Target) -> Option<Vec<Label>> {
+    let Target::Rule(r) = t else { return None };
+    let spec = r.extra.rule_class.as_ref()?.starlark.as_ref()?;
+    let mut types = crate::toolchain_requests(spec.kwargs.get("toolchains"));
+    // Subrules and exec groups declare toolchains that analysis resolves too.
+    let subrules = spec
+        .kwargs
+        .get("subrules")
+        .and_then(|v| zel_starlark::eval::builtins::value_to_sequence(v).ok())
+        .unwrap_or_default();
+    crate::merge_subrule_toolchain_requests(&mut types, &subrules);
+    if let Some(zel_starlark::Value::Dict(d)) = spec.kwargs.get("exec_groups") {
+        for (_, g) in d.lock().unwrap().items() {
+            if let zel_starlark::Value::Struct(gs) = &g {
+                for req in crate::toolchain_requests(gs.fields.get("toolchains")) {
+                    if !types.iter().any(|x| x.toolchain_type == req.toolchain_type) {
+                        types.push(req);
+                    }
+                }
+            }
+        }
+    }
+    if types.is_empty() {
+        None
+    } else {
+        Some(types.into_iter().map(|t| t.toolchain_type).collect())
+    }
+}
+
 impl LoaderExpander {
     fn expand_one(
         &self,
@@ -644,6 +675,29 @@ impl LoaderExpander {
                         };
                         out.push((original, r.label, raw_ty));
                     }
+                }
+                _ if explicit
+                    && rule_class == "toolchain"
+                    && misconfigured_toolchain_types(&t).is_some() =>
+                {
+                    // `RegisteredToolchainsCycleReporter`: analysing the registered target itself
+                    // requires toolchains, which requires `RegisteredToolchains` again.
+                    let types = misconfigured_toolchain_types(&t).unwrap_or_default();
+                    let joined = types
+                        .iter()
+                        .map(Label::canonical_form)
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let mut msg = format!(
+                        "Misconfigured toolchains: {} is declared as a toolchain but has inappropriate dependencies. Declared toolchains should be created with the 'toolchain' rule and should not have dependencies that themselves require toolchains.\n.-> RegisteredToolchains\n|   {}\n|   toolchain types {joined}",
+                        t.label().canonical_form(),
+                        t.label().canonical_form()
+                    );
+                    for ty in &types {
+                        let _ = write!(msg, "\n|   toolchain type {}", ty.canonical_form());
+                    }
+                    msg.push_str("\n`-- RegisteredToolchains");
+                    return Err(msg);
                 }
                 _ if explicit => {
                     return Err(format!(
