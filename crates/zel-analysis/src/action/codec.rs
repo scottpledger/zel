@@ -290,7 +290,7 @@ impl Decode for ActionKeyInfo {
 
 impl Encode for ActionKeyInfoArc<'_> {
     fn encode(&self, w: &mut Writer) -> Result<()> {
-        w.write_arc(self.0, |info, w| info.encode(w))
+        w.write_arc(self.0, zel_util::serialization::Encode::encode)
     }
 }
 

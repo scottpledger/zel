@@ -31,6 +31,9 @@ mod package_metrics;
 mod post_analysis_query;
 mod query_cmd;
 mod remote_analysis_cache;
+mod remote_downloader;
+mod remote_repo_cache;
+mod repo_remote_exec;
 mod result_printer;
 mod scl_config;
 mod skymeld;
@@ -204,7 +207,9 @@ static MODULE_GC_GATE: std::sync::RwLock<()> = std::sync::RwLock::new(());
 impl ModuleGcGuard {
     fn start() -> Self {
         ModuleGcGuard(Some(
-            MODULE_GC_GATE.read().unwrap_or_else(|e| e.into_inner()),
+            MODULE_GC_GATE
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
         ))
     }
 }
@@ -258,14 +263,14 @@ impl Drop for CommandStartGuard {
 /// Start instant of the running command (for `BuildObserver` / BEP / profile timing).
 pub(crate) fn command_start_instant() -> std::time::Instant {
     COMMAND_START
-        .with(|c| c.get())
+        .with(std::cell::Cell::get)
         .unwrap_or_else(std::time::Instant::now)
 }
 
 /// Seconds since the running command started (for `INFO: Elapsed time` lines).
 pub(crate) fn command_elapsed_secs() -> f64 {
     COMMAND_START
-        .with(|c| c.get())
+        .with(std::cell::Cell::get)
         .map(|t| t.elapsed().as_secs_f64())
         .unwrap_or(0.0)
 }
@@ -626,19 +631,24 @@ impl BlazeRuntime {
     pub(crate) fn startup_options(&self) -> Vec<String> {
         self.startup_options
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
     }
 
     pub(crate) fn invocation_policy(&self) -> String {
         self.invocation_policy
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
     }
 
     pub(crate) fn client_env(&self) -> Arc<BTreeMap<String, String>> {
-        Arc::clone(&self.client_env.lock().unwrap_or_else(|e| e.into_inner()))
+        Arc::clone(
+            &self
+                .client_env
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
     }
 
     pub(crate) fn bump_state_generation(&self) {
@@ -697,7 +707,7 @@ impl BlazeRuntime {
         *self.last_resolver.lock().unwrap() = None;
         self.rule_action_counts
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clear();
     }
 
@@ -739,6 +749,9 @@ impl BlazeRuntime {
     /// Executes a single Bazel command and returns a `RunResponse`.
     pub fn dispatch_command(&self, req: &RunRequest, response_cookie: &str) -> RunResponse {
         let _cmd_start_guard = CommandStartGuard::start();
+        remote_repo_cache::install();
+        remote_downloader::install();
+        repo_remote_exec::install();
         let _dispatch_policy = zel_options::scoped_dispatch_policy(&req.invocation_policy);
         // Declared first so it runs last: after the command's evaluation state is gone, reclaim
         // the `.bzl` modules only kept alive by function <-> module reference cycles.
@@ -786,7 +799,10 @@ impl BlazeRuntime {
             .map(|b| String::from_utf8_lossy(b).into_owned())
             .collect();
 
-        let command = args.first().map(|s| s.as_str()).unwrap_or("help");
+        let command = args
+            .first()
+            .map(std::string::String::as_str)
+            .unwrap_or("help");
         // `ALL_HELP_OPTIONS`: be gentle to users who want to find out about the invocation.
         let command = if matches!(command, "--help" | "-help" | "-h") {
             "help"
@@ -845,6 +861,7 @@ impl BlazeRuntime {
             .iter()
             .map(|o| String::from_utf8_lossy(&o.option).into_owned())
             .collect();
+        zel_bzlmod::remote_repo_cache::set_enabled_from_startup_options(&startup);
         // `CommandLogModule`: tee the command's output into `command.log` while it runs.
         // The log file itself is created lazily (output base layout is ensured at the end of the
         // command, as before): creating `execroot` & co. before the command ran changes how the
@@ -852,11 +869,11 @@ impl BlazeRuntime {
         *self
             .startup_options
             .lock()
-            .unwrap_or_else(|e| e.into_inner()) = startup.clone();
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = startup.clone();
         *self
             .invocation_policy
             .lock()
-            .unwrap_or_else(|e| e.into_inner()) = req.invocation_policy.clone();
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = req.invocation_policy.clone();
         if command_log_enabled(&startup, command) {
             let ob = std::path::Path::new(self.dirs.output_base.path_string());
             live::start_command_log(&ob.join("command.log"));
@@ -1045,10 +1062,16 @@ impl BlazeRuntime {
         let uses_external_repos = self.command_uses_external_repos(command, cmd_args);
         // The Bazel server runs one build-family command at a time (this runtime's resolver slot
         // is per command).
-        let _command_guard = uses_external_repos
-            .then(|| self.command_lock.lock().unwrap_or_else(|e| e.into_inner()));
+        let _command_guard = uses_external_repos.then(|| {
+            self.command_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        });
         if uses_external_repos {
-            *self.client_env.lock().unwrap_or_else(|e| e.into_inner()) = Arc::clone(&client_env);
+            *self
+                .client_env
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::clone(&client_env);
             let ob = std::path::Path::new(self.dirs.output_base.path_string());
             self.repo_resolver.install_for_command_with_env(
                 command,
@@ -1071,7 +1094,10 @@ impl BlazeRuntime {
                 self.invalidate_analysis_cache();
             }
         } else {
-            *self.client_env.lock().unwrap_or_else(|e| e.into_inner()) = Arc::clone(&client_env);
+            *self
+                .client_env
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::clone(&client_env);
         }
 
         // Bazel computes the main repository mapping (resolving the module graph) before any
@@ -1924,7 +1950,7 @@ impl BlazeRuntime {
         // is parsed again with them applied.
         if matches!(command, "build" | "test" | "run" | "coverage")
             && self.in_workspace()
-            && !PROJECT_FLAGS_APPLIED.with(|c| c.get())
+            && !PROJECT_FLAGS_APPLIED.with(std::cell::Cell::get)
         {
             match self.resolve_project_flags(command, &parsed) {
                 Err(e) => {
@@ -2289,6 +2315,11 @@ impl BlazeRuntime {
         // `TargetPatternPhaseFunction.maybeReportDeprecation`.
         for t in &resolved_targets {
             if let zel_packages::Target::Rule(r) = t {
+                // `Rule.isAttributeValueExplicitlySpecified`: a `package(default_deprecation=...)`
+                // value does not count.
+                if r.extra.pkg_default_attrs.iter().any(|a| a == "deprecation") {
+                    continue;
+                }
                 if let Some(zel_packages::attr::AttrValue::Str(d)) =
                     r.extra.attr_values.get("deprecation")
                 {
@@ -3478,7 +3509,7 @@ impl BlazeRuntime {
                 if let Some(st) = self
                     .last_build_options
                     .lock()
-                    .unwrap_or_else(|e| e.into_inner())
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .as_ref()
                 {
                     if let Some(t) = st
@@ -3493,7 +3524,10 @@ impl BlazeRuntime {
                     }
                 }
             }
-            let mut m = self.eval_memo.lock().unwrap_or_else(|e| e.into_inner());
+            let mut m = self
+                .eval_memo
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if m.0 != fingerprint {
                 let d = m.2;
                 *m = (fingerprint, Default::default(), d);

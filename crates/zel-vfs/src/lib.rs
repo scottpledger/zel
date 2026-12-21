@@ -1049,7 +1049,7 @@ static DIGEST_HASH_ATTRIBUTE: RwLock<(String, usize)> = RwLock::new((String::new
 pub fn set_digest_hash_attribute(name: &str, digest_length: usize) {
     *DIGEST_HASH_ATTRIBUTE
         .write()
-        .unwrap_or_else(|e| e.into_inner()) = (name.to_string(), digest_length);
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = (name.to_string(), digest_length);
 }
 
 /// Reads extended attribute `name` of `path`; `Ok(None)` when it is absent or unsupported.
@@ -1180,7 +1180,7 @@ impl FileSystem for LocalFileSystem {
     fn get_fast_digest(&self, path: &PathFragment) -> io::Result<Option<Vec<u8>>> {
         let (name, want) = DIGEST_HASH_ATTRIBUTE
             .read()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
         if name.is_empty() {
             return Ok(None);
@@ -2755,11 +2755,11 @@ impl fmt::Display for SymlinkError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Cycle { chain, .. } => {
-                let s: Vec<&str> = chain.iter().map(|p| p.path_string()).collect();
+                let s: Vec<&str> = chain.iter().map(PathFragment::path_string).collect();
                 write!(f, "Symlink cycle: {}", s.join("- > "))
             }
             Self::InfiniteExpansion { chain, .. } => {
-                let s: Vec<&str> = chain.iter().map(|p| p.path_string()).collect();
+                let s: Vec<&str> = chain.iter().map(PathFragment::path_string).collect();
                 write!(f, "Infinite symlink expansion: {}", s.join("- > "))
             }
             Self::Io(m) => f.write_str(m),

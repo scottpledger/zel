@@ -18,6 +18,7 @@
 
 use crate::hash::sha256;
 use crate::model::{AttrVal, ExtensionUsage, ModuleKey};
+use std::fmt::Write as _;
 
 /// One module that uses the extension (`AbridgedModule`).
 pub struct AbridgedModule {
@@ -50,7 +51,9 @@ fn json_str(out: &mut String, s: &str) {
             '\u{c}' => out.push_str("\\f"),
             '\u{2028}' => out.push_str("\\u2028"),
             '\u{2029}' => out.push_str("\\u2029"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
             c => out.push(c),
         }
     }
@@ -147,10 +150,11 @@ pub fn usages_json(input: &UsagesDigestInput<'_>) -> String {
             json_str(&mut out, &t.tag_name);
             out.push_str(",\"attributeValues\":");
             json_attr(&mut out, &AttrVal::Dict(t.attrs.clone()));
-            out.push_str(&format!(
+            let _ = write!(
+                out,
                 ",\"devDependency\":{},\"location\":{BUILTIN_LOCATION}}}",
                 t.dev_dependency
-            ));
+            );
         }
         out.push_str("],\"repoOverrides\":{}}");
     }

@@ -72,13 +72,17 @@ pub enum TriState {
     Auto,
 }
 
-impl TriState {
-    pub fn parse(s: &str) -> Option<Self> {
+impl TriState {}
+
+impl std::str::FromStr for TriState {
+    type Err = zel_util::invalid_value::InvalidValue;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s.to_ascii_lowercase().as_str() {
-            "yes" | "true" | "1" | "y" | "t" => Some(Self::Yes),
-            "no" | "false" | "0" | "n" | "f" => Some(Self::No),
-            "auto" => Some(Self::Auto),
-            _ => None,
+            "yes" | "true" | "1" | "y" | "t" => Ok(Self::Yes),
+            "no" | "false" | "0" | "n" | "f" => Ok(Self::No),
+            "auto" => Ok(Self::Auto),
+            _ => Err(zel_util::invalid_value::InvalidValue),
         }
     }
 }
@@ -191,10 +195,14 @@ impl UiOptions {
                 .map_err(|_| format!("bad --show_progress_rate_limit: {v}"))?;
         }
         if let Some(v) = get("color") {
-            o.color = TriState::parse(&v).ok_or_else(|| format!("bad --color value: {v}"))?;
+            o.color = str::parse::<TriState>(&v)
+                .ok()
+                .ok_or_else(|| format!("bad --color value: {v}"))?;
         }
         if let Some(v) = get("curses") {
-            o.curses = TriState::parse(&v).ok_or_else(|| format!("bad --curses value: {v}"))?;
+            o.curses = str::parse::<TriState>(&v)
+                .ok()
+                .ok_or_else(|| format!("bad --curses value: {v}"))?;
         }
         if let Some(v) = get("terminal_columns").and_then(|v| v.parse().ok()) {
             o.terminal_columns = v;
@@ -224,7 +232,7 @@ impl UiOptions {
             };
         }
         if let Some(v) = get("terminal_hyperlinks") {
-            o.terminal_hyperlinks = TriState::parse(&v).unwrap_or(TriState::No);
+            o.terminal_hyperlinks = str::parse::<TriState>(&v).ok().unwrap_or(TriState::No);
         }
         o.quiet = b(get("quiet"), false);
         let filters = get_all("ui_event_filters");
@@ -310,7 +318,7 @@ pub trait OutErr: Send + Sync {
     fn flush(&self) {}
 }
 
-/// Buffers output in memory; drain with [`BufferOutErr::take_err`]/[`take_out`].
+/// Buffers output in memory; drain with [`BufferOutErr::take_err`]/[`BufferOutErr::take_out`].
 #[derive(Default)]
 pub struct BufferOutErr {
     out: Mutex<Vec<u8>>,
@@ -2224,12 +2232,12 @@ impl UiEventHandler {
 
     pub fn main_repo_mapping_computation_started(&self) {
         self.with_state(|st| st.build_running = true);
-        self.phase_changed(|t| t.main_repo_mapping_computation_started());
+        self.phase_changed(UiStateTracker::main_repo_mapping_computation_started);
     }
 
     pub fn build_started(&self) {
         self.with_state(|st| st.build_running = true);
-        self.phase_changed(|t| t.build_started());
+        self.phase_changed(UiStateTracker::build_started);
     }
 
     pub fn loading_started(&self, with_package_progress: bool) {
@@ -2237,7 +2245,7 @@ impl UiEventHandler {
     }
 
     pub fn configuration_started(&self) {
-        self.phase_changed(|t| t.configuration_started());
+        self.phase_changed(UiStateTracker::configuration_started);
     }
 
     pub fn loading_complete(&self, labels: &[String]) {
@@ -2261,7 +2269,7 @@ impl UiEventHandler {
     }
 
     pub fn execution_phase_started(&self) {
-        self.phase_changed(|t| t.execution_phase_started());
+        self.phase_changed(UiStateTracker::execution_phase_started);
     }
 
     pub fn package_loading_started(&self, pkg: &str) {
@@ -3034,13 +3042,16 @@ mod tests {
         ]
         .into_iter()
         .collect();
-        let o = UiOptions::from_flags(&|n| map.get(n).map(|s| s.to_string()), &|n| {
-            if n == "ui_event_filters" {
-                vec!["-debug".to_string()]
-            } else {
-                vec![]
-            }
-        })
+        let o = UiOptions::from_flags(
+            &|n| map.get(n).map(std::string::ToString::to_string),
+            &|n| {
+                if n == "ui_event_filters" {
+                    vec!["-debug".to_string()]
+                } else {
+                    vec![]
+                }
+            },
+        )
         .unwrap();
         assert!(o.use_color() && !o.use_cursor_control() && !o.show_progress);
         assert_eq!(o.terminal_columns, 120);

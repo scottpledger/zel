@@ -831,7 +831,7 @@ Category rule: Remote execution/cache, authentication/TLS, and Build Event Servi
 - Differences:
   - [P2] No path builds a repository-rule REAPI command and action from arguments, name-sorted environment variables, an optional platform and working directory, a Merkle tree of the input files, the timeout, and `acceptCached`, then executes it with tool metadata `"repository_rule"`.
   - [P2] The action cache is looked up with stdout and stderr inlined, and a hit whose exit code is nonzero is discarded: the action, command, and inputs are force-uploaded and the request is executed with `skipCacheLookup` set from `!acceptCached`.
-  - [P2] Stdout and stderr are the inline raw bytes when present, otherwise the blob for the digest, otherwise empty. Repository `execute` only runs a local process, and `remotable` is rejected.
+  - [P2] Stdout and stderr are the inline raw bytes when present, otherwise the blob for the digest, otherwise empty. Repository `execute` of a remotable rule runs remotely with `--experimental_repo_remote_exec`.
 
 ### `src/main/java/com/google/devtools/build/lib/remote/RemoteRetrier.java`
 - Bazel lines: 222

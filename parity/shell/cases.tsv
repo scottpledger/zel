@@ -202,3 +202,133 @@ pass	src/test/shell/integration/aquery_test.sh	test_file_write_is_executable
 pass	src/test/shell/integration/aquery_test.sh	test_source_symlink_manifest
 pass	src/test/shell/integration/aquery_test.sh	test_does_not_fail_horribly_with_file
 pass	src/test/shell/integration/aquery_test.sh	test_cpp_compile_action_env
+pass	src/test/shell/integration/configured_query_test.sh	test_basic_query
+pass	src/test/shell/integration/configured_query_test.sh	test_basic_query_output_textproto
+pass	src/test/shell/integration/configured_query_test.sh	test_basic_query_output_labelkind
+pass	src/test/shell/integration/configured_query_test.sh	test_config_checksum_determinism
+pass	src/test/shell/integration/configured_query_test.sh	test_respects_selects
+pass	src/test/shell/integration/configured_query_test.sh	test_empty_results_printed
+pass	src/test/shell/integration/configured_query_test.sh	test_universe_scope_specified
+pass	src/test/shell/integration/configured_query_test.sh	test_transitions_lite
+pass	src/test/shell/integration/configured_query_test.sh	test_transitions_full
+# FAILED: Expected regexp '//test_transitions_incompatible_target:input' found in 'output' Copied 'output' to '<
+xfail	src/test/shell/integration/configured_query_test.sh	test_transitions_incompatible_target
+pass	src/test/shell/integration/configured_query_test.sh	test_show_transitive_config_fragments
+# FAILED: Expected regexp '//test_show_transitive_config_fragments_select:cclib .*PythonOptions' not found in 'o
+xfail	src/test/shell/integration/configured_query_test.sh	test_show_transitive_config_fragments_select
+pass	src/test/shell/integration/configured_query_test.sh	test_show_transitive_config_fragments_alias
+pass	src/test/shell/integration/configured_query_test.sh	test_direct_alias_requirements
+pass	src/test/shell/integration/configured_query_test.sh	test_show_transitive_config_fragments_host_deps
+pass	src/test/shell/integration/configured_query_test.sh	test_show_transitive_config_fragments_through_output_file
+pass	src/test/shell/integration/configured_query_test.sh	test_show_direct_config_fragments
+# FAILED: Expected regexp '//test_show_direct_config_fragments_select:py_reading_condition .*PythonOptions' not 
+xfail	src/test/shell/integration/configured_query_test.sh	test_show_direct_config_fragments_select
+pass	src/test/shell/integration/configured_query_test.sh	test_show_config_fragments_select_on_starlark_option
+# FAILED: Expected regexp '//test_show_config_fragments_starlark_rule_requires_starlark_option:my_rule .*//test_
+xfail	src/test/shell/integration/configured_query_test.sh	test_show_config_fragments_starlark_rule_requires_starlark_option
+pass	src/test/shell/integration/configured_query_test.sh	test_show_config_fragments_select_on_feature_flag_info_provider
+pass	src/test/shell/integration/configured_query_test.sh	test_show_config_fragments_on_define
+pass	src/test/shell/integration/configured_query_test.sh	test_show_config_fragments_on_starlark_required_fragments
+pass	src/test/shell/integration/configured_query_test.sh	test_show_config_fragments_includes_starlark_aspects
+pass	src/test/shell/integration/configured_query_test.sh	test_manual_tagged_targets_always_included_for_queries
+pass	src/test/shell/integration/configured_query_test.sh	test_include_test_suites
+pass	src/test/shell/integration/configured_query_test.sh	test_build_tests_only_override
+pass	src/test/shell/integration/configured_query_test.sh	test_label_output_shows_alias_labels
+pass	src/test/shell/integration/configured_query_test.sh	test_transitions_output_shows_alias_labels
+# FAILED: Expected regexp '^//test_starlark_output_mode:pylib%foo$' not found in 'output' Copied 'output' to '<p
+xfail	src/test/shell/integration/configured_query_test.sh	test_starlark_output_mode
+# FAILED: terminated because this command returned a non-zero status:
+xfail	src/test/shell/integration/configured_query_test.sh	test_starlark_build_options
+# FAILED: terminated because this command returned a non-zero status:
+xfail	src/test/shell/integration/configured_query_test.sh	test_string_set_starlark_build_option
+# ERROR: Starlark evaluation error for //test_starlark_build_options_invalid_arg:foo: Traceback (most recent cal
+xfail	src/test/shell/integration/configured_query_test.sh	test_starlark_build_options_invalid_arg
+pass	src/test/shell/integration/configured_query_test.sh	test_starlark_output_both_options
+pass	src/test/shell/integration/configured_query_test.sh	test_starlark_output_invalid_expression
+# ERROR: Error doing post analysis query: invalid --starlark:file: failed to read <path>
+xfail	src/test/shell/integration/configured_query_test.sh	test_starlark_output_missing_file
+pass	src/test/shell/integration/configured_query_test.sh	test_starlark_output_missing_format
+# ERROR: Error doing post analysis query: invalid --starlark:file: 'format' function must take 1 argument
+xfail	src/test/shell/integration/configured_query_test.sh	test_starlark_output_format_wrong_number_args
+# ERROR: Error doing post analysis query: invalid --starlark:file: expected function value for 'format', got int
+xfail	src/test/shell/integration/configured_query_test.sh	test_starlark_output_format_not_function
+pass	src/test/shell/integration/configured_query_test.sh	test_starlark_output_cc_library_files
+pass	src/test/shell/integration/configured_query_test.sh	test_starlark_file_output
+pass	src/test/shell/integration/configured_query_test.sh	test_starlark_common_libs
+# ERROR: Starlark evaluation error for //test_starlark_output_providers_function:srcfile.txt: Traceback (most re
+xfail	src/test/shell/integration/configured_query_test.sh	test_starlark_output_providers_function
+pass	src/test/shell/integration/configured_query_test.sh	test_starlark_output_providers_starlark_provider
+pass	src/test/shell/integration/configured_query_test.sh	test_starlark_output_providers_starlark_provider_for_alias
+pass	src/test/shell/integration/configured_query_test.sh	test_bazelignore_error_cquery_nocrash
+pass	src/test/shell/integration/configured_query_test.sh	test_external_repo_scope
+pass	src/test/shell/integration/configured_query_test.sh	test_external_repo_scope_with_bazelignore
+pass	src/test/shell/integration/configured_query_test.sh	test_test_arg_in_bazelrc
+pass	src/test/shell/integration/configured_query_test.sh	test_config_function
+pass	src/test/shell/integration/configured_query_test.sh	test_config_function_wrong_order
+pass	src/test/shell/integration/configured_query_test.sh	test_config_function_invalid_config
+# ERROR: Skipping '//test_error_keep_going:oak': no such target '//test_error_keep_going:oak': target 'oak' not 
+xfail	src/test/shell/integration/configured_query_test.sh	test_error_keep_going
+pass	src/test/shell/integration/configured_query_test.sh	test_does_not_fail_horribly_with_file
+pass	src/test/shell/integration/configured_query_test.sh	test_files_include_source_files
+pass	src/test/shell/integration/configured_query_test.sh	test_invalid_select_no_crash
+pass	src/test/shell/integration/configured_query_test.sh	test_stale_rdeps
+# ERROR: Target //target_skipping:pass_on_foo3_config_setting is incompatible and cannot be built, but was expli
+xfail	src/test/shell/integration/target_compatible_with_test.sh	test_config_setting_in_target_compatible_with
+# ERROR: Target //target_skipping:target_with_duplicate_constraints is incompatible and cannot be built, but was
+xfail	src/test/shell/integration/target_compatible_with_test.sh	test_duplicate_constraint_values_in_target_compatible_with
+pass	src/test/shell/integration/target_compatible_with_test.sh	test_console_log_for_builds
+pass	src/test/shell/integration/target_compatible_with_test.sh	test_console_log_for_tests
+# FAILED: Bazel passed unexpectedly..
+xfail	src/test/shell/integration/target_compatible_with_test.sh	test_skipping_for_rules_that_dont_create_actions
+# FAILED: Bazel passed unexpectedly..
+xfail	src/test/shell/integration/target_compatible_with_test.sh	test_failure_on_incompatible_top_level_target
+pass	src/test/shell/integration/target_compatible_with_test.sh	test_success_on_incompatible_top_level_target_with_skipping
+# FAILED: Expected regexp 'reason: SKIPPED\>' not found exactly 3 times (found 0 times instead).
+xfail	src/test/shell/integration/target_compatible_with_test.sh	test_build_event_protocol
+# ERROR: <path> Creating symlink target_skipping/sh_foo2 failed: 'bazel-out/k8-fastbuild/bin/target_skipping/foo
+xfail	src/test/shell/integration/target_compatible_with_test.sh	test_non_top_level_skipping
+pass	src/test/shell/integration/target_compatible_with_test.sh	test_starlark_skipping
+# FAILED: Expected regexp '^Target //target_skipping:dummy2 was skipped' not found.
+xfail	src/test/shell/integration/target_compatible_with_test.sh	test_dependencies_with_providers
+# FAILED: Expected regexp '^Target //target_skipping:dummy_cc_lib was skipped' not found.
+xfail	src/test/shell/integration/target_compatible_with_test.sh	test_dependencies_with_extensions
+# ERROR: No test targets were found, yet testing was requested
+xfail	src/test/shell/integration/target_compatible_with_test.sh	test_cc_test
+# ERROR: <path> Unexpected lost inputs (attempting action rewinding): bazel-out/k8-fastbuild/bin/target_skipping
+xfail	src/test/shell/integration/target_compatible_with_test.sh	test_cc_test_multiple_constraints
+pass	src/test/shell/integration/target_compatible_with_test.sh	test_or_logic
+pass	src/test/shell/integration/target_compatible_with_test.sh	test_missing_default
+pass	src/test/shell/integration/target_compatible_with_test.sh	test_inverse_logic
+# ERROR: in target_compatible_with attribute of sh_test rule //target_skipping:pass_on_foo3_and_bar2: Label '@@p
+xfail	src/test/shell/integration/target_compatible_with_test.sh	test_composition
+pass	src/test/shell/integration/target_compatible_with_test.sh	test_incompatible_with_aliased_constraint
+pass	src/test/shell/integration/target_compatible_with_test.sh	test_incompatible_with_aliased_target
+pass	src/test/shell/integration/target_compatible_with_test.sh	test_alias_incompatibility
+# ERROR: <path> in objc_library rule //target_skipping:objc: 
+xfail	src/test/shell/integration/target_compatible_with_test.sh	test_incompatible_with_missing_toolchain
+# ERROR: <path> in cc_binary rule //target_skipping:incompatible_tool: no such package 'nonexistent_dep': BUILD 
+xfail	src/test/shell/integration/target_compatible_with_test.sh	test_invalid_deps_are_ignored_when_incompatible
+pass	src/test/shell/integration/target_compatible_with_test.sh	test_host_tool
+# FAILED: Expected regexp '^Target //target_skipping:foo3_analysistest_test was skipped' not found.
+xfail	src/test/shell/integration/target_compatible_with_test.sh	test_analysistest
+pass	src/test/shell/integration/target_compatible_with_test.sh	test_query
+pass	src/test/shell/integration/target_compatible_with_test.sh	test_query_no_tools
+pass	src/test/shell/integration/target_compatible_with_test.sh	test_cquery_compatible_target
+pass	src/test/shell/integration/target_compatible_with_test.sh	test_cquery_with_glob
+pass	src/test/shell/integration/target_compatible_with_test.sh	test_cquery_incompatible_target
+# ERROR: Error doing post analysis query: invalid --starlark:file: failed to read <path>
+xfail	src/test/shell/integration/target_compatible_with_test.sh	test_cquery_with_starlark_formatting
+pass	src/test/shell/integration/target_compatible_with_test.sh	test_aquery_compatible_target
+pass	src/test/shell/integration/target_compatible_with_test.sh	test_aquery_with_glob
+# FAILED: Bazel aquery passed unexpectedly..
+xfail	src/test/shell/integration/target_compatible_with_test.sh	test_aquery_incompatible_target
+# FAILED: Expected regexp 'Running aspect on <target //target_skipping:basic_universal_target>' not found.
+xfail	src/test/shell/integration/target_compatible_with_test.sh	test_aspect_skipping
+# ERROR: While resolving toolchains for target //missing_toolchain:my_rule: No matching toolchains found for tar
+xfail	src/test/shell/integration/target_compatible_with_test.sh	test_skipping_with_missing_toolchain
+# ERROR: Target //target_skipping:mytarget is incompatible and cannot be built, but was explicitly requested.
+xfail	src/test/shell/integration/target_compatible_with_test.sh	test_config_setting_on_label_flag_works_when_actual_is_incompatible
+pass	src/test/shell/integration/target_compatible_with_test.sh	test_dep_on_label_flag_is_incompatible_when_reference_is_incompatible
+pass	src/test/shell/integration/target_compatible_with_test.sh	test_building_label_flag_with_incompatible_ref_fails_as_incompatible
+pass	src/test/shell/integration/target_compatible_with_test.sh	test_building_label_flag_with_compatible_ref_succeeds
+pass	src/test/shell/integration/target_compatible_with_test.sh	test_building_label_flag_with_incompatible_ref_implicity_is_skipped

@@ -239,7 +239,7 @@ fn cc_native(
         // artifacts are declared like ordinary outputs and must sit under the package directory.
         // `build_configuration` is not modelled (zel analyses a rule under one configuration).
         "wrap_link_actions" => {
-            let shareable = kw.get("sharable_artifacts").or_else(|| pos.get(2)).is_some_and(|v| v.is_truthy());
+            let shareable = kw.get("sharable_artifacts").or_else(|| pos.get(2)).is_some_and(zel_starlark::Value::is_truthy);
             // `build_configuration`: artifacts are rooted in that configuration's output directory.
             let cfg_idx = match cc_kw(pos, kw, 1, "build_configuration").and_then(|v| st.configuration_of(v)) {
                 Some(cfg) => match st.configuration_value(&cfg) {
@@ -1229,8 +1229,8 @@ fn cc_dynamic_library_symlink(st: &Arc<CtxState>, pos: &[Value], kw: &BTreeMap<S
     let solib_dir = PathFragment::create(&cc_str(pos, kw, 2, "solib_directory", "dynamic_library_symlink")?)
         .path_string()
         .to_string();
-    let preserve = cc_kw(pos, kw, 3, "preserve_name").map(|v| v.is_truthy()).unwrap_or(false);
-    let prefix_consumer = cc_kw(pos, kw, 4, "prefix_consumer").map(|v| v.is_truthy()).unwrap_or(false);
+    let preserve = cc_kw(pos, kw, 3, "preserve_name").map(zel_starlark::Value::is_truthy).unwrap_or(false);
+    let prefix_consumer = cc_kw(pos, kw, 4, "prefix_consumer").map(zel_starlark::Value::is_truthy).unwrap_or(false);
     let lib_path = library.root_relative_path.path_string().to_string();
     let escaped_rule = cc_escaped_path(&format!("_{}", st.label.canonical_form()));
     let soname = cc_soname(&lib_path, preserve, &st.cfg.mnemonic());
@@ -1260,7 +1260,7 @@ fn cc_dynamic_library_symlink2(st: &Arc<CtxState>, pos: &[Value], kw: &BTreeMap<
 
 fn cc_dynamic_library_soname(st: &Arc<CtxState>, pos: &[Value], kw: &BTreeMap<String, Value>) -> HostResult {
     let path = cc_str(pos, kw, 1, "path", "dynamic_library_soname")?;
-    let preserve = cc_kw(pos, kw, 2, "preserve_name").map(|v| v.is_truthy()).unwrap_or(false);
+    let preserve = cc_kw(pos, kw, 2, "preserve_name").map(zel_starlark::Value::is_truthy).unwrap_or(false);
     Ok(Value::String(cc_soname(&path, preserve, &st.cfg.mnemonic())))
 }
 

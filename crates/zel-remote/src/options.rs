@@ -26,7 +26,7 @@ use crate::grpc::{Channel, ChannelConfig, RetryPolicy};
 use crate::hpack::Header;
 use crate::http_cache::{HttpCacheClient, HttpCacheConfig};
 use crate::reapi_client::{ReapiClient, ReapiConfig};
-use crate::transport::{Connector, TcpConnector, TlsConfig, TlsConnector};
+use crate::transport::{Connector, TcpConnector, TcpKeepalive, TlsConfig, TlsConnector};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -421,6 +421,7 @@ impl Endpoint {
                     port: *port,
                     connect_timeout: timeout,
                     authority_override: tls_cfg.authority_override.clone(),
+                    tcp_keepalive: tls_cfg.tcp_keepalive,
                 }))
             }
             #[cfg(unix)]
@@ -464,6 +465,7 @@ impl Endpoint {
                     port: *port,
                     connect_timeout: timeout,
                     authority_override: tls_cfg.authority_override.clone(),
+                    tcp_keepalive: tls_cfg.tcp_keepalive,
                 }))
             }
         }
@@ -543,6 +545,9 @@ pub struct RemoteOptions {
     /// `--remote_download_symlink_template`: when non-empty, downloaded output files are replaced
     /// by symlinks to this template (`{hash}` / `{size_bytes}` expanded).
     pub download_symlink_template: String,
+    /// `--experimental_remote_mark_tool_inputs`: mark persistent-worker tool inputs with the
+    /// `bazel_tool_input` node property and send a `persistentWorkerKey` platform property.
+    pub mark_tool_inputs: bool,
     /// `--remote_print_execution_messages`.
     pub print_execution_messages: ExecutionMessagePrintMode,
     pub download_mode: DownloadMode,
@@ -577,6 +582,8 @@ pub struct RemoteOptions {
     pub default_exec_properties: BTreeMap<String, String>,
     pub tls_enabled: bool,
     pub tls_config: TlsConfig,
+    /// `--grpc_keepalive_time` / `--grpc_keepalive_timeout` (`None` when the time is zero).
+    pub grpc_keepalive: Option<crate::http2::Keepalive>,
     pub verify_downloads: bool,
     pub download_regex: Vec<String>,
     pub credential_helper: Option<String>,
@@ -591,8 +598,18 @@ pub struct RemoteOptions {
     pub remote_cache_ttl: Duration,
     /// `--experimental_remote_cache_lease_extension`.
     pub remote_cache_lease_extension: bool,
+    /// `--experimental_remote_downloader`: the Remote Asset API endpoint.
+    pub remote_downloader: Option<String>,
+    /// `--experimental_remote_downloader_local_fallback`.
+    pub remote_downloader_local_fallback: bool,
+    /// `--experimental_remote_downloader_propagate_credentials`.
+    pub remote_downloader_propagate_credentials: bool,
+    /// `--remote_downloader_header`.
+    pub downloader_headers: Vec<Header>,
     pub scrubbing_config: Option<String>,
     pub grpc_log: Option<String>,
+    /// `--remote_grpc_service_config` JSON file (replaces the `--remote_timeout` config).
+    pub grpc_service_config: Option<String>,
     pub capture_corrupted_outputs: Option<String>,
     pub guard_against_concurrent_changes: bool,
     pub build_request_id: Option<String>,
@@ -617,6 +634,7 @@ impl Default for RemoteOptions {
             accept_cached: true,
             require_cached: false,
             download_symlink_template: String::new(),
+            mark_tool_inputs: false,
             print_execution_messages: ExecutionMessagePrintMode::Failure,
             download_mode: DownloadMode::TopLevel,
             headers: vec![],
@@ -644,6 +662,10 @@ impl Default for RemoteOptions {
             default_exec_properties: BTreeMap::new(),
             tls_enabled: true,
             tls_config: TlsConfig::default(),
+            grpc_keepalive: Some(crate::http2::Keepalive {
+                time: Duration::from_secs(60),
+                timeout: Duration::from_secs(20),
+            }),
             verify_downloads: true,
             download_regex: vec![],
             credential_helper: None,
@@ -657,8 +679,13 @@ impl Default for RemoteOptions {
             build_event_upload_mode: BuildEventUploadMode::All,
             remote_cache_ttl: Duration::from_secs(3 * 3600),
             remote_cache_lease_extension: false,
+            remote_downloader: None,
+            remote_downloader_local_fallback: false,
+            remote_downloader_propagate_credentials: false,
+            downloader_headers: Vec::new(),
             scrubbing_config: None,
             grpc_log: None,
+            grpc_service_config: None,
             capture_corrupted_outputs: None,
             guard_against_concurrent_changes: false,
             build_request_id: None,
@@ -833,6 +860,7 @@ impl RemoteOptions {
             o.download_symlink_template = v;
         }
         o.require_cached = b("experimental_remote_require_cached", false)?;
+        o.mark_tool_inputs = b("experimental_remote_mark_tool_inputs", false)?;
         if let Some(v) = src.last("remote_print_execution_messages") {
             o.print_execution_messages = match v.to_ascii_lowercase().as_str() {
                 "failure" => ExecutionMessagePrintMode::Failure,
@@ -847,6 +875,17 @@ impl RemoteOptions {
         }
         o.local_fallback = b("remote_local_fallback", false)?;
         o.remote_cache_lease_extension = b("experimental_remote_cache_lease_extension", false)?;
+        o.remote_downloader = nonempty(src.last("experimental_remote_downloader"));
+        o.remote_downloader_local_fallback =
+            b("experimental_remote_downloader_local_fallback", false)?;
+        o.remote_downloader_propagate_credentials = b(
+            "experimental_remote_downloader_propagate_credentials",
+            false,
+        )?;
+        for v in src.all("remote_downloader_header") {
+            o.downloader_headers
+                .push(parse_header("remote_downloader_header", &v)?);
+        }
         o.local_fallback_for_remote_cache =
             b("incompatible_remote_local_fallback_for_remote_cache", false)?;
         o.cache_compression = b("remote_cache_compression", false)?
@@ -1038,7 +1077,46 @@ impl RemoteOptions {
                 .and_then(|v| normalize_path_option(&v))
                 .map(PathBuf::from),
             authority_override: nonempty(src.last("tls_authority_override")),
+            // `AuthAndTLSOptions`: `--grpc_tcp_keepalive` (default true) with time/interval/count.
+            tcp_keepalive: if b("grpc_tcp_keepalive", true)? {
+                let mut ka = TcpKeepalive::default();
+                if let Some(v) = src.last("grpc_tcp_keepalive_time") {
+                    ka.time = parse_duration(&v)?;
+                }
+                if let Some(v) = src.last("grpc_tcp_keepalive_interval") {
+                    ka.interval = parse_duration(&v)?;
+                }
+                if let Some(v) = src.last("grpc_tcp_keepalive_count") {
+                    ka.count = v.parse().map_err(|_| {
+                        format!(
+                            "While parsing option --grpc_tcp_keepalive_count: '{v}' is not an int"
+                        )
+                    })?;
+                }
+                Some(ka)
+            } else {
+                None
+            },
         };
+
+        {
+            let mut time = Duration::from_secs(60);
+            let mut timeout = Duration::from_secs(20);
+            if let Some(v) = src.last("grpc_keepalive_time") {
+                time = parse_duration(&v)?;
+                if !time.is_zero() && time < Duration::from_secs(1) {
+                    return Err("--grpc_keepalive_time must be at least one second".into());
+                }
+            }
+            if let Some(v) = src.last("grpc_keepalive_timeout") {
+                timeout = parse_duration(&v)?;
+                if timeout < Duration::from_secs(1) {
+                    return Err("--grpc_keepalive_timeout must be at least one second".into());
+                }
+            }
+            o.grpc_keepalive =
+                (!time.is_zero()).then_some(crate::http2::Keepalive { time, timeout });
+        }
 
         o.remote_proxy =
             nonempty(src.last("remote_proxy")).or_else(|| nonempty(src.last("remote_cache_proxy")));
@@ -1086,6 +1164,9 @@ impl RemoteOptions {
         o.scrubbing_config = src
             .last("experimental_remote_scrubbing_config")
             .and_then(|v| normalize_path_option(&v));
+        o.grpc_service_config = src
+            .last("remote_grpc_service_config")
+            .and_then(|v| normalize_path_option(&v));
         o.grpc_log = src
             .last("remote_grpc_log")
             .or_else(|| src.last("experimental_remote_grpc_log"))
@@ -1121,6 +1202,7 @@ impl RemoteOptions {
                 ));
             }
         }
+        self.load_service_config()?;
         for pat in &self.download_regex {
             zel_util::java_regex::Regex::new(&format!("(?s){pat}"))
                 .map_err(|e| format!("While parsing option --remote_download_regex={pat}: {e}"))?;
@@ -1161,6 +1243,7 @@ impl RemoteOptions {
             digest_fn: self.digest_fn,
             timeout: self.timeout,
             download_idle_timeout: self.grpc_download_idle_timeout,
+            service_config_timeouts: self.grpc_service_config.is_some(),
             retry: self.retry_policy(),
             tool_invocation_id: tool_invocation_id.to_string(),
             correlated_invocations_id: self
@@ -1332,8 +1415,22 @@ impl RemoteOptions {
                     auth_uri,
                 },
             )
+            .with_keepalive(self.grpc_keepalive)
+            .with_service_config(self.load_service_config()?)
             .with_grpc_log(grpc_log),
         ))
+    }
+
+    /// Loads `--remote_grpc_service_config` (`None` when the flag is unset).
+    fn load_service_config(
+        &self,
+    ) -> Result<Option<Arc<crate::service_config::ServiceConfig>>, String> {
+        let Some(path) = &self.grpc_service_config else {
+            return Ok(None);
+        };
+        crate::service_config::ServiceConfig::load(path)
+            .map(|c| Some(Arc::new(c)))
+            .map_err(|e| format!("Invalid --remote_grpc_service_config: {e}"))
     }
 
     /// Opens `--remote_grpc_log` once per command (`None` when the flag is unset).
@@ -1392,6 +1489,37 @@ impl RemoteOptions {
                 verify_downloads: self.verify_downloads,
             },
         ))))
+    }
+
+    /// Builds the Remote Asset API downloader for `--experimental_remote_downloader`. Returns
+    /// `Ok(None)` when the flag is unset or there is no gRPC remote cache to read the fetched
+    /// blobs from.
+    pub fn build_downloader(
+        &self,
+        tool_invocation_id: &str,
+    ) -> Result<Option<crate::remote_downloader::RemoteDownloader>, String> {
+        let Some(endpoint) = &self.remote_downloader else {
+            return Ok(None);
+        };
+        let Some(client) = self.build_client(tool_invocation_id)? else {
+            return Ok(None);
+        };
+        // `RemoteModule`: the cache channel serves the downloader when both name the same
+        // endpoint; the downloader headers are attached to each call either way.
+        let asset = if self.remote_cache.as_deref() == Some(endpoint.as_str()) {
+            client.cache_channel().clone()
+        } else {
+            self.channel_for(endpoint, &[])?
+        };
+        let headers = collapse_headers(&self.downloader_headers);
+        Ok(Some(crate::remote_downloader::RemoteDownloader::new(
+            asset,
+            headers,
+            Arc::new(client),
+            self.remote_instance_name.clone(),
+            self.digest_fn,
+            self.remote_downloader_propagate_credentials,
+        )))
     }
 
     /// Builds the gRPC REAPI client for `--remote_cache` / `--remote_executor` (the executor also
@@ -1651,6 +1779,20 @@ mod tests {
     }
 
     #[test]
+    fn mark_tool_inputs_flag() {
+        let o = RemoteOptions::from_source(&options_from_args(&[
+            "--experimental_remote_mark_tool_inputs",
+        ]))
+        .unwrap();
+        assert!(o.mark_tool_inputs);
+        assert!(
+            !RemoteOptions::from_source(&options_from_args(&[]))
+                .unwrap()
+                .mark_tool_inputs
+        );
+    }
+
+    #[test]
     fn require_cached_and_print_execution_messages() {
         let o = RemoteOptions::from_source(&options_from_args(&[])).unwrap();
         assert!(!o.require_cached);
@@ -1684,6 +1826,78 @@ mod tests {
         assert_eq!(o.download_symlink_template, "/cas/{hash}-{size_bytes}");
         let o = RemoteOptions::from_source(&options_from_args(&[])).unwrap();
         assert!(o.download_symlink_template.is_empty());
+    }
+
+    #[test]
+    fn grpc_service_config_option_loads_validates_and_replaces_remote_timeout() {
+        let dir = std::env::temp_dir().join(format!("zel-svc-opt-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let good = dir.join("good.json");
+        std::fs::write(&good, br#"{"methodConfig":[{"name":[{}],"timeout":"9s"}]}"#).unwrap();
+        let flag = format!("--remote_grpc_service_config={}", good.display());
+        let o = RemoteOptions::from_source(&options_from_args(&[flag.as_str()])).unwrap();
+        assert_eq!(o.grpc_service_config.as_deref(), good.to_str());
+        assert!(o.reapi_config("i").service_config_timeouts);
+        assert!(o.validate().is_ok());
+        let o = RemoteOptions::from_source(&options_from_args(&[])).unwrap();
+        assert!(!o.reapi_config("i").service_config_timeouts);
+
+        let bad = dir.join("bad.json");
+        std::fs::write(&bad, br#"{"retryThrottling":{}}"#).unwrap();
+        let flag = format!("--remote_grpc_service_config={}", bad.display());
+        let e = RemoteOptions::from_source(&options_from_args(&[flag.as_str()])).unwrap_err();
+        assert!(e.contains("Invalid --remote_grpc_service_config"), "{e}");
+        assert!(e.contains("unsupported field 'retryThrottling'"), "{e}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn grpc_keepalive_options() {
+        let parse = |a: &[&str]| RemoteOptions::from_source(&options_from_args(a));
+        let o = parse(&[]).unwrap();
+        assert_eq!(
+            o.grpc_keepalive,
+            Some(crate::http2::Keepalive {
+                time: Duration::from_secs(60),
+                timeout: Duration::from_secs(20)
+            })
+        );
+        let o = parse(&["--grpc_keepalive_time=5s", "--grpc_keepalive_timeout=2s"]).unwrap();
+        assert_eq!(
+            o.grpc_keepalive,
+            Some(crate::http2::Keepalive {
+                time: Duration::from_secs(5),
+                timeout: Duration::from_secs(2)
+            })
+        );
+        assert_eq!(
+            parse(&["--grpc_keepalive_time=0"]).unwrap().grpc_keepalive,
+            None
+        );
+        assert!(parse(&["--grpc_keepalive_timeout=500ms"]).is_err());
+        assert!(parse(&["--grpc_keepalive_time=500ms"]).is_err());
+    }
+
+    #[test]
+    fn grpc_tcp_keepalive_options() {
+        let parse_opts = |a: &[&str]| RemoteOptions::from_source(&options_from_args(a)).unwrap();
+        let o = parse_opts(&[]);
+        assert_eq!(o.tls_config.tcp_keepalive, Some(TcpKeepalive::default()));
+        let o = parse_opts(&[
+            "--grpc_tcp_keepalive_time=30s",
+            "--grpc_tcp_keepalive_interval=5s",
+            "--grpc_tcp_keepalive_count=7",
+        ]);
+        assert_eq!(
+            o.tls_config.tcp_keepalive,
+            Some(TcpKeepalive {
+                time: Duration::from_secs(30),
+                interval: Duration::from_secs(5),
+                count: 7
+            })
+        );
+        let o = parse_opts(&["--nogrpc_tcp_keepalive"]);
+        assert_eq!(o.tls_config.tcp_keepalive, None);
     }
 
     #[test]
@@ -2269,5 +2483,24 @@ mod socket_tests {
             .map(|(_, v)| v.as_str())
             .collect();
         assert_eq!(auth_vals, vec!["Bearer override-tok"]);
+    }
+
+    #[test]
+    fn remote_downloader_flags_are_parsed() {
+        let o = RemoteOptions::from_source(&options_from_args(&[
+            "--experimental_remote_downloader=grpc://dl:1",
+            "--experimental_remote_downloader_local_fallback",
+            "--experimental_remote_downloader_propagate_credentials",
+            "--remote_downloader_header=X-A=1",
+            "--remote_downloader_header=x-a=2",
+        ]))
+        .unwrap();
+        assert_eq!(o.remote_downloader.as_deref(), Some("grpc://dl:1"));
+        assert!(o.remote_downloader_local_fallback);
+        assert!(o.remote_downloader_propagate_credentials);
+        assert_eq!(o.downloader_headers.len(), 2);
+        // Without a gRPC remote cache there is nothing to read blobs from.
+        assert!(o.build_downloader("t").unwrap().is_none());
+        assert!(RemoteOptions::default().remote_downloader.is_none());
     }
 }

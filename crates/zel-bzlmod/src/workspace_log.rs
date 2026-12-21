@@ -33,13 +33,16 @@ pub fn set_log_file(path: Option<&Path>) -> std::io::Result<()> {
         }
         None => None,
     };
-    *LOG.lock().unwrap_or_else(|e| e.into_inner()) = file;
+    *LOG.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = file;
     Ok(())
 }
 
 /// Whether events are being logged (lets callers skip building them).
 pub fn enabled() -> bool {
-    LOG.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+    LOG.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .is_some()
 }
 
 /// Appends `event` as a length-delimited record.
@@ -53,7 +56,11 @@ pub fn write(event: &Msg) {
     }
     record.push(n as u8);
     record.extend_from_slice(&bytes);
-    if let Some(f) = LOG.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+    if let Some(f) = LOG
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_mut()
+    {
         let _ = f.write_all(&record);
     }
 }

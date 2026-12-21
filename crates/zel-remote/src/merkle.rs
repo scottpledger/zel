@@ -536,7 +536,8 @@ pub(crate) fn strip_windows_prefix_case_insensitive(path: &str, root: &str) -> O
     } else if r_norm.ends_with('\\') {
         Some(rest.to_string())
     } else {
-        rest.strip_prefix('\\').map(|s| s.to_string())
+        rest.strip_prefix('\\')
+            .map(std::string::ToString::to_string)
     }
 }
 

@@ -727,7 +727,7 @@ impl ActionListener for ActionObserver {
                     let candidate = format!("{er}/{rel}");
                     std::fs::metadata(&candidate)
                         .ok()
-                        .filter(|m| m.is_file())
+                        .filter(std::fs::Metadata::is_file)
                         .map(|_| candidate)
                 } else {
                     None
@@ -784,6 +784,13 @@ impl ActionListener for ActionObserver {
                     return f;
                 }
                 let full = std::path::Path::new(&execroot).join(path);
+                // An unresolved symlink is logged as the link itself, never as its target.
+                if a.unresolved_symlinks.contains(path) {
+                    if let Ok(t) = std::fs::read_link(&full) {
+                        f.symlink_target = t.to_string_lossy().into_owned();
+                    }
+                    return f;
+                }
                 // Follow symlinks: execroot inputs are usually links to the real files, and
                 // only a link that cannot be resolved is recorded by its target.
                 match std::fs::metadata(&full) {
@@ -866,12 +873,12 @@ impl ActionListener for ActionObserver {
                     _ => "local".into(),
                 },
                 cache_hit: r.cache_hit,
-                status: if !r.spawn_status.is_empty() {
-                    r.spawn_status.clone()
+                status: if r.spawn_status.is_some() {
+                    r.spawn_status
                 } else if r.exit_code == 0 {
-                    String::new()
+                    None
                 } else {
-                    "NON_ZERO_EXIT".into()
+                    Some(zel_util::spawn_status::SpawnFailureStatus::NonZeroExit)
                 },
                 exit_code: r.exit_code,
                 total_time_ms: Some(r.wall_time_ms as i64),
@@ -1808,7 +1815,7 @@ impl BuildObserver {
             // for test rules, the declared size.
             let target = targets.iter().find(|t| t.label() == &ct.label);
             let kind = target
-                .map(|t| t.target_kind())
+                .map(zel_packages::Target::target_kind)
                 .unwrap_or_else(|| format!("{} rule", ct.rule_class));
             let mut tags: Vec<String> = Vec::new();
             let mut test_size: Option<&'static str> = None;
@@ -3159,7 +3166,7 @@ impl BuildObserver {
             .lock()
             .unwrap()
             .take()
-            .and_then(|usage| usage.finish())
+            .and_then(super::network_metrics::NetworkUsage::finish)
         {
             let mut sys =
                 Msg::new("build_event_stream.BuildMetrics.NetworkMetrics.SystemNetworkStats");
@@ -3766,7 +3773,10 @@ fn split_source_exec_path(p: &str) -> (Vec<String>, String) {
     let parts: Vec<&str> = p.split('/').collect();
     if parts.len() > 2 && (parts[0] == "external" || parts[0] == "..") {
         (
-            parts[..2].iter().map(|s| s.to_string()).collect(),
+            parts[..2]
+                .iter()
+                .map(std::string::ToString::to_string)
+                .collect(),
             parts[2..].join("/"),
         )
     } else {
@@ -3778,7 +3788,10 @@ fn split_exec_path(p: &str) -> (Vec<String>, String) {
     let parts: Vec<&str> = p.split('/').collect();
     if parts.len() > 3 && parts[0] == "bazel-out" {
         (
-            parts[..3].iter().map(|s| s.to_string()).collect(),
+            parts[..3]
+                .iter()
+                .map(std::string::ToString::to_string)
+                .collect(),
             parts[3..].join("/"),
         )
     } else {
@@ -3943,8 +3956,14 @@ mod tests {
                 runner: "local".into(),
                 description: desc.into(),
                 target_label: "//a:b".into(),
-                inputs: inputs.iter().map(|s| s.to_string()).collect(),
-                outputs: outputs.iter().map(|s| s.to_string()).collect(),
+                inputs: inputs
+                    .iter()
+                    .map(std::string::ToString::to_string)
+                    .collect(),
+                outputs: outputs
+                    .iter()
+                    .map(std::string::ToString::to_string)
+                    .collect(),
             }
         }
         let spans = [span("first", &[], &["x"]), span("second", &["x"], &["y"])];
@@ -5448,7 +5467,7 @@ mod tests {
                 .lock()
                 .unwrap()
                 .iter()
-                .map(|m| m.to_json())
+                .map(zel_proto::dynamic::Msg::to_json)
                 .collect()
         }
 

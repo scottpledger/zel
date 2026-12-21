@@ -126,7 +126,7 @@ fn host_repr(kind: &str, id: &str) -> Option<String> {
             let dir_str = format_file_repr(directory);
             let kids = children.clone();
             drop(t);
-            let kids_str: Vec<String> = kids.iter().map(|c| c.repr()).collect();
+            let kids_str: Vec<String> = kids.iter().map(zel_starlark::Value::repr).collect();
             return Some(format!(
                 "ExpandedDirectory(directory = {dir_str}, children = [{}])",
                 kids_str.join(", ")

@@ -40,6 +40,10 @@ pub struct CtxData {
     pub facts: Value,
     pub is_isolated: bool,
     pub extension_id: Option<String>,
+    /// The repository rule is `remotable` (`repository_rule(remotable = True)`).
+    pub remotable: bool,
+    /// The `exec_properties` attribute of a remotable rule.
+    pub exec_properties: BTreeMap<String, String>,
 }
 
 pub struct PendingDownload {
@@ -313,8 +317,12 @@ fn parse_auth(
             .iter()
             .map(|(k, v)| (k.to_string(), v.clone()))
             .collect();
-        let sget = |n: &str| map.get(n).map(|v| v.to_string());
-        match map.get("type").map(|v| v.to_string()).as_deref() {
+        let sget = |n: &str| map.get(n).map(std::string::ToString::to_string);
+        match map
+            .get("type")
+            .map(std::string::ToString::to_string)
+            .as_deref()
+        {
             Some("basic") => {
                 if !map.contains_key("login") || !map.contains_key("password") {
                     return err(format!("Found request to do basic auth for {url} without 'login' and 'password' being provided."));
@@ -977,7 +985,7 @@ fn check_type(rule: &str, n: &str, d: &AttrDef, v: &Value) -> Result<(), Starlar
                 return err(format!(
                     "{rule}: expected value of type '{}' for attribute '{n}' to be one of [{}], but got {}",
                     "string",
-                    d.values.iter().map(|x| x.repr()).collect::<Vec<_>>().join(", "),
+                    d.values.iter().map(super::model::AttrVal::repr).collect::<Vec<_>>().join(", "),
                     a.repr()
                 ));
             }
@@ -996,7 +1004,7 @@ fn check_type(rule: &str, n: &str, d: &AttrDef, v: &Value) -> Result<(), Starlar
                 return err(format!(
                     "{rule}: expected value of type '{}' for attribute '{n}' to be one of [{}], but got {}",
                     "int",
-                    d.values.iter().map(|x| x.repr()).collect::<Vec<_>>().join(", "),
+                    d.values.iter().map(super::model::AttrVal::repr).collect::<Vec<_>>().join(", "),
                     a.repr()
                 ));
             }
@@ -1359,7 +1367,7 @@ fn bool_arg(
     default: bool,
 ) -> bool {
     arg(pos, kw, i, name)
-        .map(|v| v.is_truthy())
+        .map(zel_starlark::Value::is_truthy)
         .unwrap_or(default)
 }
 
@@ -1895,7 +1903,7 @@ fn dispatch_object_inner(
                             errno_text(&e)
                         ))
                     })?
-                    .filter_map(|e| e.ok())
+                    .filter_map(std::result::Result::ok)
                     .map(|e| e.file_name().to_string_lossy().into_owned())
                     .collect();
                 // Bazel's Unix native directory stream exposes these entries in reverse lexical
@@ -1972,7 +1980,7 @@ fn dispatch_object_inner(
         .unwrap()
         .ctxs
         .get(idx)
-        .and_then(|c| c.clone());
+        .and_then(std::clone::Clone::clone);
     let Some(data) = data else {
         return err("the context object is no longer valid");
     };
@@ -2364,6 +2372,14 @@ fn dispatch_object_inner(
                     "working_directory",
                 ],
             )?;
+            // `canExecuteRemotely`: only remotable rules run remotely, and only with an executor.
+            let remote = if data.remotable && rt.opts.experimental_repo_remote_exec {
+                rt.opts.repo_remote_executor.clone()
+            } else {
+                None
+            };
+            // Remote path -> local file of the label arguments, which become inputs.
+            let mut remote_inputs: BTreeMap<String, PathBuf> = BTreeMap::new();
             let argv: Vec<String> = {
                 let v = kwr.get("arguments").unwrap();
                 let items = zel_starlark::eval::builtins::value_to_sequence(v)?;
@@ -2371,14 +2387,24 @@ fn dispatch_object_inner(
                 for (i, item) in items.into_iter().enumerate() {
                     out.push(match item {
                         Value::String(s) => s,
-                        Value::Host(k, p) if k == "path" => p,
+                        Value::Host(k, p) if k == "path" && remote.is_none() => p,
+                        Value::Label(l) if remote.is_some() => {
+                            let local = data.resolve(rt, &Value::Label(l.clone()))?;
+                            let remote_path = label_source_path(&l);
+                            remote_inputs.insert(remote_path.clone(), local);
+                            remote_path
+                        }
                         Value::Label(l) => {
                             data.resolve(rt, &Value::Label(l))?.display().to_string()
                         }
                         _ => {
-                            return err(format!(
-                                "Argument {i} of execute is neither a path, label, nor string."
-                            ))
+                            return err(if remote.is_some() {
+                                format!("Argument {i} of execute is neither a label nor string.")
+                            } else {
+                                format!(
+                                    "Argument {i} of execute is neither a path, label, nor string."
+                                )
+                            })
                         }
                     });
                 }
@@ -2432,7 +2458,35 @@ fn dispatch_object_inner(
                     }
                 }
             }
-            let (code, out, errs) = run_process(&argv, &wd, &env, timeout)?;
+            let (code, out, errs) = if let Some(executor) = remote {
+                // `executeRemotely`: only the explicit `environment` is sent (no client
+                // environment, and no way to unset a variable).
+                let mut remote_env = BTreeMap::new();
+                if let Some(Value::Dict(d)) = envm {
+                    for (k, v) in &d.lock().unwrap().entries {
+                        if let (Value::String(k), Value::String(v)) = (k, v) {
+                            remote_env.insert(k.clone(), v.clone());
+                        }
+                    }
+                }
+                let working_directory = match arg(args, kwr, 4, "working_directory") {
+                    Some(Value::String(s)) => s.clone(),
+                    _ => String::new(),
+                };
+                let o = executor
+                    .execute(
+                        &argv,
+                        &remote_inputs,
+                        &data.exec_properties,
+                        &remote_env,
+                        &working_directory,
+                        std::time::Duration::from_secs(timeout.max(0) as u64),
+                    )
+                    .map_err(StarlarkError)?;
+                (o.exit_code, o.stdout, o.stderr)
+            } else {
+                run_process(&argv, &wd, &env, timeout)?
+            };
             if !quiet {
                 if !out.is_empty() {
                     rt.info(
@@ -2696,7 +2750,7 @@ fn dispatch_object_inner(
                         .unwrap_or_else(|| {
                             s.fields
                                 .get("_dev_dependency")
-                                .map(|v| v.is_truthy())
+                                .map(zel_starlark::Value::is_truthy)
                                 .unwrap_or(false)
                         });
                     Ok(Value::Bool(is_dev))
@@ -2786,7 +2840,7 @@ fn dispatch_object_inner(
                 anc.push(src.to_path_buf());
                 let mut names: Vec<String> = std::fs::read_dir(src)
                     .map_err(|e| (true, format!("{} ({})", src.display(), errno_text(&e))))?
-                    .filter_map(|e| e.ok())
+                    .filter_map(std::result::Result::ok)
                     .map(|e| e.file_name().to_string_lossy().into_owned())
                     .collect();
                 names.sort();
@@ -3445,6 +3499,22 @@ fn write_file(p: &Path, content: &[u8], exec: bool) -> Result<(), StarlarkError>
     Ok(())
 }
 
+/// The path of the file of `label` relative to the (remote) input root:
+/// `PackageIdentifier.getSourceRoot().getRelative(name)`.
+fn label_source_path(l: &zel_cmdline::Label) -> String {
+    let repo = l.repository().name().to_string();
+    let mut parts: Vec<String> = Vec::new();
+    if !repo.is_empty() {
+        parts.push(format!("external/{repo}"));
+    }
+    let pkg = l.package_name().to_string();
+    if !pkg.is_empty() {
+        parts.push(pkg);
+    }
+    parts.push(l.name().to_string());
+    parts.join("/")
+}
+
 fn validate_process_args(argv: &[String], timeout_secs: i64) -> Result<(), StarlarkError> {
     if argv.is_empty() {
         return err("execute requires at least one argument");
@@ -3620,6 +3690,7 @@ impl Rt {
         d.rewriter = self.opts.downloader_rewriter.clone();
         d.credential_helpers = self.opts.credential_helpers.clone();
         d.client_env = self.opts.client_env.clone();
+        d.remote_downloader = crate::remote_downloader::get(&self.opts.output_base);
         d
     }
 
@@ -3685,6 +3756,8 @@ mod tests {
             facts: Value::None,
             is_isolated: false,
             extension_id: None,
+            remotable: false,
+            exec_properties: BTreeMap::new(),
         }
     }
 
@@ -3937,6 +4010,8 @@ mod tests {
             facts: Value::None,
             is_isolated: false,
             extension_id: None,
+            remotable: false,
+            exec_properties: BTreeMap::new(),
         };
         let idx = rt.register_ctx(data);
 
@@ -4011,6 +4086,8 @@ mod tests {
             facts: Value::None,
             is_isolated: false,
             extension_id: None,
+            remotable: false,
+            exec_properties: BTreeMap::new(),
         };
         let idx = rt.register_ctx(data);
 
@@ -4067,6 +4144,8 @@ mod tests {
             )]),
             is_isolated: true,
             extension_id: Some("@@//:e.bzl%ext".into()),
+            remotable: false,
+            exec_properties: BTreeMap::new(),
         };
         let disabled = Rt::new(
             ExternalOptions::default(),

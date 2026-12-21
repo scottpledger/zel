@@ -37,7 +37,9 @@ use std::io;
 use std::sync::Mutex;
 use zel_vfs::{FileSystem, PathFragment};
 
-const MAGIC: &[u8; 8] = b"ZELACv1\0";
+const MAGIC: &[u8; 8] = b"ZELACv2\0";
+/// The previous format, without remote output metadata; still readable.
+const MAGIC_V1: &[u8; 8] = b"ZELACv1\0";
 
 /// `ActionCacheStatistics.MissReason` in proto enum order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -98,7 +100,9 @@ static PENDING_STATS: Mutex<ActionCacheStats> = Mutex::new(ActionCacheStats {
 });
 
 fn pending() -> std::sync::MutexGuard<'static, ActionCacheStats> {
-    PENDING_STATS.lock().unwrap_or_else(|e| e.into_inner())
+    PENDING_STATS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// `ActionCache.accountHit`.
@@ -137,6 +141,9 @@ pub struct ActionCacheEntry {
     pub md_digest: String,
     pub files: BTreeMap<String, String>,
     pub discovered_inputs: Vec<String>,
+    /// Outputs known only by digest (`--remote_download_outputs=minimal`/`toplevel`) with the time
+    /// their remote lease is trusted until (`ActionCache.Entry`'s remote file metadata).
+    pub remote_outputs: BTreeMap<String, zel_remote::spawn_runner::PersistedRemoteOutput>,
 }
 
 /// Why `ActionCacheChecker.mustExecute` decided to run an action.
@@ -301,7 +308,8 @@ impl CompactPersistentActionCache {
         b: &[u8],
         digest: DigestFunction,
     ) -> Result<BTreeMap<String, ActionCacheEntry>, String> {
-        if b.len() < MAGIC.len() || &b[..MAGIC.len()] != MAGIC {
+        let v2 = b.len() >= MAGIC.len() && &b[..MAGIC.len()] == MAGIC;
+        if !v2 && (b.len() < MAGIC_V1.len() || &b[..MAGIC_V1.len()] != MAGIC_V1) {
             return Err("bad magic / unsupported action cache version".into());
         }
         let mut pos = MAGIC.len();
@@ -352,6 +360,25 @@ impl CompactPersistentActionCache {
                 e.discovered_inputs
                     .push(s(get_varint(b, &mut pos).ok_or_else(trunc)?)?);
             }
+            if v2 {
+                let nr = get_varint(b, &mut pos).ok_or_else(trunc)?;
+                for _ in 0..nr {
+                    let p = s(get_varint(b, &mut pos).ok_or_else(trunc)?)?;
+                    let hash = s(get_varint(b, &mut pos).ok_or_else(trunc)?)?;
+                    let size_bytes = get_varint(b, &mut pos).ok_or_else(trunc)? as i64;
+                    let executable = get_varint(b, &mut pos).ok_or_else(trunc)? != 0;
+                    let expires_at_ms = get_varint(b, &mut pos).ok_or_else(trunc)?;
+                    e.remote_outputs.insert(
+                        p,
+                        zel_remote::spawn_runner::PersistedRemoteOutput {
+                            hash,
+                            size_bytes,
+                            executable,
+                            expires_at_ms,
+                        },
+                    );
+                }
+            }
             map.insert(key, e);
         }
         // Trailing checksum guards against partial writes.
@@ -385,6 +412,14 @@ impl CompactPersistentActionCache {
             put_varint(&mut body, e.discovered_inputs.len() as u64);
             for d in &e.discovered_inputs {
                 put_varint(&mut body, ix.id(d));
+            }
+            put_varint(&mut body, e.remote_outputs.len() as u64);
+            for (p, o) in &e.remote_outputs {
+                put_varint(&mut body, ix.id(p));
+                put_varint(&mut body, ix.id(&o.hash));
+                put_varint(&mut body, o.size_bytes.max(0) as u64);
+                put_varint(&mut body, o.executable as u64);
+                put_varint(&mut body, o.expires_at_ms);
             }
         }
         let mut out = MAGIC.to_vec();
@@ -426,7 +461,10 @@ impl CompactPersistentActionCache {
     /// every record sorted by key, in Bazel's textual layout.
     pub fn dump(&self, out: &mut Vec<u8>) {
         use std::io::Write;
-        let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let _ = writeln!(out, "Action cache ({} records):", entries.len());
         for (i, (key, e)) in entries.iter().enumerate() {
             let _ = writeln!(out, "  {i} -> {key}");
@@ -516,7 +554,7 @@ impl CompactPersistentActionCache {
         };
         add("zel-action-key-v1");
         add(&parts.mnemonic);
-        add(&parts.kind);
+        add(parts.kind.as_str());
         for a in &parts.command_line {
             add(a);
         }
@@ -642,11 +680,39 @@ impl CompactPersistentActionCache {
     }
 }
 
+/// The kind of action being fingerprinted by `compute_action_key`; its name is part of the key.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ActionKind {
+    #[default]
+    Spawn,
+    FileWrite,
+    SourceSymlinkManifest,
+    Symlink,
+    Template,
+    BuildInfoTranslate,
+    MapDirectory,
+}
+
+impl ActionKind {
+    /// The name hashed into the action key (stable: changing it invalidates action caches).
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Spawn => "spawn",
+            Self::FileWrite => "file_write",
+            Self::SourceSymlinkManifest => "source_symlink_manifest",
+            Self::Symlink => "symlink",
+            Self::Template => "template",
+            Self::BuildInfoTranslate => "build_info_translate",
+            Self::MapDirectory => "map_directory",
+        }
+    }
+}
+
 /// Inputs to `compute_action_key`.
 #[derive(Debug, Clone, Default)]
 pub struct ActionKeyParts {
     pub mnemonic: String,
-    pub kind: String,
+    pub kind: ActionKind,
     pub command_line: Vec<String>,
     pub env: BTreeMap<String, String>,
     /// Names of the variables inherited from the client environment (their values are tracked by
@@ -688,7 +754,7 @@ mod tests {
     fn parts() -> ActionKeyParts {
         ActionKeyParts {
             mnemonic: "CppCompile".into(),
-            kind: "spawn".into(),
+            kind: ActionKind::Spawn,
             command_line: vec!["gcc".into(), "-c".into(), "a.c".into()],
             env: [("A".to_string(), "1".to_string())].into(),
             inherited_env: vec![],
@@ -784,6 +850,7 @@ mod tests {
                 md_digest: "a.h".into(),
                 files: [("a.o".to_string(), "od".to_string())].into(),
                 discovered_inputs: vec!["a.h".into()],
+                ..Default::default()
             },
         );
         assert_eq!(
@@ -835,6 +902,16 @@ mod tests {
                 ]
                 .into(),
                 discovered_inputs: vec!["x.h".into(), "y.h".into()],
+                remote_outputs: [(
+                    "bazel-out/x/bin/a.o".to_string(),
+                    zel_remote::spawn_runner::PersistedRemoteOutput {
+                        hash: "abc".into(),
+                        size_bytes: 12,
+                        executable: true,
+                        expires_at_ms: 1_700_000_000_000,
+                    },
+                )]
+                .into(),
             },
         );
         c.save_to_disk(&fs, &file).unwrap();

@@ -149,7 +149,7 @@ pub(crate) fn collect(
     let Some(parent) = install_base.parent() else {
         return 0;
     };
-    let own = install_base.file_name().map(|n| n.to_os_string());
+    let own = install_base.file_name().map(std::ffi::OsStr::to_os_string);
     let Ok(rd) = fs::read_dir(parent) else {
         return 0;
     };

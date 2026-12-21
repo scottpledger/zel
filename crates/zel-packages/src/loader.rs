@@ -747,7 +747,11 @@ impl PackageLoader {
     /// behind `--aspects=//pkg:defs.bzl%my_aspect`).
     pub fn load_bzl_export(self: &Arc<Self>, label: &Label, name: &str) -> Result<Value, String> {
         let m = self.load_bzl(label, &[]).map_err(|e| {
-            let mut lines: Vec<String> = e.events.iter().map(|ev| ev.render()).collect();
+            let mut lines: Vec<String> = e
+                .events
+                .iter()
+                .map(super::lookup::PackageEvent::render)
+                .collect();
             lines.push(e.message);
             lines.join("\n")
         })?;
@@ -776,7 +780,11 @@ impl PackageLoader {
         label: &Label,
     ) -> Result<(BTreeMap<String, Value>, Vec<String>), String> {
         let m = self.load_bzl(label, &[]).map_err(|e| {
-            let mut lines: Vec<String> = e.events.iter().map(|ev| ev.render()).collect();
+            let mut lines: Vec<String> = e
+                .events
+                .iter()
+                .map(super::lookup::PackageEvent::render)
+                .collect();
             lines.push(e.message);
             lines.join("\n")
         })?;
@@ -1238,7 +1246,7 @@ impl PackageLoader {
             loaded_modules.lock().unwrap().extend(
                 self.autoload_modules
                     .lock()
-                    .unwrap_or_else(|e| e.into_inner())
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .iter()
                     .cloned(),
             );
@@ -1264,7 +1272,7 @@ impl PackageLoader {
                 .map(|s| s.is_file)
                 .unwrap_or(false)
             {
-                match self.load_prelude(id.repository(), &prelude) {
+                match self.load_prelude(id, &prelude) {
                     Ok((exports, loaded)) => {
                         loaded_modules.lock().unwrap().extend(loaded);
                         for (k, v) in exports {
@@ -1388,7 +1396,7 @@ impl PackageLoader {
             .args
             .default_visibility
             .as_ref()
-            .map(|v| v.iter().map(|l| l.canonical_form()).collect())
+            .map(|v| v.iter().map(zel_cmdline::Label::canonical_form).collect())
             .unwrap_or_default();
         let package = Package {
             id: id.clone(),
@@ -1549,7 +1557,7 @@ impl PackageLoader {
         );
         for n in ANALYSIS_ONLY_GLOBALS {
             ctx.globals.entry((*n).to_string()).or_insert_with(|| {
-                if n.chars().next().map(|c| c.is_uppercase()).unwrap_or(false) {
+                if n.chars().next().map(char::is_uppercase).unwrap_or(false) {
                     Value::Provider {
                         name: (*n).to_string(),
                     }
@@ -1937,22 +1945,27 @@ impl PackageLoader {
 
     fn load_prelude(
         self: &Arc<Self>,
-        repo: &RepositoryName,
+        owner: &PackageIdentifier,
         path: &PathFragment,
     ) -> Result<(BTreeMap<String, Value>, Vec<String>), BzlError> {
-        let pkg =
-            PackageIdentifier::create(repo.clone(), PathFragment::create("tools/build_rules"))
-                .map_err(|e| BzlError {
-                    events: Vec::new(),
-                    message: e.to_string(),
-                    observed_files: Vec::new(),
-                })?;
+        let pkg = PackageIdentifier::create(
+            owner.repository().clone(),
+            PathFragment::create("tools/build_rules"),
+        )
+        .map_err(|e| BzlError {
+            events: Vec::new(),
+            message: e.to_string(),
+            observed_files: Vec::new(),
+        })?;
         let label = Label::create(pkg, "prelude_bazel").map_err(|e| BzlError {
             events: Vec::new(),
             message: e.to_string(),
             observed_files: Vec::new(),
         })?;
-        self.eval_bzl_module(&label, path, &[], true)
+        // The prelude is requested by the package's own `PackageFunction`, so a load cycle
+        // through it starts at that package's BUILD file (`BzlLoadCycleReporter`).
+        let build_chain = [build_file_chain_entry(owner)];
+        self.eval_bzl_module(&label, path, &build_chain, true)
             .map(|(m, all_globals)| {
                 // The prelude and everything it loads count as loaded by the package.
                 let mut loaded = vec![label.canonical_form()];
@@ -2105,6 +2118,10 @@ impl PackageLoader {
                 .parent_directory()
                 .unwrap_or_else(PathFragment::empty),
             PackageLookup::NoBuildFile => {
+                // `BzlLoadFunction.labelCrossesPackageBoundary`: an enclosing package exists.
+                if let Some(msg) = self.cfg.lookup.label_in_nonexistent_package_error(label) {
+                    return Err(fail(msg));
+                }
                 // `BzlLoadFunction.noBuildFile` without a reason.
                 return Err(fail(format!(
                     "Every .bzl file must have a corresponding package, but '{}' does not have one. Please create a BUILD file in the same or any parent directory. Note that this BUILD file does not need to do anything except exist.",
@@ -2440,7 +2457,7 @@ impl PackageLoader {
             let mut st = self
                 .autoload_values
                 .lock()
-                .unwrap_or_else(|e| e.into_inner());
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             loop {
                 match &*st {
                     AutoloadValues::Ready(m) => return Ok(m.clone()),
@@ -2450,7 +2467,7 @@ impl PackageLoader {
                         st = self
                             .autoload_values_cv
                             .wait(st)
-                            .unwrap_or_else(|e| e.into_inner());
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
                     }
                     AutoloadValues::Unloaded => {
                         *st = AutoloadValues::Loading(me);
@@ -2467,7 +2484,10 @@ impl PackageLoader {
         impl Drop for LoadingGuard<'_> {
             fn drop(&mut self) {
                 if self.armed {
-                    let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut st = self
+                        .state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
                     if matches!(&*st, AutoloadValues::Loading(_)) {
                         *st = AutoloadValues::Unloaded;
                     }
@@ -2537,7 +2557,7 @@ impl PackageLoader {
         let mut st = self
             .autoload_values
             .lock()
-            .unwrap_or_else(|e| e.into_inner());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let res = match err {
             Some(e) => {
                 *st = AutoloadValues::Failed(e.clone());
@@ -2547,7 +2567,7 @@ impl PackageLoader {
                 *self
                     .autoload_modules
                     .lock()
-                    .unwrap_or_else(|e| e.into_inner()) = autoload_modules;
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = autoload_modules;
                 *st = AutoloadValues::Ready(loaded.clone());
                 Ok(loaded)
             }
@@ -3678,13 +3698,13 @@ fn format_bzl_load_cycle(path_to_cycle: &[String], cycle: &[String]) -> String {
     }
     let first = &cycle[0];
     if cycle.len() == 1 {
-        msg.push_str(&format!("\n.-> {first} [self-edge]\n`--"));
+        let _ = write!(msg, "\n.-> {first} [self-edge]\n`--");
         return msg;
     }
-    msg.push_str(&format!("\n.-> {first}"));
+    let _ = write!(msg, "\n.-> {first}");
     for k in &cycle[1..] {
-        msg.push_str(&format!("\n|   {k}"));
+        let _ = write!(msg, "\n|   {k}");
     }
-    msg.push_str(&format!("\n`-- {first}"));
+    let _ = write!(msg, "\n`-- {first}");
     msg
 }

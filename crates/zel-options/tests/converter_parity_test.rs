@@ -4,7 +4,7 @@
 use zel_options::ParsedCommandOptions;
 
 fn parse(cmd: &str, args: &[&str]) -> Result<ParsedCommandOptions, String> {
-    let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+    let args: Vec<String> = args.iter().map(std::string::ToString::to_string).collect();
     ParsedCommandOptions::parse_for_command(cmd, &args).map_err(|e| e.message)
 }
 
@@ -280,8 +280,14 @@ fn lists_assignments_and_timeouts() {
         raw(&p, "define"),
         vec!["a=b,c=d".to_string(), "x=y".to_string()]
     );
-    assert_eq!(p.user_defines.get("a").map(|s| s.as_str()), Some("b,c=d"));
-    assert_eq!(p.user_defines.get("x").map(|s| s.as_str()), Some("y"));
+    assert_eq!(
+        p.user_defines.get("a").map(std::string::String::as_str),
+        Some("b,c=d")
+    );
+    assert_eq!(
+        p.user_defines.get("x").map(std::string::String::as_str),
+        Some("y")
+    );
     assert_eq!(
         err(&["--define=nonsense"]),
         "While parsing option --define=nonsense: Variable definitions must be in the form of a 'name=value' assignment"

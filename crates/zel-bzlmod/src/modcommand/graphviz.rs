@@ -6,6 +6,7 @@ use super::ExtensionShow;
 use crate::model::ModuleKey;
 use crate::resolve::ExtensionId;
 use std::collections::{BTreeSet, HashSet, VecDeque};
+use std::fmt::Write as _;
 
 fn to_id(key: &ModuleKey) -> String {
     if key.is_root() {
@@ -31,8 +32,8 @@ fn ext_repo_to_id(id: &ExtensionId, repo: &str) -> String {
 }
 
 fn print_extension(ctx: &FormatCtx<'_>, str: &mut String, id: &ExtensionId) {
-    str.push_str(&format!("  subgraph \"cluster_{}\" {{\n", ext_to_id(id)));
-    str.push_str(&format!("    label=\"{}\"\n", ext_to_id(id)));
+    let _ = writeln!(str, "  subgraph \"cluster_{}\" {{", ext_to_id(id));
+    let _ = writeln!(str, "    label=\"{}\"", ext_to_id(id));
     let info = ctx.opts.extension_info;
     if info == ExtensionShow::Usages {
         return;
@@ -43,21 +44,23 @@ fn print_extension(ctx: &FormatCtx<'_>, str: &mut String, id: &ExtensionId) {
         .map(|m| m.keys().cloned().collect())
         .unwrap_or_default();
     for repo in &used {
-        str.push_str(&format!(
-            "    {} [ label=\"{}\" ]\n",
+        let _ = writeln!(
+            str,
+            "    {} [ label=\"{}\" ]",
             ext_repo_to_id(id, repo),
             repo
-        ));
+        );
     }
     if info == ExtensionShow::Repos {
         return;
     }
     for repo in ctx.insp.repos_of(id).difference(&used) {
-        str.push_str(&format!(
-            "    {} [ label=\"{}\" style=dotted ]\n",
+        let _ = writeln!(
+            str,
+            "    {} [ label=\"{}\" style=dotted ]",
             ext_repo_to_id(id, repo),
             repo
-        ));
+        );
     }
     str.push_str("  }\n");
 }
@@ -99,31 +102,24 @@ pub fn format(ctx: &FormatCtx<'_>) -> String {
 
         if key.is_root() {
             let root_label = format!("<root> ({}@{})", module.name, module.version);
-            str.push_str(&format!("  \"<root>\" [ label=\"{root_label}\" ]\n"));
+            let _ = writeln!(str, "  \"<root>\" [ label=\"{root_label}\" ]");
         } else if node.target || !module.is_used() {
             let shape = if node.target { "diamond" } else { "box" };
             let style = if module.is_used() { "solid" } else { "dotted" };
-            str.push_str(&format!(
-                "  {} [ shape={shape} style={style} ]\n",
-                to_id(&key)
-            ));
+            let _ = writeln!(str, "  {} [ shape={shape} style={style} ]", to_id(&key));
         }
 
         if opts.extension_info != ExtensionShow::Hidden {
             for id in ctx.ext_imports.extensions_used_by(&key) {
                 if opts.extension_info == ExtensionShow::Usages {
-                    str.push_str(&format!("  {} -> \"{}\"\n", to_id(&key), ext_to_id(&id)));
+                    let _ = writeln!(str, "  {} -> \"{}\"", to_id(&key), ext_to_id(&id));
                     continue;
                 }
                 if seen_extensions.insert(id.clone()) {
                     print_extension(ctx, &mut str, &id);
                 }
                 for repo in ctx.ext_imports.repos_imported_by(&id, &key) {
-                    str.push_str(&format!(
-                        "  {} -> {}\n",
-                        to_id(&key),
-                        ext_repo_to_id(&id, &repo)
-                    ));
+                    let _ = writeln!(str, "  {} -> {}", to_id(&key), ext_repo_to_id(&id, &repo));
                 }
             }
         }
@@ -131,9 +127,9 @@ pub fn format(ctx: &FormatCtx<'_>) -> String {
             let child_id = to_id(&child);
             if meta.indirect == IsIndirect::False {
                 let label = reason_label(ctx, &child, &key);
-                str.push_str(&format!("  {source_id} -> {child_id} [ {label} ]\n"));
+                let _ = writeln!(str, "  {source_id} -> {child_id} [ {label} ]");
             } else {
-                str.push_str(&format!("  {source_id} -> {child_id} [ style=dashed ]\n"));
+                let _ = writeln!(str, "  {source_id} -> {child_id} [ style=dashed ]");
             }
             if seen.insert(child.clone()) {
                 to_visit.push_back(child);

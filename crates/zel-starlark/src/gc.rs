@@ -47,7 +47,9 @@ static REGISTRIES: Mutex<Vec<&'static dyn HostRegistry>> = Mutex::new(Vec::new()
 
 /// Makes a host table known to the collector (idempotent).
 pub fn register_host_registry(r: &'static dyn HostRegistry) {
-    let mut reg = REGISTRIES.lock().unwrap_or_else(|e| e.into_inner());
+    let mut reg = REGISTRIES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if !reg.iter().any(|x| x.name() == r.name()) {
         reg.push(r);
     }
@@ -55,7 +57,9 @@ pub fn register_host_registry(r: &'static dyn HostRegistry) {
 
 /// Makes `module` known to the collector.
 pub(crate) fn register_module(module: &Arc<ModuleEnv>) {
-    let mut reg = MODULES.lock().unwrap_or_else(|e| e.into_inner());
+    let mut reg = MODULES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     // Keep the registry from growing without bound between collections.
     if reg.len() >= 4096 && reg.len().is_power_of_two() {
         reg.retain(|w| w.strong_count() > 0);
@@ -275,9 +279,13 @@ impl Graph {
 pub fn collect_unreachable_modules() -> usize {
     // Concurrent collections would see each other's temporary references as external ones.
     static COLLECTING: Mutex<()> = Mutex::new(());
-    let _serial = COLLECTING.lock().unwrap_or_else(|e| e.into_inner());
+    let _serial = COLLECTING
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let mods: Vec<Arc<ModuleEnv>> = {
-        let mut reg = MODULES.lock().unwrap_or_else(|e| e.into_inner());
+        let mut reg = MODULES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         reg.retain(|w| w.strong_count() > 0);
         reg.iter().filter_map(Weak::upgrade).collect()
     };
@@ -285,7 +293,10 @@ pub fn collect_unreachable_modules() -> usize {
         return 0;
     }
     let mut g = Graph {
-        regs: REGISTRIES.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+        regs: REGISTRIES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone(),
         ..Graph::default()
     };
     for r in 0..g.regs.len() {
@@ -409,7 +420,9 @@ mod tests {
 
     #[test]
     fn unreferenced_module_cycle_is_reclaimed() {
-        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let _serial = SERIAL
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let (weak, exports) = eval(SRC);
         drop(exports);
         assert!(weak.upgrade().is_some(), "cycle keeps the module alive");
@@ -419,7 +432,9 @@ mod tests {
 
     #[test]
     fn module_with_live_function_is_kept_and_still_works() {
-        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let _serial = SERIAL
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let (weak, exports) = eval(SRC);
         collect_unreachable_modules();
         let module = weak
@@ -494,7 +509,9 @@ mod tests {
 
     #[test]
     fn registry_entry_owned_by_unreachable_module_is_cleared_with_it() {
-        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let _serial = SERIAL
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let (weak, id, ctx) = eval_with_registry_entry();
         drop(ctx);
         collect_unreachable_modules();
@@ -507,7 +524,9 @@ mod tests {
 
     #[test]
     fn registry_entry_of_live_module_is_kept() {
-        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let _serial = SERIAL
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let (weak, id, ctx) = eval_with_registry_entry();
         collect_unreachable_modules();
         assert!(weak.upgrade().is_some());
@@ -519,7 +538,9 @@ mod tests {
 
     #[test]
     fn registry_entry_without_references_is_never_cleared() {
-        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let _serial = SERIAL
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         register_host_registry(&MOCK);
         let id = {
             let mut reg = MOCK.0.lock().unwrap();
@@ -535,7 +556,9 @@ mod tests {
 
     #[test]
     fn entry_loaded_into_a_live_module_survives_its_defining_module() {
-        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let _serial = SERIAL
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let (weak_m, id, ctx_m) = eval_with_registry_entry();
         // Another module that `load()`ed the handle: its globals now hold the id too.
         let mut ctx_n = EvalContext::default();
@@ -562,7 +585,9 @@ mod tests {
 
     #[test]
     fn pure_data_entry_of_an_unreachable_module_is_left_alone() {
-        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let _serial = SERIAL
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         register_host_registry(&MOCK);
         let id = {
             let mut reg = MOCK.0.lock().unwrap();

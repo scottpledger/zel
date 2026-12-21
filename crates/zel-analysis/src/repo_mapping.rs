@@ -7,6 +7,7 @@
 
 use crate::runfiles::Runfiles;
 use std::collections::BTreeSet;
+use std::fmt::Write as _;
 
 /// Computes the (source repo, apparent name, target directory name) entries, honouring
 /// `--incompatible_compact_repo_mapping_manifest` (consecutive extension repos with identical
@@ -126,7 +127,7 @@ fn same_prefix(a: &str, b: &str) -> bool {
 pub fn repo_mapping_text(entries: &[(String, String, String)]) -> String {
     let mut s = String::new();
     for (a, b, c) in entries {
-        s.push_str(&format!("{a},{b},{c}\n"));
+        let _ = writeln!(s, "{a},{b},{c}");
     }
     s
 }

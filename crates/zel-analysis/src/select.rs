@@ -21,6 +21,7 @@
 use crate::starlark_rule::DepResolver;
 use crate::BuildConfigurationKey;
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use zel_cmdline::Label;
 use zel_packages::attr::{AttrValue, SelectPart};
 use zel_packages::RuleInstance;
@@ -456,18 +457,18 @@ fn resolve_selector(
         label.canonical_form()
     );
     if !no_match_error.is_empty() {
-        error.push_str(&format!(": {no_match_error}\n"));
+        let _ = writeln!(error, ": {no_match_error}");
     } else {
-        error.push_str(&format!(
+        let _ = write!(error,
             ". Would a default condition help?\n\nConditions checked:\n {}\n\nTo see a condition's definition, run: bazel query --output=build <condition label>.\n",
             condition_labels.iter().map(|l| l.canonical_form()).collect::<Vec<_>>().join("\n ")
-        ));
+        );
     }
     let short = cfg.short_hash();
-    error.push_str(&format!(
+    let _ = write!(error,
         "\nThis instance of {} has configuration identifier {short}. To inspect its configuration, run: bazel config {short}.\n",
         label.canonical_form()
-    ));
+    );
     error.push_str("\nFor more help, see https://bazel.build/docs/configurable-attributes#faq-select-choose-condition.\n\n");
     Err(error)
 }

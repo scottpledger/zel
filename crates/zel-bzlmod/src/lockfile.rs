@@ -22,14 +22,18 @@ pub enum LockfileMode {
     Error,
 }
 
-impl LockfileMode {
-    pub fn parse(s: &str) -> Option<Self> {
+impl LockfileMode {}
+
+impl std::str::FromStr for LockfileMode {
+    type Err = zel_util::invalid_value::InvalidValue;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s.to_ascii_lowercase().as_str() {
-            "off" => Some(Self::Off),
-            "update" => Some(Self::Update),
-            "refresh" => Some(Self::Refresh),
-            "error" => Some(Self::Error),
-            _ => None,
+            "off" => Ok(Self::Off),
+            "update" => Ok(Self::Update),
+            "refresh" => Ok(Self::Refresh),
+            "error" => Ok(Self::Error),
+            _ => Err(zel_util::invalid_value::InvalidValue),
         }
     }
 }
@@ -215,7 +219,7 @@ impl LockExt {
                     .to_string(),
                 reproducible: m
                     .get("reproducible")
-                    .and_then(|v| v.as_bool())
+                    .and_then(super::json::Json::as_bool)
                     .unwrap_or(false),
             }
         });
@@ -297,7 +301,7 @@ impl Lockfile {
         let j = Json::parse(text)?;
         let version = j
             .get("lockFileVersion")
-            .and_then(|v| v.as_i64())
+            .and_then(super::json::Json::as_i64)
             .unwrap_or(-1);
         if version != LOCK_FILE_VERSION {
             return Err(format!("unsupported lockfile version {version}"));
@@ -371,7 +375,7 @@ impl Lockfile {
                 r.trim_start()
                     .split(|c: char| !c.is_ascii_digit() && c != '-')
                     .next()
-                    .map(|s| s.to_string())
+                    .map(std::string::ToString::to_string)
             })
             .and_then(|s| s.parse::<i64>().ok())
             .unwrap_or(-1);
@@ -502,7 +506,7 @@ pub fn compute_dirtree_digest(root: &std::path::Path) -> String {
     ) {
         let mut entries: Vec<(String, std::path::PathBuf)> = std::fs::read_dir(dir)
             .map(|rd| {
-                rd.filter_map(|e| e.ok())
+                rd.filter_map(std::result::Result::ok)
                     .map(|e| (e.file_name().to_string_lossy().into_owned(), e.path()))
                     .collect()
             })
@@ -612,7 +616,7 @@ pub fn dirent_names(
     };
     let mut names: Vec<String> = std::fs::read_dir(dir)
         .map(|rd| {
-            rd.filter_map(|e| e.ok())
+            rd.filter_map(std::result::Result::ok)
                 .filter(|e| {
                     if !is_root {
                         return true;
@@ -625,7 +629,7 @@ pub fn dirent_names(
                     // real directory holding only convenience links.
                     if e.file_type().map(|t| t.is_dir()).unwrap_or(false) {
                         if let Ok(rd) = std::fs::read_dir(&path) {
-                            let children: Vec<_> = rd.filter_map(|c| c.ok()).collect();
+                            let children: Vec<_> = rd.filter_map(std::result::Result::ok).collect();
                             if !children.is_empty()
                                 && children.iter().all(|c| into_output_base(&c.path()))
                             {
