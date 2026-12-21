@@ -39,6 +39,7 @@ pub mod classfile;
 pub mod deflate;
 pub mod file_type;
 pub mod ijar;
+pub mod invalid_value;
 pub mod jar;
 pub mod java_regex;
 pub mod json;
@@ -47,6 +48,7 @@ pub mod resource_converter;
 pub mod scratch;
 pub mod serialization;
 pub mod singlejar;
+pub mod spawn_status;
 pub mod terminal;
 pub mod zip;
 pub mod zstd;
@@ -589,6 +591,21 @@ impl Fingerprint {
         self.add_i32(items.len() as i32);
         for item in items {
             self.add_str(item.as_ref());
+        }
+        self
+    }
+
+    /// `Fingerprint.addStringMap`: the entry count followed by each key and value.
+    pub fn add_string_map<'a, I>(&mut self, map: I) -> &mut Self
+    where
+        I: IntoIterator<Item = (&'a String, &'a String)>,
+        I::IntoIter: ExactSizeIterator,
+    {
+        let it = map.into_iter();
+        self.add_i32(it.len() as i32);
+        for (k, v) in it {
+            self.add_str(k);
+            self.add_str(v);
         }
         self
     }

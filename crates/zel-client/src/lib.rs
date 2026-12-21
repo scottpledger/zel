@@ -16,6 +16,7 @@
 //! Mirrors `src/main/cpp/blaze.cc` (workspace discovery, `.bazelrc` loading, server lifecycle,
 //! gRPC `CommandServer` connection, streaming `RunResponse`, and `ExecRequest` execution).
 
+use std::fmt::Write as _;
 pub mod bazelisk;
 #[cfg(target_os = "linux")]
 mod cgroup;
@@ -430,7 +431,7 @@ fn fatal_after_rc_parsing(startup: &StartupOptions, msg: &str) -> String {
         out.push('\n');
     }
     for (loc, m) in zel_options::rc::take_client_log() {
-        out.push_str(&format!("[INFO {} {loc}] {m}\n", client_timestamp()));
+        let _ = writeln!(out, "[INFO {} {loc}] {m}", client_timestamp());
     }
     out.push_str(&fatal_blaze_error(msg));
     out
@@ -619,7 +620,7 @@ pub fn execute_cli_with_exec<O: Write + Send, E: Write + Send>(
     let client_start = std::time::Instant::now();
 
     // Internal flag used when spawning the background server process
-    if raw_args.first().map(|s| s.as_str()) == Some("--internal_server_daemon") {
+    if raw_args.first().map(std::string::String::as_str) == Some("--internal_server_daemon") {
         return run_background_daemon(&raw_args[1..]);
     }
 
@@ -1468,8 +1469,11 @@ fn run_background_daemon(args: &[String]) -> i32 {
     match zel_server::daemon::serve_grpc(listener, runtime, cfg) {
         Ok(()) => 0,
         Err(e)
-            if e.get_ref()
-                .is_some_and(|i| i.is::<zel_server::daemon::PidFileLost>()) =>
+            if e.get_ref().is_some_and(
+                <dyn std::error::Error + std::marker::Send + std::marker::Sync + 'static>::is::<
+                    zel_server::daemon::PidFileLost,
+                >,
+            ) =>
         {
             eprintln!("FATAL: {e}");
             ExitCode::BLAZE_INTERNAL_ERROR.numeric_exit_code()

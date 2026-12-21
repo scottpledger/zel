@@ -23,6 +23,7 @@
 
 use crate::Fingerprint;
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 
 /// `EnvVar`: a request to set, inherit or unset an environment variable.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -300,9 +301,10 @@ pub fn path_or_default(
     let root = system_root
         .filter(|s| !s.is_empty())
         .unwrap_or("C:\\Windows");
-    new_path.push_str(&format!(
+    let _ = write!(
+        new_path,
         ";{root};{root}\\System32;{root}\\System32\\WindowsPowerShell\\v1.0"
-    ));
+    );
     if let Some(cp) = client_path {
         new_path.push(';');
         new_path.push_str(cp);
@@ -564,7 +566,7 @@ pub fn run_environment(
     clear.extend(
         RUN_ENV_VARIABLES_TO_CLEAR_UNCONDITIONALLY
             .iter()
-            .map(|s| s.to_string()),
+            .map(std::string::ToString::to_string),
     );
     (env, clear)
 }

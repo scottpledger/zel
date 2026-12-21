@@ -394,7 +394,10 @@ pub fn resolve_package_group(
         visiting: &mut Vec<Label>,
     ) -> Result<PackageGroupContents, String> {
         if let Some(pos) = visiting.iter().position(|x| x == g) {
-            let mut cyc: Vec<String> = visiting[pos..].iter().map(|l| l.canonical_form()).collect();
+            let mut cyc: Vec<String> = visiting[pos..]
+                .iter()
+                .map(zel_cmdline::Label::canonical_form)
+                .collect();
             cyc.push(g.canonical_form());
             return Err(format!("cycle in dependency graph: {}", cyc.join(" -> ")));
         }

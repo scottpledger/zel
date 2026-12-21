@@ -335,10 +335,12 @@ impl Shared {
                 }
             }
             105 => {
+                // Reply before releasing `wait_for_client`: once evaluation starts, the eval thread
+                // can emit `ThreadPausedEvent` at any moment, and the response must precede it.
+                self.send(seq, EV_START_DEBUGGING, &[]);
                 self.session.lock().unwrap().started = true;
                 self.active.store(true, Ordering::SeqCst);
                 self.session_cv.notify_all();
-                self.send(seq, EV_START_DEBUGGING, &[]);
             }
             106 => {
                 let id = int_field(&body, 1);

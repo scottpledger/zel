@@ -460,7 +460,7 @@ impl std::fmt::Display for Expr {
                 f.write_str(")")
             }
             Expr::Func { spec, args } => {
-                let v: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+                let v: Vec<String> = args.iter().map(std::string::ToString::to_string).collect();
                 write!(f, "{}({})", spec.0.name, v.join(", "))
             }
         }
@@ -746,7 +746,7 @@ mod tests {
     #[test]
     fn lexes_words_like_bazel() {
         let t = scan("deps(//a:b-c) + @@foo+//x:y").unwrap();
-        let kinds: Vec<String> = t.iter().map(|t| t.to_string()).collect();
+        let kinds: Vec<String> = t.iter().map(std::string::ToString::to_string).collect();
         assert_eq!(
             kinds,
             vec!["deps", "(", "//a:b-c", ")", "+", "@@foo+//x:y", "EOF"]

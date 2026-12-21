@@ -6,6 +6,7 @@ use super::{Charset, ExtensionShow};
 use crate::model::ModuleKey;
 use crate::resolve::ExtensionId;
 use std::collections::HashSet;
+use std::fmt::Write as _;
 
 struct DrawCharset {
     empty_indent: &'static str,
@@ -187,7 +188,7 @@ impl TextFormatter<'_, '_> {
         let ctx = self.ctx;
         let opts = ctx.opts;
         let Some(node) = ctx.result.get(key) else {
-            self.out.push_str(&format!("{key} \n"));
+            let _ = writeln!(self.out, "{key} ");
             return;
         };
         if key.is_root() {
@@ -197,12 +198,12 @@ impl TextFormatter<'_, '_> {
                 } else {
                     root.version.to_string()
                 };
-                self.out.push_str(&format!("<root> ({}@{})", root.name, v));
+                let _ = write!(self.out, "<root> ({}@{})", root.name, v);
             } else {
                 self.out.push_str("<root> (@_)");
             }
         } else {
-            self.out.push_str(&format!("{key} "));
+            let _ = write!(self.out, "{key} ");
         }
 
         let mut total = node.size();
@@ -222,7 +223,9 @@ impl TextFormatter<'_, '_> {
             self.out.push_str("# ");
         }
         let module = ctx.insp.dep_graph.get(key);
-        let used = module.map(|m| m.is_used()).unwrap_or(false);
+        let used = module
+            .map(super::inspector::AugmentedModule::is_used)
+            .unwrap_or(false);
         if !opts.verbose && !used {
             self.out.push_str("(unused) ");
         }

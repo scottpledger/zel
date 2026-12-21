@@ -188,7 +188,7 @@ where
             NNode::Arr(children) => {
                 w.write_u8(1);
                 // Shared sub-arrays are the point of a nested set: memoize by allocation.
-                w.write_arc(children, |children, w| children.encode(w))
+                w.write_arc(children, zel_util::serialization::Encode::encode)
             }
         }
     }

@@ -163,7 +163,7 @@ pub fn hardwired_info_item_names() -> Vec<String> {
         "local_resources",
     ]
     .iter()
-    .map(|s| s.to_string())
+    .map(std::string::ToString::to_string)
     .collect()
 }
 

@@ -1,6 +1,7 @@
 //! Generates tables of every file under `resources/` (the embedded `@bazel_tools` repository,
 //! synced from Bazel's `//tools`) and `builtins/` (`@_builtins`, from `builtins_bzl`) as
 //! `include_bytes!` entries. See `scripts/sync_bazel_tools.sh`.
+use std::fmt::Write as _;
 use std::{fs, io::Write, path::Path};
 
 fn walk(dir: &Path, root: &Path, out: &mut Vec<String>) {
@@ -29,30 +30,33 @@ fn table(out: &mut String, name: &str, root: &Path, prebuilt: Option<&Path>) {
     if root.exists() {
         walk(root, root, &mut files);
     }
-    out.push_str(&format!("pub static {name}: &[(&str, &[u8])] = &[\n"));
+    let _ = writeln!(out, "pub static {name}: &[(&str, &[u8])] = &[");
     for f in &files {
         let abs = root.join(f);
-        out.push_str(&format!(
-            "    ({:?}, include_bytes!({:?})),\n",
+        let _ = writeln!(
+            out,
+            "    ({:?}, include_bytes!({:?})),",
             f,
             abs.to_string_lossy()
-        ));
+        );
     }
     if let Some(prebuilt) = prebuilt {
         println!("cargo:rerun-if-changed={}", prebuilt.display());
         for (arch, rust_arch) in [("windows-x86_64", "x86_64"), ("windows-arm64", "aarch64")] {
             for name in ["launcher.exe", "launcher_maker.exe"] {
                 let path = prebuilt.join(arch).join(name);
-                out.push_str(&format!(
-                    "    ({:?}, include_bytes!({:?})),\n",
+                let _ = writeln!(
+                    out,
+                    "    ({:?}, include_bytes!({:?})),",
                     format!("tools/launcher/{arch}/{name}"),
                     path.to_string_lossy()
-                ));
-                out.push_str(&format!(
+                );
+                let _ =
+                    write!(out,
                     "    #[cfg(target_arch = {rust_arch:?})]\n    ({:?}, include_bytes!({:?})),\n",
                     format!("tools/launcher/{name}"),
                     path.to_string_lossy()
-                ));
+                );
             }
         }
     }

@@ -165,7 +165,7 @@ pub fn remove_stale_out_symlink(execroot: &Path) {
                 if std::fs::rename(&l, &out).is_err() {
                     let _ = std::fs::create_dir_all(&out);
                     if let Ok(rd) = std::fs::read_dir(&l) {
-                        for e in rd.filter_map(|e| e.ok()) {
+                        for e in rd.filter_map(std::result::Result::ok) {
                             let _ = std::fs::rename(e.path(), out.join(e.file_name()));
                         }
                     }
@@ -437,7 +437,7 @@ pub fn plant_external_repo_links_with_layout(
         return Ok(planted);
     };
     let mut names: Vec<String> = rd
-        .filter_map(|e| e.ok())
+        .filter_map(std::result::Result::ok)
         .filter(|e| e.path().is_dir())
         .map(|e| e.file_name().to_string_lossy().into_owned())
         .filter(|n| !n.starts_with('@') && !n.starts_with('.'))
@@ -493,7 +493,7 @@ pub fn set_bzlmod_enabled(v: bool) {
 
 pub fn bzlmod_enabled() -> bool {
     BZLMOD_ENABLED_HERE
-        .with(|c| c.get())
+        .with(std::cell::Cell::get)
         .unwrap_or_else(|| BZLMOD_ENABLED.load(std::sync::atomic::Ordering::SeqCst))
 }
 
@@ -700,7 +700,9 @@ pub fn append_server_log_with_limits(
     // Appends from several threads must agree on the current file and never prune each
     // other's live log.
     static LOG_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _guard = LOG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = LOG_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let user = std::env::var("USER").unwrap_or_else(|_| "unknown".into());
     let prefix = format!("java.log.{}.{user}.log.java.", hostname());
     let suffix = format!(".{pid}");
@@ -712,7 +714,7 @@ pub fn append_server_log_with_limits(
     // rather than through the `java.log` link, which may be a copy or fail to be created.
     let mut ours: Vec<String> = std::fs::read_dir(output_base)
         .map(|rd| {
-            rd.filter_map(|e| e.ok())
+            rd.filter_map(std::result::Result::ok)
                 .map(|e| e.file_name().to_string_lossy().into_owned())
                 // Files older than this server's start belong to an earlier process that
                 // happened to have the same pid.
@@ -783,7 +785,7 @@ fn prune_server_logs(output_base: &Path, prefix: &str, keep: &str, total_limit: 
         return;
     };
     let mut logs: Vec<(std::time::SystemTime, u64, PathBuf)> = rd
-        .filter_map(|e| e.ok())
+        .filter_map(std::result::Result::ok)
         .filter(|e| {
             let n = e.file_name();
             let n = n.to_string_lossy();
@@ -846,7 +848,10 @@ mod tests {
     fn ign(prefixes: &[&str], patterns: &[&str]) -> IgnoredSubdirectories {
         IgnoredSubdirectories {
             prefixes: prefixes.iter().map(|p| PathFragment::create(p)).collect(),
-            patterns: patterns.iter().map(|p| p.to_string()).collect(),
+            patterns: patterns
+                .iter()
+                .map(std::string::ToString::to_string)
+                .collect(),
         }
     }
 
@@ -1237,7 +1242,7 @@ mod tests {
         // Every rotation produced a distinct file; no line was lost to a reused name.
         let total_lines: usize = std::fs::read_dir(ob)
             .unwrap()
-            .filter_map(|e| e.ok())
+            .filter_map(std::result::Result::ok)
             .filter(|e| e.file_name().to_string_lossy().ends_with(".1"))
             .map(|e| std::fs::read_to_string(e.path()).unwrap().lines().count())
             .sum();
@@ -1279,7 +1284,7 @@ mod tests {
         // The total stays bounded (the current file is always kept).
         let total: u64 = std::fs::read_dir(ob)
             .unwrap()
-            .filter_map(|e| e.ok())
+            .filter_map(std::result::Result::ok)
             .filter(|e| e.file_name().to_string_lossy().starts_with("java.log."))
             .map(|e| e.metadata().unwrap().len())
             .sum();

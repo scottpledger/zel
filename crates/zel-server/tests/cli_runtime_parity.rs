@@ -97,10 +97,13 @@ impl Ws {
         ) {
             full_args.push(reg);
         }
-        full_args.extend(args[1..].iter().map(|s| s.to_string()));
+        full_args.extend(args[1..].iter().map(std::string::ToString::to_string));
         let req = RunRequest {
             cookie: "c".into(),
-            arg: full_args.into_iter().map(|s| s.into_bytes()).collect(),
+            arg: full_args
+                .into_iter()
+                .map(std::string::String::into_bytes)
+                .collect(),
             client_description: "test".into(),
             ..Default::default()
         };

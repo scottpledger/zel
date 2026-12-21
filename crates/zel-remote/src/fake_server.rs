@@ -164,6 +164,9 @@ struct Inner {
     /// The next Write commits only this many bytes, then fails with UNAVAILABLE.
     fail_next_write_after: Option<usize>,
     query_write_status_unimplemented: bool,
+    /// Remote Asset API: content served for a URI by `FetchBlob`.
+    assets: HashMap<String, Vec<u8>>,
+    fetch_blob_requests: Vec<FetchBlobRequest>,
 }
 
 struct Shared {
@@ -276,6 +279,21 @@ impl FakeReapiServer {
             .unwrap()
             .forget_after_find_missing
             .push(hash.to_string());
+    }
+
+    /// Makes the Remote Asset `Fetch` service serve `data` for `uri`.
+    pub fn put_asset(&self, uri: &str, data: &[u8]) {
+        self.sh
+            .inner
+            .lock()
+            .unwrap()
+            .assets
+            .insert(uri.to_string(), data.to_vec());
+    }
+
+    /// The `FetchBlob` requests received so far.
+    pub fn fetch_blob_requests(&self) -> Vec<FetchBlobRequest> {
+        self.sh.inner.lock().unwrap().fetch_blob_requests.clone()
     }
 
     pub fn put_blob(&self, data: &[u8]) -> Digest {
@@ -492,7 +510,7 @@ impl FakeReapiServer {
         msgs: &[Vec<u8>],
         st: &Stream,
     ) -> Result<Vec<Vec<u8>>, GrpcStatus> {
-        let first = msgs.first().map(|v| v.as_slice()).unwrap_or(&[]);
+        let first = msgs.first().map(std::vec::Vec::as_slice).unwrap_or(&[]);
         let bad = |e: zel_proto::DecodeError| GrpcStatus::new(3, format!("bad request: {e}"));
         let cfg = self.sh.cfg.lock().unwrap().clone();
         if let Some(response) = cfg.unary_responses.get(path) {
@@ -541,6 +559,39 @@ impl FakeReapiServer {
                 },
             };
             return Ok(vec![caps.encode_to_vec()]);
+        }
+        if path == "/build.bazel.remote.asset.v1.Fetch/FetchBlob" {
+            let r = FetchBlobRequest::decode(first).map_err(bad)?;
+            let mut g = self.sh.inner.lock().unwrap();
+            g.fetch_blob_requests.push(r.clone());
+            let found = r
+                .uris
+                .iter()
+                .find_map(|u| g.assets.get(u).map(|d| (u.clone(), d.clone())));
+            let resp = match found {
+                Some((uri, data)) => {
+                    let d = DigestFn::from_proto(r.digest_function)
+                        .unwrap_or(DigestFn::Sha256)
+                        .digest(&data);
+                    g.cas.insert(d.hash.clone(), data);
+                    FetchBlobResponse {
+                        status: Some(RpcStatus::default()),
+                        uri,
+                        blob_digest: Some(d),
+                        digest_function: r.digest_function,
+                        ..Default::default()
+                    }
+                }
+                None => FetchBlobResponse {
+                    status: Some(RpcStatus {
+                        code: code::NOT_FOUND,
+                        message: "asset not found".into(),
+                        details: Vec::new(),
+                    }),
+                    ..Default::default()
+                },
+            };
+            return Ok(vec![resp.encode_to_vec()]);
         }
         match path.strip_prefix(CAS) {
             Some("SplitBlob") => {
@@ -1038,7 +1089,10 @@ impl FakeReapiServer {
             let _ = st.send_data(&frame_message(&ops[0].encode_to_vec()), false, None);
             return Err(GrpcStatus::new(14, "stream interrupted"));
         }
-        Ok(ops.iter().map(|o| o.encode_to_vec()).collect())
+        Ok(ops
+            .iter()
+            .map(zel_proto::reapi::Message::encode_to_vec)
+            .collect())
     }
 
     fn run_action(&self, action_digest: &Digest) -> ExecuteResponse {

@@ -450,7 +450,10 @@ pub fn rule_attributes(rule: &RuleInstance) -> Vec<AttrEntry> {
             // `timeout` defaults according to `size` (`TestSize.getDefaultTimeout`).
             let size = match rule.extra.attr_values.get("size") {
                 Some(AttrValue::Str(s)) => s.clone(),
-                _ => match rc.and_then(|rc| rc.attr("size")).map(|a| a.default_value()) {
+                _ => match rc
+                    .and_then(|rc| rc.attr("size"))
+                    .map(zel_packages::Attribute::default_value)
+                {
                     Some(AttrValue::Str(s)) => s,
                     _ => "medium".to_string(),
                 },
@@ -537,7 +540,7 @@ pub fn java_string(v: &AttrValue) -> Option<String> {
         format!(
             "[{}]",
             l.iter()
-                .map(|x| x.to_string())
+                .map(std::string::ToString::to_string)
                 .collect::<Vec<_>>()
                 .join(", ")
         )
@@ -1141,7 +1144,9 @@ pub fn aspect_attrs_for_rule(
             .attr_values
             .get(attr_name)
             .or(attr.default.as_ref());
-        let dep_labels: Vec<Label> = attr_val.map(|v| v.labels()).unwrap_or_default();
+        let dep_labels: Vec<Label> = attr_val
+            .map(zel_packages::AttrValue::labels)
+            .unwrap_or_default();
         if precise && dep_labels.is_empty() {
             continue;
         }
@@ -3249,7 +3254,9 @@ pub fn sorted_labels(set: &[Node]) -> Vec<Node> {
 /// Adds package-level information used by the `package` and `location` formatters.
 pub fn package_display(l: &Label) -> String {
     let id = l.package_identifier().canonical_form();
-    id.strip_prefix("//").map(|s| s.to_string()).unwrap_or(id)
+    id.strip_prefix("//")
+        .map(std::string::ToString::to_string)
+        .unwrap_or(id)
 }
 
 #[allow(dead_code)]

@@ -49,7 +49,7 @@ fn spawn(argv: &[&str], inputs: &[&str], outputs: &[&str]) -> Spawn {
     Spawn {
         mnemonic: "Gen".into(),
         owner_label: "//t:t".into(),
-        argv: argv.iter().map(|s| s.to_string()).collect(),
+        argv: argv.iter().map(std::string::ToString::to_string).collect(),
         env: BTreeMap::from([("LANG".to_string(), "C".to_string())]),
         inputs: inputs.iter().map(|s| PathFragment::create(s)).collect(),
         outputs: outputs.iter().map(|s| PathFragment::create(s)).collect(),
@@ -1527,4 +1527,80 @@ fn local_execution_upload_records_execution_metadata_timestamps() {
     assert_eq!(m.worker_completed_timestamp.as_ref(), Some(&we_ts));
     let ms = |t: &Timestamp| t.seconds * 1000 + i64::from(t.nanos) / 1_000_000;
     assert_eq!(ms(&we_ts) - ms(&ws_ts), res.wall_time_ms as i64);
+}
+
+#[test]
+fn mark_tool_inputs_adds_node_property_and_worker_key() {
+    for enabled in [false, true] {
+        let server = FakeReapiServer::new();
+        let seen: Arc<std::sync::Mutex<Option<(Command, Directory)>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let seen2 = seen.clone();
+        server.set_executor(move |ctx| {
+            let root = Directory::decode(
+                &ctx.server
+                    .get_blob(ctx.action.input_root_digest.as_ref().unwrap())
+                    .unwrap(),
+            )
+            .unwrap();
+            *seen2.lock().unwrap() = Some((ctx.command.clone(), root));
+            Ok(ActionResult::default())
+        });
+        let ws = tmp("tool_inputs");
+        std::fs::write(ws.join("tool"), "t").unwrap();
+        std::fs::write(ws.join("i"), "x").unwrap();
+        std::fs::create_dir_all(ws.join("tdir")).unwrap();
+        std::fs::write(ws.join("tdir/lib"), "l").unwrap();
+        let mut s = spawn(&["tool", "--flag", "@i"], &["tool", "i", "tdir"], &["o"]);
+        s.tool_inputs.push(PathFragment::create("tool"));
+        s.tool_inputs.push(PathFragment::create("tdir"));
+        s.execution_info
+            .insert("supports-workers".into(), "1".into());
+        s.execution_info
+            .insert("requires-worker-protocol".into(), "json".into());
+        let flags: &[&str] = if enabled {
+            &["--experimental_remote_mark_tool_inputs"]
+        } else {
+            &[]
+        };
+        let r = runner(&server, true, flags, counting());
+        let _ = run(&r, &s, &ws);
+        let (cmd, root) = seen.lock().unwrap().clone().unwrap();
+        let tool = root.files.iter().find(|f| f.name == "tool").unwrap();
+        let other = root.files.iter().find(|f| f.name == "i").unwrap();
+        let names: Vec<_> = cmd
+            .platform
+            .iter()
+            .flat_map(|p| p.properties.iter().map(|p| p.name.as_str()))
+            .collect();
+        if enabled {
+            let np = tool.node_properties.as_ref().expect("tool marked");
+            assert_eq!(np.properties[0].name, "bazel_tool_input");
+            assert!(other.node_properties.is_none());
+            let lib = Directory::decode(
+                &server
+                    .get_blob(
+                        root.directories
+                            .iter()
+                            .find(|d| d.name == "tdir")
+                            .unwrap()
+                            .digest
+                            .as_ref()
+                            .unwrap(),
+                    )
+                    .unwrap(),
+            )
+            .unwrap();
+            assert!(
+                lib.files[0].node_properties.is_some(),
+                "children of directory tools are marked"
+            );
+            assert!(names.contains(&"persistentWorkerKey"), "{names:?}");
+            assert!(names.contains(&"persistentWorkerProtocol"), "{names:?}");
+        } else {
+            assert!(tool.node_properties.is_none());
+            assert!(!names.contains(&"persistentWorkerKey"));
+        }
+        let _ = std::fs::remove_dir_all(&ws);
+    }
 }

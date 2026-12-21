@@ -39,7 +39,7 @@ fn action_info(action: &Action, aspect: Option<&str>) -> Vec<u8> {
         let env = action
             .action_env
             .as_ref()
-            .map(|e| e.fixed_env())
+            .map(zel_util::action_env::ActionEnvironment::fixed_env)
             .unwrap_or(&action.env);
         for (name, value) in env {
             let mut variable = Vec::new();

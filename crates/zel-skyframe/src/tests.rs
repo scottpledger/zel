@@ -129,7 +129,7 @@ filegroup(name = "all_txt", srcs = glob(["*.txt"]))
     let r = evaluator.evaluate(std::slice::from_ref(&k));
     assert!(!r.has_error(), "{:?}", r.errors);
     let deps = evaluator.direct_deps(&k);
-    let dep_strs: Vec<String> = deps.iter().map(|d| d.to_string()).collect();
+    let dep_strs: Vec<String> = deps.iter().map(std::string::ToString::to_string).collect();
     assert!(
         dep_strs.iter().any(|d| d.contains("defs.bzl")),
         "bzl file is a dependency: {dep_strs:?}"
@@ -664,7 +664,7 @@ impl ActionRunner for FakeActions {
         let (srcs, gens) = self.graph.get(id)?;
         Some(ActionInputs {
             sources: srcs.iter().map(|s| rooted(&self.ws, s)).collect(),
-            generated: gens.iter().map(|g| g.to_string()).collect(),
+            generated: gens.iter().map(std::string::ToString::to_string).collect(),
         })
     }
     fn run(&self, id: &str) -> Result<String, String> {
@@ -1990,7 +1990,7 @@ fn watchfs_drop_closes_inotify_file_descriptor_without_leaking() {
     let count_inotify_fds = || {
         std::fs::read_dir("/proc/self/fd")
             .unwrap()
-            .filter_map(|e| e.ok())
+            .filter_map(std::result::Result::ok)
             .filter(|e| {
                 std::fs::read_link(e.path())
                     .map(|t| t.to_string_lossy().contains("inotify"))

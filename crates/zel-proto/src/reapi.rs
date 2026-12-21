@@ -16,7 +16,7 @@
 //! `google.bytestream`, `google.longrunning` and `google.rpc` messages used by Bazel's remote
 //! client. Field numbers follow `remote_execution.proto` in `third_party/remoteapis`.
 //!
-//! Messages are declared with the [`message!`] macro, which derives a proto3 encoder/decoder
+//! Messages are declared with the `message!` macro, which derives a proto3 encoder/decoder
 //! from a `number name: type` field list. Default-valued scalar fields are omitted on encode
 //! (canonical proto3 serialization, which is what Bazel's Java protobuf emits and therefore what
 //! Action/Command digests are computed over). Unknown fields are skipped on decode.
@@ -51,7 +51,7 @@ pub trait Message: Default + Sized {
     }
 }
 
-/// A protobuf field type usable inside [`message!`].
+/// A protobuf field type usable inside `message!`.
 pub trait Field {
     fn encode_field(&self, num: u32, buf: &mut Vec<u8>);
     fn decode_field(
@@ -234,6 +234,33 @@ message!(
 message!(
     /// `google.rpc.Status`.
     RpcStatus { 1 code: i32, 2 message: String, 3 details: Vec<AnyMsg> }
+);
+
+message!(
+    /// `build.bazel.remote.asset.v1.Qualifier`.
+    Qualifier { 1 name: String, 2 value: String }
+);
+message!(
+    /// `build.bazel.remote.asset.v1.FetchBlobRequest`.
+    FetchBlobRequest {
+        1 instance_name: String,
+        2 timeout: Option<Duration>,
+        3 oldest_content_accepted: Option<Timestamp>,
+        4 uris: Vec<String>,
+        5 qualifiers: Vec<Qualifier>,
+        6 digest_function: i32,
+    }
+);
+message!(
+    /// `build.bazel.remote.asset.v1.FetchBlobResponse`.
+    FetchBlobResponse {
+        1 status: Option<RpcStatus>,
+        2 uri: String,
+        3 qualifiers: Vec<Qualifier>,
+        4 expires_at: Option<Timestamp>,
+        5 blob_digest: Option<Digest>,
+        6 digest_function: i32,
+    }
 );
 
 message!(NodeProperty { 1 name: String, 2 value: String });

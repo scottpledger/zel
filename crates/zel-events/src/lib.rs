@@ -322,6 +322,8 @@ pub struct ActionInfo {
     pub tool_inputs: std::collections::BTreeSet<String>,
     /// For a `SymlinkAction`: `(input path, output path)`, as logged by the compact execution log.
     pub symlink: Option<(String, String)>,
+    /// Exec paths of the inputs that are unresolved symlinks (`Artifact.isSymlink`).
+    pub unresolved_symlinks: std::collections::BTreeSet<String>,
     /// The runfiles trees (`<executable>.runfiles`) of the tools of a spawn.
     pub runfiles_trees: Vec<RunfilesTreeInfo>,
 }
@@ -348,8 +350,8 @@ pub struct ActionResultInfo {
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
     pub error: Option<String>,
-    /// Bazel `SpawnResult.Status` name of the spawn (empty when it succeeded or none ran).
-    pub spawn_status: String,
+    /// Bazel `SpawnResult.Status` of the spawn (`None` when it succeeded or none ran).
+    pub spawn_status: Option<zel_util::spawn_status::SpawnFailureStatus>,
     /// Digest of the remote action of the spawn, if it ran or hit the cache remotely.
     pub spawn_digest: Option<(String, i64)>,
     /// Host that ran the spawn remotely.
