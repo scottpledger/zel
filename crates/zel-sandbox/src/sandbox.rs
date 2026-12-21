@@ -1959,13 +1959,14 @@ fn materialize_hardlinked_input(
     materialize_hardlinked_input_in(src, dest, force_copy_for_debug, &mut Vec::new())
 }
 
-/// `ancestors` holds the resolved directories being copied, so a link back to one of them (a
-/// cycle) is skipped instead of recursing forever.
+/// `ancestors` holds the (resolved source, destination) directories being copied. A link back to
+/// one of them (a cycle) is recreated as a relative symlink to that destination instead of
+/// recursing forever.
 fn materialize_hardlinked_input_in(
     src: &Path,
     dest: &Path,
     force_copy_for_debug: bool,
-    ancestors: &mut Vec<PathBuf>,
+    ancestors: &mut Vec<(PathBuf, PathBuf)>,
 ) -> io::Result<()> {
     let resolved = io_context(std::fs::canonicalize(src), "resolving sandbox input", src)?;
     let md = io_context(
@@ -1974,11 +1975,33 @@ fn materialize_hardlinked_input_in(
         &resolved,
     )?;
     if md.is_dir() {
-        if ancestors.contains(&resolved) {
+        if let Some((_, ancestor_dest)) = ancestors.iter().find(|(r, _)| *r == resolved) {
+            #[cfg(unix)]
+            {
+                let from = dest.parent().unwrap_or(dest);
+                let mut rel = PathBuf::new();
+                let common = from
+                    .components()
+                    .zip(ancestor_dest.components())
+                    .take_while(|(a, b)| a == b)
+                    .count();
+                for _ in from.components().skip(common) {
+                    rel.push("..");
+                }
+                for c in ancestor_dest.components().skip(common) {
+                    rel.push(c);
+                }
+                if rel.as_os_str().is_empty() {
+                    rel.push(".");
+                }
+                std::os::unix::fs::symlink(rel, dest)?;
+            }
+            #[cfg(not(unix))]
+            let _ = ancestor_dest;
             return Ok(());
         }
         std::fs::create_dir_all(dest)?;
-        ancestors.push(resolved.clone());
+        ancestors.push((resolved.clone(), dest.to_path_buf()));
         for entry in std::fs::read_dir(&resolved)? {
             let entry = entry?;
             let child_src = entry.path();
@@ -3857,6 +3880,11 @@ mod tests {
         std::os::unix::fs::symlink(&ext_dir, sb.join("dirlink")).unwrap();
         copy_external_symlinks(&sb, &sb).unwrap();
         assert_eq!(std::fs::read_to_string(sb.join("dirlink/f")).unwrap(), "f");
+        // The cyclic name is kept as a link back into the copy.
+        assert_eq!(
+            std::fs::read_to_string(sb.join("dirlink/loop/f")).unwrap(),
+            "f"
+        );
         assert!(!std::fs::symlink_metadata(sb.join("d/ext"))
             .unwrap()
             .is_symlink());
