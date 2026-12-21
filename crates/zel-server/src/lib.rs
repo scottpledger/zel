@@ -1800,13 +1800,12 @@ impl BlazeRuntime {
         config: &zel_analysis::BuildConfigurationKey,
         package_roots: &[zel_vfs::PathFragment],
         reporter: &Arc<zel_events::Reporter>,
-        implicit_labels: &std::collections::HashSet<String>,
+        top_level: &std::collections::HashSet<String>,
     ) -> Option<(
         exec_phase::PreparedExecution,
         Vec<u8>,
         skymeld::StreamingSession<'a>,
     )> {
-        let _ = implicit_labels;
         let execroot = execroot.clone();
         let cpu = config.cpu.as_str();
         let bin_dir = self.dirs.bazel_bin(cpu, &parsed.compilation_mode);
@@ -1852,7 +1851,7 @@ impl BlazeRuntime {
             &self.dirs.workspace_dir,
             &self.fs,
             reporter,
-            &std::collections::HashSet::new(),
+            top_level,
             &mut prep_stderr,
             &self.client_env(),
         )
@@ -2781,13 +2780,19 @@ impl BlazeRuntime {
             workspace_is_only_root,
             resolved_targets.len(),
         ) {
+            // `--auto_output_filter` is derived from the requested labels, which are known now.
+            let requested: std::collections::HashSet<String> = resolved_targets
+                .iter()
+                .map(|t| t.label().canonical_form())
+                .filter(|l| !implicit_labels.contains(l))
+                .collect();
             if let Some((prep, prep_stderr, session)) = self.start_streaming_execution(
                 &stream_execroot,
                 &parsed,
                 &config,
                 &package_roots,
                 reporter,
-                &implicit_labels,
+                &requested,
             ) {
                 // Actions start finishing before analysis completes, and their `ActionExecuted`
                 // events resolve the primary output under the execroot.

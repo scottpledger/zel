@@ -221,11 +221,8 @@ pub(crate) fn can_overlap(
     {
         return false;
     }
-    // The derived output filter needs the requested labels; sibling layouts re-link on every run.
-    let derived_filter = opt_last(parsed, "output_filter").is_none()
-        && opt_last(parsed, "auto_output_filter")
-            .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "packages" | "subpackages"));
-    if derived_filter || opt_bool(parsed, "experimental_sibling_repository_layout", false) {
+    // Sibling layouts re-link on every run.
+    if opt_bool(parsed, "experimental_sibling_repository_layout", false) {
         return false;
     }
     if !opt_bool(parsed, "build", true) || !opt_bool(parsed, "analyze", true) {
@@ -613,7 +610,7 @@ mod tests {
         assert!(!overlap("build", &["//a:b"], false));
         assert!(!overlap("build", &["--nobuild", "//a:b"], true));
         assert!(!overlap("build", &["--subcommands", "//a:b"], true));
-        assert!(!overlap(
+        assert!(overlap(
             "build",
             &["--auto_output_filter=packages", "//a:b"],
             true
