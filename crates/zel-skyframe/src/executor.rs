@@ -30,7 +30,6 @@ use crate::{
     PackagePieceFunction, PackagePieceValue, ProfilerSlot, SkyFunction, SkyFunctionError,
     SkyFunctionName, SkyKey, SkyValue, StringSkyValue, LOADING_OPTIONS_KEY,
 };
-use std::any::Any;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, RwLock};
 use zel_cmdline::PackageIdentifier;
@@ -544,11 +543,8 @@ pub struct ActionExecutionValue {
 }
 
 impl SkyValue for ActionExecutionValue {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
     fn eq_value(&self, other: &dyn SkyValue) -> bool {
-        other.as_any().downcast_ref::<Self>() == Some(self)
+        crate::sky_eq(self, other)
     }
 }
 
