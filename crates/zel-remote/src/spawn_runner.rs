@@ -1242,14 +1242,18 @@ impl RemoteSpawnRunner {
                         .is_some_and(|r| r.starts_with('/'))
             })
         };
+        // All kinds use the configured digest function, so the key doesn't depend on whether
+        // a tool is present locally or known only by its remote digest.
+        let hash_bytes =
+            |b: &[u8]| zel_util::from_hex(&self.opts.digest_fn.digest(b).hash).unwrap_or_default();
         let mut files = BTreeMap::new();
         for i in inputs.iter().filter(|i| is_tool(&i.path)) {
             let digest = match &i.kind {
                 InputKind::File { local, .. } => match std::fs::read(local) {
-                    Ok(b) => zel_util::sha256::digest(&b).to_vec(),
+                    Ok(b) => hash_bytes(&b),
                     Err(_) => return Ok(None),
                 },
-                InputKind::Bytes { data, .. } => zel_util::sha256::digest(data).to_vec(),
+                InputKind::Bytes { data, .. } => hash_bytes(data),
                 InputKind::Remote { digest, .. } => {
                     zel_util::from_hex(&digest.hash).unwrap_or_default()
                 }
