@@ -1112,7 +1112,7 @@ impl Rt {
                 continue;
             }
             if let Some(d) = &a.default {
-                a.default = Some(resolve_default(&a.kind, d)?);
+                a.default = Some(resolve_default(a.kind.as_str(), d)?);
             }
             out.push((n, a));
         }
@@ -1176,7 +1176,7 @@ impl Rt {
             (
                 "name".into(),
                 AttrDef {
-                    kind: "string".into(),
+                    kind: crate::model::AttrKind::String,
                     default: None,
                     mandatory: false,
                     values: vec![],
