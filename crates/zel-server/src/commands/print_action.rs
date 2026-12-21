@@ -385,15 +385,17 @@ impl BlazeRuntime {
                 .get_relative_str(label.name())
                 .path_string(),
         );
+        // The configuration's full output directory name (`<cpu>-<mode>[-<suffix>][-ST-<hash>]`),
+        // as in `BuildConfigurationValue.getOutputDirectoryName`.
+        let config_dir = self.dirs.output_path().get_relative_str(&config.mnemonic());
         let bin = if sibling {
             self.dirs
                 .output_path()
                 .get_relative_str(repo.name())
-                .get_relative_str(&format!("{}-{}", config.cpu, parsed.compilation_mode))
+                .get_relative_str(&config.mnemonic())
                 .get_relative_str("bin")
         } else {
-            self.dirs
-                .bazel_bin(config.cpu.as_str(), &parsed.compilation_mode)
+            config_dir.get_relative_str("bin")
         };
         let launcher = bin.get_relative_str(&format!("{rel}_mi/launcher"));
         let mut argv: Vec<String> = vec![launcher.path_string().to_string()];
