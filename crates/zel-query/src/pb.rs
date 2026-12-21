@@ -17,6 +17,7 @@
 //! (`--output=jsonproto`). Messages are assembled field-by-field by the formatters following
 //! `build.proto` / `analysis_v2.proto` numbering exactly.
 
+use std::fmt::Write as _;
 #[derive(Debug, Clone, PartialEq)]
 pub enum PbVal {
     Str(String),
@@ -212,11 +213,13 @@ impl Msg {
         for f in self.sorted() {
             match &f.val {
                 PbVal::Msg(m) => {
-                    out.push_str(&format!("{pad}{} {{\n", f.name));
+                    let _ = writeln!(out, "{pad}{} {{", f.name);
                     m.text_into(out, indent + 1);
-                    out.push_str(&format!("{pad}}}\n"));
+                    let _ = writeln!(out, "{pad}}}");
                 }
-                v => out.push_str(&format!("{pad}{}: {}\n", f.name, scalar_text(v))),
+                v => {
+                    let _ = writeln!(out, "{pad}{}: {}", f.name, scalar_text(v));
+                }
             }
         }
     }
@@ -225,11 +228,13 @@ impl Msg {
         for f in self.sorted() {
             match &f.val {
                 PbVal::Msg(m) => {
-                    out.push_str(&format!("{} {{ ", f.name));
+                    let _ = write!(out, "{} {{ ", f.name);
                     m.text_single(out);
                     out.push_str("} ");
                 }
-                v => out.push_str(&format!("{}: {} ", f.name, scalar_text(v))),
+                v => {
+                    let _ = write!(out, "{}: {} ", f.name, scalar_text(v));
+                }
             }
         }
     }
@@ -307,13 +312,21 @@ impl Msg {
 fn json_val(v: &PbVal, out: &mut String, indent: usize, pretty: bool) {
     match v {
         PbVal::Str(s) => out.push_str(&json_string(s)),
-        PbVal::Bytes(b) => out.push_str(&format!("\"{}\"", base64(b))),
+        PbVal::Bytes(b) => {
+            let _ = write!(out, "\"{}\"", base64(b));
+        }
         PbVal::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
         PbVal::Int32(i) => out.push_str(&i.to_string()),
         PbVal::Uint32(i) => out.push_str(&i.to_string()),
-        PbVal::Int64(i) => out.push_str(&format!("\"{i}\"")),
-        PbVal::Uint64(i) => out.push_str(&format!("\"{i}\"")),
-        PbVal::Enum(n, _) => out.push_str(&format!("\"{n}\"")),
+        PbVal::Int64(i) => {
+            let _ = write!(out, "\"{i}\"");
+        }
+        PbVal::Uint64(i) => {
+            let _ = write!(out, "\"{i}\"");
+        }
+        PbVal::Enum(n, _) => {
+            let _ = write!(out, "\"{n}\"");
+        }
         PbVal::Msg(m) => m.json_into(out, indent, pretty),
     }
 }
@@ -345,9 +358,13 @@ fn json_string(s: &str) -> String {
             '\t' => out.push_str("\\t"),
             '\u{08}' => out.push_str("\\b"),
             '\u{0C}' => out.push_str("\\f"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
             // `JsonFormat` prints through Gson's HTML-safe escaper.
-            '<' | '>' | '&' | '=' | '\'' => out.push_str(&format!("\\u{:04x}", c as u32)),
+            '<' | '>' | '&' | '=' | '\'' => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
             c => out.push(c),
         }
     }
@@ -408,7 +425,9 @@ fn text_string(b: &[u8]) -> String {
             b'\'' => out.push_str("\\'"),
             b'"' => out.push_str("\\\""),
             0x20..=0x7e => out.push(c as char),
-            _ => out.push_str(&format!("\\{:03o}", c)),
+            _ => {
+                let _ = write!(out, "\\{:03o}", c);
+            }
         }
     }
     out.push('"');

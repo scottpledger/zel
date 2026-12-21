@@ -31,6 +31,7 @@ use crate::priority::{OptionPriority, PriorityCategory};
 use crate::spellcheck::did_you_mean;
 use crate::types::{OptionType, OptionValue};
 use std::collections::{BTreeMap, HashSet};
+use std::fmt::Write as _;
 use zel_vfs::PathFragment;
 
 /// A skipped option token (e.g. Starlark flag `--//...` or `--@...`) recorded with priority
@@ -172,7 +173,7 @@ pub struct ParsedOccurrence {
 /// legacy `jobs` field. The authoritative evaluation of the raw flag string is `zel-exec`'s.
 fn default_jobs() -> usize {
     let cpus = std::thread::available_parallelism()
-        .map(|n| n.get())
+        .map(std::num::NonZero::get)
         .unwrap_or(1);
     cpus.clamp(1, zel_util::resource_converter::MAX_JOBS as usize)
 }
@@ -1040,7 +1041,7 @@ impl ParsedCommandOptions {
                 }
                 let mut msg = format!("Expected value after {raw_arg}");
                 if let Some(nxt) = args.get(i + 1).filter(|s| !s.starts_with('-')) {
-                    msg.push_str(&format!(". Did you mean {raw_arg}={nxt}?"));
+                    let _ = write!(msg, ". Did you mean {raw_arg}={nxt}?");
                 }
                 return Err(OptionsParsingError::new(msg));
             } else {
@@ -1732,9 +1733,8 @@ impl ParsedCommandOptions {
         let mut converted_policy: Vec<String> = Vec::new();
         for v in policy_values {
             match convert_option_with_home(v, def, self.user_home.as_deref())? {
-                OptionValue::List(items) if def.allow_multiple => {
-                    converted_policy.extend(items.iter().map(|i| i.to_string_repr()))
-                }
+                OptionValue::List(items) if def.allow_multiple => converted_policy
+                    .extend(items.iter().map(super::types::OptionValue::to_string_repr)),
                 other => converted_policy.push(other.to_string_repr()),
             }
         }
@@ -2228,7 +2228,7 @@ fn get_valid_option_names<'a>(
             storage.push(format!("--no{}", def.name));
         }
     }
-    storage.iter().map(|s| s.as_str()).collect()
+    storage.iter().map(std::string::String::as_str).collect()
 }
 
 #[cfg(test)]

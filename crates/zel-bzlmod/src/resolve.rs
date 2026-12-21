@@ -468,7 +468,7 @@ impl Ctx<'_> {
         // Unit tests build registries that only hold the modules under test; they keep the lenient
         // behaviour (dependencies the registries do not know are dropped) unless `STRICT_BAZEL_TOOLS` is set.
         #[cfg(test)]
-        if !STRICT_BAZEL_TOOLS.with(|h| h.get()) {
+        if !STRICT_BAZEL_TOOLS.with(std::cell::Cell::get) {
             let urls = self.default_registry_urls();
             let mut keep = Vec::new();
             for (n, k) in std::mem::take(&mut m.deps) {
@@ -505,7 +505,7 @@ impl Ctx<'_> {
         // Hermetic unit tests (no network) drop bazel_tools' own extension repositories
         // (remote_coverage_tools downloads an archive); see `HERMETIC_BAZEL_TOOLS`.
         #[cfg(test)]
-        if HERMETIC_BAZEL_TOOLS.with(|h| h.get()) {
+        if HERMETIC_BAZEL_TOOLS.with(std::cell::Cell::get) {
             m.extension_usages.clear();
         }
         m.execution_platforms_to_register.clear();
@@ -984,7 +984,7 @@ fn discover(ctx: &mut Ctx, root: &InterimModule) -> Result<Discovered, ResolveEr
                     chain.reverse();
                     let chain_s = chain
                         .iter()
-                        .map(|c| c.to_string())
+                        .map(std::string::ToString::to_string)
                         .collect::<Vec<_>>()
                         .join(" -> ");
                     ResolveError {
@@ -1257,7 +1257,7 @@ fn select(
                         from.map(|f| f.to_string()).unwrap_or_default(),
                         key,
                         key.name,
-                        versions.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(", ")
+                        versions.iter().map(std::string::ToString::to_string).collect::<Vec<_>>().join(", ")
                     ));
                 }
             }
@@ -1479,7 +1479,7 @@ pub fn resolve(opts: &ResolveOptions) -> Result<Resolution, ResolveError> {
                     "For repository '{}', the root module requires module version {}, but got {} in the resolved dependency graph. Please update the version in your MODULE.bazel or set --check_direct_dependencies=off",
                     rn,
                     dk,
-                    resolved.map(|k| k.to_string()).unwrap_or_else(|| "null".into())
+                    resolved.map(std::string::ToString::to_string).unwrap_or_else(|| "null".into())
                 );
                 if opts.check_direct_dependencies == CheckMode::Warning {
                     ctx.warnings.push(msg);
@@ -1560,7 +1560,7 @@ pub fn resolve(opts: &ResolveOptions) -> Result<Resolution, ResolveError> {
                     .known_hashes
                     .as_ref()
                     .and_then(|kh| kh.get(&source_url))
-                    .is_some_and(|h| h.is_some());
+                    .is_some_and(std::option::Option::is_some);
                 if is_source_locked {
                     None
                 } else {

@@ -511,14 +511,14 @@ impl RepositoryMapping {
         if max_dist == 0 {
             return String::new();
         }
-        let req_lower: Vec<char> = requested.chars().flat_map(|c| c.to_lowercase()).collect();
+        let req_lower: Vec<char> = requested.chars().flat_map(char::to_lowercase).collect();
         let mut best_dist = max_dist + 1;
         let mut best: Option<&str> = None;
         for (cand, _) in self.entries() {
             if cand.is_empty() || cand == requested {
                 continue;
             }
-            let cand_lower: Vec<char> = cand.chars().flat_map(|c| c.to_lowercase()).collect();
+            let cand_lower: Vec<char> = cand.chars().flat_map(char::to_lowercase).collect();
             if req_lower.len().abs_diff(cand_lower.len()) >= best_dist {
                 continue;
             }

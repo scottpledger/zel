@@ -65,7 +65,7 @@ pub fn convenience_links(req: &SymlinkRequest) -> Vec<(String, String)> {
 fn links_with_kind(req: &SymlinkRequest) -> Vec<(String, String, bool)> {
     let prefix = req
         .symlink_prefix
-        .map(|s| s.to_string())
+        .map(std::string::ToString::to_string)
         .unwrap_or_else(|| format!("{}-", req.product_name));
     if !prefix_creates_links(&prefix) {
         return Vec::new();

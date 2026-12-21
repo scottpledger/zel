@@ -479,8 +479,8 @@ fn java_uri_parse(input: &str) -> Result<(Option<String>, bool), String> {
         while i < to {
             let c = input[i..].chars().next().unwrap();
             if c == '%' {
-                if !(b.get(i + 1).is_some_and(|x| x.is_ascii_hexdigit())
-                    && b.get(i + 2).is_some_and(|x| x.is_ascii_hexdigit()))
+                if !(b.get(i + 1).is_some_and(u8::is_ascii_hexdigit)
+                    && b.get(i + 2).is_some_and(u8::is_ascii_hexdigit))
                 {
                     return Err(format!("Malformed escape pair at index {i}"));
                 }
@@ -985,7 +985,11 @@ impl Registry {
                     ),
                     (
                         "remote_patch_strip".into(),
-                        AttrVal::Int(sj.get("patch_strip").and_then(|v| v.as_i64()).unwrap_or(0)),
+                        AttrVal::Int(
+                            sj.get("patch_strip")
+                                .and_then(super::json::Json::as_i64)
+                                .unwrap_or(0),
+                        ),
                     ),
                 ];
                 if let Some(t) = s("archive_type").filter(|t| !t.is_empty()) {
@@ -1072,9 +1076,12 @@ impl Registry {
                 }
                 let init_submodules = sj
                     .get("init_submodules")
-                    .and_then(|v| v.as_bool())
+                    .and_then(super::json::Json::as_bool)
                     .unwrap_or(false);
-                let verbose = sj.get("verbose").and_then(|v| v.as_bool()).unwrap_or(false);
+                let verbose = sj
+                    .get("verbose")
+                    .and_then(super::json::Json::as_bool)
+                    .unwrap_or(false);
                 attrs.push(("init_submodules".into(), AttrVal::Bool(init_submodules)));
                 attrs.push((
                     "recursive_init_submodules".into(),
@@ -1092,7 +1099,11 @@ impl Registry {
                 attrs.push(("remote_patches".into(), AttrVal::Dict(patches_of(&sj)?)));
                 attrs.push((
                     "remote_patch_strip".into(),
-                    AttrVal::Int(sj.get("patch_strip").and_then(|v| v.as_i64()).unwrap_or(0)),
+                    AttrVal::Int(
+                        sj.get("patch_strip")
+                            .and_then(super::json::Json::as_i64)
+                            .unwrap_or(0),
+                    ),
                 ));
                 Ok(RepoSpec::new(GIT_BZL, "git_repository", attrs))
             }

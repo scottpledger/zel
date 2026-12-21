@@ -216,7 +216,7 @@ impl ModOptions {
             }
             // Each element may itself be comma-separated; empty list elements are dropped here
             // (empty-element errors are reported when the list is parsed).
-            Some(if raw.iter().all(|r| r.is_empty()) {
+            Some(if raw.iter().all(std::string::String::is_empty) {
                 vec![]
             } else {
                 raw.iter()
@@ -767,7 +767,7 @@ fn run_mod_inner(
             if keys.len() > 1 {
                 return Err(bad_args(format!(
                     "The --base_module option can only specify exactly one module version, choose one of: {}.",
-                    keys.iter().map(|k| k.to_string()).collect::<Vec<_>>().join(", ")
+                    keys.iter().map(std::string::ToString::to_string).collect::<Vec<_>>().join(", ")
                 )));
             }
             Ok(keys.into_iter().next().unwrap())

@@ -197,7 +197,12 @@ pub(crate) fn regex_filter(input: &str) -> Result<(), OptionsParsingError> {
         }
     }
     pieces.push(cur);
-    while pieces.len() > 1 && pieces.last().map(|p| p.is_empty()).unwrap_or(false) {
+    while pieces.len() > 1
+        && pieces
+            .last()
+            .map(std::string::String::is_empty)
+            .unwrap_or(false)
+    {
         pieces.pop();
     }
     if input.is_empty() {
@@ -425,7 +430,7 @@ fn enum_convert(type_name: &str, values: &[&str], input: &str) -> Result<(), Opt
         return Ok(());
     }
     let lower: Vec<String> = values.iter().map(|v| v.to_ascii_lowercase()).collect();
-    let refs: Vec<&str> = lower.iter().map(|s| s.as_str()).collect();
+    let refs: Vec<&str> = lower.iter().map(std::string::String::as_str).collect();
     Err(err(format!(
         "Not a valid {type_name}: '{input}' (should be {})",
         join_english_list(&refs)
@@ -869,7 +874,12 @@ fn mount_pair(raw: &str) -> R {
         }
     }
     pieces.push(cur);
-    while pieces.len() > 1 && pieces.last().map(|p| p.is_empty()).unwrap_or(false) {
+    while pieces.len() > 1
+        && pieces
+            .last()
+            .map(std::string::String::is_empty)
+            .unwrap_or(false)
+    {
         pieces.pop(); // Java drops trailing empty strings
     }
     for p in &pieces {
@@ -949,7 +959,7 @@ fn dotted_version(raw: &str) -> R {
         {
             return Err(illegal());
         }
-        let lead_len = comp.bytes().take_while(|c| c.is_ascii_digit()).count();
+        let lead_len = comp.bytes().take_while(u8::is_ascii_digit).count();
         if comp[..lead_len].parse::<i32>().is_err() {
             return Err(illegal());
         }
@@ -979,7 +989,7 @@ fn label_list(raw: &str) -> R {
 /// `CoreOptionConverters.LabelMapConverter`.
 fn label_map(raw: &str) -> R {
     let mut seen: Vec<String> = Vec::new();
-    for entry in raw.split(',').map(|e| e.trim()).filter(|e| !e.is_empty()) {
+    for entry in raw.split(',').map(str::trim).filter(|e| !e.is_empty()) {
         let key = match entry.find('=') {
             None => entry.to_string(),
             Some(i) => {

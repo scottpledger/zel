@@ -186,8 +186,8 @@ fn policy_for_command(p: &InvocationPolicy, command: &str) -> InvocationPolicy {
 
 fn walk_license_files(dir: &std::path::Path, file_names: &[&str], stdout: &mut Vec<u8>) {
     if let Ok(entries) = std::fs::read_dir(dir) {
-        let mut sorted_entries: Vec<_> = entries.filter_map(|e| e.ok()).collect();
-        sorted_entries.sort_by_key(|e| e.file_name());
+        let mut sorted_entries: Vec<_> = entries.filter_map(std::result::Result::ok).collect();
+        sorted_entries.sort_by_key(std::fs::DirEntry::file_name);
         for entry in sorted_entries {
             let path = entry.path();
             // Don't follow directory symlinks (cycle risk); `DirEntry::file_type` doesn't follow them.
@@ -429,18 +429,12 @@ impl BlazeRuntime {
                 return ExitCode::COMMAND_LINE_ERROR;
             }
         };
-        let for_command = parsed_cmd
-            .get_str("for_command")
-            .unwrap_or("build")
-            .to_string();
-        let policy_arg = parsed_cmd
-            .get_str("invocation_policy")
-            .unwrap_or("")
-            .to_string();
-        let canonicalize_policy = parsed_cmd.get_bool("canonicalize_policy").unwrap_or(false);
-        let include_defaults = parsed_cmd
-            .get_bool("experimental_include_default_values")
-            .unwrap_or(true);
+        let zel_options::typed::CanonicalizeFlagsOptions {
+            for_command,
+            invocation_policy: policy_arg,
+            canonicalize_policy,
+            include_default_values: include_defaults,
+        } = zel_options::typed::CanonicalizeFlagsOptions::from_parsed(&parsed_cmd);
         const BAZEL_COMMAND_ORDER: &[&str] = &[
             "mobile-install",
             "fetch",

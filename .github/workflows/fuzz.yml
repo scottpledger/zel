@@ -1,0 +1,51 @@
+name: Fuzz
+
+# Not a PR gate: fuzzing needs nightly + libFuzzer and is time-boxed. Runs weekly and on demand;
+# a found crash fails the job and uploads the reproducer.
+on:
+  schedule:
+    - cron: "0 5 * * 1"
+  workflow_dispatch:
+    inputs:
+      seconds:
+        description: Seconds to fuzz each target
+        default: "300"
+  pull_request:
+    paths:
+      - "fuzz/**"
+      - ".github/workflows/fuzz.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  fuzz:
+    name: Fuzz ${{ matrix.target }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [archive_extract, codecs, netrc]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: fuzz
+          key: fuzz-v1
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo install cargo-fuzz --locked --version 0.13.2
+      - name: Fuzz
+        working-directory: fuzz
+        env:
+          SECONDS_PER_TARGET: ${{ github.event.inputs.seconds || (github.event_name == 'pull_request' && '30') || '300' }}
+        run: >-
+          cargo fuzz run ${{ matrix.target }} --
+          -max_total_time=$SECONDS_PER_TARGET -max_len=65536 -rss_limit_mb=2048
+      - name: Upload reproducer
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-artifacts-${{ matrix.target }}
+          path: fuzz/artifacts/${{ matrix.target }}

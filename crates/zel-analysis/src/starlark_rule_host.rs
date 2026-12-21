@@ -127,7 +127,7 @@ fn dispatch(
         return Ok(Value::Tuple(zel_packages::provider::external_proto_infos()));
     }
     if name.starts_with("call:") && name != "call:provider" && name != "call:provider_raw" {
-        return err(format!("'{}' object is not callable", pos.first().map(|v| v.type_name()).unwrap_or("host_object")));
+        return err(format!("'{}' object is not callable", pos.first().map(zel_starlark::Value::type_name).unwrap_or("host_object")));
     }
     if name == "config_common.toolchain_type" {
         check_kwargs("toolchain_type", &pos, &kw, &["name", "mandatory"])?;

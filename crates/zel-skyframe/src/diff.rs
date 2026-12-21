@@ -156,7 +156,7 @@ impl Default for StatDiffAwareness {
     fn default() -> Self {
         Self {
             threads: std::thread::available_parallelism()
-                .map(|n| n.get())
+                .map(std::num::NonZero::get)
                 .unwrap_or(4)
                 .min(16),
         }

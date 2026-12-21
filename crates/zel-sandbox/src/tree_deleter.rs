@@ -71,7 +71,11 @@ impl AsyncTreeDeleter {
             threads > 0,
             "Use synchronous deletion if no async behavior is desired"
         );
-        let mut st = self.state.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut st = self
+            .state
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         st.max_threads = threads;
         self.spawn_workers(&mut st);
     }
@@ -93,7 +97,10 @@ impl AsyncTreeDeleter {
     fn worker(state: Arc<(Mutex<State>, Condvar)>) {
         loop {
             let path = {
-                let mut st = state.0.lock().unwrap_or_else(|e| e.into_inner());
+                let mut st = state
+                    .0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 match st.queue.pop_front() {
                     Some(p) if st.live <= st.max_threads => Some(p),
                     Some(p) => {
@@ -127,7 +134,7 @@ impl AsyncTreeDeleter {
             let mut created = self
                 .trash_base_created
                 .lock()
-                .unwrap_or_else(|e| e.into_inner());
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if !*created {
                 match std::fs::create_dir(&self.trash_base) {
                     Ok(()) => {}
@@ -151,7 +158,11 @@ impl AsyncTreeDeleter {
             );
             return crate::delete_tree(path);
         }
-        let mut st = self.state.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut st = self
+            .state
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if st.shutdown {
             drop(st);
             return crate::delete_tree(&trash_path);
@@ -164,7 +175,9 @@ impl AsyncTreeDeleter {
     /// Blocks until every queued deletion has finished (without refusing further async work).
     pub fn wait_idle(&self) {
         let (lock, cv) = &*self.state;
-        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut st = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.spawn_workers(&mut st);
         loop {
             if st.live == 0 {
@@ -178,20 +191,28 @@ impl AsyncTreeDeleter {
                                 p.display()
                             );
                         }
-                        st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        st = lock
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
                         continue;
                     }
                     None => return,
                 }
             }
-            st = cv.wait(st).unwrap_or_else(|e| e.into_inner());
+            st = cv
+                .wait(st)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
         }
     }
 
     /// Blocks until every pending deletion has finished, then refuses further async work.
     pub fn shutdown(&self) {
         {
-            let mut st = self.state.0.lock().unwrap_or_else(|e| e.into_inner());
+            let mut st = self
+                .state
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             st.shutdown = true;
         }
         self.wait_idle();
@@ -212,7 +233,7 @@ fn registry() -> std::sync::MutexGuard<'static, Registry> {
     SHARED
         .get_or_init(|| Mutex::new(Registry::default()))
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// `SandboxModule.beforeCommand`: the server-wide deleter. Reused while the trash base is the

@@ -452,6 +452,9 @@ pub struct ReapiConfig {
     /// `--remote_grpc_download_idle_timeout`: max gap between `ByteStream.Read` responses
     /// (zero disables).
     pub download_idle_timeout: Duration,
+    /// `--remote_grpc_service_config` replaces the `--remote_timeout` deadline with the
+    /// channel's per-method timeouts.
+    pub service_config_timeouts: bool,
     pub retry: RetryPolicy,
     pub tool_invocation_id: String,
     pub correlated_invocations_id: String,
@@ -471,6 +474,7 @@ impl Default for ReapiConfig {
             digest_fn: DigestFn::Sha256,
             timeout: Duration::from_secs(60),
             download_idle_timeout: Duration::from_secs(60),
+            service_config_timeouts: false,
             retry: RetryPolicy::default(),
             tool_invocation_id: String::new(),
             correlated_invocations_id: String::new(),
@@ -554,7 +558,7 @@ impl ReapiClient {
             configuration_id: String::new(),
         };
         CallOptions {
-            timeout: if with_timeout {
+            timeout: if with_timeout && !self.cfg.service_config_timeouts {
                 Some(self.cfg.timeout)
             } else {
                 None
@@ -579,6 +583,28 @@ impl ReapiClient {
         let opts = self.opts(meta, true);
         let resp = self.cfg.retry.run(|| ch.unary(method, &bytes, &opts))?;
         Ok(R::decode(&resp)?)
+    }
+
+    /// A unary call on a channel other than the cache's (for example the Remote Asset endpoint),
+    /// with this client's retry policy and request metadata plus `extra_metadata`.
+    pub fn call_unary<M: Message, R: Message>(
+        &self,
+        ch: &Channel,
+        method: &str,
+        req: &M,
+        meta: &ActionMeta,
+        extra_metadata: &[(String, String)],
+    ) -> Result<R> {
+        let bytes = req.encode_to_vec();
+        let mut opts = self.opts(meta, true);
+        opts.metadata.extend(extra_metadata.iter().cloned());
+        let resp = self.cfg.retry.run(|| ch.unary(method, &bytes, &opts))?;
+        Ok(R::decode(&resp)?)
+    }
+
+    /// The channel of the cache endpoint.
+    pub fn cache_channel(&self) -> &Arc<Channel> {
+        &self.cache
     }
 
     fn exec_channel(&self) -> Result<&Arc<Channel>> {

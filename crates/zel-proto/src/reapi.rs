@@ -236,6 +236,33 @@ message!(
     RpcStatus { 1 code: i32, 2 message: String, 3 details: Vec<AnyMsg> }
 );
 
+message!(
+    /// `build.bazel.remote.asset.v1.Qualifier`.
+    Qualifier { 1 name: String, 2 value: String }
+);
+message!(
+    /// `build.bazel.remote.asset.v1.FetchBlobRequest`.
+    FetchBlobRequest {
+        1 instance_name: String,
+        2 timeout: Option<Duration>,
+        3 oldest_content_accepted: Option<Timestamp>,
+        4 uris: Vec<String>,
+        5 qualifiers: Vec<Qualifier>,
+        6 digest_function: i32,
+    }
+);
+message!(
+    /// `build.bazel.remote.asset.v1.FetchBlobResponse`.
+    FetchBlobResponse {
+        1 status: Option<RpcStatus>,
+        2 uri: String,
+        3 qualifiers: Vec<Qualifier>,
+        4 expires_at: Option<Timestamp>,
+        5 blob_digest: Option<Digest>,
+        6 digest_function: i32,
+    }
+);
+
 message!(NodeProperty { 1 name: String, 2 value: String });
 message!(NodeProperties {
     1 properties: Vec<NodeProperty>,

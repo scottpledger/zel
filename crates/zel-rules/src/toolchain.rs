@@ -16,6 +16,7 @@
 //! `SingleToolchainResolutionFunction`, `PlatformLookupUtil`).
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::sync::Arc;
 use zel_analysis::starlark_rule::{mk_dict, provider_instance, DepResolver};
 use zel_analysis::{BuildConfigurationKey, ConfiguredTarget, DefaultInfo};
@@ -943,7 +944,7 @@ fn check_toolchain_candidate(
                 tc.label.canonical_form(),
                 list_labels(f.get("exec_compatible_with"))
                     .iter()
-                    .map(|l| l.canonical_form())
+                    .map(zel_cmdline::Label::canonical_form)
                     .collect::<Vec<_>>(),
                 use_target_exec,
                 constraint_summary(ep)
@@ -962,7 +963,7 @@ fn check_toolchain_candidate(
                 tc.label.canonical_form(),
                 list_labels(f.get("target_compatible_with"))
                     .iter()
-                    .map(|l| l.canonical_form())
+                    .map(zel_cmdline::Label::canonical_form)
                     .collect::<Vec<_>>(),
                 constraint_summary(target)
             )
@@ -1350,18 +1351,19 @@ fn resolve_toolchains_lazy_impl(
         let log = TOOLCHAIN_DEBUG_LOG
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        missing_descriptions.push_str(&format!(
+        let _ = write!(
+            missing_descriptions,
             "\nZEL_TOOLCHAIN_DEBUG ({} entries):\n{}",
             log.len(),
             log.join("\n")
-        ));
+        );
     }
     Err(format!(
         "While resolving toolchains for target {}: No matching toolchains found for target platform {}:\n{}\nTo debug, rerun with --toolchain_resolution_debug='{}'\n",
         owner.canonical_form(),
         tp_label,
         missing_descriptions,
-        missing_for_all.iter().map(|t| t.canonical_form()).collect::<Vec<_>>().join("|")
+        missing_for_all.iter().map(zel_cmdline::Label::canonical_form).collect::<Vec<_>>().join("|")
     ))
 }
 
@@ -1524,17 +1526,18 @@ pub fn resolve_toolchains(
         let log = TOOLCHAIN_DEBUG_LOG
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        missing_descriptions.push_str(&format!(
+        let _ = write!(
+            missing_descriptions,
             "\nZEL_TOOLCHAIN_DEBUG ({} entries):\n{}",
             log.len(),
             log.join("\n")
-        ));
+        );
     }
     Err(format!(
         "While resolving toolchains for target {}: No matching toolchains found for target platform {}:\n{}\nTo debug, rerun with --toolchain_resolution_debug='{}'\n",
         owner.canonical_form(),
         tp_label,
         missing_descriptions,
-        missing_for_all.iter().map(|t| t.canonical_form()).collect::<Vec<_>>().join("|")
+        missing_for_all.iter().map(zel_cmdline::Label::canonical_form).collect::<Vec<_>>().join("|")
     ))
 }

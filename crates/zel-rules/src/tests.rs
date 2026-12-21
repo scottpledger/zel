@@ -1994,7 +1994,7 @@ test_suite(name = "nested", tests = [":all", ":t1"])
     ]);
     let r = ws.resolver();
     let names = |l: &str, f: &[&str]| -> Vec<String> {
-        let f: Vec<String> = f.iter().map(|s| s.to_string()).collect();
+        let f: Vec<String> = f.iter().map(std::string::ToString::to_string).collect();
         let mut v: Vec<String> = r
             .expand_test_suites(&Label::parse_canonical(l).unwrap(), &f)
             .unwrap()
@@ -3730,7 +3730,7 @@ alias(name = "a2", actual = ":a1")
         .unwrap()
         .elements
         .iter()
-        .map(|v| v.to_string())
+        .map(std::string::ToString::to_string)
         .collect();
     assert_eq!(chain_labels, vec!["@@//:a2", "@@//:a1"]);
     // Actual's actions remain reachable on the resolved target graph.
