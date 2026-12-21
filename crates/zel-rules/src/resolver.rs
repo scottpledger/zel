@@ -2642,6 +2642,69 @@ pub(crate) fn validate_execution_property_groups(
     Ok(())
 }
 
+impl TargetResolver {
+    /// `CommonPrerequisiteValidator.validateDirectPrerequisiteForDeprecation`: a rule warning when
+    /// a rule that is not itself deprecated depends, from another package, on a deprecated rule
+    /// (or on an output file of one).
+    fn warn_if_deprecated_prerequisite(&self, consumer: &RuleInstance, dep: &ConfiguredTarget) {
+        use zel_packages::attr::AttrValue;
+        let deprecation_of = |r: &RuleInstance| match r.extra.attr_values.get("deprecation") {
+            Some(AttrValue::Str(d)) => Some(d.clone()),
+            _ => None,
+        };
+        if deprecation_of(consumer).is_some() {
+            return;
+        }
+        let target_label = dep.dependency_label();
+        if target_label.package_identifier() == consumer.label.package_identifier() {
+            return;
+        }
+        let Ok(pkg) = self.loader.load_package(target_label.package_identifier()) else {
+            return;
+        };
+        let (generating, rule) = match pkg.targets.get(target_label.name()) {
+            Some(zel_packages::Target::Rule(r)) => (None, r),
+            Some(zel_packages::Target::OutputFile {
+                generating_rule, ..
+            }) => match pkg.targets.get(generating_rule.name()) {
+                Some(zel_packages::Target::Rule(r)) => (Some(generating_rule.clone()), r),
+                _ => return,
+            },
+            _ => return,
+        };
+        let Some(msg) = deprecation_of(rule) else {
+            return;
+        };
+        let loc = consumer
+            .extra
+            .location
+            .clone()
+            .map(|l| format!("{l}: "))
+            .unwrap_or_default();
+        let head = format!(
+            "WARNING: {loc}in {} rule {}: target '{}' depends on",
+            consumer.rule_class,
+            consumer.label.canonical_form(),
+            consumer.label.canonical_form()
+        );
+        let warning = match generating {
+            Some(g) => format!(
+                "{head} the output file {} of a deprecated rule {}': {msg}",
+                target_label.canonical_form(),
+                g.canonical_form()
+            ),
+            None => format!(
+                "{head} deprecated target '{}': {msg}",
+                target_label.canonical_form()
+            ),
+        };
+        let mut warnings = self.warnings.lock().unwrap();
+        if !warnings.contains(&warning) {
+            warnings.push(warning);
+        }
+    }
+}
+
 impl DepResolver for TargetResolver {
     fn check_rule_allowlists(&self, rule: &RuleInstance) -> Result<(), String> {
         self.evaluate_rule_allowlists(rule)
@@ -3099,6 +3162,9 @@ impl DepResolver for TargetResolver {
             let st = self.stack.lock().unwrap();
             (st.last().cloned(), st.len())
         };
+        // `RuleContext.Builder.forAspect()`: edges requested by an aspect never warn about
+        // deprecation (the base target already did).
+        let mut for_aspect = false;
         if let Some(owner) = stack_owner {
             {
                 let mut e = self.edges.lock().unwrap();
@@ -3114,6 +3180,7 @@ impl DepResolver for TargetResolver {
                 let ao = self.aspect_owners.lock().unwrap();
                 matches!(ao.last(), Some((_, depth)) if stack_depth == *depth)
             };
+            for_aspect = in_aspect;
             if !in_aspect && !attr.starts_with('[') && !attr.starts_with('$') {
                 let mut pe = self.prerequisite_edges.lock().unwrap();
                 let v = pe.entry(owner.clone()).or_default();
@@ -3416,6 +3483,9 @@ impl DepResolver for TargetResolver {
                 consumer.label.canonical_form(),
                 dep.describe_with_aliases(false)
             ));
+        }
+        if !for_aspect {
+            self.warn_if_deprecated_prerequisite(consumer, dep);
         }
         let enforce_constraints = self
             .stack_cfg
