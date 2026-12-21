@@ -306,6 +306,7 @@ rust_library(
         ":zel_starlark",
         ":zel_util",
         ":zel_vfs",
+        "@crates//:thiserror",
     ],
 )
 
