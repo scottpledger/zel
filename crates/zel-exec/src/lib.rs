@@ -3036,6 +3036,23 @@ fn execute_action_with_rewind(
     // Cache check (`ActionCacheChecker.mustExecute`): every output must exist and match the
     // recorded digest, and the action key / inputs (incl. discovered inputs) must be unchanged.
     if let Some(primary) = outputs.first() {
+        // Remote-only outputs recorded by an earlier server are trusted again while their lease
+        // lasts (`ActionCacheChecker` honoring the expiration time of remote metadata).
+        let mut restored_remote = 0;
+        if let (Some(r), Some(e)) = (
+            remote_runner,
+            action_cache.get_entry(primary.exec_path.path_string()),
+        ) {
+            if e.action_key == action_key && !e.remote_outputs.is_empty() {
+                let absent: BTreeMap<_, _> = e
+                    .remote_outputs
+                    .iter()
+                    .filter(|(p, _)| fs.stat(&execroot.get_relative_str(p), false).is_err())
+                    .map(|(p, o)| (p.clone(), o.clone()))
+                    .collect();
+                restored_remote = r.restore_remote_outputs(&absent);
+            }
+        }
         let current: Vec<(String, Option<String>)> = outputs
             .iter()
             .map(|o| (o.exec_path.path_string().to_string(), out_digest(o)))
@@ -3052,7 +3069,40 @@ fn execute_action_with_rewind(
             && reason == MustExecuteReason::UpToDate
         {
             action_cache.account_hit();
+            // Leases extended since the entry was written are persisted with it
+            // (`RemoteLeaseExtension.extendLeaseForAction` updating the action cache).
+            if let Some(r) = remote_runner {
+                if let Some(mut e) = action_cache.get_entry(primary.exec_path.path_string()) {
+                    if !e.remote_outputs.is_empty() {
+                        let fresh = r.persisted_remote_outputs(
+                            outputs.iter().map(|o| o.exec_path.path_string()),
+                        );
+                        let mut changed = false;
+                        for (p, o) in e.remote_outputs.iter_mut() {
+                            if let Some(f) = fresh.get(p) {
+                                if f.hash == o.hash && f.expires_at_ms > o.expires_at_ms {
+                                    o.expires_at_ms = f.expires_at_ms;
+                                    changed = true;
+                                }
+                            }
+                        }
+                        if changed {
+                            action_cache.put_entry(primary.exec_path.path_string(), e);
+                        }
+                    }
+                }
+            }
             return Ok(ActionExecutionOutcome::ok(true));
+        }
+        // The action is going to run (`--check_up_to_date` never runs it): outputs restored from the persisted entry are stale.
+        if restored_remote > 0 && !opts.check_up_to_date {
+            if let Some(r) = remote_runner {
+                let stale: Vec<String> = outputs
+                    .iter()
+                    .map(|o| o.exec_path.path_string().to_string())
+                    .collect();
+                r.invalidate_outputs(&stale);
+            }
         }
         // `ActionCacheChecker.mustExecute` miss accounting. An up-to-date entry held back only
         // by missing generated inputs is rewound, not a miss.
@@ -5107,6 +5157,13 @@ fn execute_action_with_rewind(
                     md_digest: recorded_md,
                     files,
                     discovered_inputs: discovered,
+                    remote_outputs: remote_runner
+                        .map(|r| {
+                            r.persisted_remote_outputs(
+                                outputs.iter().map(|o| o.exec_path.path_string()),
+                            )
+                        })
+                        .unwrap_or_default(),
                 },
             );
         }

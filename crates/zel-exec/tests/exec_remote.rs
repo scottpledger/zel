@@ -1493,6 +1493,100 @@ fn bwob_zero_remote_cache_ttl_succeeds_post_execution_and_reexecutes_next_invoca
 }
 
 #[test]
+fn persisted_remote_outputs_survive_a_server_restart_until_their_lease_expires() {
+    use zel_analysis::{ActionAnalysisMetadata, Artifact};
+    use zel_cmdline::Label;
+    use zel_exec::action_cache::CompactPersistentActionCache;
+    use zel_exec::{execute_action_with, ExecOptions};
+
+    let root = tmp("persisted_remote_outputs");
+    let server = FakeReapiServer::new();
+    install_executor(&server, "from-remote", 0);
+    let opts = StrategyOptions {
+        spawn_strategy: vec!["remote".into()],
+        ..Default::default()
+    };
+    let owner = Label::parse_canonical("//t:t").unwrap();
+    let out_art = Artifact::derived(
+        "k8-fastbuild",
+        PathFragment::create("out/a.txt"),
+        owner.clone(),
+    );
+    let action = ActionAnalysisMetadata::SpawnAction {
+        execution_platform: None,
+        owner,
+        mnemonic: "Gen".into(),
+        progress_message: "Doing Gen //t:t".into(),
+        argv: vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            format!("echo from-local > {}", out_art.exec_path),
+        ],
+        env: BTreeMap::new(),
+        inherited_env: Default::default(),
+        unset_env: Default::default(),
+        inputs: vec![],
+        outputs: vec![out_art.clone()],
+        execution_info: BTreeMap::new(),
+        tools: Vec::new(),
+        java_compile: None,
+        deferred_command_line: None,
+        resource_set: Default::default(),
+        execute_unconditionally: false,
+        owner_is_tool: false,
+        unused_inputs_list: None,
+    };
+    let key = out_art.exec_path.path_string();
+    let fs = LocalFileSystem::default();
+    let er = execroot(&root);
+    let exec_opts = |ttl: &str| ExecOptions {
+        runtime: Some(runtime(
+            &root,
+            &server,
+            true,
+            &[
+                "--remote_download_outputs=minimal",
+                &format!("--experimental_remote_cache_ttl={ttl}"),
+            ],
+            opts.clone(),
+            DynamicOptions::default(),
+        )),
+        ..Default::default()
+    };
+
+    // The first server runs the action remotely and persists the action cache.
+    let ac1 = CompactPersistentActionCache::new();
+    let first =
+        execute_action_with(&action, &er, &fs, &ac1, &Reporter::new(), &exec_opts("3h")).unwrap();
+    assert!(first.failure.is_none() && !first.cache_hit);
+    let cache_file = PathFragment::create(root.join("action_cache.bin").to_str().unwrap());
+    ac1.save_to_disk(&fs, &cache_file).unwrap();
+    let entry = ac1.get_entry(key).unwrap();
+    assert_eq!(entry.remote_outputs.len(), 1);
+
+    // A restarted server knows the output only from the persisted entry and trusts it.
+    let ac2 = CompactPersistentActionCache::load_from_disk(&fs, &cache_file);
+    assert_eq!(ac2.get_entry(key).unwrap(), entry);
+    let second =
+        execute_action_with(&action, &er, &fs, &ac2, &Reporter::new(), &exec_opts("3h")).unwrap();
+    assert!(
+        second.cache_hit,
+        "an unexpired persisted remote output must satisfy the action cache check"
+    );
+
+    // Once the lease has expired the persisted metadata is not trusted any more.
+    let ac3 = CompactPersistentActionCache::load_from_disk(&fs, &cache_file);
+    let mut stale = ac3.get_entry(key).unwrap();
+    for o in stale.remote_outputs.values_mut() {
+        o.expires_at_ms = 1;
+    }
+    ac3.put_entry(key, stale);
+    let third =
+        execute_action_with(&action, &er, &fs, &ac3, &Reporter::new(), &exec_opts("3h")).unwrap();
+    assert!(!third.cache_hit, "an expired lease must re-run the action");
+}
+
+#[test]
 fn hybrid_tree_artifact_digest_matches_materialized_path_digest_and_invalidates_on_local_edits() {
     use zel_analysis::{ActionAnalysisMetadata, Artifact};
     use zel_cmdline::Label;
