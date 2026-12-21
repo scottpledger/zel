@@ -1549,8 +1549,11 @@ fn mark_tool_inputs_adds_node_property_and_worker_key() {
         let ws = tmp("tool_inputs");
         std::fs::write(ws.join("tool"), "t").unwrap();
         std::fs::write(ws.join("i"), "x").unwrap();
-        let mut s = spawn(&["tool", "--flag", "@i"], &["tool", "i"], &["o"]);
+        std::fs::create_dir_all(ws.join("tdir")).unwrap();
+        std::fs::write(ws.join("tdir/lib"), "l").unwrap();
+        let mut s = spawn(&["tool", "--flag", "@i"], &["tool", "i", "tdir"], &["o"]);
         s.tool_inputs.push(PathFragment::create("tool"));
+        s.tool_inputs.push(PathFragment::create("tdir"));
         s.execution_info
             .insert("supports-workers".into(), "1".into());
         s.execution_info
@@ -1574,6 +1577,24 @@ fn mark_tool_inputs_adds_node_property_and_worker_key() {
             let np = tool.node_properties.as_ref().expect("tool marked");
             assert_eq!(np.properties[0].name, "bazel_tool_input");
             assert!(other.node_properties.is_none());
+            let lib = Directory::decode(
+                &server
+                    .get_blob(
+                        root.directories
+                            .iter()
+                            .find(|d| d.name == "tdir")
+                            .unwrap()
+                            .digest
+                            .as_ref()
+                            .unwrap(),
+                    )
+                    .unwrap(),
+            )
+            .unwrap();
+            assert!(
+                lib.files[0].node_properties.is_some(),
+                "children of directory tools are marked"
+            );
             assert!(names.contains(&"persistentWorkerKey"), "{names:?}");
             assert!(names.contains(&"persistentWorkerProtocol"), "{names:?}");
         } else {

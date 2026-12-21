@@ -1210,7 +1210,7 @@ impl RemoteSpawnRunner {
     fn tool_signature(
         &self,
         spawn: &Spawn,
-        execroot: &Path,
+        inputs: &[MerkleInput],
     ) -> Result<Option<ToolSignature>, ActionBuildError> {
         use zel_sandbox::worker::{
             split_spawn_args, supports_workers, WorkerFilesHash, WorkerOptions,
@@ -1221,14 +1221,54 @@ impl RemoteSpawnRunner {
         {
             return Ok(None);
         }
-        let files = WorkerFilesHash::get_worker_files_with_digests(spawn, execroot, |b| {
-            zel_util::sha256::digest(b).to_vec()
-        })
-        .map_err(|e| ActionBuildError::MissingInputs(vec![e]))?;
+        // Hash the tool files from the already-collected inputs, so remote-only tools (known
+        // only by digest) and directory tools (expanded into child files) are covered.
+        let mut tool_paths: Vec<String> = spawn
+            .tool_inputs
+            .iter()
+            .map(|p| spawn.path_mapper.map(p).path_string().to_string())
+            .collect();
+        tool_paths.extend(
+            spawn
+                .tool_tree_inputs
+                .keys()
+                .map(|p| spawn.path_mapper.map(p).path_string().to_string()),
+        );
+        let is_tool = |path: &str| {
+            tool_paths.iter().any(|t| {
+                path == t
+                    || path
+                        .strip_prefix(t.as_str())
+                        .is_some_and(|r| r.starts_with('/'))
+            })
+        };
+        let mut files = BTreeMap::new();
+        for i in inputs.iter().filter(|i| is_tool(&i.path)) {
+            let digest = match &i.kind {
+                InputKind::File { local, .. } => match std::fs::read(local) {
+                    Ok(b) => zel_util::sha256::digest(&b).to_vec(),
+                    Err(_) => return Ok(None),
+                },
+                InputKind::Bytes { data, .. } => zel_util::sha256::digest(data).to_vec(),
+                InputKind::Remote { digest, .. } => {
+                    zel_util::from_hex(&digest.hash).unwrap_or_default()
+                }
+                InputKind::Symlink { target } => {
+                    zel_util::sha256::digest(target.as_bytes()).to_vec()
+                }
+                InputKind::EmptyDirectory => continue,
+            };
+            files.insert(PathFragment::create(&i.path), digest);
+        }
+        if files.is_empty() {
+            return Ok(None);
+        }
         let combined =
             zel_util::from_hex(&WorkerFilesHash::get_combined_hash(&files)).unwrap_or_default();
-        let (worker_args, _) = split_spawn_args(spawn, &WorkerOptions::default())
-            .map_err(|e| ActionBuildError::MissingInputs(vec![e]))?;
+        // A spawn that is not a well-formed worker request is simply not marked.
+        let Ok((worker_args, _)) = split_spawn_args(spawn, &WorkerOptions::default()) else {
+            return Ok(None);
+        };
         // `computePersistentWorkerSignature`.
         let mut fp = zel_util::Fingerprint::new();
         fp.add_bytes(&combined);
@@ -1247,7 +1287,7 @@ impl RemoteSpawnRunner {
     ) -> Result<RemoteAction, ActionBuildError> {
         let scrub_rule = self.scrubber.match_spawn(spawn);
         let mut inputs = self.collect_inputs(spawn, execroot, scrub_rule)?;
-        let tool_signature = self.tool_signature(spawn, execroot)?;
+        let tool_signature = self.tool_signature(spawn, &inputs)?;
         if let Some(sig) = &tool_signature {
             // `MerkleTreeComputer.TOOL_NODE_PROPERTIES`.
             let tool_props = NodeProperties {
