@@ -1,0 +1,99 @@
+name: Verification
+
+# Slow, nightly-only checks that are not PR gates: Miri and AddressSanitizer on the
+# `unsafe`-heavy modules, and a coverage report. Weekly + on demand; also on PRs that
+# touch this file so changes to it are exercised.
+on:
+  schedule:
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - ".github/workflows/verify.yml"
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  miri:
+    name: Miri (pure-Rust unsafe)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: miri, rust-src
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: miri-v1
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      # Starlark values intentionally form Rc/Arc cycles that are never freed, so leak
+      # checking is off; UB, data races and invalid pointer use are still reported.
+      # `digest_xattr` needs the foreign `setxattr`, which Miri cannot execute.
+      - name: Miri zel-starlark value types
+        env:
+          MIRIFLAGS: -Zmiri-disable-isolation -Zmiri-ignore-leaks
+        run: cargo miri test -p zel-starlark --lib types::
+      - name: Miri zel-vfs
+        env:
+          MIRIFLAGS: -Zmiri-disable-isolation -Zmiri-ignore-leaks
+        run: cargo miri test -p zel-vfs --lib -- --skip digest_xattr
+
+  asan:
+    name: AddressSanitizer (sandbox / FFI)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        crate: [zel-sandbox, zel-ffi-bridge]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rust-src
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: asan-v1-${{ matrix.crate }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Test under ASan
+        env:
+          RUSTFLAGS: -Zsanitizer=address
+          # Process-exit leak reports from tests that deliberately leak are not signal here.
+          ASAN_OPTIONS: detect_leaks=0
+        run: >-
+          cargo test -Zbuild-std --target x86_64-unknown-linux-gnu
+          -p ${{ matrix.crate }} --lib
+
+  coverage:
+    name: Coverage (cargo-llvm-cov)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup-deps
+        with:
+          tools: rust
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: cov-v1
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: taiki-e/install-action@cargo-llvm-cov
+      - name: Install llvm-tools
+        run: rustup component add llvm-tools-preview
+      - name: Collect coverage
+        run: cargo llvm-cov --workspace --locked --lib --lcov --output-path lcov.info
+      - name: Per-file summary
+        run: |
+          cargo llvm-cov report --summary-only | tee coverage-summary.txt
+          { echo '### Coverage'; echo '```'; cat coverage-summary.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: coverage
+          path: |
+            lcov.info
+            coverage-summary.txt
