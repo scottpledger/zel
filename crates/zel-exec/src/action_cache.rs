@@ -516,7 +516,7 @@ impl CompactPersistentActionCache {
         };
         add("zel-action-key-v1");
         add(&parts.mnemonic);
-        add(&parts.kind);
+        add(parts.kind.as_str());
         for a in &parts.command_line {
             add(a);
         }
@@ -642,11 +642,39 @@ impl CompactPersistentActionCache {
     }
 }
 
+/// The kind of action being fingerprinted by `compute_action_key`; its name is part of the key.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ActionKind {
+    #[default]
+    Spawn,
+    FileWrite,
+    SourceSymlinkManifest,
+    Symlink,
+    Template,
+    BuildInfoTranslate,
+    MapDirectory,
+}
+
+impl ActionKind {
+    /// The name hashed into the action key (stable: changing it invalidates action caches).
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Spawn => "spawn",
+            Self::FileWrite => "file_write",
+            Self::SourceSymlinkManifest => "source_symlink_manifest",
+            Self::Symlink => "symlink",
+            Self::Template => "template",
+            Self::BuildInfoTranslate => "build_info_translate",
+            Self::MapDirectory => "map_directory",
+        }
+    }
+}
+
 /// Inputs to `compute_action_key`.
 #[derive(Debug, Clone, Default)]
 pub struct ActionKeyParts {
     pub mnemonic: String,
-    pub kind: String,
+    pub kind: ActionKind,
     pub command_line: Vec<String>,
     pub env: BTreeMap<String, String>,
     /// Names of the variables inherited from the client environment (their values are tracked by
@@ -688,7 +716,7 @@ mod tests {
     fn parts() -> ActionKeyParts {
         ActionKeyParts {
             mnemonic: "CppCompile".into(),
-            kind: "spawn".into(),
+            kind: ActionKind::Spawn,
             command_line: vec!["gcc".into(), "-c".into(), "a.c".into()],
             env: [("A".to_string(), "1".to_string())].into(),
             inherited_env: vec![],

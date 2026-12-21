@@ -49,7 +49,7 @@ use zel_sandbox::{execute_spawn_local, Spawn, SpawnStatus};
 use zel_vfs::{FileSystem, PathFragment};
 
 pub use action_cache::{
-    ActionCacheEntry, ActionKeyParts, CompactPersistentActionCache, MustExecuteReason,
+    ActionCacheEntry, ActionKeyParts, ActionKind, CompactPersistentActionCache, MustExecuteReason,
 };
 pub use digest::DigestFunction;
 
@@ -2426,7 +2426,7 @@ pub fn action_key_parts(action: &ActionAnalysisMetadata) -> ActionKeyParts {
             unused_inputs_list,
             ..
         } => {
-            p.kind = "spawn".into();
+            p.kind = ActionKind::Spawn;
             p.command_line = argv.clone();
             p.env = env.clone();
             p.inherited_env = inherited_env.iter().cloned().collect();
@@ -2445,7 +2445,7 @@ pub fn action_key_parts(action: &ActionAnalysisMetadata) -> ActionKeyParts {
             param_file_spec,
             ..
         } => {
-            p.kind = "file_write".into();
+            p.kind = ActionKind::FileWrite;
             p.payload = content.clone();
             p.payload.push(*is_executable as u8);
             if let Some(spec) = param_file_spec {
@@ -2471,7 +2471,7 @@ pub fn action_key_parts(action: &ActionAnalysisMetadata) -> ActionKeyParts {
             }
         }
         ActionAnalysisMetadata::SourceSymlinkManifestAction { spec, inputs, .. } => {
-            p.kind = "source_symlink_manifest".into();
+            p.kind = ActionKind::SourceSymlinkManifest;
             p.payload
                 .extend_from_slice(&(spec.workspace_name.len() as u32).to_le_bytes());
             p.payload.extend_from_slice(spec.workspace_name.as_bytes());
@@ -2498,11 +2498,11 @@ pub fn action_key_parts(action: &ActionAnalysisMetadata) -> ActionKeyParts {
             }
         }
         ActionAnalysisMetadata::SymlinkAction { input_path, .. } => {
-            p.kind = "symlink".into();
+            p.kind = ActionKind::Symlink;
             p.payload = input_path.path_string().as_bytes().to_vec();
         }
         ActionAnalysisMetadata::TemplateExpansionAction { substitutions, .. } => {
-            p.kind = "template".into();
+            p.kind = ActionKind::Template;
             for (k, v) in substitutions {
                 p.payload.extend_from_slice(k.as_bytes());
                 p.payload.push(0);
@@ -2517,7 +2517,7 @@ pub fn action_key_parts(action: &ActionAnalysisMetadata) -> ActionKeyParts {
             translator,
             ..
         } => {
-            p.kind = "build_info_translate".into();
+            p.kind = ActionKind::BuildInfoTranslate;
             p.payload
                 .extend_from_slice(template.exec_path.path_string().as_bytes());
             p.payload.push(0);
@@ -2531,7 +2531,7 @@ pub fn action_key_parts(action: &ActionAnalysisMetadata) -> ActionKeyParts {
                 buf.extend_from_slice(&(s.len() as u64).to_le_bytes());
                 buf.extend_from_slice(s.as_bytes());
             }
-            p.kind = "map_directory".into();
+            p.kind = ActionKind::MapDirectory;
             p.env = spec.env.clone();
             p.inherited_env = spec.inherited_env.iter().cloned().collect();
             p.unset_env = spec.unset_env.iter().cloned().collect();
