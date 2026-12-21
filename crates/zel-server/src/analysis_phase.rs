@@ -2125,6 +2125,15 @@ impl BlazeRuntime {
                 );
             }
         }
+        {
+            let mut dirs = self
+                .top_level_output_dirs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for ct in out_roots.iter().flatten() {
+                dirs.insert(ct.label.to_string(), ct.configuration.mnemonic());
+            }
+        }
         Ok(AnalysisOutcome {
             resolver,
             roots: out_roots,

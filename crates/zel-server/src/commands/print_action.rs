@@ -387,12 +387,24 @@ impl BlazeRuntime {
         );
         // The configuration's full output directory name (`<cpu>-<mode>[-<suffix>][-ST-<hash>]`),
         // as in `BuildConfigurationValue.getOutputDirectoryName`.
-        let config_dir = self.dirs.output_path().get_relative_str(&config.mnemonic());
+        // Prefer the directory of the analyzed top-level target, which already reflects
+        // platform mappings and transitions; fall back to the command-line configuration.
+        let mnemonic = {
+            let dirs = self
+                .top_level_output_dirs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            dirs.get(&label.to_string())
+                .or_else(|| patterns.first().and_then(|p| dirs.get(p)))
+                .cloned()
+                .unwrap_or_else(|| config.mnemonic())
+        };
+        let config_dir = self.dirs.output_path().get_relative_str(&mnemonic);
         let bin = if sibling {
             self.dirs
                 .output_path()
                 .get_relative_str(repo.name())
-                .get_relative_str(&config.mnemonic())
+                .get_relative_str(&mnemonic)
                 .get_relative_str("bin")
         } else {
             config_dir.get_relative_str("bin")
