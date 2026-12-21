@@ -5,12 +5,12 @@
 
 use criterion::{criterion_group, criterion_main, Criterion};
 use std::hint::black_box;
-use zel_exec::action_cache::{ActionKeyParts, CompactPersistentActionCache};
+use zel_exec::action_cache::{ActionKeyParts, ActionKind, CompactPersistentActionCache};
 
 fn parts(inputs: usize, args: usize) -> ActionKeyParts {
     ActionKeyParts {
         mnemonic: "CppCompile".into(),
-        kind: "spawn".into(),
+        kind: ActionKind::Spawn,
         command_line: std::iter::once("gcc".to_string())
             .chain((0..args).map(|i| format!("-DFLAG_{i}=value_{i}")))
             .collect(),
