@@ -669,7 +669,7 @@ impl BuildConfigurationKey {
         let trim = self
             .untrimmed_build_options()
             .get("trim_test_configuration")
-            .map(|v| v.display())
+            .map(build_options::ConfigValue::display)
             != Some("false".to_string());
         trim && !((self.keep_test && !self.is_exec) || self.keep_test_exec)
     }
@@ -685,7 +685,7 @@ impl BuildConfigurationKey {
             self.exec_platform_suffix = self
                 .untrimmed_options_for(Some(source_trimmed))
                 .get("platform_suffix")
-                .map(|v| v.display());
+                .map(build_options::ConfigValue::display);
         }
     }
 
@@ -1304,7 +1304,7 @@ impl BuildConfigurationKey {
                     .or_else(|| {
                         self.untrimmed_build_options()
                             .get("platform_suffix")
-                            .map(|v| v.display())
+                            .map(build_options::ConfigValue::display)
                     })
                     .unwrap_or_default();
                 if let Some(hash) = suffix.strip_prefix("exec-") {
@@ -1558,7 +1558,9 @@ impl BuildConfigurationKey {
             // on the exec result, so `full_hash` covers the source's trimming state).
             let source_trimmed = source_trimmed.unwrap_or_else(|| {
                 !self.keep_test_exec
-                    && o.get("trim_test_configuration").map(|v| v.display()) != Some("false".into())
+                    && o.get("trim_test_configuration")
+                        .map(build_options::ConfigValue::display)
+                        != Some("false".into())
             });
             let mut e = o.exec_trimmed(&platform, source_trimmed);
             for (name, raw) in &self.post_exec {
@@ -1628,8 +1630,10 @@ impl BuildConfigurationKey {
         }
         let o = self.untrimmed_build_options();
         // `TestTrimmingTransition` is a no-op with `--notrim_test_configuration`.
-        let trim =
-            o.get("trim_test_configuration").map(|v| v.display()) != Some("false".to_string());
+        let trim = o
+            .get("trim_test_configuration")
+            .map(build_options::ConfigValue::display)
+            != Some("false".to_string());
         if !trim || (self.keep_test && !self.is_exec) || self.keep_test_exec {
             o
         } else {
@@ -1695,7 +1699,7 @@ static CONFIGURATION_REGISTRY: std::sync::Mutex<BTreeMap<String, BuildConfigurat
 fn record_configuration(hash: &str, key: &BuildConfigurationKey) {
     let mut reg = CONFIGURATION_REGISTRY
         .lock()
-        .unwrap_or_else(|e| e.into_inner());
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if !reg.contains_key(hash) {
         reg.insert(hash.to_string(), key.clone());
     }
@@ -1706,7 +1710,7 @@ fn record_configuration(hash: &str, key: &BuildConfigurationKey) {
 pub fn registered_configurations() -> BTreeMap<String, BuildConfigurationKey> {
     CONFIGURATION_REGISTRY
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clone()
 }
 
@@ -1716,14 +1720,14 @@ pub fn registered_configurations() -> BTreeMap<String, BuildConfigurationKey> {
 pub fn reset_registered_configurations() {
     CONFIGURATION_REGISTRY
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .retain(|h, c| (c.is_exec && h == "04bf134") || c.core_only);
 }
 
 pub fn clear_exec_configurations() {
     CONFIGURATION_REGISTRY
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .retain(|_, c| c.core_only);
 }
 
@@ -3099,7 +3103,7 @@ impl ConfiguredTarget {
         if self.alias_chain.len() > 1 {
             let mid: Vec<String> = self.alias_chain[1..]
                 .iter()
-                .map(|l| l.canonical_form())
+                .map(zel_cmdline::Label::canonical_form)
                 .collect();
             s.push_str(&format!(" through '{}'", mid.join("' -> '")));
         }
@@ -3127,7 +3131,7 @@ pub fn register_constraint_collection(
     let data = std::sync::Arc::new(ConstraintCollectionData { entries, parent });
     let mut reg = CONSTRAINT_COLLECTIONS
         .lock()
-        .unwrap_or_else(|e| e.into_inner());
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let id = reg.len();
     reg.push(data);
     zel_starlark::Value::Host("constraint_collection".to_string(), id.to_string())
@@ -3145,7 +3149,7 @@ pub fn constraint_collection_of(
     let idx: usize = id.parse().ok()?;
     CONSTRAINT_COLLECTIONS
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .get(idx)
         .cloned()
 }
@@ -3550,7 +3554,9 @@ mod tests {
 
     #[test]
     fn custom_exec_config_hook_is_applied() {
-        let _guard = HOOK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = HOOK_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         struct H;
         impl ExecConfigHook for H {
             fn apply(
@@ -3619,7 +3625,9 @@ mod tests {
 
     #[test]
     fn failing_custom_exec_config_is_reported_and_outputs_are_not_post_exec() {
-        let _guard = HOOK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = HOOK_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         struct H(bool);
         impl ExecConfigHook for H {
             fn apply(
@@ -3713,7 +3721,7 @@ mod tests {
         let opts = cfg.build_options();
         assert_eq!(
             opts.get("affected by starlark transition")
-                .map(|v| v.display()),
+                .map(super::build_options::ConfigValue::display),
             Some("[//command_line_option:copt]".to_string())
         );
     }

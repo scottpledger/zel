@@ -541,7 +541,7 @@ pub fn parse_rfc3339(s: &str) -> Result<SystemTime, String> {
     let mut rem = &time_part[8..];
     let mut nanos: u32 = 0;
     if let Some(after_dot) = rem.strip_prefix('.') {
-        let digits_len = after_dot.bytes().take_while(|c| c.is_ascii_digit()).count();
+        let digits_len = after_dot.bytes().take_while(u8::is_ascii_digit).count();
         if digits_len == 0 {
             return Err("empty fractional seconds".into());
         }

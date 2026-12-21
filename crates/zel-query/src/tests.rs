@@ -196,7 +196,7 @@ pub(crate) fn q(
 pub(crate) fn lines(o: &QueryOutcome) -> Vec<String> {
     String::from_utf8_lossy(&o.stdout)
         .lines()
-        .map(|s| s.to_string())
+        .map(std::string::ToString::to_string)
         .collect()
 }
 
@@ -1723,7 +1723,7 @@ fn genquery_option_and_pattern_parity() {
     let loader = ws.resolver().loader().clone();
     let scope = ["//lib:l".to_string()];
     let ok = |expr: &str, opts: &[&str]| {
-        let opts: Vec<String> = opts.iter().map(|s| s.to_string()).collect();
+        let opts: Vec<String> = opts.iter().map(std::string::ToString::to_string).collect();
         crate::run_genquery(&loader, expr, &scope, true, &opts)
     };
     // `--nokeep_going` and an empty `--universe_scope=` are accepted; `--keep_going` is not.
@@ -3164,7 +3164,7 @@ fn cquery_starlark_build_options_returns_dict_for_configured_aspect() {
     assert_eq!(res.exit_code, 0, "{:?}", res.stderr);
     let out_lines: Vec<String> = String::from_utf8_lossy(&res.stdout)
         .lines()
-        .map(|s| s.to_string())
+        .map(std::string::ToString::to_string)
         .collect();
     // For `//pkg:leaf`, there are two nodes under `--experimental_explicit_aspects`:
     // 1. ConfiguredTarget `//pkg:leaf`: `providers(target) == None` is False, `build_options(target) != None` is True

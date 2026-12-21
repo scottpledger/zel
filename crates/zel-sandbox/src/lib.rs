@@ -494,7 +494,10 @@ impl RunfilesTreeUpdater {
                         result: None,
                     };
                     let res = update_single_runfiles_tree(exec_root, tree);
-                    let stored = res.as_ref().map(|_| ()).map_err(|e| e.to_string());
+                    let stored = res
+                        .as_ref()
+                        .map(|_| ())
+                        .map_err(std::string::ToString::to_string);
                     guard.result = Some(stored);
                     drop(guard);
                     return_or_ok(res)?;
@@ -1380,8 +1383,11 @@ fn execute_spawn_local_once(
     }
 
     // Declared inputs must exist (symlinks are followed like stat()).
-    let virtual_paths: Vec<&PathFragment> =
-        spawn.virtual_inputs.iter().map(|v| v.exec_path()).collect();
+    let virtual_paths: Vec<&PathFragment> = spawn
+        .virtual_inputs
+        .iter()
+        .map(VirtualInput::exec_path)
+        .collect();
     let missing_inputs: Vec<String> = spawn
         .inputs
         .iter()

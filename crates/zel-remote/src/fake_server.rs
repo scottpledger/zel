@@ -492,7 +492,7 @@ impl FakeReapiServer {
         msgs: &[Vec<u8>],
         st: &Stream,
     ) -> Result<Vec<Vec<u8>>, GrpcStatus> {
-        let first = msgs.first().map(|v| v.as_slice()).unwrap_or(&[]);
+        let first = msgs.first().map(std::vec::Vec::as_slice).unwrap_or(&[]);
         let bad = |e: zel_proto::DecodeError| GrpcStatus::new(3, format!("bad request: {e}"));
         let cfg = self.sh.cfg.lock().unwrap().clone();
         if let Some(response) = cfg.unary_responses.get(path) {
@@ -1038,7 +1038,10 @@ impl FakeReapiServer {
             let _ = st.send_data(&frame_message(&ops[0].encode_to_vec()), false, None);
             return Err(GrpcStatus::new(14, "stream interrupted"));
         }
-        Ok(ops.iter().map(|o| o.encode_to_vec()).collect())
+        Ok(ops
+            .iter()
+            .map(zel_proto::reapi::Message::encode_to_vec)
+            .collect())
     }
 
     fn run_action(&self, action_digest: &Digest) -> ExecuteResponse {

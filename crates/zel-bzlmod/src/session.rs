@@ -2189,7 +2189,7 @@ mod repo_env_tests {
     use super::*;
 
     fn env_of(client: &[(&str, &str)], args: &[&str]) -> BTreeMap<String, String> {
-        let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+        let args: Vec<String> = args.iter().map(std::string::ToString::to_string).collect();
         let parsed = ParsedCommandOptions::parse_for_command("build", &args).unwrap();
         let client = client
             .iter()
@@ -2343,7 +2343,7 @@ mod repo_env_tests {
     #[test]
     fn tilde_paths_expand_home_and_windows_userprofile() {
         let cfg_of = |client: &[(&str, &str)], args: &[&str]| -> BzlmodConfig {
-            let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+            let args: Vec<String> = args.iter().map(std::string::ToString::to_string).collect();
             let parsed = ParsedCommandOptions::parse_for_command("build", &args).unwrap();
             let client = client
                 .iter()
@@ -2681,7 +2681,7 @@ mod info_repository_cache_tests {
     use super::*;
 
     fn run(args: &[&str]) -> Option<PathBuf> {
-        let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+        let args: Vec<String> = args.iter().map(std::string::ToString::to_string).collect();
         let parsed = ParsedCommandOptions::parse_for_command("info", &args).unwrap();
         info_repository_cache(
             &parsed,
@@ -2707,7 +2707,7 @@ mod allow_yanked_tests {
     use super::parse_allowed_yanked_versions as parse;
 
     fn flags(v: &[&str]) -> Vec<String> {
-        v.iter().map(|s| s.to_string()).collect()
+        v.iter().map(std::string::ToString::to_string).collect()
     }
 
     #[test]

@@ -229,7 +229,11 @@ probe(name = "use")
     ] {
         let mut config = AnalysisConfig::new();
         config.extra_toolchain_pattern_count = patterns.len();
-        config.toolchain_patterns = patterns.iter().rev().map(|p| p.to_string()).collect();
+        config.toolchain_patterns = patterns
+            .iter()
+            .rev()
+            .map(std::string::ToString::to_string)
+            .collect();
         let resolver = TargetResolver::new(loader.clone(), config);
         let result = resolver.analyze(
             &Label::parse_canonical("//:use").unwrap(),
@@ -1030,7 +1034,7 @@ filegroup(name = "dep_on_incompat", srcs = [":incompat"])
     assert_eq!(
         inc.constraints
             .iter()
-            .map(|c| c.canonical_form())
+            .map(zel_cmdline::Label::canonical_form)
             .collect::<Vec<_>>(),
         vec!["//:cv"]
     );

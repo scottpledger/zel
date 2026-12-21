@@ -150,7 +150,7 @@ const STREAM_CHUNK: usize = 4096;
 fn maybe_stream(opts: &FormatOpts, out: &mut String) {
     if opts.order != OrderOutput::No
         || out.len() < STREAM_CHUNK
-        || !STREAM_ENABLED.with(|e| e.get())
+        || !STREAM_ENABLED.with(std::cell::Cell::get)
     {
         return;
     }
@@ -486,7 +486,11 @@ pub fn format_targets(
             for n in nodes {
                 {
                     let id = lp_pkg(&n.label);
-                    set.insert(id.strip_prefix("//").map(|s| s.to_string()).unwrap_or(id));
+                    set.insert(
+                        id.strip_prefix("//")
+                            .map(std::string::ToString::to_string)
+                            .unwrap_or(id),
+                    );
                 }
             }
             let mut out = String::new();
@@ -658,7 +662,7 @@ pub fn repr_value(v: &AttrValue) -> String {
         AttrValue::Bool(b) => if *b { "True" } else { "False" }.to_string(),
         AttrValue::Tristate(t) => t.to_string(),
         AttrValue::StrList(l) => repr_list(l, |s| starlark_quote(s)),
-        AttrValue::IntList(l) => repr_list(l, |i| i.to_string()),
+        AttrValue::IntList(l) => repr_list(l, std::string::ToString::to_string),
         AttrValue::StrDict(d) => format!(
             "{{{}}}",
             d.iter()
@@ -1425,7 +1429,9 @@ fn xml_value_element(e: &AttrEntry, values: &[AttrValue]) -> XmlEl {
             for v in values {
                 let items: Vec<String> = match v {
                     AttrValue::StrList(l) => l.clone(),
-                    AttrValue::IntList(l) => l.iter().map(|i| i.to_string()).collect(),
+                    AttrValue::IntList(l) => {
+                        l.iter().map(std::string::ToString::to_string).collect()
+                    }
                     AttrValue::LabelList(l) | AttrValue::OutputList(l) => {
                         l.iter().map(lp).collect()
                     }

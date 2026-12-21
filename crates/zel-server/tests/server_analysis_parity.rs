@@ -64,7 +64,7 @@ impl Ws {
                 zel_bzlmod::file_url_for_path(common::local_registry())
             ));
         }
-        args.extend(argv[1..].iter().map(|s| s.to_string()));
+        args.extend(argv[1..].iter().map(std::string::ToString::to_string));
         let arg: Vec<Vec<u8>> = args.into_iter().map(String::into_bytes).collect();
         let req = RunRequest {
             cookie: "c".into(),

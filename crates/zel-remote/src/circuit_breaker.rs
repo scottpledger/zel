@@ -101,7 +101,10 @@ impl FailureCircuitBreaker {
     }
 
     pub fn record_success(&self) {
-        let mut w = self.counts.lock().unwrap_or_else(|e| e.into_inner());
+        let mut w = self
+            .counts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         // Sampled under the lock so timestamps in `events` never run backwards.
         let now = Instant::now();
         self.expire(&mut w, now);
@@ -112,7 +115,10 @@ impl FailureCircuitBreaker {
     }
 
     pub fn record_failure(&self) {
-        let mut w = self.counts.lock().unwrap_or_else(|e| e.into_inner());
+        let mut w = self
+            .counts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let now = Instant::now();
         self.expire(&mut w, now);
         w.failures += 1;

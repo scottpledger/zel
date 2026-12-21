@@ -609,7 +609,7 @@ mod tests {
         let shared = Arc::new("shared-payload".to_string());
         let mut w = Writer::new();
         for _ in 0..3 {
-            w.write_arc(&shared, |v, w| v.encode(w)).unwrap();
+            w.write_arc(&shared, super::Encode::encode).unwrap();
         }
         let bytes = w.into_bytes();
         assert!(bytes.len() < 2 * "shared-payload".len(), "{}", bytes.len());

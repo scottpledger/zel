@@ -113,8 +113,8 @@ fn java_native(
         }
         "expand_java_opts" => (|| {
             let attr = a(1, "attr").and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default();
-            let tokenize = a(2, "tokenize").map(|v| v.is_truthy()).unwrap_or(false);
-            let exec_paths = a(3, "exec_paths").map(|v| v.is_truthy()).unwrap_or(false);
+            let tokenize = a(2, "tokenize").map(zel_starlark::Value::is_truthy).unwrap_or(false);
+            let exec_paths = a(3, "exec_paths").map(zel_starlark::Value::is_truthy).unwrap_or(false);
             let raw: Vec<String> = match &st.attr_struct {
                 Value::Struct(s) => match s.fields.get(&attr) {
                     Some(Value::List(l)) => {
@@ -646,7 +646,7 @@ fn java_create_header_action(st: &Arc<CtxState>, pos: &[Value], kw: &BTreeMap<St
         _ => None,
     };
     let injecting = g(14, "injecting_rule_kind").and_then(|v| v.as_str().map(str::to_string));
-    let enable_direct = g(15, "enable_direct_classpath").map(|v| v.is_truthy()).unwrap_or(true);
+    let enable_direct = g(15, "enable_direct_classpath").map(zel_starlark::Value::is_truthy).unwrap_or(true);
     let additional_inputs = cc_artifacts(g(16, "additional_inputs"));
     let header_compilation_jar = g(17, "header_compilation_jar").and_then(artifact_of);
     let hdr_direct = cc_artifacts(g(18, "header_compilation_direct_deps"));
@@ -1040,8 +1040,8 @@ fn java_create_jvm_compile_action(st: &Arc<CtxState>, pos: &[Value], kw: &BTreeM
     };
     let deps_proto = g(13, "output_deps_proto").and_then(artifact_of);
     let mut dep_artifacts = cc_artifacts(g(14, "dependency_artifacts"));
-    let enable_direct = g(16, "enable_direct_classpath").map(|v| v.is_truthy()).unwrap_or(false);
-    let reduce_incompatible = g(17, "reduce_classpath_incompatible").map(|v| v.is_truthy()).unwrap_or(false);
+    let enable_direct = g(16, "enable_direct_classpath").map(zel_starlark::Value::is_truthy).unwrap_or(false);
+    let reduce_incompatible = g(17, "reduce_classpath_incompatible").map(zel_starlark::Value::is_truthy).unwrap_or(false);
     let config_mode = java_classpath_mode(st);
     let mode: String;
     if enable_direct {

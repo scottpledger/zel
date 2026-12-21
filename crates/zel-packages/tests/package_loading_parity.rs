@@ -175,7 +175,7 @@ fn label_list_dict_conversion_and_validation() {
                 entries[0]
                     .1
                     .iter()
-                    .map(|l| l.canonical_form())
+                    .map(zel_cmdline::Label::canonical_form)
                     .collect::<Vec<_>>(),
                 vec!["//quux:foo", "//bang:bang"]
             );
@@ -635,7 +635,7 @@ genrule(
         let errs = pkg
             .events
             .iter()
-            .map(|e| e.render())
+            .map(zel_packages::PackageEvent::render)
             .collect::<Vec<_>>()
             .join("\n");
         assert!(errs.contains(expected), "for {bad_call}: {errs}");
@@ -1524,12 +1524,16 @@ fn bazel9_removed_bzl_symbols_and_autoload_externally() {
                 assert!(pkg.contains_errors, "expected errors loading {id}");
                 pkg.events
                     .iter()
-                    .map(|e| e.render())
+                    .map(zel_packages::PackageEvent::render)
                     .collect::<Vec<_>>()
                     .join("\n")
             }
             Err(err) => {
-                let mut parts: Vec<String> = err.events.iter().map(|e| e.render()).collect();
+                let mut parts: Vec<String> = err
+                    .events
+                    .iter()
+                    .map(zel_packages::PackageEvent::render)
+                    .collect();
                 parts.push(err.message);
                 parts.join("\n")
             }

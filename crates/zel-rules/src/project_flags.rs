@@ -626,15 +626,18 @@ mod tests {
     }
 
     fn names(v: &[&str]) -> BTreeSet<String> {
-        v.iter().map(|s| s.to_string()).collect()
+        v.iter().map(std::string::ToString::to_string).collect()
     }
 
     fn unit(name: &str, patterns: &[&str], flags: &[&str], default: bool) -> BuildableUnit {
         BuildableUnit::create(
             name,
-            &patterns.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+            &patterns
+                .iter()
+                .map(std::string::ToString::to_string)
+                .collect::<Vec<_>>(),
             "",
-            flags.iter().map(|s| s.to_string()).collect(),
+            flags.iter().map(std::string::ToString::to_string).collect(),
             default,
         )
         .unwrap()

@@ -489,7 +489,7 @@ fn toolchain_debug(msg: impl FnOnce() -> String) {
     if toolchain_debug_enabled() {
         let mut log = TOOLCHAIN_DEBUG_LOG
             .lock()
-            .unwrap_or_else(|e| e.into_inner());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if log.len() < 400 {
             log.push(msg());
         }
@@ -556,7 +556,7 @@ fn check_toolchain_candidate(
                 tc.label.canonical_form(),
                 list_labels(f.get("exec_compatible_with"))
                     .iter()
-                    .map(|l| l.canonical_form())
+                    .map(zel_cmdline::Label::canonical_form)
                     .collect::<Vec<_>>(),
                 use_target_exec,
                 constraint_summary(ep)
@@ -575,7 +575,7 @@ fn check_toolchain_candidate(
                 tc.label.canonical_form(),
                 list_labels(f.get("target_compatible_with"))
                     .iter()
-                    .map(|l| l.canonical_form())
+                    .map(zel_cmdline::Label::canonical_form)
                     .collect::<Vec<_>>(),
                 constraint_summary(target)
             )
@@ -822,7 +822,7 @@ pub(crate) fn resolve_toolchains_lazy(
     if toolchain_debug_enabled() {
         let log = TOOLCHAIN_DEBUG_LOG
             .lock()
-            .unwrap_or_else(|e| e.into_inner());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         missing_descriptions.push_str(&format!(
             "\nZEL_TOOLCHAIN_DEBUG ({} entries):\n{}",
             log.len(),
@@ -834,7 +834,7 @@ pub(crate) fn resolve_toolchains_lazy(
         owner.canonical_form(),
         tp_label,
         missing_descriptions,
-        missing_for_all.iter().map(|t| t.canonical_form()).collect::<Vec<_>>().join("|")
+        missing_for_all.iter().map(zel_cmdline::Label::canonical_form).collect::<Vec<_>>().join("|")
     ))
 }
 
@@ -996,7 +996,7 @@ pub fn resolve_toolchains(
     if toolchain_debug_enabled() {
         let log = TOOLCHAIN_DEBUG_LOG
             .lock()
-            .unwrap_or_else(|e| e.into_inner());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         missing_descriptions.push_str(&format!(
             "\nZEL_TOOLCHAIN_DEBUG ({} entries):\n{}",
             log.len(),
@@ -1008,6 +1008,6 @@ pub fn resolve_toolchains(
         owner.canonical_form(),
         tp_label,
         missing_descriptions,
-        missing_for_all.iter().map(|t| t.canonical_form()).collect::<Vec<_>>().join("|")
+        missing_for_all.iter().map(zel_cmdline::Label::canonical_form).collect::<Vec<_>>().join("|")
     ))
 }

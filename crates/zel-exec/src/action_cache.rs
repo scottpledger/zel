@@ -98,7 +98,9 @@ static PENDING_STATS: Mutex<ActionCacheStats> = Mutex::new(ActionCacheStats {
 });
 
 fn pending() -> std::sync::MutexGuard<'static, ActionCacheStats> {
-    PENDING_STATS.lock().unwrap_or_else(|e| e.into_inner())
+    PENDING_STATS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// `ActionCache.accountHit`.
@@ -426,7 +428,10 @@ impl CompactPersistentActionCache {
     /// every record sorted by key, in Bazel's textual layout.
     pub fn dump(&self, out: &mut Vec<u8>) {
         use std::io::Write;
-        let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let _ = writeln!(out, "Action cache ({} records):", entries.len());
         for (i, (key, e)) in entries.iter().enumerate() {
             let _ = writeln!(out, "  {i} -> {key}");

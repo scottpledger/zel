@@ -686,7 +686,7 @@ pub use zel_util::cancel::{clear_global_cancel, global_cancel_requested, request
 /// preempted command reaches persistent workers and sandbox preparation even when the spawn has
 /// no per-spawn [`CancelFlag`].
 pub fn is_cancelled(cancel: Option<&CancelFlag>) -> bool {
-    global_cancel_requested() || cancel.is_some_and(|c| c.is_cancelled())
+    global_cancel_requested() || cancel.is_some_and(CancelFlag::is_cancelled)
 }
 
 /// Shared cancellation flag (compared by identity so options stay `PartialEq`).
@@ -1556,7 +1556,7 @@ fn tag_start_failure(e: std::io::Error) -> std::io::Error {
 
 /// True when `e` came from the subprocess failing to start in [`run`].
 pub fn is_start_failure(e: &std::io::Error) -> bool {
-    e.get_ref().is_some_and(|i| i.is::<StartFailure>())
+    e.get_ref().is_some_and(<dyn std::error::Error + std::marker::Send + std::marker::Sync + 'static>::is::<StartFailure>)
 }
 
 pub fn run(
@@ -1717,7 +1717,7 @@ pub fn run(
             }
             let ext_sig = WRAPPER_SIGNAL.load(std::sync::atomic::Ordering::SeqCst);
             let cancel_now = global_cancel_requested()
-                || opt.cancel.as_ref().is_some_and(|c| c.is_cancelled())
+                || opt.cancel.as_ref().is_some_and(CancelFlag::is_cancelled)
                 || ext_sig != 0;
             if !killed && cancel_now {
                 if ext_sig == 0 {
@@ -1887,7 +1887,7 @@ mod tests {
     use super::*;
 
     fn s(v: &[&str]) -> Vec<String> {
-        v.iter().map(|x| x.to_string()).collect()
+        v.iter().map(std::string::ToString::to_string).collect()
     }
 
     #[test]

@@ -235,7 +235,7 @@ fn attr_to_value_in(
                                 .rule_class
                                 .as_ref()
                                 .and_then(|rc| rc.attrs.get(&a.name))
-                                .map(|ra| ra.default_value())
+                                .map(zel_packages::Attribute::default_value)
                         });
                     if let Some(rav) = rule_av {
                         if let Ok(resolved) =
@@ -934,7 +934,7 @@ pub fn analyze_starlark_rule(
         format!("{prefix}{e}")
     };
     let pkg_dir = label.package_identifier().package_fragment().clone();
-    let output_to_genfiles = spec.kwargs.get("output_to_genfiles").map(|v| v.is_truthy()).unwrap_or(false);
+    let output_to_genfiles = spec.kwargs.get("output_to_genfiles").map(zel_starlark::Value::is_truthy).unwrap_or(false);
     let out_root = if output_to_genfiles { cfg.genfiles_root() } else { ArtifactRoot::Bin };
     let mut exec_groups: BTreeSet<String> = match spec.kwargs.get("exec_groups") {
         Some(Value::Dict(d)) => d.lock().unwrap().items().into_iter().filter_map(|(k, _)| k.as_str().map(str::to_string)).collect(),
@@ -1353,7 +1353,7 @@ fn finish_target(
         .starlark
         .as_ref()
         .and_then(|s| s.kwargs.get("analysis_test"))
-        .map(|v| v.is_truthy())
+        .map(zel_starlark::Value::is_truthy)
         .unwrap_or(false);
     let mut analysis_test_exe: Option<Artifact> = None;
     if analysis_test && cfg.bool_option("evaluating_for_analysis_test", false) {

@@ -295,7 +295,7 @@ impl Pattern {
     pub fn names(&self) -> Vec<String> {
         match self {
             Pattern::Name(n) => vec![n.clone()],
-            Pattern::Tuple(ps) => ps.iter().flat_map(|p| p.names()).collect(),
+            Pattern::Tuple(ps) => ps.iter().flat_map(Pattern::names).collect(),
             Pattern::Index { .. } | Pattern::Attr { .. } => Vec::new(),
         }
     }
@@ -331,7 +331,7 @@ impl Pattern {
 
 /// All names bound by a list of patterns.
 pub fn pattern_names(ps: &[Pattern]) -> Vec<String> {
-    ps.iter().flat_map(|p| p.names()).collect()
+    ps.iter().flat_map(Pattern::names).collect()
 }
 
 #[derive(Debug, Clone, PartialEq)]
