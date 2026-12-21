@@ -429,7 +429,7 @@ fn looks_like_file_path(
         return None;
     }
     let full = if pf.is_absolute() {
-        pf.clone()
+        pf
     } else {
         cwd.get_relative(&pf)
     };
@@ -1348,9 +1348,7 @@ pub fn plan_invocation(
     // Check for workspace wrapper script (`$ZEL_WRAPPER`, `$BAZEL_WRAPPER`, `tools/zel`, `tools/bazel`)
     if !env.bazelisk_skip_wrapper {
         if let Some(wrapper_path) = find_workspace_wrapper(fs, workspace_dir, &env) {
-            let real_bin = resolved_binary
-                .clone()
-                .unwrap_or_else(|| PathFragment::create("zel"));
+            let real_bin = resolved_binary.unwrap_or_else(|| PathFragment::create("zel"));
             let mut env_vars = vec![
                 ("ZEL_REAL".to_string(), real_bin.path_string().to_string()),
                 ("BAZEL_REAL".to_string(), real_bin.path_string().to_string()),

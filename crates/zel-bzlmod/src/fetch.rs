@@ -902,9 +902,7 @@ impl Rt {
         if let Some(cached) = self.state.lock().unwrap().rule_meta_cache.get(&cache_key) {
             return Ok(Some(cached.clone()));
         }
-        let ctx = self
-            .eval_bzl_fresh(&key, &repo, &pkg, &name)
-            .map_err(|e| e.clone())?;
+        let ctx = self.eval_bzl_fresh(&key, &repo, &pkg, &name)?;
         let meta = match ctx.globals.get(&spec.rule_name) {
             Some(Value::Host(k, id)) if k == "repository_rule" => {
                 let st = self.state.lock().unwrap();
@@ -1900,8 +1898,8 @@ impl Rt {
                             .copied()
                             .unwrap_or(facts_version);
                         l.used.push(crate::rt::UsedLockExt {
-                            key: lock_key.clone(),
-                            factors: factors.clone(),
+                            key: lock_key,
+                            factors,
                             entry: le.clone(),
                             facts: reused_facts,
                             facts_version: reused_ver,
@@ -1952,7 +1950,7 @@ impl Rt {
                 // Runtime failure of the extension .bzl's top-level code.
                 let m = format!("initialization of module '{file}' failed");
                 let body = if msg.starts_with("Traceback (most recent call last)") {
-                    msg.clone()
+                    msg
                 } else {
                     let src = std::fs::read_to_string(&at.file)
                         .ok()
@@ -1978,7 +1976,7 @@ impl Rt {
                 let shown = if repo.is_empty() {
                     format!("//{pkg}:{file}")
                 } else {
-                    key.clone()
+                    key
                 };
                 let loc = usages
                     .first()
@@ -2273,12 +2271,12 @@ impl Rt {
         let _ = remove_any(&dir);
         let ext_label = format!("@@//{pkg}:{file}%{}", id.name);
         let ret = r.map_err(|e| {
-            let es = e.0.clone();
+            let es = e.0;
             if es.contains(": Traceback (most recent call last):\n") && es.contains("\nERROR: ") {
                 return es;
             }
             let located = if es.contains(": Traceback (most recent call last):\n") {
-                es.clone()
+                es
             } else if let Some((at, msg)) = split_location_prefix(&es) {
                 // A repo-rule call with bad arguments reports a plain `Error:` and no extension trailer; its traceback is
                 // printed a second time without location.
@@ -3123,6 +3121,67 @@ mod tests {
     }
 
     #[test]
+    fn workspace_rules_log_records_repository_ctx_operations() {
+        let e = setup(
+            "workspace_rules_log",
+            "module(name='root')\nr = use_repo_rule('//:defs.bzl', 'r')\nr(name='wl')\n",
+            &[],
+        );
+        write(
+            &e.ws,
+            "defs.bzl",
+            "def _impl(ctx):\n    ctx.file('BUILD.bazel', 'x', executable = False)\n    ctx.read('BUILD.bazel')\n    ctx.which('sh')\n    ctx.delete('gone')\nr = repository_rule(implementation = _impl)\n",
+        );
+        let log = e.ws.join("workspace.log");
+        crate::workspace_log::set_log_file(Some(&log)).unwrap();
+        e.rt.fetch_repo("+r+wl").unwrap();
+        crate::workspace_log::set_log_file(None).unwrap();
+        let bytes = std::fs::read(&log).unwrap();
+        let mut events = Vec::new();
+        let mut i = 0;
+        while i < bytes.len() {
+            let (mut len, mut shift) = (0usize, 0);
+            while bytes[i] & 0x80 != 0 {
+                len |= ((bytes[i] & 0x7f) as usize) << shift;
+                shift += 7;
+                i += 1;
+            }
+            len |= (bytes[i] as usize) << shift;
+            i += 1;
+            events.push(
+                zel_proto::dynamic::Msg::decode("workspace_log.WorkspaceEvent", &bytes[i..i + len])
+                    .unwrap(),
+            );
+            i += len;
+        }
+        let mine: Vec<_> = events
+            .iter()
+            .filter(|e| e.get_str("context") == "repository @@+r+wl")
+            .collect();
+        let kinds: Vec<_> = mine
+            .iter()
+            .map(|e| e.which_oneof("event").unwrap_or(""))
+            .collect();
+        assert_eq!(
+            kinds,
+            ["file_event", "read_event", "which_event", "delete_event"]
+        );
+        let file = mine[0].get_msg("file_event").unwrap();
+        assert!(file.get_str("path").ends_with("BUILD.bazel"));
+        assert_eq!(file.get_str("content"), "x");
+        assert!(!file.get_bool("executable"));
+        assert!(
+            mine[0].get_str("location").contains("defs.bzl:2"),
+            "{}",
+            mine[0].get_str("location")
+        );
+        assert_eq!(
+            mine[2].get_msg("which_event").unwrap().get_str("program"),
+            "sh"
+        );
+    }
+
+    #[test]
     fn require_repo_extension_metadata_flag_and_private_innate_rules() {
         let e = setup(
             "require_metadata_flag",
@@ -3421,7 +3480,7 @@ my_ext = module_extension(implementation = _ext_impl, tag_classes = {"cfg": _cfg
         let rt = Rt::new(
             ExternalOptions {
                 output_base: base.join("ob"),
-                workspace_root: ws.clone(),
+                workspace_root: ws,
                 client_env: std::env::vars().collect(),
                 ..Default::default()
             },
@@ -3457,7 +3516,7 @@ my_ext = module_extension(implementation = _ext_impl, tag_classes = {"cfg": _cfg
         let res = Arc::new(resolve(&o).unwrap_or_else(|e| panic!("{e}")));
         let mut opts = ExternalOptions {
             output_base: base.join("ob"),
-            workspace_root: ws.clone(),
+            workspace_root: ws,
             client_env: std::env::vars().collect(),
             ..Default::default()
         };
@@ -3512,7 +3571,7 @@ my_ext = module_extension(implementation = _ext_impl, tag_classes = {"cfg": _cfg
         let rt = Rt::new(
             ExternalOptions {
                 output_base: base.join("ob"),
-                workspace_root: ws.clone(),
+                workspace_root: ws,
                 client_env: std::env::vars().collect(),
                 ..Default::default()
             },
@@ -3554,7 +3613,7 @@ my_ext = module_extension(implementation = _ext_impl, tag_classes = {"cfg": _cfg
         let rt = Rt::new(
             ExternalOptions {
                 output_base: base.join("ob"),
-                workspace_root: ws.clone(),
+                workspace_root: ws,
                 client_env: std::env::vars().collect(),
                 ..Default::default()
             },
@@ -3633,7 +3692,7 @@ my_ext = _make_ext()
         let rt = Rt::new(
             ExternalOptions {
                 output_base: base.join("ob"),
-                workspace_root: ws.clone(),
+                workspace_root: ws,
                 client_env: std::env::vars().collect(),
                 ..Default::default()
             },
@@ -3680,7 +3739,7 @@ my_ext = _make_ext()
         let rt = Rt::new(
             ExternalOptions {
                 output_base: base.join("ob"),
-                workspace_root: ws.clone(),
+                workspace_root: ws,
                 client_env: std::env::vars().collect(),
                 ..Default::default()
             },
@@ -3810,7 +3869,7 @@ my_ext = _make_ext()
         let rt = Rt::new(
             ExternalOptions {
                 output_base: base.join("ob"),
-                workspace_root: ws.clone(),
+                workspace_root: ws,
                 client_env: std::env::vars().collect(),
                 ..Default::default()
             },
@@ -3904,7 +3963,7 @@ my_ext = _make_ext()
         let rt = Rt::new(
             ExternalOptions {
                 output_base: base.join("ob"),
-                workspace_root: ws.clone(),
+                workspace_root: ws,
                 client_env: std::env::vars().collect(),
                 ..Default::default()
             },
@@ -3975,7 +4034,7 @@ my_ext = _make_ext()
         let rt = Rt::new(
             ExternalOptions {
                 output_base: base.join("ob"),
-                workspace_root: ws.clone(),
+                workspace_root: ws,
                 client_env: std::env::vars().collect(),
                 ..Default::default()
             },
@@ -4086,7 +4145,7 @@ my_ext = _make_ext()
         let rt = Rt::new(
             ExternalOptions {
                 output_base: base.join("ob"),
-                workspace_root: ws.clone(),
+                workspace_root: ws,
                 client_env: std::env::vars().collect(),
                 ..Default::default()
             },
@@ -4186,7 +4245,7 @@ my_ext = _make_ext()
         let rt = Rt::new(
             ExternalOptions {
                 output_base: base.join("ob"),
-                workspace_root: ws.clone(),
+                workspace_root: ws,
                 client_env: std::env::vars().collect(),
                 ..Default::default()
             },
@@ -4315,7 +4374,7 @@ my_ext = _make_ext()
         let rt = Rt::new(
             ExternalOptions {
                 output_base: base.join("ob"),
-                workspace_root: ws.clone(),
+                workspace_root: ws,
                 client_env: std::env::vars().collect(),
                 ..Default::default()
             },
@@ -4389,7 +4448,7 @@ my_ext = _make_ext()
         let res = Arc::new(resolve(&o).unwrap_or_else(|e| panic!("{e}")));
         let opts = ExternalOptions {
             output_base: base.join("ob"),
-            workspace_root: ws.clone(),
+            workspace_root: ws,
             client_env: std::env::vars().collect(),
             ..Default::default()
         };
@@ -4427,7 +4486,7 @@ my_ext = _make_ext()
         let res2 = Arc::new(resolve(&o2).unwrap_or_else(|e| panic!("{e}")));
         let opts2 = ExternalOptions {
             output_base: base2.join("ob"),
-            workspace_root: ws2.clone(),
+            workspace_root: ws2,
             client_env: std::env::vars().collect(),
             ..Default::default()
         };
@@ -4457,7 +4516,7 @@ my_ext = _make_ext()
         let res = Arc::new(resolve(&o).unwrap_or_else(|e| panic!("{e}")));
         let opts = ExternalOptions {
             output_base: base.join("ob"),
-            workspace_root: ws.clone(),
+            workspace_root: ws,
             client_env: std::env::vars().collect(),
             ..Default::default()
         };
@@ -4519,9 +4578,9 @@ my_ext = _make_ext()
         let res = Arc::new(resolve(&o).unwrap_or_else(|e| panic!("{e}")));
         let opts = ExternalOptions {
             output_base: base.join("ob"),
-            workspace_root: ws.clone(),
+            workspace_root: ws,
             repo_contents_cache: Some(rcc.clone()),
-            vendor_dir: Some(vendor.clone()),
+            vendor_dir: Some(vendor),
             client_env: std::env::vars().collect(),
             ..Default::default()
         };
@@ -5237,7 +5296,7 @@ inspect_repo(name = "via_use_repo_rule")
         let rt = Rt::new(
             ExternalOptions {
                 output_base: base.join("ob5"),
-                workspace_root: ws.clone(),
+                workspace_root: ws,
                 override_repository: ov_map,
                 ..Default::default()
             },
@@ -5492,7 +5551,7 @@ inspect_repo(name = "via_use_repo_rule")
 
         let reg_flag = format!("--registry={}", crate::file_url_for_path(&reg));
         let args = vec![
-            reg_flag.clone(),
+            reg_flag,
             "--check_direct_dependencies=off".to_string(),
             "--lockfile_mode=update".to_string(),
             "--repo=@outer_repo".to_string(),
@@ -5908,7 +5967,7 @@ inspect_repo(name = "via_use_repo_rule")
         }
         assert_eq!(
             rt.owning_extension_for_canonical(canonical),
-            Some((short_id.clone(), "++iso_ext+only_short"))
+            Some((short_id, "++iso_ext+only_short"))
         );
 
         // 3. Both candidates evaluated and neither generated `ghost`: returns `None`.
@@ -5994,7 +6053,7 @@ inspect_repo(name = "via_use_repo_rule")
                 incompatible_no_implicit_watch_label: false,
                 ..Default::default()
             },
-            res.clone(),
+            res,
         );
         rt_legacy.fetch_repo("+r+probe").unwrap();
         let marker_legacy =
@@ -6091,7 +6150,7 @@ inspect_repo(name = "via_use_repo_rule")
                 let rt_ur = Rt::new(
                     ExternalOptions {
                         output_base: base.join("ob_ur"),
-                        workspace_root: ws.clone(),
+                        workspace_root: ws,
                         incompatible_no_implicit_watch_label: false,
                         ..Default::default()
                     },

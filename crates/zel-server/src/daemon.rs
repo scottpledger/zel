@@ -1290,7 +1290,7 @@ mod tests {
         crate::exec_phase::register_disk_cache_gc_config(
             &ob_str,
             Some(crate::exec_phase::DiskCacheGcTaskConfig {
-                root: dc_root.clone(),
+                root: dc_root,
                 digest_fn: zel_remote::digest::DigestFn::Sha256,
                 policy: zel_remote::disk_cache::DiskCacheGcPolicy {
                     max_size: 120,

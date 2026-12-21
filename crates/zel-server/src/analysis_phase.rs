@@ -23,6 +23,7 @@
 use super::*;
 use crate::loading::opt_list;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fmt::Write as _;
 use zel_analysis::{ActionAnalysisMetadata, ConfiguredTarget};
 use zel_cmdline::{Label, RepositoryName};
 use zel_packages::{PackageLoader, Target as PkgTarget};
@@ -1528,16 +1529,18 @@ impl BlazeRuntime {
                             let short = &key.short_hash()[..6.min(key.short_hash().len())];
                             let mut chain_lines = String::new();
                             if inc.dependency_chain.is_empty() {
-                                chain_lines.push_str(&format!(
+                                let _ = write!(
+                                    chain_lines,
                                     "\n    {} ({short})",
                                     effective_label.canonical_form()
-                                ));
+                                );
                             } else {
                                 for cl in &inc.dependency_chain {
-                                    chain_lines.push_str(&format!(
+                                    let _ = write!(
+                                        chain_lines,
                                         "\n    {} ({short})",
                                         cl.canonical_form()
-                                    ));
+                                    );
                                 }
                             }
                             let c_list = if inc.constraints.len() == 1 {
@@ -2525,7 +2528,7 @@ impl BlazeRuntime {
                     } else {
                         String::new()
                     };
-                    chain_str.push_str(&format!("\n    {cl} ({}){suffix}", &ch[..6.min(ch.len())]));
+                    let _ = write!(chain_str, "\n    {cl} ({}){suffix}", &ch[..6.min(ch.len())]);
                 }
                 let msg = format!("Target {lbl} is incompatible and cannot be built, but was explicitly requested.{chain_str}");
                 if parsed.keep_going {

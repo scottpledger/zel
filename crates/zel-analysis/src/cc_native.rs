@@ -404,7 +404,7 @@ fn cc_declare_compile_output(st: &Arc<CtxState>, pos: &[Value], kw: &BTreeMap<St
         None => (st.cfg.mnemonic(), st.root()),
     };
     let mut artifact = Artifact::derived_in_root_with_layout(
-        &mnemonic, root, PathFragment::create(&rel), label.clone(), st.inputs.sibling_repository_layout,
+        &mnemonic, root, PathFragment::create(&rel), label, st.inputs.sibling_repository_layout,
     );
     artifact.owner_label = st.label.clone();
     Ok(file_value(&artifact))
@@ -1817,7 +1817,7 @@ mod cc_native_tests {
                     "action_name".to_string(),
                     Value::String("c++-link-executable".into()),
                 ),
-                ("feature_configuration".to_string(), lit_fc_val.clone()),
+                ("feature_configuration".to_string(), lit_fc_val),
                 ("build_variables".to_string(), cleared_vars),
                 (
                     "parameter_file_type".to_string(),
@@ -2081,7 +2081,7 @@ mod cc_native_tests {
         let mut bc_tree = Artifact::derived(
             "k8-fastbuild",
             PathFragment::create("pkg/bc_tree"),
-            label.clone(),
+            label,
         );
         bc_tree.is_tree_artifact = true;
         cc_create_lto_backend_action_template(
@@ -2249,14 +2249,14 @@ mod cc_native_tests {
             "per_file_copt".into(),
             crate::NativeSetting {
                 raw: String::new(),
-                value: pfc_converted.clone(),
+                value: pfc_converted,
             },
         );
         bo_only_cfg.native.insert(
             "per_file_ltobackendopt".into(),
             crate::NativeSetting {
                 raw: String::new(),
-                value: lto_converted.clone(),
+                value: lto_converted,
             },
         );
         bo_only_cfg.native.insert(

@@ -1737,8 +1737,7 @@ mod tests {
     #[test]
     fn parse_with_package_context_rules() {
         let ext_repo = RepositoryName::create("ext+1").unwrap();
-        let ext_pkg =
-            PackageIdentifier::create(ext_repo.clone(), PathFragment::create("sub")).unwrap();
+        let ext_pkg = PackageIdentifier::create(ext_repo, PathFragment::create("sub")).unwrap();
         let mapping = RepositoryMapping::new(HashMap::new(), RepositoryName::main());
         // `//pkg:t` resolves against the package context's repository (`@ext+1`),
         // except `//conditions:*` and `//visibility:*` which always resolve to main repo.
@@ -1803,8 +1802,7 @@ mod tests {
         // `@//` resolves to the main repository even when owned by an external repo.
         assert_eq!(mapping.get(""), RepositoryName::main());
 
-        let base_pkg =
-            PackageIdentifier::create(ext_repo.clone(), PathFragment::create("baz")).unwrap();
+        let base_pkg = PackageIdentifier::create(ext_repo, PathFragment::create("baz")).unwrap();
         // Relative and `//foo:bar` labels inherit the base package's repository.
         assert_eq!(
             Label::parse_with_package_context("//foo:bar", &base_pkg, &mapping)

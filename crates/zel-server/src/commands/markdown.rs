@@ -20,6 +20,7 @@
 //! tags and text coincides with escaping `<`, `>`, `&` and `"`.
 
 use std::collections::HashMap;
+use std::fmt::Write as _;
 
 /// `Markdown.renderToHtml`: renders and trims.
 pub fn render_to_html(md: &str) -> String {
@@ -414,12 +415,12 @@ fn render_blocks(
                 }
             }
             Block::Heading(n, t) => {
-                out.push_str(&format!("<h{n}>{}</h{n}>\n", render_inline(t, refs)))
+                let _ = writeln!(out, "<h{n}>{}</h{n}>", render_inline(t, refs));
             }
             Block::Code(lang, text) => {
                 match lang {
                     Some(l) => {
-                        out.push_str(&format!("<pre><code class=\"language-{}\">", escape(l)))
+                        let _ = write!(out, "<pre><code class=\"language-{}\">", escape(l));
                     }
                     None => out.push_str("<pre><code>"),
                 }
@@ -440,9 +441,9 @@ fn render_blocks(
             } => {
                 let tag = if *ordered { "ol" } else { "ul" };
                 if *ordered && *start != 1 {
-                    out.push_str(&format!("<ol start=\"{start}\">\n"));
+                    let _ = writeln!(out, "<ol start=\"{start}\">");
                 } else {
-                    out.push_str(&format!("<{tag}>\n"));
+                    let _ = writeln!(out, "<{tag}>");
                 }
                 for item in items {
                     out.push_str("<li>");
@@ -458,7 +459,7 @@ fn render_blocks(
                     }
                     out.push_str("</li>\n");
                 }
-                out.push_str(&format!("</{tag}>\n"));
+                let _ = writeln!(out, "</{tag}>");
             }
         }
     }
@@ -699,19 +700,12 @@ fn parse_inline(text: &str, refs: &HashMap<String, (String, Option<String>)>) ->
                                 match rest.iter().position(|x| *x == ']') {
                                     Some(e) => {
                                         let l: String = rest[1..e].iter().collect();
-                                        (
-                                            if l.trim().is_empty() {
-                                                inner_src.clone()
-                                            } else {
-                                                l
-                                            },
-                                            e + 1,
-                                        )
+                                        (if l.trim().is_empty() { inner_src } else { l }, e + 1)
                                     }
-                                    None => (inner_src.clone(), 0),
+                                    None => (inner_src, 0),
                                 }
                             } else {
-                                (inner_src.clone(), 0)
+                                (inner_src, 0)
                             };
                             if let Some((d, t)) = refs.get(&normalize_label(&label)) {
                                 dest = Some((d.clone(), t.clone()));
@@ -1003,12 +997,9 @@ fn emit(nodes: &[Node], out: &mut String) {
                 dest,
                 title,
             } => {
-                out.push_str(&format!(
-                    "<a href=\"{}\"",
-                    escape(&percent_encode_url(dest))
-                ));
+                let _ = write!(out, "<a href=\"{}\"", escape(&percent_encode_url(dest)));
                 if let Some(t) = title {
-                    out.push_str(&format!(" title=\"{}\"", escape(t)));
+                    let _ = write!(out, " title=\"{}\"", escape(t));
                 }
                 out.push('>');
                 emit(children, out);
@@ -1036,7 +1027,7 @@ fn percent_encode_url(s: &str) -> String {
         } else if keep {
             out.push(b as char);
         } else {
-            out.push_str(&format!("%{:02X}", b));
+            let _ = write!(out, "%{:02X}", b);
         }
         i += 1;
     }

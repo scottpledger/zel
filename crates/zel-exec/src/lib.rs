@@ -358,7 +358,7 @@ struct Race {
     winner: Mutex<Option<Branch>>,
     local_cancel: zel_sandbox::process_wrapper::CancelFlag,
     outer_cancel: Option<zel_sandbox::process_wrapper::CancelFlag>,
-    remote_cancelled: AtomicBool,
+    remote_cancelled: zel_sandbox::process_wrapper::CancelFlag,
     local_done: (Mutex<bool>, Condvar),
     outcome: Mutex<RaceOutcome>,
     changed: Condvar,
@@ -380,7 +380,7 @@ impl Race {
 
     fn cancel_all(&self) {
         self.local_cancel.cancel();
-        self.remote_cancelled.store(true, Ordering::SeqCst);
+        self.remote_cancelled.cancel();
         self.local_done.1.notify_all();
         self.changed.notify_all();
     }
@@ -392,7 +392,7 @@ impl Race {
         }
         match b {
             Branch::Local => self.local_cancel.is_cancelled(),
-            Branch::Remote => self.remote_cancelled.load(Ordering::SeqCst),
+            Branch::Remote => self.remote_cancelled.is_cancelled(),
         }
     }
 
@@ -443,9 +443,9 @@ impl Race {
                 }
                 Branch::Local => {
                     if self.cancel_remote_on_local_win {
-                        // The remote branch cannot be interrupted mid-RPC; it is flagged so that it
-                        // never publishes outputs and finishes in the background.
-                        self.remote_cancelled.store(true, Ordering::SeqCst);
+                        // `Branch.cancel()`: the flag aborts the remote branch's in-flight RPCs and
+                        // stops it from publishing outputs.
+                        self.remote_cancelled.cancel();
                     }
                 }
             }
@@ -848,7 +848,7 @@ impl ExecRuntime {
             winner: Mutex::new(None),
             local_cancel: Default::default(),
             outer_cancel: outer_hooks.cancel.clone(),
-            remote_cancelled: AtomicBool::new(false),
+            remote_cancelled: Default::default(),
             local_done: (Mutex::new(false), Condvar::new()),
             outcome: Mutex::new(RaceOutcome::default()),
             changed: Condvar::new(),
@@ -875,7 +875,10 @@ impl ExecRuntime {
                 None
             };
             zel_sandbox::ExecHooks {
-                cancel: (b == Branch::Local).then(|| race.local_cancel.clone()),
+                cancel: Some(match b {
+                    Branch::Local => race.local_cancel.clone(),
+                    Branch::Remote => race.remote_cancelled.clone(),
+                }),
                 lock_outputs: Some(Arc::new(move |code| {
                     race_lock.lock_with_outer(b, code, outer_lock.as_deref(), false)
                 })),
@@ -884,7 +887,7 @@ impl ExecRuntime {
                 stream_out,
             }
         };
-        // Remote branch: detached (an in-flight RPC cannot be interrupted).
+        // Remote branch: detached; cancelling it aborts its in-flight RPCs.
         {
             let rt = self.clone();
             let race = race.clone();
@@ -1780,7 +1783,7 @@ pub fn path_digest(
 
 /// Decodes raw `.d` bytes as ISO-8859-1 (`Latin-1`), matching Bazel's `DepsScanner`.
 pub fn decode_latin1(bytes: &[u8]) -> String {
-    bytes.iter().map(|&b| b as char).collect()
+    zel_vfs::path_encoding::latin1_from_bytes(bytes)
 }
 
 /// Filters MSVC `/showIncludes` lines (`ShowIncludesFilter`) from `stdout`, returning
@@ -2823,7 +2826,7 @@ fn execute_action_with_rewind(
         _ => BTreeMap::new(),
     };
     let env_digest = action_cache.client_env_digest(&used_client_env);
-    let declared_inputs: Vec<String> = parts.input_paths.clone();
+    let declared_inputs: Vec<String> = parts.input_paths;
     let mut tool_rf_entries: Vec<(String, Option<String>)> = Vec::new();
     let action_tools: &[Artifact] = match action {
         ActionAnalysisMetadata::SpawnAction { tools, .. } => tools,
@@ -5463,7 +5466,7 @@ mod tests {
             argv,
             mnemonic: "CppCompile".into(),
             inputs: inputs.iter().map(|input| input.exec_path.clone()).collect(),
-            tool_inputs: vec![tool.exec_path.clone()],
+            tool_inputs: vec![tool.exec_path],
             ..Default::default()
         };
         prune_scanned_include_inputs(&mut spawn, Some(&reachable));
@@ -5722,7 +5725,7 @@ mod tests {
 
         let placeholder = format!("{}\u{1}\u{1}{tree_exec}", zel_analysis::TREE_MARKER);
         let mut typed = zel_analysis::Action::new(
-            lbl.clone(),
+            lbl,
             "FileWrite",
             zel_analysis::ActionKind::FileWrite {
                 content: zel_analysis::FileContent::Args {
@@ -6173,7 +6176,7 @@ mod tests {
                 expanded_mnemonic: "MapSub".to_string(),
                 expander: std::sync::Arc::new(TestMapExpander {
                     owner,
-                    out_dir: out_dir.clone(),
+                    out_dir,
                     mapper_bin,
                     log_file: log_file.clone(),
                 }),

@@ -97,7 +97,7 @@ pub fn parse_and_validate_starlark_options(
                         alias_chain.join(" -> ")
                     ));
                 }
-                alias_chain.push(cf.clone());
+                alias_chain.push(cf);
                 let PkgTarget::Rule(ref r) = cur_target else {
                     return Err(format!("Unrecognized option: {}", alias_chain.join(" -> ")));
                 };

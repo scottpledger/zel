@@ -240,7 +240,7 @@ mod py_native_tests {
         let tool = target("tool", &["pkg/tool.data", "pkg/tool with space"], Some("pkg/tool with space"));
         let extra = target("extra", &["pkg/extra.data", "pkg/extra"], Some("pkg/extra"));
         state.make_vars.insert("VAR".into(), "value".into());
-        state.deps.insert("tools".into(), vec![tool.clone()]);
+        state.deps.insert("tools".into(), vec![tool]);
         for attr in ["srcs", "deps", "implementation_deps", "data"] {
             state.deps.insert(attr.into(), vec![target(attr, &[&format!("pkg/{attr}.txt")], None)]);
         }
@@ -301,7 +301,7 @@ mod py_native_tests {
             assert_eq!(bin_artifact.exec_path.path_string(), format!("{}/pkg/metadata.txt", st.bin_dir()));
             assert_eq!(gen_artifact.exec_path == bin_artifact.exec_path, !separate);
             assert_ne!(gen, bin);
-            let mut same_path = bin_artifact.clone();
+            let mut same_path = bin_artifact;
             same_path.root = ArtifactRoot::SeparateGenfiles;
             assert_ne!(file_value(&same_path), bin);
             assert_eq!(artifact_of(&file_value(&same_path)).unwrap().root, ArtifactRoot::SeparateGenfiles);

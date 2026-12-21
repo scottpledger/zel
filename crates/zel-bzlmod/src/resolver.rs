@@ -697,7 +697,7 @@ mod tests {
             BzlmodConfig::from_parsed(&parsed, &ws, &base.join("ob"), std::env::vars().collect())
                 .unwrap();
         let session = Session::open(cfg).unwrap_or_else(|e| panic!("{}", e.message));
-        let resolver = Arc::new(BzlmodRepoResolver::new(session.rt.clone()));
+        let resolver = Arc::new(BzlmodRepoResolver::new(session.rt));
         let fs = Arc::new(LocalFileSystem::new(DigestHashFunction::Sha256));
         let loader = PackageLoader::new(LoaderConfig::new(fs, resolver.clone()));
         let pkg = loader
@@ -833,7 +833,7 @@ mod tests {
                 Some(base.join("cache/repos/v1/contents").as_path())
             );
             let session = Session::open(cfg).unwrap_or_else(|e| panic!("{}", e.message));
-            let resolver = Arc::new(BzlmodRepoResolver::new(session.rt.clone()));
+            let resolver = Arc::new(BzlmodRepoResolver::new(session.rt));
             let fs = Arc::new(LocalFileSystem::new(DigestHashFunction::Sha256));
             let loader = PackageLoader::new(LoaderConfig::new(fs, resolver.clone()));
             let pkg = loader
@@ -957,7 +957,7 @@ mod tests {
             let cfg =
                 BzlmodConfig::from_parsed(&parsed, &ws, &ob, std::env::vars().collect()).unwrap();
             let session = Session::open(cfg.clone()).unwrap_or_else(|e| panic!("{}", e.message));
-            let eager = BzlmodRepoResolver::new(session.rt.clone());
+            let eager = BzlmodRepoResolver::new(session.rt);
             let lazy = LazyBzlmodResolver::new(cfg);
             (eager, lazy)
         };

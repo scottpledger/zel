@@ -771,7 +771,7 @@ impl UrlRewriter {
                         format!(
                             "{}: Invalid regex in `rewrite`: {} in `{}`",
                             loc,
-                            e.clone().replace(" near index ", " at index "),
+                            e.replace(" near index ", " at index "),
                             parts[1]
                         )
                     })?;
@@ -1310,7 +1310,7 @@ pub struct DownloadRequest {
     pub auth: BTreeMap<String, BTreeMap<String, String>>,
     pub executable: bool,
     pub canonical_id: String,
-    /// Used in error messages ("Failed to download <context>: download is disabled.").
+    /// Used in error messages ("Failed to download `<context>`: download is disabled.").
     pub context: String,
     /// Optional archive type (`gz`, `tgz`, `tar.gz`, ...) used to suppress double gunzip.
     pub archive_type: String,
@@ -1555,7 +1555,7 @@ impl Downloader {
                                 self.write_output(&req.output, &data, req.executable)?;
                             }
                             // `DownloadCacheHitEvent(context, cacheKey, mainUrl)`.
-                            return finish(&data, main_url.clone(), true);
+                            return finish(&data, main_url, true);
                         }
                     }
                     Ok(None) => {}
@@ -3008,7 +3008,7 @@ mod tests {
         // delete the source; second download must hit cache
         fs::remove_file(d.join("s")).unwrap();
         let mut r2 = req(vec![file_url(&d.join("s"))], d.join("o2"));
-        r2.sha256 = sha.clone();
+        r2.sha256 = sha;
         let res = dl.download(&r2).unwrap();
         assert!(res.from_cache);
         assert_eq!(fs::read(d.join("o2")).unwrap(), b"cached");
@@ -4287,7 +4287,7 @@ mod tests {
 
         // 2. HTTP 403 is retried while HTTP 501 is NOT retried.
         let attempts_403 = Arc::new(Mutex::new(0usize));
-        let a403 = attempts_403.clone();
+        let a403 = attempts_403;
         let (port_403, _) = serve(2, move |_, _| {
             let mut n = a403.lock().unwrap();
             *n += 1;
@@ -4404,7 +4404,7 @@ mod tests {
                 .into_bytes()
         });
         let h2_url = format!("http://127.0.0.1:{port_h2}/mid");
-        let h2_loc = h2_url.clone();
+        let h2_loc = h2_url;
         let (port_h1, seen_h1) = serve(1, move |_, _| {
             format!("HTTP/1.1 302 Found\r\nLocation: {h2_loc}\r\nContent-Length: 0\r\n\r\n")
                 .into_bytes()
@@ -4452,7 +4452,7 @@ mod tests {
         // 2. Per-URL `req.auth` on initial hop is NOT leaked to redirect target.
         let (port_only2, seen_only2) = serve(1, |_, _| ok(b"done"));
         let only2_url = format!("http://127.0.0.1:{port_only2}/dest");
-        let only2_loc = only2_url.clone();
+        let only2_loc = only2_url;
         let (port_only1, seen_only1) = serve(1, move |_, _| {
             format!("HTTP/1.1 302 Found\r\nLocation: {only2_loc}\r\nContent-Length: 0\r\n\r\n")
                 .into_bytes()
@@ -4474,7 +4474,7 @@ mod tests {
         // (`HttpUtils.mergeUrls`).
         let (port_ui2, seen_ui2) = serve(1, |_, _| ok(b"ui-done"));
         let ui2_url = format!("http://127.0.0.1:{port_ui2}/cross");
-        let ui2_loc = ui2_url.clone();
+        let ui2_loc = ui2_url;
         let (port_ui1, seen_ui1) = serve(2, move |path, _| {
             if path == "/start" {
                 b"HTTP/1.1 302 Found\r\nLocation: /same\r\nContent-Length: 0\r\n\r\n".to_vec()
@@ -5144,7 +5144,7 @@ mod tests {
         let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let hits_srv = hits.clone();
         let flaky_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let flaky_srv = flaky_hits.clone();
+        let flaky_srv = flaky_hits;
         // Serve all 12 HTTPS requests in this end-to-end test:
         // 1: untrusted CA check (TLS handshake aborted by client)
         // 2-3: 301 /start -> 200 /landed via real HTTP CONNECT proxy

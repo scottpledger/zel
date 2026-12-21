@@ -400,7 +400,7 @@ fn xz_matrix() {
             if n <= 1_500_000 {
                 let a = run_filter("xz", &["-c", "-z", "-1"], &inp).unwrap();
                 let b = run_filter("xz", &["-c", "-z", "--check=none", "-6"], &inp).unwrap();
-                let mut cat = a.clone();
+                let mut cat = a;
                 cat.extend_from_slice(&b);
                 let mut want = data.clone();
                 want.extend_from_slice(&data);
@@ -615,7 +615,7 @@ fn bzip2_matrix() {
                 );
                 // Bazel emulation (codecs/bz2.rs): bytes after a stream that do not start another "BZh"
                 // stream are an error ("Garbage after a valid BZip2 stream"), unlike the bzip2 tool.
-                let mut g = comp.clone();
+                let mut g = comp;
                 g.extend_from_slice(b"garbage after stream");
                 match bunzip2(&g) {
                     Err(e) if e.starts_with("Garbage after") => {}
@@ -891,7 +891,7 @@ fn sevenz_matrix() {
         CASES.fetch_add(1, Ordering::Relaxed);
         let raw = fs::read(&arc).unwrap();
         let out = dir.join(format!("out-{name}"));
-        let (a2, o2) = (arc.clone(), out.clone());
+        let (a2, o2) = (arc, out.clone());
         let res = guarded(name, move || extract_7z(&raw, &a2, &o2, &opts()));
         match res {
             Ok(()) => {

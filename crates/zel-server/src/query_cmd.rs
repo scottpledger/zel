@@ -270,7 +270,22 @@ impl BlazeRuntime {
                 } else {
                     None
                 };
+                // Streaming prints straight to the client: not with `--output_file` or the
+                // `--experimental_ui_debug_all_events` wrapper, which need the whole output.
+                let streaming = opened_file.is_none()
+                    && !parsed
+                        .get_bool("experimental_ui_debug_all_events")
+                        .unwrap_or(false)
+                    && crate::live::is_active();
+                let _stream = streaming.then(|| {
+                    zel_query::format::set_stream_sink(Some(Box::new(|c: &[u8]| {
+                        crate::live::push_stdout(c);
+                    })));
+                    zel_query::format::StreamGuard::enable()
+                });
                 let outcome = zel_query::run_query(&resolver, &expr_str, &opts, &fmt);
+                drop(_stream);
+                zel_query::format::set_stream_sink(None);
                 if outcome.exit_code != 0 {
                     classify_query_failure(cmd_kind, &expr_str, &outcome.stderr);
                 }
@@ -478,6 +493,7 @@ pub(crate) fn exit_from_code(code: i32) -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fmt::Write as _;
     use zel_vfs::InMemoryFileSystem;
 
     fn runtime(files: &[(&str, &str)]) -> BlazeRuntime {
@@ -1052,6 +1068,36 @@ mod tests {
         assert_eq!(o.out(), "", "{}", o.out());
         let o = run(&rt, &["aquery", "inputs('.*data.txt', deps(//app:app))"]);
         assert!(o.out().contains("Target: //lib:l"), "{}", o.out());
+    }
+
+    /// `--order_output=no` pushes output to the daemon's live sink while formatting; whatever
+    /// the daemon has not drained by the end of the command is prepended to the final response.
+    #[test]
+    fn order_output_no_streams_through_live_sink() {
+        let mut build = String::new();
+        for i in 0..400 {
+            let _ = writeln!(build, "filegroup(name = 'a_long_target_name_{i:04}')");
+        }
+        let rt = runtime(&[("pkg/BUILD", &build)]);
+        let baseline = run(&rt, &["query", "--order_output=no", "//pkg:all"]);
+        assert_eq!(baseline.code, 0, "{}", baseline.stderr);
+
+        let sink = Arc::new(crate::live::LiveSink::default());
+        crate::live::set_current(Some(Arc::clone(&sink)));
+        let streamed = run(&rt, &["query", "--order_output=no", "//pkg:all"]);
+        let (live_out, _) = sink.drain();
+        let ordered = run(&rt, &["query", "//pkg:all"]);
+        let (ordered_live, _) = sink.drain();
+        crate::live::set_current(None);
+
+        assert_eq!(streamed.code, 0, "{}", streamed.stderr);
+        // Output nobody drained while the command ran still reaches the final response.
+        assert!(live_out.is_empty());
+        let mut all = live_out;
+        all.extend_from_slice(&streamed.stdout);
+        assert_eq!(all, baseline.stdout);
+        assert!(ordered_live.is_empty(), "ordered output must not stream");
+        assert!(!ordered.stdout.is_empty());
     }
 }
 

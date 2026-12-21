@@ -1256,7 +1256,7 @@ fn dispatch_inner(
                     .map(|l| l.to_string())
                     .unwrap_or_else(|| loc.clone())
             } else {
-                loc.clone()
+                loc
             };
             return tb_err(&at, fname, m);
         }
@@ -1448,7 +1448,7 @@ fn dispatch_inner(
             if !(s.ignore_dev_deps && dev) {
                 match &repo_name {
                     Some(r) => {
-                        let key = ModuleKey::new(dname.clone(), parsed);
+                        let key = ModuleKey::new(dname, parsed);
                         if let Some(e) = s.deps.iter_mut().find(|(n, _)| n == r) {
                             e.1 = key;
                         } else {
@@ -1457,7 +1457,7 @@ fn dispatch_inner(
                         s.dep_max_compat.insert(r.clone(), -1);
                     }
                     None => {
-                        s.nodeps.push(ModuleKey::new(dname.clone(), parsed));
+                        s.nodeps.push(ModuleKey::new(dname, parsed));
                         s.nodep_max_compat.push(-1);
                     }
                 }
@@ -1717,7 +1717,7 @@ fn dispatch_inner(
             if s.include_stack.contains(&label) {
                 let i = s.include_stack.iter().position(|x| *x == label).unwrap();
                 let mut chain: Vec<String> = s.include_stack[i..].to_vec();
-                chain.push(label.clone());
+                chain.push(label);
                 return tb_err(
                     &loc,
                     fname,

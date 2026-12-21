@@ -1007,7 +1007,7 @@ mod serialization_tests {
         let bytes = w.into_bytes();
         assert_eq!(EnvConfig::decode(&mut Reader::new(&bytes)).unwrap(), config);
 
-        let env = ActionEnvironment::EMPTY.clone();
+        let env = ActionEnvironment::EMPTY;
         let mut w = Writer::new();
         env.encode(&mut w).unwrap();
         let bytes = w.into_bytes();

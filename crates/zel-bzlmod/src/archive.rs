@@ -3255,7 +3255,7 @@ mod tests {
             return;
         }
         assert_eq!(gunzip(&gz).unwrap(), b"hello hello hello hello\n");
-        let mut bad = gz.clone();
+        let mut bad = gz;
         let n = bad.len();
         bad[n - 8] ^= 0xff;
         assert!(gunzip(&bad).unwrap_err().contains("CRC"));
