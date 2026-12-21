@@ -52,6 +52,7 @@ impl ServiceConfig {
         };
         reject_unsupported(fields, TOP_LEVEL_FIELDS, "service config")?;
         let mut methods = Vec::new();
+        let mut seen = std::collections::HashSet::new();
         let Some(list) = root.get("methodConfig") else {
             return Ok(Self { methods });
         };
@@ -81,6 +82,12 @@ impl ServiceConfig {
                         let (service, method) = (text("service")?, text("method")?);
                         if service.is_empty() && !method.is_empty() {
                             return Err(format!("{npath} sets a method without a service"));
+                        }
+                        // gRPC rejects a name that appears in more than one method config.
+                        if !seen.insert((service.clone(), method.clone())) {
+                            return Err(format!(
+                                "{npath} duplicates method name '{service}/{method}'"
+                            ));
                         }
                         names.push((service, method));
                     }
@@ -214,6 +221,11 @@ mod tests {
             err(r#"{"methodConfig":[{"name":[{"method":"M"}]}]}"#).contains("without a service")
         );
         assert!(!err("{").is_empty());
+        assert_eq!(
+            err(r#"{"methodConfig":[{"name":[{"service":"a.B"}]},{"name":[{"service":"a.B"}]}]}"#),
+            "methodConfig[1].name[0] duplicates method name 'a.B/'"
+        );
+        assert!(err(r#"{"methodConfig":[{"name":[{}]},{"name":[{}]}]}"#).contains("duplicates"));
     }
 
     #[test]
