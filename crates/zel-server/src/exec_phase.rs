@@ -3258,7 +3258,7 @@ pub(crate) struct TestPhaseOutput {
     pub proc: TestProc,
 }
 
-fn strip_test_setup_header(log: &[u8]) -> &[u8] {
+fn strip_test_setup_header(log: &[u8]) -> Vec<u8> {
     const DELIM: &[u8] =
         b"-----------------------------------------------------------------------------";
     let mut out = Vec::new();
@@ -3283,7 +3283,7 @@ fn strip_test_setup_header(log: &[u8]) -> &[u8] {
         }
         offset = line_end + 1;
     }
-    Box::leak(out.into_boxed_slice())
+    out
 }
 
 fn check_test_size(time_ms: u64, timeout_attr: &str) -> Option<(String, String)> {
@@ -4125,11 +4125,11 @@ pub(crate) fn run_tests(
         if mode == "streamed" && input.runtime.is_none() {
             if r.attempts.len() > 1 {
                 for a in &r.attempts {
-                    let stripped = strip_test_setup_header(&a.log);
+                    let stripped = &strip_test_setup_header(&a.log);
                     out_buf.extend_from_slice(stripped);
                 }
             } else if let Ok(b) = std::fs::read(&r.log_path) {
-                let stripped = strip_test_setup_header(&b);
+                let stripped = &strip_test_setup_header(&b);
                 out_buf.extend_from_slice(stripped);
             }
         }
@@ -4333,7 +4333,7 @@ pub(crate) fn run_tests(
                             let att_log = run_dir.join(format!("test_attempts/attempt_{att}.log"));
                             if att_log.exists() {
                                 let raw = std::fs::read(&att_log).unwrap_or_default();
-                                let stripped = strip_test_setup_header(&raw);
+                                let stripped = &strip_test_setup_header(&raw);
                                 out_buf.extend_from_slice(
                                     format!(
                                         "==================== Test output for {}{}:\n",
@@ -4347,7 +4347,7 @@ pub(crate) fn run_tests(
                         }
                         let run_log = run_dir.join("test.log");
                         let raw = std::fs::read(&run_log).unwrap_or_default();
-                        let stripped = strip_test_setup_header(&raw);
+                        let stripped = &strip_test_setup_header(&raw);
                         err_buf.extend_from_slice(
                             format!("INFO: From Testing {}{}:\n", j.label, run_str).as_bytes(),
                         );
@@ -4385,7 +4385,7 @@ pub(crate) fn run_tests(
                                 continue;
                             }
                             let raw = std::fs::read(&flog).unwrap_or_default();
-                            let stripped = strip_test_setup_header(&raw);
+                            let stripped = &strip_test_setup_header(&raw);
                             out_buf.extend_from_slice(
                                 format!("==================== Test output for {}:\n", j.label)
                                     .as_bytes(),
@@ -4412,7 +4412,7 @@ pub(crate) fn run_tests(
                                 .join(format!("shard_{shard}_of_{}", j.spec.shard_count))
                                 .join("test.log");
                             let raw = std::fs::read(&shard_log).unwrap_or_default();
-                            let stripped = strip_test_setup_header(&raw);
+                            let stripped = &strip_test_setup_header(&raw);
                             let sh = format!(" (shard {shard} of {})", j.spec.shard_count);
                             err_buf.extend_from_slice(
                                 format!("INFO: From Testing {}{sh}:\n", j.label).as_bytes(),
@@ -4441,7 +4441,7 @@ pub(crate) fn run_tests(
                         return;
                     }
                     let raw = std::fs::read(&r.log_path).unwrap_or_default();
-                    let stripped = strip_test_setup_header(&raw);
+                    let stripped = &strip_test_setup_header(&raw);
                     err_buf
                         .extend_from_slice(format!("INFO: From Testing {}:\n", j.label).as_bytes());
                     let mut block = Vec::new();
@@ -5123,7 +5123,7 @@ pub(crate) fn run_tests(
                     );
                     return;
                 };
-                let stripped = strip_test_setup_header(&b);
+                let stripped = &strip_test_setup_header(&b);
                 writeln(
                     summary_out,
                     &format!("==================== Test output for {label}:"),

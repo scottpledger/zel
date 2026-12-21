@@ -1355,7 +1355,10 @@ fn registry<T>() -> &'static Mutex<Vec<Arc<T>>>
 where
     T: Send + Sync + 'static,
 {
-    // One registry per type via a type-keyed map.
+    // One registry per type via a type-keyed map. Each per-type registry is leaked exactly once
+    // (bounded by the number of registered types, not by the number of values) so that it can
+    // be handed out as `&'static`; the `Arc<T>` entries inside it live for the process, as
+    // `Value::Host` ids index into it.
     static MAP: OnceLock<Mutex<HashMap<std::any::TypeId, Box<dyn std::any::Any + Send + Sync>>>> =
         OnceLock::new();
     let map = MAP.get_or_init(|| Mutex::new(HashMap::new()));
