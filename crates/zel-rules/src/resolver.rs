@@ -456,7 +456,7 @@ pub struct TargetResolver {
     /// Deprecated-prerequisite warnings reported while a consumer's edges were validated, keyed by
     /// the consumer's label; folded into that configured target's `warnings` so cached and
     /// remotely restored analysis replays them.
-    edge_warnings: Mutex<HashMap<String, Vec<String>>>,
+    edge_warnings: Mutex<HashMap<(String, String), Vec<String>>>,
     me: Weak<TargetResolver>,
 }
 
@@ -1532,6 +1532,8 @@ impl TargetResolver {
             self.stack_cfg.lock().unwrap().push(cfg.clone());
         }
         let r = self.analyze_uncached(label, cfg);
+        // A failed analysis must not leave staged warnings for a later analysis of this target.
+        self.edge_warnings.lock().unwrap().remove(&k);
         self.stack.lock().unwrap().pop();
         self.stack_cfg.lock().unwrap().pop();
         let ct = Arc::new(r?);
@@ -2101,12 +2103,7 @@ impl TargetResolver {
             }
             _ => {}
         }
-        if let Some(w) = self
-            .edge_warnings
-            .lock()
-            .unwrap()
-            .remove(&label.canonical_form())
-        {
+        if let Some(w) = self.edge_warnings.lock().unwrap().remove(&key(label, cfg)) {
             for w in w {
                 if !ct.warnings.contains(&w) {
                     ct.warnings.push(w);
@@ -2715,10 +2712,13 @@ impl TargetResolver {
                 target_label.canonical_form()
             ),
         };
+        // Keyed by the configured target under analysis (the top of the stack), so nested
+        // analyses of the same label in another configuration keep their own warnings.
+        let Some(owner) = self.stack.lock().unwrap().last().cloned() else {
+            return;
+        };
         let mut edge_warnings = self.edge_warnings.lock().unwrap();
-        let warnings = edge_warnings
-            .entry(consumer.label.canonical_form())
-            .or_default();
+        let warnings = edge_warnings.entry(owner).or_default();
         if !warnings.contains(&warning) {
             warnings.push(warning);
         }
