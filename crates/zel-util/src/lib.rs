@@ -595,6 +595,21 @@ impl Fingerprint {
         self
     }
 
+    /// `Fingerprint.addStringMap`: the entry count followed by each key and value.
+    pub fn add_string_map<'a, I>(&mut self, map: I) -> &mut Self
+    where
+        I: IntoIterator<Item = (&'a String, &'a String)>,
+        I::IntoIter: ExactSizeIterator,
+    {
+        let it = map.into_iter();
+        self.add_i32(it.len() as i32);
+        for (k, v) in it {
+            self.add_str(k);
+            self.add_str(v);
+        }
+        self
+    }
+
     pub fn digest_and_reset(&mut self) -> [u8; 32] {
         let d = sha256::digest(&self.buffer);
         self.buffer.clear();
