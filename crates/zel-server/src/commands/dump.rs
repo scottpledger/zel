@@ -382,6 +382,8 @@ impl BlazeRuntime {
                                     let computed = attr
                                         .name
                                         .strip_prefix(['$', ':'])
+                                        // Native, not a private Starlark attribute.
+                                        .filter(|rest| *rest != "config_dependencies")
                                         .map(|rest| format!("_{rest}"))
                                         .and_then(|n| r.extra.computed_defaults.get(&n));
                                     let values: Vec<zel_packages::AttrValue> = match computed {
