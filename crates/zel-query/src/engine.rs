@@ -731,9 +731,8 @@ impl<'a, E: QueryEnv> Engine<'a, E> {
             let mut fwd: Vec<Node> = Vec::new();
             let mut fwd_set: HashSet<Node> = HashSet::new();
             for p in &parents {
-                let deps = match self.deps_of(expr, p) {
-                    Ok(d) => d,
-                    Err(_) => continue,
+                let Ok(deps) = self.deps_of(expr, p) else {
+                    continue;
                 };
                 for d in deps.iter() {
                     if fwd_set.insert(d.clone()) {

@@ -603,9 +603,8 @@ pub fn call(name: &str, pos: Vec<Value>, kw: Kwargs) -> Result<Value, StarlarkEr
         }
         "get_artifact_name_for_category" | "get_artifact_name_extension_for_category" => {
             let tc = kwarg(&pos, &kw, 0, "cc_toolchain").unwrap_or(Value::None);
-            let category = match kwarg(&pos, &kw, 1, "category") {
-                Some(Value::String(s)) => s,
-                _ => return err(format!("{name}: category must be a string")),
+            let Some(Value::String(category)) = kwarg(&pos, &kw, 1, "category") else {
+                return err(format!("{name}: category must be a string"));
             };
             let feats = cc_features::field(&tc, "_toolchain_features")
                 .and_then(|f| {
@@ -618,11 +617,8 @@ pub fn call(name: &str, pos: Vec<Value>, kw: Kwargs) -> Result<Value, StarlarkEr
                     StarlarkError(format!("{name}: cc_toolchain has no toolchain features"))
                 })?;
             if name == "get_artifact_name_for_category" {
-                let out = match kwarg(&pos, &kw, 2, "output_name") {
-                    Some(Value::String(s)) => s,
-                    _ => {
-                        return err("get_artifact_name_for_category: output_name must be a string")
-                    }
+                let Some(Value::String(out)) = kwarg(&pos, &kw, 2, "output_name") else {
+                    return err("get_artifact_name_for_category: output_name must be a string");
                 };
                 Ok(Value::String(
                     feats.artifact_name_for_category(&category, &out)?,
@@ -634,9 +630,8 @@ pub fn call(name: &str, pos: Vec<Value>, kw: Kwargs) -> Result<Value, StarlarkEr
             }
         }
         "maybe_hash_preserve_extension" => {
-            let f = match kwarg(&pos, &kw, 0, "filename") {
-                Some(Value::String(s)) => s,
-                _ => return err("maybe_hash_preserve_extension: filename must be a string"),
+            let Some(Value::String(f)) = kwarg(&pos, &kw, 0, "filename") else {
+                return err("maybe_hash_preserve_extension: filename must be a string");
             };
             if f.len() <= 255 {
                 return Ok(Value::String(f));

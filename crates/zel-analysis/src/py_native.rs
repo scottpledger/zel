@@ -19,10 +19,7 @@ fn py_native(
             _ => err("is_singleton_depset: expected a depset"),
         },
         "regex_match" => {
-            let (subject, pattern) = match (a(0, "subject").and_then(|v| v.as_str()), a(1, "pattern").and_then(|v| v.as_str())) {
-                (Some(s), Some(p)) => (s, p),
-                _ => return Some(err("regex_match: subject and pattern must be strings")),
-            };
+            let (Some(subject), Some(pattern)) = (a(0, "subject").and_then(|v| v.as_str()), a(1, "pattern").and_then(|v| v.as_str())) else { return Some(err("regex_match: subject and pattern must be strings")) };
             match zel_util::java_regex::Regex::new(pattern) {
                 Ok(re) => Ok(Value::Bool(re.full_match(subject))),
                 Err(e) => err(format!("py_builtins.regex_match: invalid regex '{pattern}': {e}")),

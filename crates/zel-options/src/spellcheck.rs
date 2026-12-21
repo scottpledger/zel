@@ -17,47 +17,7 @@
 /// Computes the Levenshtein edit distance between two strings with a cutoff.
 /// If distance exceeds `max_edit_distance`, returns -1.
 pub fn edit_distance(s1: &str, s2: &str, max_edit_distance: usize) -> i32 {
-    if s1 == s2 {
-        return 0;
-    }
-    let len1 = s1.chars().count();
-    let len2 = s2.chars().count();
-    if (len1 as isize - len2 as isize).unsigned_abs() > max_edit_distance {
-        return -1;
-    }
-
-    let s1_chars: Vec<char> = s1.chars().collect();
-    let s2_chars: Vec<char> = s2.chars().collect();
-
-    let mut row: Vec<usize> = (0..=len2).collect();
-
-    for i in 1..=len1 {
-        row[0] = i;
-        let mut best_in_row = row[0];
-        let mut previous = i - 1;
-
-        for j in 1..=len2 {
-            let old = row[j];
-            let cost = if s1_chars[i - 1] == s2_chars[j - 1] {
-                0
-            } else {
-                1
-            };
-            row[j] = std::cmp::min(previous + cost, 1 + std::cmp::min(row[j - 1], row[j]));
-            previous = old;
-            best_in_row = std::cmp::min(best_in_row, row[j]);
-        }
-        if best_in_row > max_edit_distance {
-            return -1;
-        }
-    }
-
-    let result = row[len2];
-    if result <= max_edit_distance {
-        result as i32
-    } else {
-        -1
-    }
+    zel_util::spellcheck::edit_distance(s1, s2, max_edit_distance).map_or(-1, |d| d as i32)
 }
 
 /// Finds the most similar string in `words` to `input`, ignoring case.

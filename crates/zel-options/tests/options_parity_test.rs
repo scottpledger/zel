@@ -1381,7 +1381,10 @@ fn test_semver_precedence_tilde_ranges_and_invalid_versions() {
         "1.2.3-zzz",
         "1.2.3",
     ];
-    let parsed: Vec<SemVer> = ordered.iter().map(|s| SemVer::parse(s).unwrap()).collect();
+    let parsed: Vec<SemVer> = ordered
+        .iter()
+        .map(|s| str::parse::<SemVer>(s).ok().unwrap())
+        .collect();
     for i in 0..parsed.len() {
         for j in (i + 1)..parsed.len() {
             assert!(
@@ -1394,8 +1397,8 @@ fn test_semver_precedence_tilde_ranges_and_invalid_versions() {
     }
     // Build metadata is accepted and ignored in comparisons.
     assert_eq!(
-        SemVer::parse("1.2.3+20130313144700").unwrap(),
-        SemVer::parse("1.2.3+exp.sha.5114f85").unwrap()
+        str::parse::<SemVer>("1.2.3+20130313144700").ok().unwrap(),
+        str::parse::<SemVer>("1.2.3+exp.sha.5114f85").ok().unwrap()
     );
     // NextMinorVersion and tilde semantics (~X.Y.Z, ~X.Y -> < X.(Y+1).0; ~X -> < (X+1).0.0).
     assert!(eval_bazel_version_condition("~1.2.3", "1.2.9").unwrap());

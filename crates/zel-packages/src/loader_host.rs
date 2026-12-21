@@ -1252,10 +1252,7 @@ impl PackageLoader {
     ) -> HostResult {
         let fname = format!("config.{kind}");
         let bool_arg = |p_idx: Option<usize>, key: &str| -> Result<bool, StarlarkError> {
-            let v = match p_idx.and_then(|i| pos.get(i)).or_else(|| kw.get(key)) {
-                None => return Ok(false),
-                Some(v) => v,
-            };
+            let Some(v) = p_idx.and_then(|i| pos.get(i)).or_else(|| kw.get(key)) else { return Ok(false) };
             if p_idx.and_then(|i| pos.get(i)).is_some() && kw.contains_key(key) {
                 return Err(herr(
                     ctx,
@@ -1794,12 +1791,8 @@ impl PackageLoader {
         let explicit_licenses: Option<Vec<String>> = match arg(pos, kw, 2, "licenses") {
             None | Some(Value::None) => None,
             Some(v) => {
-                let raw = match convert_plain(v, AttrType::StringList, "licenses", &cctx)
-                    .map_err(|e| herr(ctx, e))?
-                {
-                    AttrValue::StrList(l) => l,
-                    _ => unreachable!(),
-                };
+                let AttrValue::StrList(raw) = convert_plain(v, AttrType::StringList, "licenses", &cctx)
+                    .map_err(|e| herr(ctx, e))? else { unreachable!() };
                 Some(parse_license_strings(&raw, &cctx).map_err(|e| herr(ctx, e))?)
             }
         };
@@ -3193,6 +3186,17 @@ impl PackageLoader {
         };
         let mut a = Attribute::new(name, ty);
         a.dormant = matches!(kind.as_str(), "dormant_label" | "dormant_label_list");
+        if self.cfg.experimental_dormant_deps {
+            a.materializer = s
+                .fields
+                .get("materializer")
+                .filter(|m| matches!(m, Value::UserFunction(_)))
+                .cloned();
+            a.for_dependency_resolution = matches!(
+                s.fields.get("for_dependency_resolution"),
+                Some(Value::Bool(true))
+            );
+        }
         if let Some(Value::String(doc_str)) = s.fields.get("doc") {
             a.doc = doc_str.clone();
         }
@@ -4281,6 +4285,7 @@ impl PackageLoader {
                         }
                         // `nonconfigurable("On a rule used in dependency resolution")`.
                         parsed.configurable = false;
+                        parsed.for_dependency_resolution = true;
                     }
                 }
                 if parsed.dormant {
@@ -5854,7 +5859,7 @@ fn no_such_attribute(label: &Label, k: &str, rc: &RuleClass) -> String {
         if cand.starts_with('$') || cand.starts_with(':') || cand.starts_with("generator_") {
             continue;
         }
-        if let Some(d) = crate::resolve::edit_distance(&input, &cand.to_lowercase(), best_d) {
+        if let Some(d) = zel_util::spellcheck::edit_distance(&input, &cand.to_lowercase(), best_d) {
             if d < best_d {
                 best_d = d;
                 best = Some(cand);

@@ -319,6 +319,9 @@ pub struct BlazeRuntime {
     /// `label@config` -> (rule class, action count) of every analyzed configured target, for
     /// `dump --rules`. Cleared whenever the analysis cache is invalidated.
     pub(crate) rule_action_counts: Mutex<BTreeMap<String, (String, usize)>>,
+    /// Output directory name (`BuildConfigurationValue.getOutputDirectoryName`) of the most
+    /// recently analyzed top-level configured target per label, for `mobile-install`.
+    pub(crate) top_level_output_dirs: Mutex<BTreeMap<String, String>>,
     /// Monotonic generation incremented whenever filesystem, loading-option, Bzlmod, or build
     /// configuration state changes. `last_resolver` is only reused by `analyze_roots` when
     /// `last_resolver_gen` matches `state_generation`.
@@ -613,6 +616,7 @@ impl BlazeRuntime {
             invocation_policy: Mutex::new(String::new()),
             last_resolver: Mutex::new(None),
             rule_action_counts: Mutex::new(BTreeMap::new()),
+            top_level_output_dirs: Mutex::new(BTreeMap::new()),
             state_generation: std::sync::atomic::AtomicU64::new(1),
             last_resolver_gen: std::sync::atomic::AtomicU64::new(0),
             last_build_options: Mutex::new(None),
@@ -1796,13 +1800,12 @@ impl BlazeRuntime {
         config: &zel_analysis::BuildConfigurationKey,
         package_roots: &[zel_vfs::PathFragment],
         reporter: &Arc<zel_events::Reporter>,
-        implicit_labels: &std::collections::HashSet<String>,
+        top_level: &std::collections::HashSet<String>,
     ) -> Option<(
         exec_phase::PreparedExecution,
         Vec<u8>,
         skymeld::StreamingSession<'a>,
     )> {
-        let _ = implicit_labels;
         let execroot = execroot.clone();
         let cpu = config.cpu.as_str();
         let bin_dir = self.dirs.bazel_bin(cpu, &parsed.compilation_mode);
@@ -1848,7 +1851,7 @@ impl BlazeRuntime {
             &self.dirs.workspace_dir,
             &self.fs,
             reporter,
-            &std::collections::HashSet::new(),
+            top_level,
             &mut prep_stderr,
             &self.client_env(),
         )
@@ -2777,13 +2780,19 @@ impl BlazeRuntime {
             workspace_is_only_root,
             resolved_targets.len(),
         ) {
+            // `--auto_output_filter` is derived from the requested labels, which are known now.
+            let requested: std::collections::HashSet<String> = resolved_targets
+                .iter()
+                .map(|t| t.label().canonical_form())
+                .filter(|l| !implicit_labels.contains(l))
+                .collect();
             if let Some((prep, prep_stderr, session)) = self.start_streaming_execution(
                 &stream_execroot,
                 &parsed,
                 &config,
                 &package_roots,
                 reporter,
-                &implicit_labels,
+                &requested,
             ) {
                 // Actions start finishing before analysis completes, and their `ActionExecuted`
                 // events resolve the primary output under the execroot.
@@ -6323,10 +6332,7 @@ pub fn serve_command_server(
     )?;
 
     for stream in listener.incoming() {
-        let stream = match stream {
-            Ok(s) => s,
-            Err(_) => continue,
-        };
+        let Ok(stream) = stream else { continue };
         handle_client_stream(stream, &runtime, &request_cookie, &response_cookie)?;
         if runtime.shutdown_requested.load(Ordering::SeqCst) {
             break;

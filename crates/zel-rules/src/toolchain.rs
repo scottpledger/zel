@@ -505,6 +505,388 @@ fn constraint_summary(ct: &ConfiguredTarget) -> String {
         .join(",")
 }
 
+/// State of `--toolchain_resolution_debug`: the toolchain type filter, the events produced so far
+/// (each one `INFO:` message) and the resolutions already reported. Bazel memoizes toolchain
+/// resolution in Skyframe, so each distinct resolution is reported once per command.
+/// Decides whether a toolchain type label is traced.
+pub type ResolutionDebugFilter = Box<dyn Fn(&str) -> bool + Send + Sync>;
+
+struct ResolutionDebug {
+    filter: ResolutionDebugFilter,
+    events: Vec<String>,
+    seen: std::collections::HashSet<String>,
+}
+
+static RESOLUTION_DEBUG: std::sync::Mutex<Option<ResolutionDebug>> = std::sync::Mutex::new(None);
+
+/// Enables (or, with `None`, disables) `--toolchain_resolution_debug`: `filter` decides, for a
+/// toolchain type label, whether resolutions involving it are traced.
+pub fn set_resolution_debug(filter: Option<ResolutionDebugFilter>) {
+    *RESOLUTION_DEBUG
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) =
+        filter.map(|filter| ResolutionDebug {
+            filter,
+            events: Vec::new(),
+            seen: std::collections::HashSet::new(),
+        });
+}
+
+/// Takes the `INFO` messages produced by toolchain resolution debugging since the last call.
+pub fn take_resolution_debug_events() -> Vec<String> {
+    RESOLUTION_DEBUG
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_mut()
+        .map(|d| std::mem::take(&mut d.events))
+        .unwrap_or_default()
+}
+
+/// `PlatformConfiguration.debugToolchainResolution`: whether the filter selects `label`, which
+/// may be a toolchain type or a specific target.
+fn resolution_debug_matches(label: &str) -> bool {
+    RESOLUTION_DEBUG
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_ref()
+        .is_some_and(|d| (d.filter)(label))
+}
+
+/// `debugToolchainResolution(Collection<Label>)` for a resolution of `types` for `owner`; an
+/// empty collection checks the empty string, in case the filter is `.*`.
+fn resolution_debug_wanted(owner: &Label, types: &[ToolchainTypeRequest]) -> bool {
+    resolution_debug_matches(&owner.canonical_form())
+        || if types.is_empty() {
+            resolution_debug_matches("")
+        } else {
+            types
+                .iter()
+                .any(|t| resolution_debug_matches(&t.toolchain_type.canonical_form()))
+        }
+}
+
+/// Records `key` as reported; false when it already was.
+fn resolution_debug_first(key: String) -> bool {
+    let mut guard = RESOLUTION_DEBUG
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    guard.as_mut().is_some_and(|d| d.seen.insert(key))
+}
+
+fn resolution_debug_emit(message: String) {
+    if let Some(d) = RESOLUTION_DEBUG
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_mut()
+    {
+        d.events.push(message);
+    }
+}
+
+/// The constraint setting and value names of the constraint values of `cvs` that `platform`
+/// does not have, ordered by setting (`ConstraintCollection.diff`).
+fn constraint_mismatches(
+    platform: &ConfiguredTarget,
+    cvs: &[Arc<ConfiguredTarget>],
+) -> Vec<(String, String)> {
+    let mut out: BTreeMap<String, String> = BTreeMap::new();
+    for cv in cvs {
+        if platform_has_value(platform, cv) {
+            continue;
+        }
+        let Some(Value::ProviderInstance { fields, .. }) = cv.providers.get("ConstraintValueInfo")
+        else {
+            continue;
+        };
+        let setting = match fields.get("constraint") {
+            Some(Value::ProviderInstance { fields, .. }) => match fields.get("label") {
+                Some(Value::Label(l)) => l.canonical_form(),
+                _ => continue,
+            },
+            _ => continue,
+        };
+        let value = match fields.get("label") {
+            Some(Value::Label(l)) => l.name().to_string(),
+            _ => cv.label.name().to_string(),
+        };
+        out.entry(setting)
+            .and_modify(|v| {
+                v.push_str(", ");
+                v.push_str(&value);
+            })
+            .or_insert(value);
+    }
+    out.into_iter().collect()
+}
+
+/// `SingleToolchainResolutionFunction` with `SingleToolchainResolutionDebugPrinter`: the trace of
+/// resolving toolchain type `ty` for `target` over the available execution platforms.
+#[allow(clippy::too_many_arguments)]
+fn trace_single_resolution(
+    ty: &Label,
+    target: &ConfiguredTarget,
+    exec_platforms: &[Arc<ConfiguredTarget>],
+    candidates: &[crate::RegisteredToolchain],
+    cfg: &BuildConfigurationKey,
+    core_cfg: &BuildConfigurationKey,
+    resolver: &Arc<dyn DepResolver>,
+    acfg: &crate::AnalysisConfig,
+) -> Result<(), String> {
+    struct Trace(Vec<String>);
+    impl Trace {
+        fn add(&mut self, indent: &str, message: String) {
+            let padding = if self.0.is_empty() { "" } else { "      " };
+            self.0
+                .push(format!("{padding}ToolchainResolution: {indent}{message}"));
+        }
+    }
+    const TOOLCHAIN: &str = "  ";
+    const EXEC: &str = "    ";
+    let mut trace = Trace(Vec::new());
+    let target_label = platform_label(target).canonical_form();
+    trace.add(
+        "",
+        format!(
+            "Performing resolution of {} for target platform {target_label}",
+            ty.canonical_form()
+        ),
+    );
+    // `RegisteredToolchainsFunction`: toolchains whose `target_settings` do not match.
+    struct Declared {
+        label: Label,
+        resolved: Label,
+        target_cvs: Vec<Arc<ConfiguredTarget>>,
+        exec_cvs: Vec<Arc<ConfiguredTarget>>,
+        use_target_constraints: bool,
+    }
+    let mut declared: Vec<Declared> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for tc in candidates {
+        if !seen.insert(tc.label.clone()) {
+            continue;
+        }
+        let Ok(ct) = resolver.configured_target(&tc.label, cfg) else {
+            continue;
+        };
+        let Some(Value::ProviderInstance { fields: f, .. }) =
+            ct.providers.get("DeclaredToolchainInfo")
+        else {
+            continue;
+        };
+        let Some(Value::Label(raw_ty)) = f.get("toolchain_type") else {
+            continue;
+        };
+        if resolve_toolchain_type_label(raw_ty, core_cfg, resolver, acfg) != *ty {
+            continue;
+        }
+        let mut non_matching: Vec<String> = Vec::new();
+        let mut unresolvable = false;
+        for setting in list_labels(f.get("target_settings")) {
+            let Ok(st) = resolver.configured_target(&setting, cfg) else {
+                // Selection stops at the first mismatch, so a later broken setting does not hide
+                // an earlier rejection.
+                unresolvable = non_matching.is_empty();
+                break;
+            };
+            if let Some(Value::ProviderInstance { fields, .. }) =
+                st.providers.get("ConfigMatchingProvider")
+            {
+                if matches!(fields.get("errors"), Some(Value::List(e)) if !e.lock().unwrap().elements.is_empty())
+                {
+                    // Selection fails on this `config_setting`; there is nothing to trace
+                    // unless an earlier setting already rejected the toolchain.
+                    unresolvable = non_matching.is_empty();
+                    break;
+                }
+            }
+            let matched = st
+                .providers
+                .get("ConfigMatchingProvider")
+                .and_then(zel_analysis::select::matching_info)
+                .map(|(m, _)| m)
+                .unwrap_or(false);
+            if !matched && !non_matching.iter().any(|n| n == setting.name()) {
+                non_matching.push(setting.name().to_string());
+            }
+        }
+        if unresolvable {
+            continue;
+        }
+        if !non_matching.is_empty() {
+            trace.add(
+                TOOLCHAIN,
+                format!(
+                    "Rejected toolchain {}; mismatching target_settings: {}",
+                    tc.label.canonical_form(),
+                    non_matching.join(", ")
+                ),
+            );
+            continue;
+        }
+        let configured = |name: &str| -> Result<Vec<Arc<ConfiguredTarget>>, String> {
+            list_labels(f.get(name))
+                .iter()
+                .map(|l| resolver.configured_target(l, cfg))
+                .collect()
+        };
+        let (Ok(target_cvs), Ok(exec_cvs)) = (
+            configured("target_compatible_with"),
+            configured("exec_compatible_with"),
+        ) else {
+            continue;
+        };
+        declared.push(Declared {
+            label: tc.label.clone(),
+            resolved: match f.get("toolchain") {
+                Some(Value::Label(l)) => l.clone(),
+                _ => tc.label.clone(),
+            },
+            target_cvs,
+            exec_cvs,
+            use_target_constraints: matches!(
+                f.get("use_target_platform_constraints"),
+                Some(Value::Bool(true))
+            ),
+        });
+    }
+    let values = |m: &[(String, String)]| -> String {
+        if m.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "; mismatching values: {}",
+                m.iter()
+                    .map(|(_, v)| v.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        }
+    };
+    let mut platforms_seen: std::collections::HashSet<Label> = std::collections::HashSet::new();
+    let mut resolved: Vec<(Label, Label)> = Vec::new();
+    for d in &declared {
+        let resolves = d.resolved.canonical_form();
+        let label = d.label.canonical_form();
+        if !d.use_target_constraints {
+            let mismatch = constraint_mismatches(target, &d.target_cvs);
+            if !mismatch.is_empty() {
+                trace.add(
+                    TOOLCHAIN,
+                    format!(
+                        "Rejected toolchain {label} (resolves to {resolves}) {}",
+                        values(&mismatch)
+                    ),
+                );
+                continue;
+            }
+        }
+        trace.add(
+            TOOLCHAIN,
+            format!(
+                "Toolchain {label} (resolves to {resolves}) is compatible with target platform, searching for execution platforms:"
+            ),
+        );
+        let mut done = true;
+        for ep in exec_platforms {
+            let ep_label = platform_label(ep).clone();
+            if platforms_seen.contains(&ep_label) {
+                trace.add(
+                    EXEC,
+                    format!(
+                        "Skipping execution platform {}; it has already selected a toolchain",
+                        ep_label.canonical_form()
+                    ),
+                );
+                continue;
+            }
+            if !platform_allows_toolchain(ep, Some(ty)) {
+                trace.add(
+                    EXEC,
+                    format!(
+                        "Skipping execution platform {}; its allowed toolchain types does not contain the current toolchain type {}",
+                        ep_label.canonical_form(),
+                        ty.canonical_form()
+                    ),
+                );
+                done = false;
+                continue;
+            }
+            let mismatch: Vec<(String, String)> = if d.use_target_constraints {
+                // Selection compares the target platform's explicit constraint values with the
+                // execution platform's (no setting defaults), so the trace does too.
+                let ep_c = platform_constraints(ep);
+                platform_constraints(target)
+                    .iter()
+                    .filter(|(k, v)| ep_c.get(*k) != Some(*v))
+                    .map(|(k, v)| (k.clone(), v.name().to_string()))
+                    .collect()
+            } else {
+                constraint_mismatches(ep, &d.exec_cvs)
+            };
+            if !mismatch.is_empty() {
+                trace.add(
+                    EXEC,
+                    format!(
+                        "Incompatible execution platform {}{}",
+                        ep_label.canonical_form(),
+                        values(&mismatch)
+                    ),
+                );
+                done = false;
+                continue;
+            }
+            trace.add(
+                EXEC,
+                format!(
+                    "Compatible execution platform {}",
+                    ep_label.canonical_form()
+                ),
+            );
+            resolved.push((ep_label.clone(), d.resolved.clone()));
+            platforms_seen.insert(ep_label);
+        }
+        if done {
+            trace.add(
+                TOOLCHAIN,
+                format!(
+                    "All execution platforms have been assigned a {} toolchain, stopping",
+                    ty.canonical_form()
+                ),
+            );
+            break;
+        }
+    }
+    if resolved.is_empty() {
+        trace.add(
+            "",
+            format!(
+                "No {} toolchain found for target platform {target_label}.",
+                ty.canonical_form()
+            ),
+        );
+    } else {
+        trace.add(
+            "",
+            format!(
+                "Recap of selected {} toolchains for target platform {target_label}:",
+                ty.canonical_form()
+            ),
+        );
+        for (ep, tc) in &resolved {
+            trace.add(
+                TOOLCHAIN,
+                format!(
+                    "Selected {} to run on execution platform {}",
+                    tc.canonical_form(),
+                    ep.canonical_form()
+                ),
+            );
+        }
+    }
+    resolution_debug_emit(trace.0.join("\n"));
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn check_toolchain_candidate(
     tc: &crate::RegisteredToolchain,
@@ -527,9 +909,8 @@ fn check_toolchain_candidate(
     else {
         return Ok(None);
     };
-    let raw_ty = match f.get("toolchain_type") {
-        Some(Value::Label(tl)) => tl,
-        _ => return Ok(None),
+    let Some(Value::Label(raw_ty)) = f.get("toolchain_type") else {
+        return Ok(None);
     };
     let resolved_ty = resolve_toolchain_type_label(raw_ty, core_cfg, resolver, acfg);
     if resolved_ty != *wanted_ty {
@@ -640,6 +1021,82 @@ pub(crate) fn resolve_toolchains_lazy(
     resolver: &Arc<dyn DepResolver>,
     acfg: &crate::AnalysisConfig,
 ) -> Result<ResolvedToolchains, String> {
+    // `ToolchainResolutionFunction`: debugging is decided per resolution key and reported once.
+    let wanted = resolution_debug_wanted(owner, types);
+    let trace = wanted
+        && resolution_debug_first(format!(
+            "{}|{}|{}|{}|{}",
+            types
+                .iter()
+                .map(|t| format!(
+                    "{}{}",
+                    t.toolchain_type.canonical_form(),
+                    if t.mandatory { "" } else { "?" }
+                ))
+                .collect::<Vec<_>>()
+                .join(","),
+            exec_compatible_with
+                .iter()
+                .map(Label::canonical_form)
+                .collect::<Vec<_>>()
+                .join(","),
+            extra_exec_platforms
+                .iter()
+                .map(Label::canonical_form)
+                .collect::<Vec<_>>()
+                .join(","),
+            cfg.checksum(),
+            // A requesting target selected by the debug filter traces every type, so it must not
+            // be suppressed by an earlier resolution that only matched by toolchain type.
+            if resolution_debug_matches(&owner.canonical_form()) {
+                owner.canonical_form()
+            } else {
+                String::new()
+            }
+        ));
+    let resolved = resolve_toolchains_lazy_impl(
+        owner,
+        types,
+        exec_compatible_with,
+        cfg,
+        extra_exec_platforms,
+        resolver,
+        acfg,
+        wanted,
+        trace,
+    )?;
+    if trace {
+        let target = target_platform(cfg, resolver, acfg)?.expect("platform");
+        let selected = resolved
+            .toolchains
+            .iter()
+            .filter_map(|(ty, tc)| {
+                tc.as_ref()
+                    .map(|tc| format!("type {ty} -> toolchain {}", tc.canonical_form()))
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        resolution_debug_emit(format!(
+            "ToolchainResolution: Target platform {}: Selected execution platform {}, {selected}",
+            platform_label(&target).canonical_form(),
+            platform_label(&resolved.execution_platform).canonical_form()
+        ));
+    }
+    Ok(resolved)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_toolchains_lazy_impl(
+    owner: &Label,
+    types: &[ToolchainTypeRequest],
+    exec_compatible_with: &[Label],
+    cfg: &BuildConfigurationKey,
+    extra_exec_platforms: &[Label],
+    resolver: &Arc<dyn DepResolver>,
+    acfg: &crate::AnalysisConfig,
+    wanted: bool,
+    trace: bool,
+) -> Result<ResolvedToolchains, String> {
     let target = target_platform(cfg, resolver, acfg)?.expect("platform");
     let plat_core_cfg = BuildConfigurationKey::target(&cfg.cpu, "fastbuild").to_core_only();
     let mut exec_platforms: Vec<Arc<ConfiguredTarget>> = Vec::new();
@@ -676,6 +1133,22 @@ pub(crate) fn resolve_toolchains_lazy(
             Ok(ct)
         })
         .collect::<Result<_, _>>()?;
+
+    if wanted {
+        // `PlatformKeys.filterPlatform`: execution platforms removed by `exec_compatible_with`
+        // (also for requests that name no toolchain types).
+        for ep in exec_platforms.iter().filter(|_| trace) {
+            for cv in &ecw {
+                if !platform_has_value(ep, cv) {
+                    resolution_debug_emit(format!(
+                        "ToolchainResolution: Removed execution platform {} from available execution platforms, it is missing constraint {}",
+                        platform_label(ep).canonical_form(),
+                        cv.label.canonical_form()
+                    ));
+                }
+            }
+        }
+    }
 
     if types.is_empty() {
         for ep in &exec_platforms {
@@ -718,6 +1191,58 @@ pub(crate) fn resolve_toolchains_lazy(
             raw_toolchain_type: raw_toolchain_type_of(l, resolver),
         })
         .collect();
+
+    if wanted {
+        let available: Vec<Arc<ConfiguredTarget>> = exec_platforms
+            .iter()
+            .filter(|ep| satisfies(ep, &ecw))
+            .cloned()
+            .collect();
+        let mut all_candidates = explicit_candidates.clone();
+        if !has_exclusions {
+            for pat in &acfg.toolchain_patterns {
+                if let Ok(expanded) = acfg.expand_toolchain_pattern(pat) {
+                    all_candidates.extend(expanded.iter().cloned());
+                }
+            }
+        }
+        let owner_selected = resolution_debug_matches(&owner.canonical_form());
+        for t in types {
+            if !owner_selected && !resolution_debug_matches(&t.toolchain_type.canonical_form()) {
+                continue;
+            }
+            // `SingleToolchainResolutionFunction` is memoized per type, target platform,
+            // available execution platforms and whether the requesting target is a debug target
+            // (`SingleToolchainResolutionKey.debugTarget`), so a type is traced once however it is
+            // requested.
+            let single_key = format!(
+                "single|{owner_selected}|{}|{}|{}|{}",
+                t.toolchain_type.canonical_form(),
+                platform_label(&target).canonical_form(),
+                available
+                    .iter()
+                    .map(|p| platform_label(p).canonical_form())
+                    .collect::<Vec<_>>()
+                    .join(","),
+                cfg.checksum()
+            );
+            if !resolution_debug_first(single_key) {
+                continue;
+            }
+            // Tracing is best-effort: a candidate that fails to analyze must not fail a build
+            // that succeeds without `--toolchain_resolution_debug`.
+            let _ = trace_single_resolution(
+                &t.toolchain_type,
+                &target,
+                &available,
+                &all_candidates,
+                cfg,
+                &core_cfg,
+                resolver,
+                acfg,
+            );
+        }
+    }
 
     let has_optional = types.iter().any(|t| !t.mandatory);
     let mut best: Option<(usize, ResolvedToolchains)> = None;

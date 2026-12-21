@@ -319,7 +319,7 @@ impl ModOptions {
 pub struct RepoRuleAttr {
     pub name: String,
     /// The `attr.<kind>` name, e.g. `string_list` or `label`.
-    pub kind: String,
+    pub kind: crate::model::AttrKind,
     pub default: Option<crate::model::AttrVal>,
 }
 

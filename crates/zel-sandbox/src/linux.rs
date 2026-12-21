@@ -306,9 +306,8 @@ pub fn create_inaccessible_helpers(
         return (None, None, None);
     }
     let warn_msg = || format!("Could not block access to: {}", block_paths.join(","));
-    let file = match get_inaccessible_helper_file(sandbox_base) {
-        Ok(f) => f,
-        Err(_) => return (None, None, Some(warn_msg())),
+    let Ok(file) = get_inaccessible_helper_file(sandbox_base) else {
+        return (None, None, Some(warn_msg()));
     };
     match get_inaccessible_helper_dir(sandbox_base) {
         Ok(d) => (Some(file), Some(d), None),

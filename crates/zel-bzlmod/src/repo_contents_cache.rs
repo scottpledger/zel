@@ -329,9 +329,8 @@ impl RepoContentsCache {
             None
         };
         let entry_dir = self.path.join(predeclared_input_hash);
-        let entries = match fs::read_dir(&entry_dir) {
-            Ok(e) => e,
-            Err(_) => return Vec::new(),
+        let Ok(entries) = fs::read_dir(&entry_dir) else {
+            return Vec::new();
         };
 
         let mut candidates = Vec::new();
@@ -465,9 +464,8 @@ impl RepoContentsCache {
         }
         let mut seen_hashes = std::collections::HashSet::new();
 
-        let entries = match fs::read_dir(&self.path) {
-            Ok(e) => e,
-            Err(_) => return Ok(GcOutcome::Skipped),
+        let Ok(entries) = fs::read_dir(&self.path) else {
+            return Ok(GcOutcome::Skipped);
         };
 
         for entry in entries.flatten() {
@@ -484,9 +482,8 @@ impl RepoContentsCache {
                 continue;
             }
 
-            let sub_entries = match fs::read_dir(&path) {
-                Ok(s) => s,
-                Err(_) => continue,
+            let Ok(sub_entries) = fs::read_dir(&path) else {
+                continue;
             };
 
             let mut candidates: Vec<(SystemTime, CandidateRepo)> = Vec::new();
