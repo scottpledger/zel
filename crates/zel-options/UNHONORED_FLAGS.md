@@ -23,7 +23,6 @@ Honored: `--batch`, `--output_base`, `--output_user_root`, `--install_base`, `--
 `startup:<os>` rc sections.
 
 Unhonored startup flags:
-- `--experimental_remote_repo_contents_cache`: Remote cache for external repositories.
 - `--fatal_event_bus_exceptions`: Parsed only; Zel has no event bus.
 
 `--delete_output_base_on_shutdown` only exists in Bazel HEAD; 9.3.2 rejects it as an unknown startup option, and so does Zel.

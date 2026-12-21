@@ -108,7 +108,7 @@ Rows link to the tracking issue; closed issues are removed from this list when t
 | Sandbox | Docker sandbox strategy | [#116](https://github.com/scottpledger/zel/issues/116) |
 | Workers | allowlist, in-memory tracking, lifecycle eviction, hardened sandboxing | [#139](https://github.com/scottpledger/zel/issues/139) |
 | Remote | REAPI client, cache, transport gaps | [#141](https://github.com/scottpledger/zel/issues/141) |
-| Remote | persisted-action-cache lease extension | [#64](https://github.com/scottpledger/zel/issues/64) |
+| Remote | persisted-action-cache lease extension; remote repo contents cache downloads eagerly and has no recorded-inputs entry chain | [#64](https://github.com/scottpledger/zel/issues/64) |
 | Events / BEP | BuildToolLogs, OptionsParsed, TestSummary, NamedSetOfFiles and related event fidelity | [#99](https://github.com/scottpledger/zel/issues/99) |
 | Events / UI | terminal UI progress/title/flags, BEP file transport edge cases | [#152](https://github.com/scottpledger/zel/issues/152) |
 | Profiler / metrics | JSON trace profiler schema and collectors | [#151](https://github.com/scottpledger/zel/issues/151) |

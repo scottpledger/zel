@@ -374,6 +374,7 @@ impl BzlmodConfig {
             .filter(|s| !s.is_empty())
             .map(PathBuf::from)
             .unwrap_or_else(|| workspace.to_path_buf());
+        crate::remote_repo_cache::configure(output_base, parsed);
         let user_home = resolve_user_home(&client_env);
         let windows_mode = cfg!(windows);
         let abs = |p: &str| -> PathBuf {
@@ -820,6 +821,7 @@ impl BzlmodConfig {
             distdirs: self.distdirs.clone(),
             repository_cache: self.repository_cache.clone(),
             repo_contents_cache: self.repo_contents_cache.clone(),
+            remote_repo_contents_cache: crate::remote_repo_cache::get(&self.output_base),
             disable_download: self.disable_download,
             override_repository: self.override_repository.clone(),
             downloader_rewriter: self.downloader_rewriter.clone(),
