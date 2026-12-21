@@ -306,6 +306,41 @@ inspect(name = "override_order", src = ":override")
 }
 
 #[test]
+fn dump_packages_lists_rule_attributes_and_only_file_targets() {
+    let e = Env::new("dump-packages");
+    fs::create_dir_all(e.ws.join("foo/bar")).unwrap();
+    fs::write(
+        e.ws.join("foo/bar/BUILD"),
+        "filegroup(name = \"g\", srcs = [\"a.txt\", \"b.txt\"])\npackage_group(name = \"pg\", packages = [\"//...\"])\n",
+    )
+    .unwrap();
+    fs::write(e.ws.join("foo/bar/a.txt"), "").unwrap();
+    fs::write(e.ws.join("foo/bar/b.txt"), "").unwrap();
+    let b = e.run(&[], &["build", "//foo/bar:g"]);
+    assert!(b.status.success(), "{}", s(&b.stderr));
+    let d = e.run(&[], &["dump", "--packages"]);
+    let out = s(&d.stdout);
+    let _ = e.run(&[], &["shutdown"]);
+    assert!(d.status.success(), "{}", s(&d.stderr));
+    assert!(out.contains("  Package foo/bar ("), "{out}");
+    let out = &out[out.find("  Package foo/bar (").unwrap()..];
+    assert!(out.contains("      filegroup rule //foo/bar:g\n"), "{out}");
+    assert!(
+        out.contains("        srcs = [//foo/bar:a.txt, //foo/bar:b.txt]\n"),
+        "{out}"
+    );
+    assert!(out.contains("        name = g\n"), "{out}");
+    let files = out.split("    Files\n").nth(1).unwrap_or_default();
+    let files = files.split("\n  Package ").next().unwrap_or_default();
+    assert!(
+        files.contains("      source file //foo/bar:a.txt\n"),
+        "{out}"
+    );
+    assert!(!files.contains("package group"), "{out}");
+    assert!(!files.contains("filegroup rule"), "{out}");
+}
+
+#[test]
 fn version_prints_all_build_data_fields_and_gnu_format() {
     let e = Env::new("version");
     let o = e.run(&["--batch"], &["version"]);
