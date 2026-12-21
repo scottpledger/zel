@@ -1205,13 +1205,107 @@ impl RemoteSpawnRunner {
         Ok(out)
     }
 
+    /// `RemoteExecutionService.getToolSignature`: for worker-capable spawns with tools (and
+    /// `--experimental_remote_mark_tool_inputs`), the persistent worker key and the tool paths.
+    fn tool_signature(
+        &self,
+        spawn: &Spawn,
+        inputs: &[MerkleInput],
+    ) -> Result<Option<ToolSignature>, ActionBuildError> {
+        use zel_sandbox::worker::{
+            split_spawn_args, supports_workers, WorkerFilesHash, WorkerOptions,
+        };
+        if !self.opts.mark_tool_inputs
+            || !supports_workers(&spawn.execution_info)
+            || !spawn.has_tools()
+        {
+            return Ok(None);
+        }
+        // Hash the tool files from the already-collected inputs, so remote-only tools (known
+        // only by digest) and directory tools (expanded into child files) are covered.
+        let mut tool_paths: Vec<String> = spawn
+            .tool_inputs
+            .iter()
+            .map(|p| spawn.path_mapper.map(p).path_string().to_string())
+            .collect();
+        tool_paths.extend(
+            spawn
+                .tool_tree_inputs
+                .keys()
+                .map(|p| spawn.path_mapper.map(p).path_string().to_string()),
+        );
+        let is_tool = |path: &str| {
+            tool_paths.iter().any(|t| {
+                path == t
+                    || path
+                        .strip_prefix(t.as_str())
+                        .is_some_and(|r| r.starts_with('/'))
+            })
+        };
+        // All kinds use the configured digest function, so the key doesn't depend on whether
+        // a tool is present locally or known only by its remote digest.
+        let hash_bytes =
+            |b: &[u8]| zel_util::from_hex(&self.opts.digest_fn.digest(b).hash).unwrap_or_default();
+        let mut files = BTreeMap::new();
+        for i in inputs.iter().filter(|i| is_tool(&i.path)) {
+            let digest = match &i.kind {
+                InputKind::File { local, .. } => match std::fs::read(local) {
+                    Ok(b) => hash_bytes(&b),
+                    Err(_) => return Ok(None),
+                },
+                InputKind::Bytes { data, .. } => hash_bytes(data),
+                InputKind::Remote { digest, .. } => {
+                    zel_util::from_hex(&digest.hash).unwrap_or_default()
+                }
+                InputKind::Symlink { target } => hash_bytes(target.as_bytes()),
+                InputKind::EmptyDirectory => continue,
+            };
+            files.insert(PathFragment::create(&i.path), digest);
+        }
+        if files.is_empty() {
+            return Ok(None);
+        }
+        let combined =
+            zel_util::from_hex(&WorkerFilesHash::get_combined_hash(&files)).unwrap_or_default();
+        // A spawn that is not a well-formed worker request is simply not marked.
+        let Ok((worker_args, _)) = split_spawn_args(spawn, &WorkerOptions::default()) else {
+            return Ok(None);
+        };
+        // `computePersistentWorkerSignature`.
+        let mut fp = zel_util::Fingerprint::new();
+        fp.add_bytes(&combined);
+        fp.add_strings(&worker_args);
+        fp.add_string_map(&spawn.env);
+        Ok(Some(ToolSignature {
+            key: fp.hex_digest_and_reset(),
+            tool_inputs: files.keys().map(|p| p.path_string().to_string()).collect(),
+        }))
+    }
+
     fn build_action(
         &self,
         spawn: &Spawn,
         execroot: &Path,
     ) -> Result<RemoteAction, ActionBuildError> {
         let scrub_rule = self.scrubber.match_spawn(spawn);
-        let inputs = self.collect_inputs(spawn, execroot, scrub_rule)?;
+        let mut inputs = self.collect_inputs(spawn, execroot, scrub_rule)?;
+        let tool_signature = self.tool_signature(spawn, &inputs)?;
+        if let Some(sig) = &tool_signature {
+            // `MerkleTreeComputer.TOOL_NODE_PROPERTIES`.
+            let tool_props = NodeProperties {
+                properties: vec![NodeProperty {
+                    name: "bazel_tool_input".into(),
+                    value: String::new(),
+                }],
+                ..Default::default()
+            };
+            for i in inputs
+                .iter_mut()
+                .filter(|i| sig.tool_inputs.contains(&i.path))
+            {
+                i.node_properties = Some(tool_props.clone());
+            }
+        }
         let tree = self
             .merkle
             .build(&inputs)
@@ -1283,6 +1377,13 @@ impl RemoteSpawnRunner {
         for (k, v) in &spawn.execution_info {
             if let Some(name) = k.strip_prefix("exec-property:") {
                 props.insert(name.to_string(), v.clone());
+            }
+        }
+        if let Some(sig) = &tool_signature {
+            // `PlatformProperties.PERSISTENT_WORKER_KEY` / `PERSISTENT_WORKER_PROTOCOL`.
+            props.insert("persistentWorkerKey".into(), sig.key.clone());
+            if let Some(p) = spawn.execution_info.get("requires-worker-protocol") {
+                props.insert("persistentWorkerProtocol".into(), p.clone());
             }
         }
         let platform = if !props.is_empty() {
@@ -2926,6 +3027,11 @@ impl RemoteSpawnRunner {
         // 3. Local execution (`RemoteSpawnCache` or local-only spawn).
         self.run_local(spawn, execroot, fs, Some(&ra), mode)
     }
+}
+
+struct ToolSignature {
+    key: String,
+    tool_inputs: HashSet<String>,
 }
 
 enum ActionBuildError {
