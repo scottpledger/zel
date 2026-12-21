@@ -3094,8 +3094,8 @@ fn execute_action_with_rewind(
             }
             return Ok(ActionExecutionOutcome::ok(true));
         }
-        // The action is going to run: outputs restored from the persisted entry are stale.
-        if restored_remote > 0 {
+        // The action is going to run (`--check_up_to_date` never runs it): outputs restored from the persisted entry are stale.
+        if restored_remote > 0 && !opts.check_up_to_date {
             if let Some(r) = remote_runner {
                 let stale: Vec<String> = outputs
                     .iter()
