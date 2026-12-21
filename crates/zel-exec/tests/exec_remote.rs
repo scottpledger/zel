@@ -2280,3 +2280,167 @@ fn remote_strategy_forwards_stream_out_hook_across_exec_cache_hit_and_local_fall
     assert_eq!(r3.status, SpawnStatus::Success);
     assert_eq!(s3, "FALLBACK_ME\n");
 }
+
+/// `SpawnIncludeScanner`: with a remote executor, `grep-includes` runs as a `GrepIncludes` spawn
+/// on the executor, and the include set it reports prunes the compile action's inputs.
+#[test]
+fn include_extraction_runs_as_a_remote_spawn_and_prunes_compile_inputs() {
+    use std::sync::Mutex;
+    use zel_analysis::{ActionAnalysisMetadata, Artifact};
+    use zel_cmdline::Label;
+    use zel_exec::action_cache::CompactPersistentActionCache;
+    use zel_exec::{execute_action_with, ExecOptions};
+    use zel_proto::reapi::{Directory, Message};
+
+    let root = tmp("remote_grep_includes");
+    let er_path = root.join("ob/execroot/_main");
+    for (name, content) in [
+        ("grep-includes", "tool"),
+        ("src.cc", "#include \"used.h\"\n"),
+        ("used.h", "// used\n"),
+        ("unused.h", "// unused\n"),
+    ] {
+        std::fs::write(er_path.join(name), content).unwrap();
+    }
+
+    let server = FakeReapiServer::new();
+    let grep_commands: Arc<Mutex<Vec<Vec<String>>>> = Default::default();
+    let compile_inputs: Arc<Mutex<Vec<Vec<String>>>> = Default::default();
+    {
+        let grep_commands = grep_commands.clone();
+        let compile_inputs = compile_inputs.clone();
+        server.set_executor(move |ctx| {
+            let (path, content) =
+                if ctx.command.arguments.first().map(String::as_str) == Some("grep-includes") {
+                    grep_commands
+                        .lock()
+                        .unwrap()
+                        .push(ctx.command.arguments.clone());
+                    // What `grep-includes` prints for `src.cc`: the kind character, then the path.
+                    (ctx.command.arguments[2].clone(), "\"used.h\n".to_string())
+                } else {
+                    let bytes = ctx
+                        .server
+                        .get_blob(ctx.action.input_root_digest.as_ref().unwrap())
+                        .unwrap();
+                    let directory = Directory::decode(bytes.as_slice()).unwrap();
+                    compile_inputs
+                        .lock()
+                        .unwrap()
+                        .push(directory.files.iter().map(|f| f.name.clone()).collect());
+                    (
+                        ctx.command
+                            .output_paths
+                            .first()
+                            .or(ctx.command.output_files.first())
+                            .expect("declared output")
+                            .clone(),
+                        "object".to_string(),
+                    )
+                };
+            let digest = ctx.server.put_blob(content.as_bytes());
+            Ok(ActionResult {
+                output_files: vec![OutputFile {
+                    path,
+                    digest: Some(digest),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })
+        });
+    }
+    let rt = runtime(
+        &root,
+        &server,
+        true,
+        &[],
+        StrategyOptions {
+            spawn_strategy: vec!["remote".into()],
+            ..Default::default()
+        },
+        DynamicOptions::default(),
+    );
+
+    let owner = Label::parse_canonical("//t:t").unwrap();
+    let source = |name: &str| Artifact::source(PathFragment::create(name), owner.clone());
+    let object = Artifact::derived(
+        "k8-fastbuild",
+        PathFragment::create("out/a.o"),
+        owner.clone(),
+    );
+    let tool = source("grep-includes");
+    let action = ActionAnalysisMetadata::SpawnAction {
+        execution_platform: None,
+        owner: owner.clone(),
+        mnemonic: "CppCompile".into(),
+        progress_message: "Compiling src.cc".into(),
+        argv: vec![
+            "cc".into(),
+            "-I.".into(),
+            "-c".into(),
+            "src.cc".into(),
+            "-o".into(),
+            object.exec_path.to_string(),
+        ],
+        env: BTreeMap::new(),
+        inherited_env: Default::default(),
+        unset_env: Default::default(),
+        inputs: vec![
+            tool.clone(),
+            source("src.cc"),
+            source("used.h"),
+            source("unused.h"),
+        ],
+        outputs: vec![object],
+        execution_info: BTreeMap::from([
+            ("zel-include-scanning".to_string(), String::new()),
+            (
+                "zel-include-extraction-threshold".to_string(),
+                "0".to_string(),
+            ),
+            ("zel-grep-includes".to_string(), "grep-includes".to_string()),
+        ]),
+        tools: vec![tool],
+        java_compile: None,
+        deferred_command_line: None,
+        resource_set: Default::default(),
+        execute_unconditionally: false,
+        owner_is_tool: false,
+        unused_inputs_list: None,
+    };
+
+    let fs = LocalFileSystem::default();
+    let outcome = execute_action_with(
+        &action,
+        &execroot(&root),
+        &fs,
+        &CompactPersistentActionCache::new(),
+        &Reporter::new(),
+        &ExecOptions {
+            runtime: Some(rt),
+            ..Default::default()
+        },
+    )
+    .expect("execute_action_with");
+    assert!(
+        outcome.failure.is_none(),
+        "unexpected failure: {:?}",
+        outcome.failure
+    );
+
+    // Threshold 0 extracts every scanned file remotely: the source and the header it reaches.
+    let greps = grep_commands.lock().unwrap();
+    let mut inputs: Vec<&str> = greps.iter().map(|command| command[1].as_str()).collect();
+    inputs.sort_unstable();
+    assert_eq!(inputs, ["src.cc", "used.h"], "{greps:?}");
+    assert!(greps
+        .iter()
+        .all(|command| command[0] == "grep-includes" && command[3] == "c++"));
+    let compiles = compile_inputs.lock().unwrap();
+    assert_eq!(compiles.len(), 1, "one remote compile: {compiles:?}");
+    assert!(compiles[0].contains(&"used.h".to_string()), "{compiles:?}");
+    assert!(
+        !compiles[0].contains(&"unused.h".to_string()),
+        "unreferenced header must be pruned: {compiles:?}"
+    );
+}
