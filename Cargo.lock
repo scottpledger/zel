@@ -1740,6 +1740,7 @@ dependencies = [
 name = "zel-starlark"
 version = "0.0.1"
 dependencies = [
+ "criterion",
  "zel-cmdline",
  "zel-util",
  "zel-vfs",
