@@ -30,7 +30,6 @@ mod sys {
     }
 
     extern "C" {
-        pub fn isatty(fd: c_int) -> c_int;
         pub fn ioctl(fd: c_int, request: c_ulong, ...) -> c_int;
     }
 
@@ -55,8 +54,14 @@ mod sys {
 pub fn isatty(fd: i32) -> bool {
     #[cfg(unix)]
     {
-        // SAFETY: isatty only inspects the descriptor.
-        unsafe { sys::isatty(fd) == 1 }
+        use std::io::IsTerminal as _;
+        use std::os::fd::BorrowedFd;
+        if fd < 0 {
+            return false;
+        }
+        // SAFETY: the descriptor is only inspected for the duration of this call; a closed or
+        // invalid descriptor makes `is_terminal` return false rather than misbehave.
+        unsafe { BorrowedFd::borrow_raw(fd) }.is_terminal()
     }
     #[cfg(not(unix))]
     {
