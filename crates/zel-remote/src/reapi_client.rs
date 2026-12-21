@@ -129,8 +129,11 @@ impl fmt::Display for RemoteError {
             Self::Other(s) => write!(f, "{s}"),
             Self::BulkTransfer(es) => {
                 write!(f, "Multiple errors during bulk transfer:")?;
-                for e in es {
-                    write!(f, "\n{e}")?;
+                // Unique messages in sorted order, so the text is stable across runs.
+                let msgs: std::collections::BTreeSet<String> =
+                    es.iter().map(ToString::to_string).collect();
+                for m in msgs {
+                    write!(f, "\n{m}")?;
                 }
                 Ok(())
             }
@@ -2377,9 +2380,12 @@ mod tests {
         assert!(RemoteError::aggregate(Vec::new()).is_none());
         let one = RemoteError::aggregate(vec![RemoteError::Other("a".into())]).unwrap();
         assert!(matches!(one, RemoteError::Other(ref m) if m == "a"));
-        let many =
-            RemoteError::aggregate(vec![RemoteError::Other("a".into()), RemoteError::NotFound])
-                .unwrap();
+        let many = RemoteError::aggregate(vec![
+            RemoteError::NotFound,
+            RemoteError::Other("a".into()),
+            RemoteError::Other("a".into()),
+        ])
+        .unwrap();
         assert_eq!(
             many.to_string(),
             "Multiple errors during bulk transfer:\na\nnot found in remote cache"
