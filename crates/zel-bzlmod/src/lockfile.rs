@@ -22,14 +22,18 @@ pub enum LockfileMode {
     Error,
 }
 
-impl LockfileMode {
-    pub fn parse(s: &str) -> Option<Self> {
+impl LockfileMode {}
+
+impl std::str::FromStr for LockfileMode {
+    type Err = zel_util::invalid_value::InvalidValue;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s.to_ascii_lowercase().as_str() {
-            "off" => Some(Self::Off),
-            "update" => Some(Self::Update),
-            "refresh" => Some(Self::Refresh),
-            "error" => Some(Self::Error),
-            _ => None,
+            "off" => Ok(Self::Off),
+            "update" => Ok(Self::Update),
+            "refresh" => Ok(Self::Refresh),
+            "error" => Ok(Self::Error),
+            _ => Err(zel_util::invalid_value::InvalidValue),
         }
     }
 }

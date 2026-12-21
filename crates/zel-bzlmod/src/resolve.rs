@@ -67,13 +67,17 @@ pub enum CheckMode {
     Error,
 }
 
-impl CheckMode {
-    pub fn parse(s: &str) -> Option<CheckMode> {
+impl CheckMode {}
+
+impl std::str::FromStr for CheckMode {
+    type Err = zel_util::invalid_value::InvalidValue;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s.to_ascii_lowercase().as_str() {
-            "off" => Some(CheckMode::Off),
-            "warning" => Some(CheckMode::Warning),
-            "error" => Some(CheckMode::Error),
-            _ => None,
+            "off" => Ok(CheckMode::Off),
+            "warning" => Ok(CheckMode::Warning),
+            "error" => Ok(CheckMode::Error),
+            _ => Err(zel_util::invalid_value::InvalidValue),
         }
     }
 }
