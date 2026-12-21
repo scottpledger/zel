@@ -1010,8 +1010,7 @@ impl SemVer {
         Some(idents)
     }
 
-    /// Parses a full `major.minor.patch[-prerelease][+build]` semantic version.
-    pub fn parse(s: &str) -> Option<Self> {
+    fn parse_full(s: &str) -> Option<Self> {
         if s.is_empty() {
             return None;
         }
@@ -1090,6 +1089,15 @@ impl SemVer {
     }
 }
 
+impl std::str::FromStr for SemVer {
+    type Err = zel_util::invalid_value::InvalidValue;
+
+    /// Parses a full `major.minor.patch[-prerelease][+build]` semantic version.
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse_full(s).ok_or(zel_util::invalid_value::InvalidValue)
+    }
+}
+
 impl PartialOrd for SemVer {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
@@ -1152,18 +1160,18 @@ pub fn eval_bazel_version_condition(
     if op == "~" {
         let (lower, upper) = SemVer::parse_tilde(ver_str)
             .ok_or_else(|| format!("Could not parse the tilde range version '{ver_str}'"))?;
-        let Some(curr_ver) = SemVer::parse(current_version) else {
+        let Some(curr_ver) = str::parse::<SemVer>(current_version).ok() else {
             return Ok(false);
         };
         return Ok(curr_ver >= lower && curr_ver < upper);
     }
 
-    let target_ver = SemVer::parse(ver_str).ok_or_else(|| {
+    let target_ver = str::parse::<SemVer>(ver_str).ok().ok_or_else(|| {
         format!("Could not parse version '{ver_str}' as a valid semantic version")
     })?;
 
     // If current_version is unparseable (e.g. development "no_version"), skip conditional import.
-    let Some(curr_ver) = SemVer::parse(current_version) else {
+    let Some(curr_ver) = str::parse::<SemVer>(current_version).ok() else {
         return Ok(false);
     };
 
@@ -1354,16 +1362,22 @@ mod tests {
     #[test]
     fn test_semver_and_tilde_conditions() {
         // SemVer parsing and pre-release/build metadata rules
-        assert!(SemVer::parse("7.0.0+build.1").is_some());
-        assert!(SemVer::parse("01.0.0").is_none());
-        assert!(SemVer::parse("v7.0.0").is_none());
-        assert!(SemVer::parse("7.0").is_none());
+        assert!(str::parse::<SemVer>("7.0.0+build.1").ok().is_some());
+        assert!(str::parse::<SemVer>("01.0.0").ok().is_none());
+        assert!(str::parse::<SemVer>("v7.0.0").ok().is_none());
+        assert!(str::parse::<SemVer>("7.0").ok().is_none());
         assert_eq!(
-            SemVer::parse("7.0.0+20260101").unwrap(),
-            SemVer::parse("7.0.0+other").unwrap()
+            str::parse::<SemVer>("7.0.0+20260101").ok().unwrap(),
+            str::parse::<SemVer>("7.0.0+other").ok().unwrap()
         );
-        assert!(SemVer::parse("8.0.0-alpha.2").unwrap() < SemVer::parse("8.0.0-alpha.10").unwrap());
-        assert!(SemVer::parse("8.0.0-rc.1").unwrap() < SemVer::parse("8.0.0").unwrap());
+        assert!(
+            str::parse::<SemVer>("8.0.0-alpha.2").ok().unwrap()
+                < str::parse::<SemVer>("8.0.0-alpha.10").ok().unwrap()
+        );
+        assert!(
+            str::parse::<SemVer>("8.0.0-rc.1").ok().unwrap()
+                < str::parse::<SemVer>("8.0.0").ok().unwrap()
+        );
 
         // Tilde: `~8` is [8.0.0, 9.0.0); `~8.1` and `~8.1.4` are bounded by next minor 8.2.0
         assert!(eval_bazel_version_condition("~8", "8.9.2").unwrap());
