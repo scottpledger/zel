@@ -319,6 +319,9 @@ pub struct BlazeRuntime {
     /// `label@config` -> (rule class, action count) of every analyzed configured target, for
     /// `dump --rules`. Cleared whenever the analysis cache is invalidated.
     pub(crate) rule_action_counts: Mutex<BTreeMap<String, (String, usize)>>,
+    /// Output directory name (`BuildConfigurationValue.getOutputDirectoryName`) of the most
+    /// recently analyzed top-level configured target per label, for `mobile-install`.
+    pub(crate) top_level_output_dirs: Mutex<BTreeMap<String, String>>,
     /// Monotonic generation incremented whenever filesystem, loading-option, Bzlmod, or build
     /// configuration state changes. `last_resolver` is only reused by `analyze_roots` when
     /// `last_resolver_gen` matches `state_generation`.
@@ -613,6 +616,7 @@ impl BlazeRuntime {
             invocation_policy: Mutex::new(String::new()),
             last_resolver: Mutex::new(None),
             rule_action_counts: Mutex::new(BTreeMap::new()),
+            top_level_output_dirs: Mutex::new(BTreeMap::new()),
             state_generation: std::sync::atomic::AtomicU64::new(1),
             last_resolver_gen: std::sync::atomic::AtomicU64::new(0),
             last_build_options: Mutex::new(None),
@@ -6323,10 +6327,7 @@ pub fn serve_command_server(
     )?;
 
     for stream in listener.incoming() {
-        let stream = match stream {
-            Ok(s) => s,
-            Err(_) => continue,
-        };
+        let Ok(stream) = stream else { continue };
         handle_client_stream(stream, &runtime, &request_cookie, &response_cookie)?;
         if runtime.shutdown_requested.load(Ordering::SeqCst) {
             break;

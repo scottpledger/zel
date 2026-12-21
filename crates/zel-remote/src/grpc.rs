@@ -1794,9 +1794,8 @@ mod tests {
 
         // Closing the channel wakes the pre-close waiter immediately.
         ch.close();
-        let err2 = match t2.join().unwrap() {
-            Ok(_) => panic!("expected pre-close waiter to fail with channel closed"),
-            Err(e) => e,
+        let Err(err2) = t2.join().unwrap() else {
+            panic!("expected pre-close waiter to fail with channel closed")
         };
         assert_eq!(err2.code, code::UNAVAILABLE);
         assert!(err2.message.contains("closed"), "{err2}");
@@ -1817,9 +1816,8 @@ mod tests {
 
         // Once the stale pre-close dial unblocks, it discards its connection.
         release_tx.send(()).unwrap();
-        let err1 = match t1.join().unwrap() {
-            Ok(_) => panic!("expected stale pre-close dial to fail after close"),
-            Err(e) => e,
+        let Err(err1) = t1.join().unwrap() else {
+            panic!("expected stale pre-close dial to fail after close")
         };
         assert_eq!(err1.code, code::UNAVAILABLE);
         assert!(err1.message.contains("closed"), "{err1}");

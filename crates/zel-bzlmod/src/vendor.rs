@@ -194,9 +194,8 @@ pub fn replant_symlinks(
     collect_symlinks(repo_under_vendor, &mut symlinks)?;
 
     for symlink_path in symlinks {
-        let target = match fs::read_link(&symlink_path) {
-            Ok(t) => t,
-            Err(_) => continue,
+        let Ok(target) = fs::read_link(&symlink_path) else {
+            continue;
         };
 
         let parent = symlink_path.parent().unwrap_or(repo_under_vendor);
@@ -288,9 +287,8 @@ fn rel_depth(from: &Path, to: &Path) -> usize {
 }
 
 fn collect_symlinks(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
-    let rd = match fs::read_dir(dir) {
-        Ok(rd) => rd,
-        Err(_) => return Ok(()),
+    let Ok(rd) = fs::read_dir(dir) else {
+        return Ok(());
     };
     for entry in rd.flatten() {
         let p = entry.path();
