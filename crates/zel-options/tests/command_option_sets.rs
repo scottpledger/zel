@@ -19,7 +19,7 @@ use zel_options::flag_tables::{is_command_allowed, COMMAND_INHERITANCE, COMMAND_
 use zel_options::*;
 
 fn parse(command: &str, args: &[&str]) -> Result<ParsedCommandOptions, OptionsParsingError> {
-    let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+    let args: Vec<String> = args.iter().map(std::string::ToString::to_string).collect();
     ParsedCommandOptions::parse_for_command(command, &args)
 }
 
@@ -198,7 +198,7 @@ fn common_rc_options_unsupported_by_the_command_are_ignored_but_unknown_ones_are
         "--totally_bogus",
     ]
     .iter()
-    .map(|s| s.to_string())
+    .map(std::string::ToString::to_string)
     .collect();
     let (kept, ignored) = split_unsupported_common_args("info", &args);
     assert_eq!(ignored, ["--expunge", "--order_output", "no"]);

@@ -16,6 +16,7 @@ use crate::eval::frame::CallFrame;
 use crate::semantics::StarlarkSemantics;
 use crate::syntax::location::Location;
 use crate::types::list::StarlarkError;
+use std::fmt::Write as _;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -199,16 +200,16 @@ impl StarlarkThread {
             format!("{at_prefix}: Traceback (most recent call last):\n")
         };
         for (name, loc) in entries {
-            out.push_str(&format!("\tFile \"{}\"", loc.file));
+            let _ = write!(out, "\tFile \"{}\"", loc.file);
             if loc.line != 0 {
-                out.push_str(&format!(", line {}", loc.line));
+                let _ = write!(out, ", line {}", loc.line);
                 if loc.column != 0 {
-                    out.push_str(&format!(", column {}", loc.column));
+                    let _ = write!(out, ", column {}", loc.column);
                 }
             }
-            out.push_str(&format!(", in {name}\n"));
+            let _ = writeln!(out, ", in {name}");
             if let Some(src) = source_line(&loc.file, loc.line) {
-                out.push_str(&format!("\t\t{src}\n"));
+                let _ = writeln!(out, "\t\t{src}");
             }
         }
         out
@@ -220,16 +221,16 @@ impl StarlarkThread {
         }
         let mut out = String::from("Traceback (most recent call last):\n");
         for frame in &self.frames {
-            out.push_str(&format!("\tFile \"{}\"", frame.location.file));
+            let _ = write!(out, "\tFile \"{}\"", frame.location.file);
             if frame.location.line != 0 {
-                out.push_str(&format!(", line {}", frame.location.line));
+                let _ = write!(out, ", line {}", frame.location.line);
                 if frame.location.column != 0 {
-                    out.push_str(&format!(", column {}", frame.location.column));
+                    let _ = write!(out, ", column {}", frame.location.column);
                 }
             }
-            out.push_str(&format!(", in {}\n", frame.function_name));
+            let _ = writeln!(out, ", in {}", frame.function_name);
             if let Some(src) = source_line(&frame.location.file, frame.location.line) {
-                out.push_str(&format!("\t\t{src}\n"));
+                let _ = writeln!(out, "\t\t{src}");
             }
         }
         out

@@ -911,7 +911,7 @@ pub(crate) fn build_runtime(
     let output_base = exec_root
         .parent()
         .and_then(|p| p.parent())
-        .map(|p| p.to_path_buf())
+        .map(std::path::Path::to_path_buf)
         .ok_or_else(|| RuntimeError::Config("cannot determine output base".to_string()))?;
     let ws_name = exec_root
         .file_name()
@@ -1959,7 +1959,7 @@ pub(crate) fn finish_execution(
         let mut ok = ct
             .actions
             .iter()
-            .flat_map(|a| a.outputs())
+            .flat_map(zel_analysis::ActionAnalysisMetadata::outputs)
             .filter(|o| !aspect_outputs.contains(o.exec_path.path_string()))
             .all(|o| sched.output_ok(o.exec_path.path_string()).unwrap_or(true))
             && ct
@@ -2248,7 +2248,11 @@ pub(crate) fn compute_build_proc(
     let mut by_output: HashMap<&str, K> = HashMap::new();
     for a in &out.schedule.actions {
         let Some(o) = &a.outcome else { continue };
-        let first = a.outputs.first().map(|s| s.as_str()).unwrap_or("");
+        let first = a
+            .outputs
+            .first()
+            .map(std::string::String::as_str)
+            .unwrap_or("");
         // Param files of spawn actions are lowered to separate writes here, but Bazel writes
         // them as part of the spawn action itself: they are no actions of their own.
         if is_lowered_param_file(first) {
@@ -2305,7 +2309,7 @@ pub(crate) fn compute_build_proc(
             );
         }
     }
-    let is_test = crate::analysis_phase::TEST_COMMAND.with(|c| c.get());
+    let is_test = crate::analysis_phase::TEST_COMMAND.with(std::cell::Cell::get);
     if is_test && !parsed.keep_going && !out.success && !targets.iter().all(|c| c.is_test) {
         return ProcStats {
             total: 2,
@@ -2809,7 +2813,11 @@ fn passes_filters(attrs: &TestAttrs, parsed: &ParsedCommandOptions) -> bool {
             }
             inc.is_empty() || inc.iter().any(|t| values.iter().any(|v| v == t))
         };
-    let tags: Vec<&str> = attrs.filter_tags.iter().map(|s| s.as_str()).collect();
+    let tags: Vec<&str> = attrs
+        .filter_tags
+        .iter()
+        .map(std::string::String::as_str)
+        .collect();
     // `TestTargetUtils.sortTagsBySense`: a bare `manual` is not a filter (it is a test_suite property).
     let tag_spec = opt_last(parsed, "test_tag_filters").map(|v| {
         v.split(',')
@@ -2942,7 +2950,9 @@ pub(crate) fn instrumented_sources(
         if let Some(Target::Rule(r)) = pkg_targets.get(&ct.label.canonical_form()) {
             let srcs: Vec<String> = match r.attr_or_default("srcs") {
                 Some(AttrValue::StrList(v)) => v,
-                Some(AttrValue::LabelList(v)) => v.iter().map(|l| l.canonical_form()).collect(),
+                Some(AttrValue::LabelList(v)) => {
+                    v.iter().map(zel_cmdline::Label::canonical_form).collect()
+                }
                 _ => Vec::new(),
             };
             {
@@ -3210,7 +3220,7 @@ fn run_coverage_actions(
     // Reports produced remotely are read locally by the test phase: materialize them.
     let report_outputs: Vec<String> = actions
         .iter()
-        .flat_map(|a| a.outputs())
+        .flat_map(zel_analysis::ActionAnalysisMetadata::outputs)
         .map(|o| o.exec_path.path_string().to_string())
         .filter(|p| p.ends_with("_report.dat"))
         .collect();
@@ -5310,7 +5320,7 @@ pub(crate) fn run_tests(
                             print_test_case(tc, summary_out, &mut ansi);
                         }
                         if !status.is_passed() && *status == TestStatus::Failed {
-                            if units.last().is_none_or(|u| u.is_none()) {
+                            if units.last().is_none_or(std::option::Option::is_none) {
                                 writeln(
                                     summary_out,
                                     &ansi.render(&format!(
@@ -5716,7 +5726,10 @@ mod tests {
     #[test]
     fn action_execution_salt_tracks_remote_config() {
         let salt = |args: &[&str]| {
-            let args = args.iter().map(|a| a.to_string()).collect::<Vec<_>>();
+            let args = args
+                .iter()
+                .map(std::string::ToString::to_string)
+                .collect::<Vec<_>>();
             let parsed = ParsedCommandOptions::parse_for_command("build", &args).unwrap();
             action_execution_salt(&parsed)
         };
@@ -6148,7 +6161,7 @@ fn post_test_bep_events(
     let dir = r
         .log_path
         .parent()
-        .map(|p| p.to_path_buf())
+        .map(std::path::Path::to_path_buf)
         .unwrap_or_default();
     let runs = r.runs.max(1) as u32;
     let shards = r.attempts.iter().map(|a| a.shard + 1).max().unwrap_or(1);
@@ -6328,7 +6341,7 @@ pub(crate) fn collect_test_attempt_outputs(
                 continue;
             };
             let mut entries: Vec<_> = rd.filter_map(Result::ok).collect();
-            entries.sort_by_key(|e| e.file_name());
+            entries.sort_by_key(std::fs::DirEntry::file_name);
             for ent in entries {
                 let child = ent.path();
                 let Ok(md) = std::fs::metadata(&child) else {
@@ -6693,7 +6706,7 @@ mod remote_setup_error_tests {
         use super::exec_config;
         use zel_options::ParsedCommandOptions;
         let parse = |args: &[&str]| {
-            let a: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+            let a: Vec<String> = args.iter().map(std::string::ToString::to_string).collect();
             ParsedCommandOptions::parse_for_command("build", &a).unwrap()
         };
         let cfg = exec_config(&parse(&[])).unwrap();
@@ -6744,7 +6757,7 @@ mod remote_setup_error_tests {
         use zel_options::ParsedCommandOptions;
         let env = BTreeMap::new();
         let parse = |args: &[&str]| {
-            let a: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+            let a: Vec<String> = args.iter().map(std::string::ToString::to_string).collect();
             ParsedCommandOptions::parse_for_command("build", &a).unwrap()
         };
         // Default (auto) and `no` never register windows-sandbox without a usable binary, and

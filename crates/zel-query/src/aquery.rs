@@ -21,6 +21,7 @@ use crate::pb::{Msg, PbVal};
 use crate::post_analysis::{filters_of, PostEnv, PostOpts};
 use crate::regex::Regex;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fmt::Write as _;
 use zel_analysis::{
     shell_escape, Action, ActionKind, Artifact, BuildConfigurationKey, FileContent,
 };
@@ -198,9 +199,9 @@ fn escaped_unicode(s: &str) -> String {
         if (0x20..0x7f).contains(&u) {
             out.push(c);
         } else if u <= 0xFFFF {
-            out.push_str(&format!("\\u{u:04X}"));
+            let _ = write!(out, "\\u{u:04X}");
         } else {
-            out.push_str(&format!("\\U{u:08X}"));
+            let _ = write!(out, "\\U{u:08X}");
         }
     }
     out
@@ -842,9 +843,9 @@ fn describe_command(e: &Entry) -> String {
         first = false;
     }
     msg.push(')');
-    msg.push_str(&format!("\n# Configuration: {}", e.cfg.checksum()));
+    let _ = write!(msg, "\n# Configuration: {}", e.cfg.checksum());
     if let Some(p) = exec_platform(e) {
-        msg.push_str(&format!("\n# Execution platform: {p}"));
+        let _ = write!(msg, "\n# Execution platform: {p}");
     }
     msg
 }
@@ -900,16 +901,16 @@ fn write_text(
     let mut s = String::new();
     s.push_str(&pretty_print(a, e.cfg.is_exec));
     s.push('\n');
-    s.push_str(&format!("  Mnemonic: {}\n", a.mnemonic));
-    s.push_str(&format!("  Target: {}\n", lp(&e.owner)));
-    s.push_str(&format!("  Configuration: {}\n", e.cfg.mnemonic()));
+    let _ = writeln!(s, "  Mnemonic: {}", a.mnemonic);
+    let _ = writeln!(s, "  Target: {}", lp(&e.owner));
+    let _ = writeln!(s, "  Configuration: {}", e.cfg.mnemonic());
     if let Some(p) = exec_platform(e) {
         // `ActionGraphTextOutputFormatterCallback` prints it through the label printer (display
         // form); `# Execution platform:` in `Command Line:` and the proto field use `Label.toString()`.
         let shown = zel_cmdline::Label::parse_canonical(&p)
             .map(|l| lp(&l))
             .unwrap_or(p);
-        s.push_str(&format!("  Execution platform: {shown}\n"));
+        let _ = writeln!(s, "  Execution platform: {shown}");
     }
     if !e.aspect.is_empty() {
         let descs: Vec<String> = e
@@ -921,21 +922,12 @@ fn write_text(
                 format!("{}({})", d.name, params.join(", "))
             })
             .collect();
-        s.push_str(&format!(
-            "  AspectDescriptors: [{}]\n",
-            descs.join("\n    -> ")
-        ));
+        let _ = writeln!(s, "  AspectDescriptors: [{}]", descs.join("\n    -> "));
     }
-    s.push_str(&format!("  ActionKey: {}\n", entry_key(e)));
+    let _ = writeln!(s, "  ActionKey: {}", entry_key(e));
     if popts.include_artifacts {
-        s.push_str(&format!(
-            "  Inputs: [{}]\n",
-            sorted_paths(&a.inputs).join(", ")
-        ));
-        s.push_str(&format!(
-            "  Outputs: [{}]\n",
-            sorted_paths(&a.outputs).join(", ")
-        ));
+        let _ = writeln!(s, "  Inputs: [{}]", sorted_paths(&a.inputs).join(", "));
+        let _ = writeln!(s, "  Outputs: [{}]", sorted_paths(&a.outputs).join(", "));
     }
     let env = match &a.action_env {
         Some(ae) => ae.fixed_env().clone(),
@@ -947,21 +939,18 @@ fn write_text(
             .map(|(k, v)| escaped_unicode(&format!("{k}={v}")))
             .collect();
         v.sort();
-        s.push_str(&format!("  Environment: [{}]\n", v.join(", ")));
+        let _ = writeln!(s, "  Environment: [{}]", v.join(", "));
     }
     if (popts.include_commandline || popts.include_param_files)
         && matches!(a.kind, ActionKind::Spawn { .. })
         && !matches!(e.synth, Synth::SymlinkTree | Synth::RunfilesTree)
     {
-        s.push_str(&format!("  Command Line: {}\n", describe_command(e)));
+        let _ = writeln!(s, "  Command Line: {}", describe_command(e));
     }
     if popts.include_param_files {
         for i in &a.inputs {
             if let Some(c) = params.get(i.exec_path.path_string()) {
-                s.push_str(&format!(
-                    "  Params File Content ({}):\n    {}\n",
-                    i.exec_path, c
-                ));
+                let _ = write!(s, "  Params File Content ({}):\n    {}\n", i.exec_path, c);
             }
         }
     }
@@ -971,7 +960,7 @@ fn write_text(
             .iter()
             .map(|(k, v)| format!("{}: {}", java_shell_escape(k), java_shell_escape(v)))
             .collect();
-        s.push_str(&format!("  ExecutionInfo: {{{}}}\n", v.join(", ")));
+        let _ = writeln!(s, "  ExecutionInfo: {{{}}}", v.join(", "));
     }
     if let ActionKind::TemplateExpand {
         template,
@@ -980,10 +969,7 @@ fn write_text(
         ..
     } = &a.kind
     {
-        s.push_str(&format!(
-            "  Template: {}\n",
-            template_content(template, templates)
-        ));
+        let _ = writeln!(s, "  Template: {}", template_content(template, templates));
         s.push_str("  Substitutions: [\n");
         let mut subs: Vec<(String, String)> = substitutions
             .iter()
@@ -991,7 +977,7 @@ fn write_text(
             .collect();
         subs.extend(computed_substitutions.iter().cloned());
         for (k, v) in subs {
-            s.push_str(&format!("    {{{k}: {v}}}\n"));
+            let _ = writeln!(s, "    {{{k}: {v}}}");
         }
         s.push_str("  ]\n");
     }
@@ -1007,13 +993,10 @@ fn write_text(
         } => {
             // `GenQuery`'s output writer is not an `AbstractFileWriteAction.FileContentsProvider`.
             if !e.owner_kind.starts_with("genquery") {
-                s.push_str(&format!("  IsExecutable: {is_executable}\n"));
+                let _ = writeln!(s, "  IsExecutable: {is_executable}");
             }
             if popts.include_file_write_contents {
-                s.push_str(&format!(
-                    "  FileWriteContents: [{}]\n",
-                    base64(&content.render())
-                ));
+                let _ = writeln!(s, "  FileWriteContents: [{}]", base64(&content.render()));
             }
         }
         // 9.3.2: `TemplateExpansionAction` is no `FileContentsProvider` (no `IsExecutable`).
@@ -1021,7 +1004,7 @@ fn write_text(
             target_path: Some(p),
             ..
         } => {
-            s.push_str(&format!("  UnresolvedSymlinkTarget: {p}\n"));
+            let _ = writeln!(s, "  UnresolvedSymlinkTarget: {p}");
         }
         _ => {}
     }
@@ -1229,10 +1212,11 @@ fn summary(entries: &[Entry]) -> String {
     if total == 0 {
         out.push_str("No actions matched.\n");
     } else {
-        out.push_str(&format!(
-            "{total} total action{}.\n",
+        let _ = writeln!(
+            out,
+            "{total} total action{}.",
             if total == 1 { "" } else { "s" }
-        ));
+        );
     }
     for (title, v) in [
         ("Mnemonics:", mnemonics),
@@ -1291,7 +1275,7 @@ fn summary(entries: &[Entry]) -> String {
             }
             ordered.sort_by_key(|(_, c)| *c);
             for (k, c) in ordered {
-                out.push_str(&format!("  {k}: {c}\n"));
+                let _ = writeln!(out, "  {k}: {c}");
             }
         }
     }
@@ -1794,7 +1778,7 @@ fn proto_output(
             let mut s = String::new();
             for (_, name, m) in &ids.events {
                 // `TextFormat` of the streamed message: the field name followed by the unindented body.
-                s.push_str(&format!("{name} {{\n{}}}\n", m.to_text()));
+                let _ = write!(s, "{name} {{\n{}}}\n", m.to_text());
             }
             s.into_bytes()
         }

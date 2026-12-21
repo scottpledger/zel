@@ -934,7 +934,7 @@ fn collect_files_with_ext(root: &Path, ext: &str, out: &mut Vec<PathBuf>) -> io:
         return Ok(());
     }
     let mut entries: Vec<_> = std::fs::read_dir(root)?.collect::<io::Result<Vec<_>>>()?;
-    entries.sort_by_key(|e| e.file_name());
+    entries.sort_by_key(std::fs::DirEntry::file_name);
     for entry in entries {
         let p = entry.path();
         if p.is_dir() {

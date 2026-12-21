@@ -585,7 +585,7 @@ mod tests {
     use super::*;
 
     fn overlap(command: &str, args: &[&str], workspace_root: bool) -> bool {
-        let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+        let args: Vec<String> = args.iter().map(std::string::ToString::to_string).collect();
         let parsed = ParsedCommandOptions::parse_for_command(command, &args).unwrap();
         can_overlap(&parsed, command, true, workspace_root, 1)
     }

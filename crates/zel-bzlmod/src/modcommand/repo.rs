@@ -2,6 +2,7 @@
 
 use super::RepoRuleAttr;
 use crate::model::{AttrVal, RepoSpec};
+use std::fmt::Write as _;
 
 /// What a canonical repo resolves to (`RepoDefinitionValue`).
 #[derive(Debug, Clone, PartialEq)]
@@ -40,30 +41,32 @@ pub fn print_starlark(key: &str, def: &RepoDefinition, _external_directory: &str
             original_name,
             spec,
         } => {
-            out.push_str(&format!("## {key}:\n"));
-            out.push_str(&format!(
-                "load(\"{}\", \"{}\")\n",
+            let _ = writeln!(out, "## {key}:");
+            let _ = writeln!(
+                out,
+                "load(\"{}\", \"{}\")",
                 unambiguous_label(&spec.bzl_file),
                 spec.rule_name
-            ));
-            out.push_str(&format!("{}(\n", spec.rule_name));
-            out.push_str(&format!("  name = \"{name}\",\n"));
+            );
+            let _ = writeln!(out, "{}(", spec.rule_name);
+            let _ = writeln!(out, "  name = \"{name}\",");
             if let Some(o) = original_name {
-                out.push_str(&format!("  _original_name = \"{o}\",\n"));
+                let _ = writeln!(out, "  _original_name = \"{o}\",");
             }
             for (k, v) in &spec.attrs {
                 if k == "name" || matches!(v, crate::model::AttrVal::None) {
                     continue;
                 }
-                out.push_str(&format!("  {} = {},\n", k, v.repr()));
+                let _ = writeln!(out, "  {} = {},", k, v.repr());
             }
             out.push_str(")\n");
             out.push('\n');
         }
         RepoDefinition::RepoOverride { path } => {
-            out.push_str(&format!(
+            let _ = write!(
+                out,
                 "## {key}:\nBuiltin or overridden repo located at: {path}\n\n"
-            ));
+            );
         }
     }
     out

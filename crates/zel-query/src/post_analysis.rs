@@ -3208,7 +3208,9 @@ fn format_cquery(
                     to_cfgs: Vec<BuildConfigurationKey>,
                 }
                 let mut grouped_edges: Vec<GroupedEdge> = Vec::new();
-                let parent_full = env.node_config_key(n).map(|k| k.checksum());
+                let parent_full = env
+                    .node_config_key(n)
+                    .map(zel_analysis::BuildConfigurationKey::checksum);
                 for (attr, d) in by_attr {
                     if attr.is_empty() || attr == "$target_platform" {
                         continue;
@@ -3219,7 +3221,9 @@ fn format_cquery(
                         attr.clone()
                     };
                     let dep_cfg = env.node_config_key(&d).cloned();
-                    let dep_full = dep_cfg.as_ref().map(|k| k.checksum());
+                    let dep_full = dep_cfg
+                        .as_ref()
+                        .map(zel_analysis::BuildConfigurationKey::checksum);
                     let (tname, to_hash) = if d.cfg.is_none() {
                         ("(null transition)".to_string(), String::new())
                     } else if dep_full == parent_full {
@@ -3299,8 +3303,11 @@ fn format_cquery(
                             }
                         } else {
                             let from_bo = from_cfg.build_options();
-                            let to_bos: Vec<_> =
-                                g.to_cfgs.iter().map(|c| c.build_options()).collect();
+                            let to_bos: Vec<_> = g
+                                .to_cfgs
+                                .iter()
+                                .map(zel_analysis::BuildConfigurationKey::build_options)
+                                .collect();
                             for (cls, o1) in &from_bo.fragments {
                                 for (name, v1) in o1 {
                                     let mut vals = Vec::new();
@@ -3525,7 +3532,7 @@ fn cquery_proto(
                         cri.str(1, "label", lp(&dep_node.label));
                         let dep_full = env
                             .node_config_key(dep_node)
-                            .map(|k| k.checksum())
+                            .map(zel_analysis::BuildConfigurationKey::checksum)
                             .or_else(|| dep_node.cfg_full.clone());
                         if let Some(cs) = dep_full {
                             cri.str(2, "configuration_checksum", cs.clone());
@@ -3546,7 +3553,7 @@ fn cquery_proto(
         if popts.proto_include_configurations {
             let checksum = env
                 .node_config_key(n)
-                .map(|k| k.checksum())
+                .map(zel_analysis::BuildConfigurationKey::checksum)
                 .unwrap_or_else(|| "null".to_string());
             let mut cfg = Msg::new();
             cfg.str(4, "checksum", checksum);

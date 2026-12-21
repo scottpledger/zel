@@ -105,7 +105,7 @@ impl JsonFormatter<'_, '_> {
                 .dep_graph
                 .get(p)
                 .and_then(|pm| pm.repo_name_of_dep(key))
-                .map(|s| s.to_string()),
+                .map(std::string::ToString::to_string),
             // The apparent repository name under which key refers to itself.
             None => module.map(|m| m.repo_name.clone()),
         };
@@ -116,7 +116,10 @@ impl JsonFormatter<'_, '_> {
         if indirect == IsIndirect::False && opts.verbose {
             if let Some(parent) = parent {
                 if let Some(e) = ctx.extra_resolution_explanation(key, parent) {
-                    if !module.map(|m| m.is_used()).unwrap_or(false) {
+                    if !module
+                        .map(super::inspector::AugmentedModule::is_used)
+                        .unwrap_or(false)
+                    {
                         obj.push(("unused".into(), Json::Bool(true)));
                         obj.push((
                             "resolvedVersion".into(),

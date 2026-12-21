@@ -728,6 +728,7 @@ pub struct BesConfig {
     pub command_name: String,
     pub remote_bytestream_uri_prefix: Option<String>,
     pub tls_config: TlsConfig,
+    pub grpc_keepalive: Option<zel_remote::http2::Keepalive>,
     pub google_default_credentials: bool,
     pub google_credentials: Option<String>,
     pub google_auth_scopes: Vec<String>,
@@ -768,11 +769,13 @@ impl BesConfig {
             invocation_id: invocation_id.to_string(),
             command_name: command.to_string(),
             remote_bytestream_uri_prefix: o.remote_bytestream_uri_prefix.clone(),
+            grpc_keepalive: o.grpc_keepalive,
             tls_config: TlsConfig {
                 ca_certificate: o.tls_certificate.as_ref().map(PathBuf::from),
                 client_certificate: o.tls_client_certificate.as_ref().map(PathBuf::from),
                 client_key: o.tls_client_key.as_ref().map(PathBuf::from),
                 authority_override: o.tls_authority_override.clone(),
+                tcp_keepalive: o.tcp_keepalive,
             },
             google_default_credentials: o.google_default_credentials,
             google_credentials: o.google_credentials.clone(),
@@ -977,17 +980,20 @@ impl BesConfig {
         };
         let creds = self.build_credentials_with_userinfo(userinfo_hdr)?;
         let auth_uri = ep.auth_uri();
-        Ok(Arc::new(Channel::with_config(
-            conn,
-            ChannelConfig {
-                tls: ep.is_tls(),
-                max_connections: 1,
-                max_concurrency_per_connection: 100,
-                default_metadata: collapsed,
-                credentials: creds,
-                auth_uri,
-            },
-        )))
+        Ok(Arc::new(
+            Channel::with_config(
+                conn,
+                ChannelConfig {
+                    tls: ep.is_tls(),
+                    max_connections: 1,
+                    max_concurrency_per_connection: 100,
+                    default_metadata: collapsed,
+                    credentials: creds,
+                    auth_uri,
+                },
+            )
+            .with_keepalive(self.grpc_keepalive),
+        ))
     }
 }
 
@@ -2302,7 +2308,9 @@ mod tests {
 
     #[test]
     fn fully_async_close_never_hangs_on_lifecycle_or_open_stream_failure() {
-        let _guard = ASYNC_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = ASYNC_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let run_case = |srv: FakeBes| {
             let channel = Arc::new(Channel::new(Arc::new(Conn2(srv)), 1, vec![]));
             let mut c = cfg();
@@ -2679,7 +2687,9 @@ mod tests {
 
     #[test]
     fn drain_previous_uploads_surfaces_async_upload_errors_and_timeouts_as_warnings() {
-        let _guard = ASYNC_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = ASYNC_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let _ = drain_previous_uploads_ext(true, Duration::from_millis(50));
 
         // 1. `nowait_for_upload_complete` failing with PERMISSION_DENIED surfaces Bazel's warning
@@ -2961,7 +2971,9 @@ mod tests {
             }
         }
 
-        let _guard = ASYNC_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = ASYNC_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let _ = drain_previous_uploads_ext(true, Duration::from_millis(50));
 
         // 1. Non-shutdown drain (`is_shutdown = false`) after half-close retains the still-running

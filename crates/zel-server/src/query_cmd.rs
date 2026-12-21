@@ -542,7 +542,10 @@ mod tests {
             String::from_utf8_lossy(&self.stdout).to_string()
         }
         fn lines(&self) -> Vec<String> {
-            self.out().lines().map(|s| s.to_string()).collect()
+            self.out()
+                .lines()
+                .map(std::string::ToString::to_string)
+                .collect()
         }
     }
 

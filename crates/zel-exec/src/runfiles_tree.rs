@@ -4,6 +4,7 @@
 //! `<binary>.runfiles_manifest`, ISO-8859-1 manifest escaping, and `_repo_mapping`.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 use std::io;
 use std::path::{Path, PathBuf};
 pub use zel_sandbox::{
@@ -310,7 +311,7 @@ pub fn build_runfiles_tree(
     {
         let mut rm = String::new();
         for (src, app, canon) in &opts.repo_mapping {
-            rm.push_str(&format!("{src},{app},{canon}\n"));
+            let _ = writeln!(rm, "{src},{app},{canon}");
         }
         std::fs::write(dir.join("_repo_mapping"), rm)?;
     }

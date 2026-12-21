@@ -702,7 +702,7 @@ mod tests {
     }
 
     fn split(args: &[&str]) -> Result<(), OptionsParsingError> {
-        let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+        let args: Vec<String> = args.iter().map(std::string::ToString::to_string).collect();
         split_command_line(&args).map(|_| ())
     }
 
@@ -721,7 +721,7 @@ mod tests {
     fn nohost_jvm_debug_is_accepted() {
         let args: Vec<String> = ["--host_jvm_debug", "--nohost_jvm_debug", "build"]
             .iter()
-            .map(|s| s.to_string())
+            .map(std::string::ToString::to_string)
             .collect();
         let (startup, cmd, _) = split_command_line(&args).unwrap();
         assert_eq!(cmd, "build");

@@ -652,11 +652,14 @@ impl PatternResolver {
     fn interpret_path_as_target(&self, original: &str, path: &str) -> Result<Label, String> {
         let segs: Vec<String> = if cfg!(windows) {
             let frag = PathFragment::create(path);
-            frag.segments().iter().map(|s| s.to_string()).collect()
+            frag.segments()
+                .iter()
+                .map(std::string::ToString::to_string)
+                .collect()
         } else {
             path.split('/')
                 .filter(|s| !s.is_empty() && *s != ".")
-                .map(|s| s.to_string())
+                .map(std::string::ToString::to_string)
                 .collect()
         };
         let lookup = &self.loader.config().lookup;
@@ -1273,7 +1276,7 @@ impl PatternResolver {
         events
             .iter()
             .filter(|e| e.kind == EventKind::Error)
-            .map(|e| e.render())
+            .map(super::lookup::PackageEvent::render)
             .collect()
     }
 }

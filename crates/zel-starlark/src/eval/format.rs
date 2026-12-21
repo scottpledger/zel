@@ -15,6 +15,7 @@
 use crate::types::list::StarlarkError;
 use crate::types::value::Value;
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 
 /// String `%` formatting matching Bazel's `Printer.formatWithList`.
 pub fn percent_format(
@@ -107,34 +108,34 @@ fn format_one_value(
                 'o' => {
                     if let Some(i) = n.to_i64() {
                         if let Ok(i32_v) = i32::try_from(i) {
-                            out.push_str(&format!("{:o}", i32_v as u32));
+                            let _ = write!(out, "{:o}", i32_v as u32);
                         } else {
-                            out.push_str(&format!("{:o}", i as u64));
+                            let _ = write!(out, "{:o}", i as u64);
                         }
                     } else {
-                        out.push_str(&format!("{n:o}"));
+                        let _ = write!(out, "{n:o}");
                     }
                 }
                 'x' => {
                     if let Some(i) = n.to_i64() {
                         if let Ok(i32_v) = i32::try_from(i) {
-                            out.push_str(&format!("{:x}", i32_v as u32));
+                            let _ = write!(out, "{:x}", i32_v as u32);
                         } else {
-                            out.push_str(&format!("{:x}", i as u64));
+                            let _ = write!(out, "{:x}", i as u64);
                         }
                     } else {
-                        out.push_str(&format!("{n:x}"));
+                        let _ = write!(out, "{n:x}");
                     }
                 }
                 'X' => {
                     if let Some(i) = n.to_i64() {
                         if let Ok(i32_v) = i32::try_from(i) {
-                            out.push_str(&format!("{:X}", i32_v as u32));
+                            let _ = write!(out, "{:X}", i32_v as u32);
                         } else {
-                            out.push_str(&format!("{:X}", i as u64));
+                            let _ = write!(out, "{:X}", i as u64);
                         }
                     } else {
-                        out.push_str(&format!("{n:X}"));
+                        let _ = write!(out, "{n:X}");
                     }
                 }
                 _ => unreachable!(),

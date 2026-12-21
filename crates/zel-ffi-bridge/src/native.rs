@@ -449,7 +449,7 @@ mod unix_impl {
                 n as usize
             } else {
                 std::thread::available_parallelism()
-                    .map(|n| n.get())
+                    .map(std::num::NonZero::get)
                     .unwrap_or(1)
             }
         }
@@ -1071,8 +1071,10 @@ mod unix_impl {
                 excluded_paths: &[&Path],
                 ignore_dir_names: &[&str],
             ) -> io::Result<Self> {
-                let ignore: BTreeSet<String> =
-                    ignore_dir_names.iter().map(|s| s.to_string()).collect();
+                let ignore: BTreeSet<String> = ignore_dir_names
+                    .iter()
+                    .map(std::string::ToString::to_string)
+                    .collect();
                 let mut w = Self {
                     roots: roots.iter().map(|r| r.to_path_buf()).collect(),
                     excluded_paths: excluded_paths.iter().map(|p| p.to_path_buf()).collect(),
