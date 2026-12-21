@@ -1000,4 +1000,43 @@ mod build_language_tests {
         assert_eq!(fields(info[0], 1).1, vec![1], "policy ANY");
         assert!(fields(info[0], 2).0.is_empty());
     }
+
+    /// Attributes that restrict their targets' rule classes report SPECIFIED (2) and the classes.
+    #[test]
+    fn build_language_restricted_attributes_carry_the_specified_policy() {
+        let proto = build_language_proto();
+        let allowed = |rule: &str, attr: &str| -> (u64, Vec<String>) {
+            let rules = fields(&proto, 1).0;
+            let r = rules
+                .into_iter()
+                .find(|r| fields(r, 1).0[0] == rule.as_bytes())
+                .unwrap_or_else(|| panic!("{rule}"));
+            let a = fields(r, 2)
+                .0
+                .into_iter()
+                .find(|a| fields(a, 1).0[0] == attr.as_bytes())
+                .unwrap_or_else(|| panic!("{rule}.{attr}"));
+            let info = fields(a, 4).0;
+            assert_eq!(info.len(), 1, "{rule}.{attr} has allowed_rule_classes");
+            let names = fields(info[0], 2)
+                .0
+                .into_iter()
+                .map(|n| String::from_utf8(n.to_vec()).unwrap())
+                .collect();
+            (fields(info[0], 1).1[0], names)
+        };
+        assert_eq!(
+            allowed("genrule", "compatible_with"),
+            (2, vec!["environment".to_string()])
+        );
+        assert_eq!(
+            allowed("constraint_value", "constraint_setting"),
+            (2, vec!["constraint_setting".to_string()])
+        );
+        assert_eq!(
+            allowed("action_listener", "extra_actions"),
+            (2, vec!["extra_action".to_string()])
+        );
+        assert_eq!(allowed("genrule", "visibility"), (1, vec![]));
+    }
 }
