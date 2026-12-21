@@ -4,6 +4,7 @@
 
 use criterion::{criterion_group, criterion_main, Criterion};
 use std::hint::black_box;
+use std::time::{Duration, Instant};
 use zel_starlark::EvalContext;
 
 const LOOP_ARITH: &str = "\
@@ -19,7 +20,9 @@ const COMPREHENSIONS: &str = "\
 xs = [i * i for i in range(500)]
 d = {str(i): i for i in range(200) if i % 3 == 0}
 s = sorted([k for k in d], key = len)
-t = sum([v for v in d.values()])
+t = 0
+for v in d.values():
+    t += v
 ";
 
 const STRINGS: &str = "\
@@ -64,10 +67,20 @@ fn eval(c: &mut Criterion) {
         ("build_like", BUILD_LIKE),
     ] {
         group.bench_function(name, |b| {
-            b.iter(|| {
-                let mut ctx = EvalContext::default();
-                ctx.eval_str(black_box(src)).unwrap();
-                ctx
+            // Programs that define functions leave a module <-> function cycle behind. The
+            // server reclaims those with the cycle collector, so run it after each iteration,
+            // outside the timed region, to keep earlier iterations from skewing later ones.
+            b.iter_custom(|iters| {
+                let mut total = Duration::ZERO;
+                for _ in 0..iters {
+                    let start = Instant::now();
+                    let mut ctx = EvalContext::default();
+                    ctx.eval_str(black_box(src)).unwrap();
+                    drop(black_box(ctx));
+                    total += start.elapsed();
+                    zel_starlark::gc::collect_unreachable_modules();
+                }
+                total
             })
         });
     }
