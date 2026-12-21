@@ -198,7 +198,7 @@ pub struct ActionExecutionOutcome {
     /// Progress message of the spawn (`Executing genrule //:x`), for `INFO: From <progress>:`.
     pub progress: String,
     /// Status of the spawn that ran the action, if one ran (`SpawnResult.status`).
-    pub spawn_status: Option<&'static str>,
+    pub spawn_status: Option<zel_util::spawn_status::SpawnFailureStatus>,
     /// Digest of the remote action of the spawn (`SpawnResult.getDigest`).
     pub spawn_digest: Option<(String, i64)>,
     /// Host that ran the spawn remotely (`SpawnResult.getExecutorHostName`).
@@ -3164,7 +3164,8 @@ fn execute_action_with_rewind(
     let owner = action.owner();
     let loc = build_file_location(opts.workspace_dir.as_ref(), owner);
     let mut outcome = ActionExecutionOutcome::ok(false);
-    let spawn_status: std::cell::Cell<Option<&'static str>> = std::cell::Cell::new(None);
+    let spawn_status: std::cell::Cell<Option<zel_util::spawn_status::SpawnFailureStatus>> =
+        std::cell::Cell::new(None);
     let spawn_digest: std::cell::RefCell<Option<(String, i64)>> = std::cell::RefCell::new(None);
     let executor_hostname: std::cell::RefCell<Option<String>> = std::cell::RefCell::new(None);
 
@@ -4178,9 +4179,9 @@ fn execute_action_with_rewind(
                     }
                     Err(error) => return Err(error),
                 };
-                let status_name = res.status.bazel_name(res.catastrophic);
-                spawn_status.set(Some(status_name));
-                outcome.spawn_status = Some(status_name);
+                let failure = res.status.failure_status(res.catastrophic);
+                spawn_status.set(failure);
+                outcome.spawn_status = failure;
                 outcome.spawn_digest = res.digest.clone();
                 outcome.executor_hostname = res.executor_hostname.clone();
                 *spawn_digest.borrow_mut() = res.digest.clone();
