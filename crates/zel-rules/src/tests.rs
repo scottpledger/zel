@@ -10417,3 +10417,52 @@ fn ctx_super_misuse_errors_match_bazel() {
         "{e}"
     );
 }
+
+#[test]
+fn toolchain_resolution_debug_traces_the_selection() {
+    let ws = Ws::new(&[
+        (
+            "dbgtc/BUILD",
+            r#"
+load(":defs.bzl", "my_toolchain", "use_tc")
+toolchain_type(name = "tt")
+my_toolchain(name = "impl")
+config_setting(name = "never", values = {"compilation_mode": "dbg"})
+toolchain(name = "rejected", toolchain_type = ":tt", toolchain = ":impl", target_settings = [":never"])
+toolchain(name = "accepted", toolchain_type = ":tt", toolchain = ":impl")
+use_tc(name = "u")
+"#,
+        ),
+        (
+            "dbgtc/defs.bzl",
+            r#"
+def _tc(ctx):
+    return [platform_common.ToolchainInfo()]
+my_toolchain = rule(implementation = _tc)
+def _use(ctx):
+    return [DefaultInfo()]
+use_tc = rule(implementation = _use, toolchains = ["//dbgtc:tt"])
+"#,
+        ),
+    ]);
+    let mut acfg = AnalysisConfig::new();
+    acfg.registered_toolchains = vec![
+        Label::parse_canonical("//dbgtc:rejected").unwrap(),
+        Label::parse_canonical("//dbgtc:accepted").unwrap(),
+    ];
+    let (r, cfg) = ws.resolver_with(BuildConfigurationKey::target("k8", "fastbuild"), acfg);
+    crate::toolchain::set_resolution_debug(Some(Box::new(|label| label.ends_with("dbgtc:tt"))));
+    r.analyze(&Label::parse_canonical("//dbgtc:u").unwrap(), &cfg)
+        .unwrap();
+    let events = crate::toolchain::take_resolution_debug_events();
+    crate::toolchain::set_resolution_debug(None);
+    assert_eq!(events.len(), 2, "{events:#?}");
+    assert_eq!(
+        events[0],
+        "ToolchainResolution: Performing resolution of //dbgtc:tt for target platform @@platforms//host:host\n      ToolchainResolution:   Rejected toolchain //dbgtc:rejected; mismatching target_settings: never\n      ToolchainResolution:   Toolchain //dbgtc:accepted (resolves to //dbgtc:impl) is compatible with target platform, searching for execution platforms:\n      ToolchainResolution:     Compatible execution platform @@platforms//host:host\n      ToolchainResolution:   All execution platforms have been assigned a //dbgtc:tt toolchain, stopping\n      ToolchainResolution: Recap of selected //dbgtc:tt toolchains for target platform @@platforms//host:host:\n      ToolchainResolution:   Selected //dbgtc:impl to run on execution platform @@platforms//host:host"
+    );
+    assert_eq!(
+        events[1],
+        "ToolchainResolution: Target platform @@platforms//host:host: Selected execution platform @@platforms//host:host, type //dbgtc:tt -> toolchain //dbgtc:impl"
+    );
+}
