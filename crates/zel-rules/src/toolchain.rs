@@ -807,10 +807,18 @@ fn trace_single_resolution(
                 continue;
             }
             let exec_cvs: Vec<Arc<ConfiguredTarget>> = if d.use_target_constraints {
-                platform_constraints(target)
+                match platform_constraints(target)
                     .values()
                     .map(|v| resolver.configured_target(v, cfg))
-                    .collect::<Result<_, _>>()?
+                    .collect::<Result<_, _>>()
+                {
+                    Ok(cvs) => cvs,
+                    Err(_) => {
+                        // Tracing is best-effort: keep what was traced so far.
+                        resolution_debug_emit(trace.0.join("\n"));
+                        return Ok(());
+                    }
+                }
             } else {
                 d.exec_cvs.clone()
             };
@@ -1015,7 +1023,8 @@ pub(crate) fn resolve_toolchains_lazy(
     acfg: &crate::AnalysisConfig,
 ) -> Result<ResolvedToolchains, String> {
     // `ToolchainResolutionFunction`: debugging is decided per resolution key and reported once.
-    let trace = resolution_debug_wanted(owner, types)
+    let wanted = resolution_debug_wanted(owner, types);
+    let trace = wanted
         && resolution_debug_first(format!(
             "{}|{}|{}|{}|{}",
             types
@@ -1054,6 +1063,7 @@ pub(crate) fn resolve_toolchains_lazy(
         extra_exec_platforms,
         resolver,
         acfg,
+        wanted,
         trace,
     )?;
     if trace {
@@ -1085,6 +1095,7 @@ fn resolve_toolchains_lazy_impl(
     extra_exec_platforms: &[Label],
     resolver: &Arc<dyn DepResolver>,
     acfg: &crate::AnalysisConfig,
+    wanted: bool,
     trace: bool,
 ) -> Result<ResolvedToolchains, String> {
     let target = target_platform(cfg, resolver, acfg)?.expect("platform");
@@ -1166,9 +1177,9 @@ fn resolve_toolchains_lazy_impl(
         })
         .collect();
 
-    if trace {
+    if wanted {
         // `PlatformKeys.filterPlatform`: execution platforms removed by `exec_compatible_with`.
-        for ep in &exec_platforms {
+        for ep in exec_platforms.iter().filter(|_| trace) {
             for cv in &ecw {
                 if !platform_has_value(ep, cv) {
                     resolution_debug_emit(format!(
@@ -1195,6 +1206,22 @@ fn resolve_toolchains_lazy_impl(
         let owner_selected = resolution_debug_matches(&owner.canonical_form());
         for t in types {
             if !owner_selected && !resolution_debug_matches(&t.toolchain_type.canonical_form()) {
+                continue;
+            }
+            // `SingleToolchainResolutionFunction` is memoized per type, target platform and
+            // available execution platforms, so a type is traced once however it is requested.
+            let single_key = format!(
+                "single|{}|{}|{}|{}",
+                t.toolchain_type.canonical_form(),
+                platform_label(&target).canonical_form(),
+                available
+                    .iter()
+                    .map(|p| platform_label(p).canonical_form())
+                    .collect::<Vec<_>>()
+                    .join(","),
+                cfg.checksum()
+            );
+            if !resolution_debug_first(single_key) {
                 continue;
             }
             // Tracing is best-effort: a candidate that fails to analyze must not fail a build
