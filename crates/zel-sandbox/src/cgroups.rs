@@ -848,4 +848,64 @@ mod tests {
         assert!(f0.create(2, &BTreeMap::new()).unwrap().paths().is_empty());
         let _ = fs::remove_dir_all(&root);
     }
+
+    /// Exercises the real kernel hierarchy (v1, v2 or hybrid) of the test host: creates a child
+    /// slice, sets a memory limit, moves a process into it, reads usage back and removes the
+    /// slice. Skips itself when the host has no writable cgroup (typical for unprivileged CI).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn real_cgroup_mount_child_limit_process_and_cleanup() {
+        let Ok(root) = VirtualCgroup::create_root_from(
+            Path::new("/proc/self/mounts"),
+            Path::new("/proc/self/cgroup"),
+        ) else {
+            eprintln!("skipped: no usable cgroup hierarchy");
+            return;
+        };
+        let name = format!("zel_cg_test_{}", std::process::id());
+        let Ok(child) = root.create_child(&name) else {
+            eprintln!("skipped: cgroup root is not writable");
+            return;
+        };
+        if !child.exists() {
+            eprintln!("skipped: cgroup child was not created");
+            let child_paths = child.paths().to_vec();
+            for p in child_paths {
+                let _ = fs::remove_dir(p);
+            }
+            return;
+        }
+        let mem = child.memory().expect("memory controller");
+        let limit = 256 * 1024 * 1024;
+        match mem.set_max_bytes(limit) {
+            Ok(()) => {
+                // The kernel rounds the limit to whole pages, never below the request.
+                let got = mem.max_bytes().unwrap();
+                assert!(got >= limit && got < limit + 65536, "limit {got}");
+            }
+            Err(e) => eprintln!("memory limit not settable here: {e}"),
+        }
+        let mut sleeper = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let added = child.add_process(i64::from(sleeper.id()));
+        if added.is_ok() {
+            assert!(child.memory_usage_kb() >= 0);
+        }
+        let _ = sleeper.kill();
+        let _ = sleeper.wait();
+        // The kernel needs a moment to drop the dead process from the cgroup before rmdir works.
+        for _ in 0..50 {
+            child.destroy();
+            if !child.paths().iter().any(|p| p.exists()) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(
+            !child.paths().iter().any(|p| p.exists()),
+            "slice directories were not removed"
+        );
+    }
 }
