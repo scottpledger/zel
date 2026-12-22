@@ -2625,10 +2625,11 @@ child_rule = rule(
     let ws_priv = Ws::new(&[
         (
             "BUILD",
-            "load(':r.bzl', 'r')\nr(name = 'with', alwayslink = True)\nr(name = 'without')",
+            "load('//third_party/bazel_rules/rules_cc:r.bzl', 'r')\nr(name = 'with', alwayslink = True)\nr(name = 'without')",
         ),
+        ("third_party/bazel_rules/rules_cc/BUILD", ""),
         (
-            "r.bzl",
+            "third_party/bazel_rules/rules_cc/r.bzl",
             r#"
 def _init(**kwargs):
     if "alwayslink" in kwargs:
@@ -2662,10 +2663,11 @@ r = rule(
     let ws_priv_dyn = Ws::new(&[
         (
             "BUILD",
-            "load(':r.bzl', 'r')\nfilegroup(name = 'd')\nr(name = 'b', deps = [':d'], dyn = [':d'])",
+            "load('//third_party/bazel_rules/rules_cc:r.bzl', 'r')\nfilegroup(name = 'd')\nr(name = 'b', deps = [':d'], dyn = [':d'])",
         ),
+        ("third_party/bazel_rules/rules_cc/BUILD", ""),
         (
-            "r.bzl",
+            "third_party/bazel_rules/rules_cc/r.bzl",
             r#"
 def _init(**kwargs):
     if "dyn" in kwargs:
@@ -2698,10 +2700,11 @@ r = rule(
     let ws_priv_user = Ws::new(&[
         (
             "BUILD",
-            "load(':r.bzl', 'r')\nr(name = 'a', _alwayslink_explicitly_set = True)",
+            "load('//third_party/bazel_rules/rules_cc:r.bzl', 'r')\nr(name = 'a', _alwayslink_explicitly_set = True)",
         ),
+        ("third_party/bazel_rules/rules_cc/BUILD", ""),
         (
-            "r.bzl",
+            "third_party/bazel_rules/rules_cc/r.bzl",
             r#"
 def _init(**kwargs):
     return kwargs
@@ -2721,6 +2724,40 @@ r = rule(
             .contains("no such attribute '_alwayslink_explicitly_set' in 'r' rule"),
         "{:?}",
         errors(&p_priv_user)
+    );
+
+    // Outside the allowlist (`ALLOWLIST_RULE_EXTENSION_API_EXPERIMENTAL`), an initializer may
+    // not set private attributes.
+    let ws_priv_denied = Ws::new(&[
+        (
+            "BUILD",
+            "load(':r.bzl', 'r')\nr(name = 'a', alwayslink = True)",
+        ),
+        (
+            "r.bzl",
+            r#"
+def _init(**kwargs):
+    kwargs["_alwayslink_explicitly_set"] = True
+    return kwargs
+
+r = rule(
+    implementation = lambda ctx: [],
+    attrs = {
+        "alwayslink": attr.bool(default = False),
+        "_alwayslink_explicitly_set": attr.bool(default = False),
+    },
+    initializer = _init,
+)
+"#,
+        ),
+    ]);
+    let p_priv_denied = ws_priv_denied.load("");
+    assert!(
+        errors(&p_priv_denied)
+            .join("\n")
+            .contains("cannot use private API"),
+        "{:?}",
+        errors(&p_priv_denied)
     );
 
     // 3. Synchronous symbolic macros, `finalizer = True`, `existing_rules()`, recursion,
