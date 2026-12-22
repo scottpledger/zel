@@ -1902,6 +1902,37 @@ impl Artifact {
         }
     }
 
+    /// Like [`Artifact::derived_in_root_with_layout`], but `root_relative_path` is taken as is: no
+    /// `external/<repo>/` prefix is added for an external owner. This is
+    /// `ActionConstructionContext.getShareableArtifact(rootRelativePath, root)`, whose callers
+    /// (virtual includes, solib symlinks, ...) pass a path that is already root-relative.
+    pub fn derived_in_root_unprefixed(
+        config_mnemonic: &str,
+        root: ArtifactRoot,
+        root_relative_path: PathFragment,
+        owner_label: Label,
+        sibling_repository_layout: bool,
+    ) -> Self {
+        let repo = owner_label.package_identifier().repository();
+        let bin_dir =
+            Self::output_dir_for_repo(config_mnemonic, repo, sibling_repository_layout, root);
+        let exec_path = if root_relative_path.is_empty() {
+            PathFragment::create(&bin_dir)
+        } else {
+            PathFragment::create(&format!("{bin_dir}/{root_relative_path}"))
+        };
+        Self {
+            is_source: false,
+            is_tree_artifact: false,
+            root,
+            is_unresolved_symlink: false,
+            is_constant_metadata: false,
+            exec_path,
+            root_relative_path,
+            owner_label,
+        }
+    }
+
     pub fn derived(
         config_mnemonic: &str,
         root_relative_path: PathFragment,

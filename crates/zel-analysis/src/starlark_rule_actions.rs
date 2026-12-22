@@ -1160,10 +1160,7 @@ fn actions_method(
                     ));
                 }
             }
-            let mut a = match wrapped_cfg {
-                Some(cfg) => st.derived_in(cfg, PathFragment::create(&path)),
-                None => st.derived(PathFragment::create(&path)),
-            };
+            let mut a = st.shareable(wrapped_cfg, PathFragment::create(&path));
             if method == "declare_shareable_directory" {
                 a.is_tree_artifact = true;
                 st.declared_trees.lock().unwrap().insert(a.exec_path.path_string().to_string());

@@ -1477,6 +1477,24 @@ mod cc_native_tests {
     }
 
     #[test]
+    fn declare_shareable_artifact_keeps_root_relative_path_for_external_owner() {
+        // `getShareableArtifact(rootRelativePath, root)`: no `external/<repo>/` is prepended, so a
+        // shortened virtual include dir of an external repo is `bin/_virtual_includes/<hash>`.
+        let label = Label::parse_canonical("@@xz+//:lzma").unwrap();
+        let st = super::java_compile_lowering_tests::test_ctx_state(&label);
+        let actions = Value::Host("actions".into(), "0".into());
+        let declare = |path: &str| {
+            let v = actions_method(&st, &mut EvalContext::default(), "declare_shareable_artifact", &actions, &[Value::String(path.into())], &BTreeMap::new()).unwrap();
+            artifact_of(&v).unwrap().exec_path.path_string().to_string()
+        };
+        let short = declare("_virtual_includes/abc/config.h");
+        assert!(short.ends_with("/bin/_virtual_includes/abc/config.h"), "{short}");
+        assert!(!short.contains("external/xz+"), "{short}");
+        let full = declare("external/xz+/_virtual_includes/lzma/config.h");
+        assert!(full.ends_with("/bin/external/xz+/_virtual_includes/lzma/config.h"), "{full}");
+    }
+
+    #[test]
     fn wrap_link_actions_checks_package_prefix_unless_shareable() {
         let label = Label::parse_canonical("//pkg:rule").unwrap();
         let st = super::java_compile_lowering_tests::test_ctx_state(&label);
