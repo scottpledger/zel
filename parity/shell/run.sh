@@ -9,8 +9,10 @@
 #
 # Usage: parity/shell/run.sh [--zel=PATH] [--filter=REGEX] [--shard=I/N] [--list]
 #
-# --shard=I/N runs only every N-th case (1-based I), so N CI jobs together cover the
-# whole table exactly once.
+# --shard=I/N runs shard I (1-based) of N. Whole upstream test files are assigned to shards
+# (greedy by case count, so the split is deterministic and balanced), which keeps each
+# file's cases in their original order within one job. N CI jobs together cover the table
+# exactly once.
 set -uo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -39,6 +41,20 @@ done
 COMMIT="$(tr -d '[:space:]' < "${HERE}/UPSTREAM_COMMIT")"
 CACHE="${PARITY_UPSTREAM_CACHE:-${HOME}/.cache/zel-parity/upstream/${COMMIT}}"
 
+# Prints "<test file><TAB><shard>" for every file in cases.tsv. Files are placed largest
+# first (ties by name) on the currently lightest shard, which balances the case counts.
+shard_map() {
+  grep -v '^#' "${HERE}/cases.tsv" | awk -F'\t' -v n="${SHARD_COUNT}" '
+    NF>=3 { count[$2]++ }
+    END {
+      for (f in count) printf "%d\t%s\n", count[f], f | "sort -k1,1nr -k2,2"
+      close("sort -k1,1nr -k2,2")
+    }' | awk -F'\t' -v n="${SHARD_COUNT}" '
+      { best = 1
+        for (k = 2; k <= n; k++) if (load[k] < load[best]) best = k
+        load[best] += $1; print $2 "\t" best }'
+}
+
 sha256_of() { if command -v sha256sum >/dev/null; then sha256sum "$1" | cut -d' ' -f1; else shasum -a 256 "$1" | cut -d' ' -f1; fi; }
 
 fetch_upstream() {
@@ -59,8 +75,12 @@ fetch_upstream() {
 }
 
 if [[ "${LIST}" == 1 ]]; then
+  MAP_FILE="$(mktemp)"; shard_map > "${MAP_FILE}"
   grep -v '^#' "${HERE}/cases.tsv" | awk -F'\t' -v n="${SHARD_COUNT}" -v i="${SHARD_INDEX}" \
-    'NF>=3{ if ((c++ % n) + 1 == i) print $2" "$3" (expect "$1")" }'
+    -v map_file="${MAP_FILE}" '
+      BEGIN { while ((getline line < map_file) > 0) { split(line, kv, "\t"); shard[kv[1]] = kv[2] } }
+      NF>=3 && shard[$2] == i { print $2" "$3" (expect "$1")" }'
+  rm -f "${MAP_FILE}"
   exit 0
 fi
 # The wrapper runs from temp directories, so the binary path must be absolute.
@@ -102,14 +122,14 @@ source "${SRC}/bazel_tools/tools/bash/runfiles/runfiles.bash"
 EOS
 chmod +x "${SRC}/io_bazel/src/bazel" "${SRC}/io_bazel/src/test/shell/bin/bazel"
 
-pass=0; xfail=0; failed=0; case_no=0
+pass=0; xfail=0; failed=0
+SHARD_MAP="$(shard_map)"
 while IFS=$'\t' read -r expect path func; do
   [[ -z "${expect}" || "${expect}" == \#* ]] && continue
   id="${path##*/}: ${func}"
-  # Shards split the table round-robin by case number, before --filter, so the split is
-  # the same for every shard whatever the filter.
-  case_no=$((case_no + 1))
-  if (( (case_no - 1) % SHARD_COUNT + 1 != SHARD_INDEX )); then continue; fi
+  # Shards own whole test files (see shard_map), decided before --filter so the split is the
+  # same for every shard whatever the filter.
+  [[ "$(awk -F'\t' -v f="${path}" '$1 == f { print $2 }' <<<"${SHARD_MAP}")" == "${SHARD_INDEX}" ]] || continue
   if [[ -n "${FILTER}" && ! "${id}" =~ ${FILTER} ]]; then continue; fi
   tdir="${WORK}/run-${pass}-${xfail}-${failed}"
   mkdir -p "${tdir}/tmp" "${tdir}/undeclared"

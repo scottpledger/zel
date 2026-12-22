@@ -23,7 +23,7 @@ zel. `cases.tsv` lists `expect<TAB>file<TAB>function` (`pass`, `fail`, `xfail`);
 to add a test, add its file (and any new dependency) to `upstream.lock` with
 its sha256 and a case row.
 
-`--shard=I/N` runs every N-th case (1-based I), so N parallel jobs cover the table exactly once; CI runs 4 shards (job `parity-shell-shard`) and an aggregator job keeps the `Upstream shell parity` check name.
+`--shard=I/N` runs shard I (1-based) of N: whole upstream test files are assigned to shards (greedy by case count, deterministic), so each file's cases keep their original order within one job and N parallel jobs cover the table exactly once. CI runs 8 shards (job `parity-shell-shard`) and an aggregator job keeps the `Upstream shell parity` check name.
 
 The shell harness keeps its scratch directories under `~/.cache/zel-parity/work`
 (override with `PARITY_WORK_ROOT`), not `/tmp`: the upstream test bazelrc passes
