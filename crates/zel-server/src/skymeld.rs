@@ -203,7 +203,7 @@ pub(crate) const MAX_OVERLAPPED_ROOTS: usize = 256;
 
 /// Whether this build may overlap execution with analysis. Skymeld itself must be effective, and
 /// the build must not use a feature that needs the whole analysis result before any action runs:
-/// extra actions, remote execution or caching, workspace status commands,
+/// extra actions, workspace status commands,
 /// `--check_up_to_date`, `--subcommands`, or several package
 /// roots, or more than [`MAX_OVERLAPPED_ROOTS`] top-level targets. Everything else keeps the
 /// sequential path.
@@ -236,10 +236,6 @@ pub(crate) fn can_overlap(
     !(parsed.subcommands
         || any_list("experimental_action_listener")
         || any_list("target_environment")
-        || set("remote_executor")
-        || set("remote_cache")
-        || set("remote_downloader")
-        || set("disk_cache")
         || set("workspace_status_command")
         || set("experimental_remote_analysis_cache_mode")
         || set("experimental_remote_analysis_cache")
@@ -663,11 +659,17 @@ mod tests {
         ));
         assert!(overlap("build", &["--aspects=//a:x.bzl%y", "//a:b"], true));
         assert!(overlap("build", &["--output_groups=+foo", "//a:b"], true));
-        assert!(!overlap(
+        assert!(overlap(
             "build",
             &["--remote_cache=grpc://x", "//a:b"],
             true
         ));
+        assert!(overlap(
+            "build",
+            &["--remote_executor=grpc://x", "//a:b"],
+            true
+        ));
+        assert!(overlap("build", &["--disk_cache=/tmp/dc", "//a:b"], true));
     }
 
     fn base() -> SkymeldInputs {
