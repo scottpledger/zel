@@ -523,7 +523,10 @@ impl ServerRuntime {
         // Same parsing as `create_convenience_symlinks`: no links exist for `ignore` / `clean`
         // (in any accepted spelling) or for prefixes that create none.
         let mode = exec_phase::opt_last(parsed, "experimental_convenience_symlinks")
-            .and_then(|v| zel_exec::symlinks::ConvenienceSymlinksMode::parse(&v))
+            .and_then(|v| {
+                v.parse::<zel_exec::symlinks::ConvenienceSymlinksMode>()
+                    .ok()
+            })
             .unwrap_or_default();
         if matches!(
             mode,
@@ -3643,7 +3646,10 @@ impl ServerRuntime {
             ));
             let prefix = parsed.get_str("symlink_prefix");
             let mode = exec_phase::opt_last(&parsed, "experimental_convenience_symlinks")
-                .and_then(|v| zel_exec::symlinks::ConvenienceSymlinksMode::parse(&v))
+                .and_then(|v| {
+                    v.parse::<zel_exec::symlinks::ConvenienceSymlinksMode>()
+                        .ok()
+                })
                 .unwrap_or_default();
             let skip_genfiles =
                 exec_phase::opt_bool(&parsed, "incompatible_skip_genfiles_symlink", true);

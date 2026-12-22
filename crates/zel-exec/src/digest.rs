@@ -64,21 +64,6 @@ impl DigestFunction {
         }
     }
 
-    /// `DigestFunctionConverter.convert` (case-insensitive match against all registered names).
-    pub fn parse(input: &str) -> Result<DigestFunction, String> {
-        for f in Self::ALL {
-            if f.names().iter().any(|n| n.eq_ignore_ascii_case(input)) {
-                return Ok(f);
-            }
-        }
-        let mut names: Vec<&str> = Self::ALL.iter().map(|f| f.name()).collect();
-        names.sort();
-        Err(format!(
-            "'{input}' is not a valid hash function. Possible values are: {}",
-            names.join(", ")
-        ))
-    }
-
     pub fn digest_length(self) -> usize {
         match self {
             DigestFunction::Sha1 | DigestFunction::GitSha1 => 20,
@@ -125,6 +110,25 @@ impl DigestFunction {
     }
 }
 
+impl std::str::FromStr for DigestFunction {
+    type Err = String;
+
+    /// `DigestFunctionConverter.convert` (case-insensitive match against all registered names).
+    fn from_str(input: &str) -> Result<Self, Self::Err> {
+        for f in Self::ALL {
+            if f.names().iter().any(|n| n.eq_ignore_ascii_case(input)) {
+                return Ok(f);
+            }
+        }
+        let mut names: Vec<&str> = Self::ALL.iter().map(|f| f.name()).collect();
+        names.sort();
+        Err(format!(
+            "'{input}' is not a valid hash function. Possible values are: {}",
+            names.join(", ")
+        ))
+    }
+}
+
 /// The server-wide `--digest_function` startup option (set per command from the client's startup
 /// options; `Sha256` by default).
 static SERVER_DIGEST: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(1);
@@ -148,10 +152,10 @@ pub fn digest_function_from_startup_options(opts: &[String]) -> Result<DigestFun
     let mut it = opts.iter().peekable();
     while let Some(o) = it.next() {
         if let Some(v) = o.strip_prefix("--digest_function=") {
-            f = DigestFunction::parse(v)?;
+            f = str::parse::<DigestFunction>(v)?;
         } else if o == "--digest_function" {
             if let Some(v) = it.next() {
-                f = DigestFunction::parse(v)?;
+                f = str::parse::<DigestFunction>(v)?;
             }
         }
     }
@@ -718,23 +722,23 @@ mod tests {
     #[test]
     fn converter_matches_bazel() {
         assert_eq!(
-            DigestFunction::parse("sha256").unwrap(),
+            str::parse::<DigestFunction>("sha256").unwrap(),
             DigestFunction::Sha256
         );
         assert_eq!(
-            DigestFunction::parse("SHA-1").unwrap(),
+            str::parse::<DigestFunction>("SHA-1").unwrap(),
             DigestFunction::Sha1
         );
         assert_eq!(
-            DigestFunction::parse("blake3").unwrap(),
+            str::parse::<DigestFunction>("blake3").unwrap(),
             DigestFunction::Blake3
         );
         assert_eq!(
-            DigestFunction::parse("Sha512").unwrap(),
+            str::parse::<DigestFunction>("Sha512").unwrap(),
             DigestFunction::Sha512
         );
         assert_eq!(
-            DigestFunction::parse("MD5").unwrap_err(),
+            str::parse::<DigestFunction>("MD5").unwrap_err(),
             "'MD5' is not a valid hash function. Possible values are: BLAKE3, GITSHA1, SHA-1, SHA-256, SHA-384, SHA-512"
         );
         assert_eq!(DigestFunction::default(), DigestFunction::Sha256);
