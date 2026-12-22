@@ -203,7 +203,7 @@ pub(crate) const MAX_OVERLAPPED_ROOTS: usize = 256;
 
 /// Whether this build may overlap execution with analysis. Skymeld itself must be effective, and
 /// the build must not use a feature that needs the whole analysis result before any action runs:
-/// top-level aspects, extra actions, remote execution or caching, workspace status commands,
+/// extra actions, remote execution or caching, workspace status commands,
 /// `--check_up_to_date`, `--subcommands`, or several package
 /// roots, or more than [`MAX_OVERLAPPED_ROOTS`] top-level targets. Everything else keeps the
 /// sequential path.
@@ -234,8 +234,6 @@ pub(crate) fn can_overlap(
     let set = |name: &str| opt_last(parsed, name).is_some_and(|v| !v.is_empty());
     let any_list = |name: &str| !opt_list(parsed, name).is_empty();
     !(parsed.subcommands
-        || any_list("aspects")
-        || any_list("exec_aspects")
         || any_list("experimental_action_listener")
         || any_list("target_environment")
         || any_list("output_groups")
@@ -260,7 +258,7 @@ pub(crate) trait RootAnalysisHook {
     /// `root` was analyzed successfully (`TopLevelEntityAnalysisConcludedEvent`).
     fn root_analyzed(
         &mut self,
-        resolver: &TargetResolver,
+        resolver: &Arc<TargetResolver>,
         loader: &Arc<zel_packages::PackageLoader>,
         root: &Arc<ConfiguredTarget>,
     );
@@ -459,24 +457,6 @@ impl<'a> StreamingSession<'a> {
     }
 }
 
-/// Whether `ct` (or something it needs) declares `target_compatible_with`: the sequential flow
-/// skips incompatible targets after analysis, which streamed actions would not wait for.
-fn may_be_incompatible(loader: &Arc<zel_packages::PackageLoader>, ct: &ConfiguredTarget) -> bool {
-    use zel_packages::attr::AttrValue;
-    loader
-        .load_package(ct.label.package_identifier())
-        .ok()
-        .and_then(|pkg| pkg.targets.get(ct.label.name()).cloned())
-        .and_then(|t| match t {
-            zel_packages::Target::Rule(r) => r.attr_or_default("target_compatible_with"),
-            _ => None,
-        })
-        .is_some_and(|v| {
-            !matches!(v, AttrValue::LabelList(ref l) if l.is_empty())
-                && !matches!(v, AttrValue::StrList(ref l) if l.is_empty())
-        })
-}
-
 impl RootAnalysisHook for StreamingSession<'_> {
     fn begin(&mut self, root_labels: &[String]) {
         self.watcher = Some(AnalysisOperationWatcher::new(
@@ -496,7 +476,7 @@ impl RootAnalysisHook for StreamingSession<'_> {
 
     fn root_analyzed(
         &mut self,
-        resolver: &TargetResolver,
+        resolver: &Arc<TargetResolver>,
         loader: &Arc<zel_packages::PackageLoader>,
         root: &Arc<ConfiguredTarget>,
     ) {
@@ -515,19 +495,37 @@ impl RootAnalysisHook for StreamingSession<'_> {
             false,
         );
         let mut conflicting = false;
-        let mut incompatible = false;
         for ct in &reachable {
-            if self.indexed.insert(Arc::as_ptr(ct) as usize) {
-                if !self.conflicts.add_target(ct.clone()).is_empty() {
-                    conflicting = true;
-                }
-                if may_be_incompatible(loader, ct) {
-                    incompatible = true;
-                }
+            if self.indexed.insert(Arc::as_ptr(ct) as usize)
+                && !self.conflicts.add_target(ct.clone()).is_empty()
+            {
+                conflicting = true;
             }
         }
-        if conflicting || incompatible {
+        if conflicting {
             self.abandon();
+            return;
+        }
+        // A root that is incompatible with the target platform is skipped after analysis by the
+        // sequential flow, which also reports it: leave its actions out. An evaluation error is
+        // reported by that flow too.
+        let mut scratch = Vec::new();
+        let incompatible = match crate::analysis_phase::platform_incompatibility(
+            loader,
+            resolver,
+            &reachable,
+            &mut scratch,
+        ) {
+            Ok(map) => {
+                map.contains_key(&(root.label.canonical_form(), root.configuration.checksum()))
+            }
+            Err(_) => {
+                self.abandon();
+                return;
+            }
+        };
+        if incompatible {
+            self.conclude(root);
             return;
         }
         let selected = crate::analysis_phase::select_actions(
@@ -568,7 +566,14 @@ impl RootAnalysisHook for StreamingSession<'_> {
             executor.submit(fresh);
         }
         self.roots_submitted += 1;
-        if let Some(w) = &mut self.watcher {
+        self.conclude(root);
+    }
+}
+
+impl StreamingSession<'_> {
+    /// `root` finished analysis: counts toward the overlap threshold and may release execution.
+    fn conclude(&mut self, root: &ConfiguredTarget) {
+        if let (Some(w), Some(executor)) = (&mut self.watcher, &self.executor) {
             if w.concluded(&root.label.canonical_form()).go_ahead {
                 executor.release();
             }
@@ -637,7 +642,7 @@ mod tests {
             true,
             MAX_OVERLAPPED_ROOTS + 1
         ));
-        assert!(!overlap("build", &["--aspects=//a:x.bzl%y", "//a:b"], true));
+        assert!(overlap("build", &["--aspects=//a:x.bzl%y", "//a:b"], true));
         assert!(!overlap(
             "build",
             &["--remote_cache=grpc://x", "//a:b"],

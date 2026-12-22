@@ -3990,3 +3990,45 @@ user(name = "u")
         res.err
     );
 }
+
+#[test]
+fn print_in_rule_and_aspect_implementations_is_reported_as_debug() {
+    let w = make_ws("print-in-impl-debug");
+    w.write(
+        "r.bzl",
+        r#"def _impl(ctx):
+    print("hello from rule")
+    out = ctx.actions.declare_file(ctx.label.name + ".out")
+    ctx.actions.write(out, "x\n")
+    return [DefaultInfo(files = depset([out]))]
+
+t = rule(implementation = _impl)
+
+def _asp_impl(target, ctx):
+    print("hello from aspect")
+    return []
+
+asp = aspect(implementation = _asp_impl)
+"#,
+    );
+    w.write(
+        "BUILD",
+        "load(\":r.bzl\", \"t\")\nexports_files([\"r.bzl\"])\nt(name = \"t\")\n",
+    );
+    let res = w.run(&["build", "//:t"]);
+    assert_eq!(res.code, 0, "{}", res.err);
+    assert!(
+        res.err.contains("r.bzl:2:10: hello from rule"),
+        "{}",
+        res.err
+    );
+    assert!(res.err.contains("DEBUG: "), "{}", res.err);
+
+    let res = w.run(&["build", "--aspects=//:r.bzl%asp", "//:t"]);
+    assert_eq!(res.code, 0, "{}", res.err);
+    assert!(
+        res.err.contains("r.bzl:10:10: hello from aspect"),
+        "{}",
+        res.err
+    );
+}

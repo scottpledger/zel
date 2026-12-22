@@ -882,8 +882,26 @@ impl ActionListener for ActionObserver {
                 },
                 exit_code: r.exit_code,
                 total_time_ms: Some(r.wall_time_ms as i64),
+                // Only a spawn that ran here and finished normally has a process wall time of its
+                // own; a failed spawn's time covers the whole action, and test spawns (and the
+                // XML generator that reuses their result) carry no start time.
+                execution_wall_time_ms: (r.start_millis > 0
+                    && !r.cache_hit
+                    && r.spawn_status.is_none()
+                    && r.exit_code == 0
+                    && r.runner.as_deref().is_some_and(is_local_runner))
+                .then_some(r.wall_time_ms as i64),
+                start_millis: (r.start_millis > 0).then_some(r.start_millis),
                 action_digest: r.spawn_digest.clone(),
-                executor_hostname: r.executor_hostname.clone().unwrap_or_default(),
+                // Remote runners report their worker; local runners (`LocalSpawnRunner`, the
+                // sandboxed runners) report this machine's short host name.
+                executor_hostname: match &r.executor_hostname {
+                    Some(h) => h.clone(),
+                    None if !r.cache_hit && r.runner.as_deref().is_some_and(is_local_runner) => {
+                        zel_exec::layout::hostname()
+                    }
+                    None => String::new(),
+                },
             });
         }
     }
@@ -1109,7 +1127,7 @@ impl BuildObserver {
             match ProfilerOptions::from_flags(&get, &get_all, &invocation_id, output_base) {
                 Ok(o) => o,
                 Err(e) => {
-                    setup_errors.push(e);
+                    setup_errors.push(e.to_string());
                     ProfilerOptions::new(&invocation_id, output_base)
                 }
             };
@@ -3821,6 +3839,15 @@ impl zel_remote::options::OptionSource for BepRemoteSource<'_> {
 /// path. A symlink back to a directory that is currently being walked is skipped, but a
 /// directory reachable by several non-cyclic paths is listed under each. `None` when a directory
 /// cannot be read or the tree is implausibly deep (a cycle that could not be identified).
+/// Whether a spawn runner executes spawns on this machine: not the remote runner, not a
+/// cache (`disk cache hit`, `remote cache hit`) and not a deduplicated result.
+fn is_local_runner(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with("remote")
+        && name != "disk cache hit"
+        && name != "deduplicated"
+}
+
 fn walk_exec_log_dir(
     root: &std::path::Path,
     digest_fn: &zel_exec::digest::DigestFunction,
@@ -3898,6 +3925,22 @@ fn resolve_bep_file_path(raw: &str, working_dir: Option<&str>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_runners_that_execute_here_report_the_local_host() {
+        for local in ["local", "worker", "linux-sandbox", "processwrapper-sandbox"] {
+            assert!(is_local_runner(local), "{local}");
+        }
+        for other in [
+            "",
+            "remote",
+            "remote cache hit",
+            "disk cache hit",
+            "deduplicated",
+        ] {
+            assert!(!is_local_runner(other), "{other}");
+        }
+    }
 
     #[cfg(unix)]
     #[test]
@@ -4321,7 +4364,7 @@ mod tests {
             ],
         );
         assert_eq!(code, 0, "{err}");
-        assert!(err.contains("\x1b[32mINFO: \x1b[0mAnalyzed target //p:ok (1 packages loaded, 1 target configured)."), "{err:?}");
+        assert!(err.contains("\x1b[32mINFO: \x1b[0mAnalyzed target //p:ok (6 packages loaded, 1 target configured)."), "{err:?}");
         assert!(
             err.contains("Build completed successfully, 2 total actions"),
             "{err}"

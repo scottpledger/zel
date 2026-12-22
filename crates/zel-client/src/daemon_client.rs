@@ -238,7 +238,6 @@ pub struct ClientLocks {
 extern "C" {
     fn flock(fd: i32, operation: i32) -> i32;
     fn fcntl(fd: i32, cmd: i32, ...) -> i32;
-    fn isatty(fd: i32) -> i32;
     fn ttyname(fd: i32) -> *const std::ffi::c_char;
 }
 
@@ -382,7 +381,7 @@ fn try_lock_fd(_file: &File, _exclusive: bool) -> Result<bool, io::Error> {
 #[cfg(unix)]
 fn current_tty() -> Option<String> {
     unsafe {
-        if isatty(0) != 1 {
+        if !zel_util::terminal::isatty(0) {
             return None;
         }
         let p = ttyname(0);

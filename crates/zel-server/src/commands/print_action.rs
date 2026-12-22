@@ -105,22 +105,18 @@ impl ServerRuntime {
         }
 
         let mut is_genrule = false;
+        // Read once: the count is cleared when taken.
+        let packages_loaded = self.skyframe.take_successful_package_loads();
         for ct in &analysis.configured {
             let rc = &ct.rule_class;
             if rc == "genrule" || ct.actions.is_empty() {
                 is_genrule = true;
-                // Packages of every configured target (roots and their dependencies).
-                let packages: HashSet<String> = analysis
-                    .configured
-                    .iter()
-                    .map(|c| c.label.package_name().to_string())
-                    .collect();
                 writeln_bytes(
                     stderr,
                     &format!(
                         "INFO: Analyzed target {} ({} packages loaded, {} {} configured).",
                         ct.label,
-                        packages.len(),
+                        packages_loaded,
                         analysis.configured.len(),
                         if analysis.configured.len() == 1 {
                             "target"

@@ -2314,183 +2314,7 @@ impl ServerRuntime {
         failed: &mut Vec<String>,
         stderr: &mut Vec<u8>,
     ) -> Result<HashSet<String>, ExitCode> {
-        use zel_packages::attr::AttrValue;
-        let mut pkg_cache: HashMap<
-            zel_cmdline::PackageIdentifier,
-            Option<Arc<zel_packages::Package>>,
-        > = HashMap::new();
-        let mut load_pkg = |pid: &zel_cmdline::PackageIdentifier| {
-            pkg_cache
-                .entry(pid.clone())
-                .or_insert_with(|| loader.load_package(pid).ok().map(Arc::new))
-                .clone()
-        };
-        let has_any_compat = all.iter().any(|ct| {
-            load_pkg(ct.label.package_identifier())
-                .and_then(|pkg| pkg.targets.get(ct.label.name()).cloned())
-                .and_then(|t| match t {
-                    PkgTarget::Rule(r) => r.attr_or_default("target_compatible_with"),
-                    _ => None,
-                })
-                .is_some_and(|v| {
-                    !matches!(v, AttrValue::LabelList(ref l) if l.is_empty())
-                        && !matches!(v, AttrValue::StrList(ref l) if l.is_empty())
-                })
-        });
-        if !has_any_compat {
-            return Ok(HashSet::new());
-        }
-
-        let dep_resolver: Arc<dyn zel_analysis::starlark_rule::DepResolver> = resolver.clone();
-        let mut platform_cache = HashMap::new();
-
-        // Map (label, cfg_key) -> incompatibility reason string (chain + reason).
-        #[derive(Clone)]
-        struct IncompatInfo {
-            chain: Vec<(String, String)>,
-            reason: String,
-        }
-        let mut incompat: HashMap<(String, String), IncompatInfo> = HashMap::new();
-
-        for ct in all {
-            let ct_key = (ct.label.canonical_form(), ct.configuration.checksum());
-            let mut direct_constraints: Vec<String> = Vec::new();
-            let mut direct_config_settings: Vec<String> = Vec::new();
-            let mut plat_label = "unknown target platform".to_string();
-
-            if let Some(pkg) = load_pkg(ct.label.package_identifier()) {
-                if let Some(PkgTarget::Rule(r)) = pkg.targets.get(ct.label.name()) {
-                    if let Some(tcw) = r.attr_or_default("target_compatible_with") {
-                        let tcw = zel_analysis::select::resolve_select(
-                            &tcw,
-                            "target_compatible_with",
-                            r,
-                            &ct.configuration,
-                            dep_resolver.as_ref(),
-                        )
-                        .map_err(|error| {
-                            report_analysis_error(stderr, &error);
-                            ExitCode::BUILD_FAILURE
-                        })?;
-                        let labels: Vec<Label> = match tcw {
-                            AttrValue::LabelList(ls) => ls,
-                            AttrValue::StrList(ss) => {
-                                let pkg_map = loader
-                                    .config()
-                                    .lookup
-                                    .resolver
-                                    .mapping(r.label.repository());
-                                ss.iter()
-                                    .filter_map(|s| {
-                                        if let Some(t) = s.strip_prefix(':') {
-                                            Label::create(r.label.package_identifier().clone(), t)
-                                                .ok()
-                                        } else {
-                                            Label::parse_with_repo_mapping(s, &pkg_map).ok()
-                                        }
-                                    })
-                                    .collect()
-                            }
-                            _ => Vec::new(),
-                        };
-
-                        for cv_lbl in labels {
-                            if let Ok(cv_ct) = resolver.analyze(&cv_lbl, &ct.configuration) {
-                                if cv_ct.providers.contains_key("ConstraintValueInfo") {
-                                    let target_plat = platform_cache
-                                        .entry(ct.configuration.checksum())
-                                        .or_insert_with(|| {
-                                            zel_rules::toolchain::target_platform(
-                                                &ct.configuration,
-                                                &dep_resolver,
-                                                &resolver.config,
-                                            )
-                                        })
-                                        .clone()
-                                        .map_err(|error| {
-                                            report_analysis_error(stderr, &error);
-                                            ExitCode::BUILD_FAILURE
-                                        })?;
-                                    if let Some(platform) = &target_plat {
-                                        plat_label = platform.label.canonical_form();
-                                    }
-                                    if !target_plat.as_ref().is_some_and(|platform| {
-                                        zel_rules::toolchain::platform_has_value(platform, &cv_ct)
-                                    }) {
-                                        direct_constraints.push(cv_lbl.canonical_form());
-                                    }
-                                } else if let Some(cs_p) =
-                                    cv_ct.providers.get("ConfigMatchingProvider")
-                                {
-                                    if !zel_analysis::select::matching_info(cs_p)
-                                        .is_some_and(|(m, _)| m)
-                                    {
-                                        direct_config_settings.push(cv_lbl.canonical_form());
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            if !direct_constraints.is_empty() || !direct_config_settings.is_empty() {
-                let mut parts = Vec::new();
-                if !direct_constraints.is_empty() {
-                    if direct_constraints.len() == 1 {
-                        parts.push(format!(
-                            " target platform ({plat_label}) didn't satisfy constraint {}",
-                            direct_constraints[0]
-                        ));
-                    } else {
-                        parts.push(format!(
-                            " target platform ({plat_label}) didn't satisfy constraints [{}]",
-                            direct_constraints.join(", ")
-                        ));
-                    }
-                }
-                if !direct_config_settings.is_empty() {
-                    if direct_config_settings.len() == 1 {
-                        parts.push(format!(
-                            " target configuration didn't match config_setting {}",
-                            direct_config_settings[0]
-                        ));
-                    } else {
-                        parts.push(format!(
-                            " target configuration didn't match config_settings [{}]",
-                            direct_config_settings.join(", ")
-                        ));
-                    }
-                }
-                incompat.insert(
-                    ct_key,
-                    IncompatInfo {
-                        chain: vec![(ct.label.canonical_form(), ct.configuration.short_hash())],
-                        reason: parts.join(" and"),
-                    },
-                );
-                continue;
-            }
-
-            // Indirect incompatibility via direct dependencies
-            for (dep_lbl, dep_cfg) in resolver.direct_deps(&ct.label, &ct.configuration) {
-                let dep_key = (dep_lbl.canonical_form(), dep_cfg.checksum());
-                if let Some(dep_inc) = incompat.get(&dep_key).cloned() {
-                    let mut chain =
-                        vec![(ct.label.canonical_form(), ct.configuration.short_hash())];
-                    chain.extend(dep_inc.chain);
-                    incompat.insert(
-                        ct_key,
-                        IncompatInfo {
-                            chain,
-                            reason: dep_inc.reason,
-                        },
-                    );
-                    break;
-                }
-            }
-        }
-
+        let incompat = platform_incompatibility(loader, resolver, all, stderr)?;
         if incompat.is_empty() {
             return Ok(HashSet::new());
         }
@@ -2576,6 +2400,191 @@ impl ServerRuntime {
         }
         Ok(skipped)
     }
+}
+
+/// Why a configured target is incompatible with the target platform: the dependency chain down
+/// to the target that declares the constraint, and the unmet constraint text.
+#[derive(Clone)]
+pub(crate) struct IncompatInfo {
+    pub(crate) chain: Vec<(String, String)>,
+    pub(crate) reason: String,
+}
+
+/// `target_compatible_with` evaluation: maps `(label, configuration checksum)` to the reason a
+/// target is incompatible, for every target in `all` (dependencies listed before dependents).
+/// Evaluation errors are reported to `stderr`.
+pub(crate) fn platform_incompatibility(
+    loader: &Arc<PackageLoader>,
+    resolver: &Arc<TargetResolver>,
+    all: &[Arc<ConfiguredTarget>],
+    stderr: &mut Vec<u8>,
+) -> Result<HashMap<(String, String), IncompatInfo>, ExitCode> {
+    use zel_packages::attr::AttrValue;
+    let mut pkg_cache: HashMap<zel_cmdline::PackageIdentifier, Option<Arc<zel_packages::Package>>> =
+        HashMap::new();
+    let mut load_pkg = |pid: &zel_cmdline::PackageIdentifier| {
+        pkg_cache
+            .entry(pid.clone())
+            .or_insert_with(|| loader.load_package(pid).ok().map(Arc::new))
+            .clone()
+    };
+    let has_any_compat = all.iter().any(|ct| {
+        load_pkg(ct.label.package_identifier())
+            .and_then(|pkg| pkg.targets.get(ct.label.name()).cloned())
+            .and_then(|t| match t {
+                PkgTarget::Rule(r) => r.attr_or_default("target_compatible_with"),
+                _ => None,
+            })
+            .is_some_and(|v| {
+                !matches!(v, AttrValue::LabelList(ref l) if l.is_empty())
+                    && !matches!(v, AttrValue::StrList(ref l) if l.is_empty())
+            })
+    });
+    if !has_any_compat {
+        return Ok(HashMap::new());
+    }
+
+    let dep_resolver: Arc<dyn zel_analysis::starlark_rule::DepResolver> = resolver.clone();
+    let mut platform_cache = HashMap::new();
+
+    let mut incompat: HashMap<(String, String), IncompatInfo> = HashMap::new();
+
+    for ct in all {
+        let ct_key = (ct.label.canonical_form(), ct.configuration.checksum());
+        let mut direct_constraints: Vec<String> = Vec::new();
+        let mut direct_config_settings: Vec<String> = Vec::new();
+        let mut plat_label = "unknown target platform".to_string();
+
+        if let Some(pkg) = load_pkg(ct.label.package_identifier()) {
+            if let Some(PkgTarget::Rule(r)) = pkg.targets.get(ct.label.name()) {
+                if let Some(tcw) = r.attr_or_default("target_compatible_with") {
+                    let tcw = zel_analysis::select::resolve_select(
+                        &tcw,
+                        "target_compatible_with",
+                        r,
+                        &ct.configuration,
+                        dep_resolver.as_ref(),
+                    )
+                    .map_err(|error| {
+                        report_analysis_error(stderr, &error);
+                        ExitCode::BUILD_FAILURE
+                    })?;
+                    let labels: Vec<Label> = match tcw {
+                        AttrValue::LabelList(ls) => ls,
+                        AttrValue::StrList(ss) => {
+                            let pkg_map = loader
+                                .config()
+                                .lookup
+                                .resolver
+                                .mapping(r.label.repository());
+                            ss.iter()
+                                .filter_map(|s| {
+                                    if let Some(t) = s.strip_prefix(':') {
+                                        Label::create(r.label.package_identifier().clone(), t).ok()
+                                    } else {
+                                        Label::parse_with_repo_mapping(s, &pkg_map).ok()
+                                    }
+                                })
+                                .collect()
+                        }
+                        _ => Vec::new(),
+                    };
+
+                    for cv_lbl in labels {
+                        if let Ok(cv_ct) = resolver.analyze(&cv_lbl, &ct.configuration) {
+                            if cv_ct.providers.contains_key("ConstraintValueInfo") {
+                                let target_plat = platform_cache
+                                    .entry(ct.configuration.checksum())
+                                    .or_insert_with(|| {
+                                        zel_rules::toolchain::target_platform(
+                                            &ct.configuration,
+                                            &dep_resolver,
+                                            &resolver.config,
+                                        )
+                                    })
+                                    .clone()
+                                    .map_err(|error| {
+                                        report_analysis_error(stderr, &error);
+                                        ExitCode::BUILD_FAILURE
+                                    })?;
+                                if let Some(platform) = &target_plat {
+                                    plat_label = platform.label.canonical_form();
+                                }
+                                if !target_plat.as_ref().is_some_and(|platform| {
+                                    zel_rules::toolchain::platform_has_value(platform, &cv_ct)
+                                }) {
+                                    direct_constraints.push(cv_lbl.canonical_form());
+                                }
+                            } else if let Some(cs_p) = cv_ct.providers.get("ConfigMatchingProvider")
+                            {
+                                if !zel_analysis::select::matching_info(cs_p)
+                                    .is_some_and(|(m, _)| m)
+                                {
+                                    direct_config_settings.push(cv_lbl.canonical_form());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if !direct_constraints.is_empty() || !direct_config_settings.is_empty() {
+            let mut parts = Vec::new();
+            if !direct_constraints.is_empty() {
+                if direct_constraints.len() == 1 {
+                    parts.push(format!(
+                        " target platform ({plat_label}) didn't satisfy constraint {}",
+                        direct_constraints[0]
+                    ));
+                } else {
+                    parts.push(format!(
+                        " target platform ({plat_label}) didn't satisfy constraints [{}]",
+                        direct_constraints.join(", ")
+                    ));
+                }
+            }
+            if !direct_config_settings.is_empty() {
+                if direct_config_settings.len() == 1 {
+                    parts.push(format!(
+                        " target configuration didn't match config_setting {}",
+                        direct_config_settings[0]
+                    ));
+                } else {
+                    parts.push(format!(
+                        " target configuration didn't match config_settings [{}]",
+                        direct_config_settings.join(", ")
+                    ));
+                }
+            }
+            incompat.insert(
+                ct_key,
+                IncompatInfo {
+                    chain: vec![(ct.label.canonical_form(), ct.configuration.short_hash())],
+                    reason: parts.join(" and"),
+                },
+            );
+            continue;
+        }
+
+        // Indirect incompatibility via direct dependencies
+        for (dep_lbl, dep_cfg) in resolver.direct_deps(&ct.label, &ct.configuration) {
+            let dep_key = (dep_lbl.canonical_form(), dep_cfg.checksum());
+            if let Some(dep_inc) = incompat.get(&dep_key).cloned() {
+                let mut chain = vec![(ct.label.canonical_form(), ct.configuration.short_hash())];
+                chain.extend(dep_inc.chain);
+                incompat.insert(
+                    ct_key,
+                    IncompatInfo {
+                        chain,
+                        reason: dep_inc.reason,
+                    },
+                );
+                break;
+            }
+        }
+    }
+    Ok(incompat)
 }
 
 /// Prints an analysis error as `ERROR: <message>`; messages of several lines keep their
@@ -2971,6 +2980,9 @@ pub(crate) fn configure_toolchain_resolution_debug(parsed: &ParsedCommandOptions
 
 /// Prints the toolchain resolution debug events produced since the last call.
 pub(crate) fn flush_toolchain_resolution_debug(stderr: &mut Vec<u8>) {
+    for line in zel_analysis::debug_lines::take_debug_lines() {
+        writeln_bytes(stderr, &line);
+    }
     for event in zel_rules::toolchain::take_resolution_debug_events() {
         writeln_bytes(stderr, &format!("INFO: {event}"));
     }

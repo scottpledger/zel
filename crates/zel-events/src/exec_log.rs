@@ -171,6 +171,11 @@ pub struct SpawnRecord {
     pub exit_code: i32,
     pub action_digest: Option<(String, i64)>,
     pub total_time_ms: Option<i64>,
+    /// `SpawnMetrics.execution_wall_time`: wall time of the process itself; only runners that
+    /// execute the spawn locally report it (`LocalSpawnRunner`, the sandboxed runners).
+    pub execution_wall_time_ms: Option<i64>,
+    /// `SpawnResult.getStartTime` in milliseconds since the epoch.
+    pub start_millis: Option<i64>,
     /// Host that executed the spawn (`SpawnResult.getExecutorHostName`).
     pub executor_hostname: String,
 }
@@ -224,6 +229,53 @@ fn file_msg(f: &SpawnFile, fname: &str) -> Msg {
 }
 
 impl SpawnRecord {
+    /// `SpawnLogContext.getSpawnMetricsProto`: only the metrics zel measures are filled in (the
+    /// per-phase times, memory figures and resource limits stay unset, as proto3 defaults).
+    fn metrics_msg(&self) -> Option<Msg> {
+        fn duration(m: &mut Msg, name: &str, ms: i64) {
+            let mut d = m.new_child(name);
+            d.set_int("seconds", ms.div_euclid(1000));
+            d.set_int("nanos", ms.rem_euclid(1000) * 1_000_000);
+            m.set_msg(name, d);
+        }
+        let mut m = Msg::new("tools.protos.SpawnMetrics");
+        let mut any = false;
+        if let Some(ms) = self.total_time_ms.filter(|&ms| ms != 0) {
+            duration(&mut m, "total_time", ms);
+            any = true;
+        }
+        if let Some(ms) = self.execution_wall_time_ms.filter(|&ms| ms != 0) {
+            duration(&mut m, "execution_wall_time", ms);
+            any = true;
+        }
+        // `SpawnMetrics.inputFiles/inputBytes`: every file the spawn reads, directories expanded.
+        let (mut files, mut bytes) = (0i64, 0i64);
+        for f in self.inputs.iter().flat_map(SpawnFile::expanded) {
+            files += 1;
+            bytes += f.size;
+        }
+        if files != 0 {
+            m.set_int("input_files", files);
+            any = true;
+        }
+        if bytes != 0 {
+            m.set_int("input_bytes", bytes);
+            any = true;
+        }
+        if self.timeout_millis != 0 {
+            duration(&mut m, "time_limit", self.timeout_millis);
+            any = true;
+        }
+        if let Some(ms) = self.start_millis {
+            let mut t = m.new_child("start_time");
+            t.set_int("seconds", ms.div_euclid(1000));
+            t.set_int("nanos", ms.rem_euclid(1000) * 1_000_000);
+            m.set_msg("start_time", t);
+            any = true;
+        }
+        any.then_some(m)
+    }
+
     /// The `SpawnExec` proto for this spawn.
     pub fn to_spawn_exec(&self, opts: &ExecLogOptions) -> Msg {
         let mut s = Msg::new("tools.protos.SpawnExec");
@@ -289,12 +341,7 @@ impl SpawnRecord {
             s.set_str("executor_hostname", self.executor_hostname.clone());
         }
         if opts.include_spawn_metrics {
-            if let Some(ms) = self.total_time_ms {
-                let mut m = Msg::new("tools.protos.SpawnMetrics");
-                let mut d = m.new_child("total_time");
-                d.set_int("seconds", ms.div_euclid(1000));
-                d.set_int("nanos", ms.rem_euclid(1000) * 1_000_000);
-                m.set_msg("total_time", d);
+            if let Some(m) = self.metrics_msg() {
                 s.set_msg("metrics", m);
             }
         }
@@ -841,12 +888,7 @@ impl ExecutionLogWriter {
             sp.set_int("timeout_millis", rec.timeout_millis);
         }
         if self.opts.include_spawn_metrics {
-            if let Some(ms) = rec.total_time_ms {
-                let mut m = Msg::new("tools.protos.SpawnMetrics");
-                let mut d = m.new_child("total_time");
-                d.set_int("seconds", ms.div_euclid(1000));
-                d.set_int("nanos", ms.rem_euclid(1000) * 1_000_000);
-                m.set_msg("total_time", d);
+            if let Some(m) = rec.metrics_msg() {
                 sp.set_msg("metrics", m);
             }
         }
@@ -998,7 +1040,7 @@ mod tests {
             "\"digest\":{\"hash\":\"dd\",\"sizeBytes\":\"100\",\"hashFunctionName\":\"SHA256\"}"
         ));
         assert!(
-            lines[0].contains("\"metrics\":{\"totalTime\":\"1.234s\"}"),
+            lines[0].contains("\"metrics\":{\"totalTime\":\"1.234s\",\"inputBytes\":\"12\",\"inputFiles\":\"2\",\"timeLimit\":\"1.500s\"}"),
             "{}",
             lines[0]
         );
@@ -1314,6 +1356,62 @@ mod tests {
         assert_eq!(props.len(), 2);
         assert_eq!(props[1].get_str("name"), "pool");
         assert_eq!(props[1].get_str("value"), "big");
+    }
+
+    #[test]
+    fn spawn_metrics_report_the_measured_values_only() {
+        let mut r = rec("//p:t", "aa");
+        r.inputs = vec![
+            SpawnFile {
+                path: "a".into(),
+                size: 10,
+                ..Default::default()
+            },
+            SpawnFile {
+                path: "dir".into(),
+                dir_files: Some(vec![
+                    SpawnFile {
+                        path: "x".into(),
+                        size: 5,
+                        ..Default::default()
+                    },
+                    SpawnFile {
+                        path: "y".into(),
+                        size: 7,
+                        ..Default::default()
+                    },
+                ]),
+                ..Default::default()
+            },
+        ];
+        r.total_time_ms = Some(1500);
+        r.execution_wall_time_ms = Some(1200);
+        r.timeout_millis = 60_000;
+        r.start_millis = Some(1_700_000_000_250);
+        let m = r.metrics_msg().unwrap();
+        assert_eq!(m.get_i64("input_files"), 3);
+        assert_eq!(m.get_i64("input_bytes"), 22);
+        assert_eq!(
+            m.get_msg("total_time").unwrap().get_i64("nanos"),
+            500_000_000
+        );
+        assert_eq!(
+            m.get_msg("execution_wall_time").unwrap().get_i64("seconds"),
+            1
+        );
+        assert_eq!(m.get_msg("time_limit").unwrap().get_i64("seconds"), 60);
+        let t = m.get_msg("start_time").unwrap();
+        assert_eq!(
+            (t.get_i64("seconds"), t.get_i64("nanos")),
+            (1_700_000_000, 250_000_000)
+        );
+        // A cache hit has no execution wall time.
+        r.execution_wall_time_ms = None;
+        assert!(r
+            .metrics_msg()
+            .unwrap()
+            .get_msg("execution_wall_time")
+            .is_none());
     }
 
     #[test]

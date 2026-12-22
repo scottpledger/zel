@@ -4051,6 +4051,23 @@ impl PackageLoader {
                 let Some(pr) = reg.rules.get(pidx) else {
                     return Err(herr(ctx, "unknown parent rule"));
                 };
+                // `StarlarkRuleClassFunctions.createRule`.
+                if is_materializer_rule {
+                    return Err(herr(ctx, "materializer rules cannot have a parent"));
+                }
+                if dependency_resolution_rule {
+                    return Err(herr(
+                        ctx,
+                        "rules used in dependency resolution cannot have a parent",
+                    ));
+                }
+                let flag = |k: &str| matches!(pr.kwargs.get(k), Some(Value::Bool(true)));
+                if flag("dependency_resolution_rule") {
+                    return Err(herr(ctx, "dependency resolution rules cannot be parents"));
+                }
+                if flag("_materializer_rule") {
+                    return Err(herr(ctx, "materializer rules cannot be parents"));
+                }
                 if !pr.extendable {
                     return Err(herr(
                         ctx,
@@ -4307,6 +4324,40 @@ impl PackageLoader {
                 } else {
                     attrs.push(parsed);
                 }
+            }
+        }
+        if dependency_resolution_rule {
+            let nonempty = |k: &str| {
+                rest_kwargs.get(k).is_some_and(|v| {
+                    zel_starlark::eval::builtins::value_to_sequence(v).is_ok_and(|l| !l.is_empty())
+                })
+            };
+            if nonempty("subrules") {
+                return Err(herr(
+                    ctx,
+                    "Rules that can be required for materializers cannot have subrules",
+                ));
+            }
+            // The user-declared groups: `rest_kwargs` also holds the implicit default `test` group.
+            let group_toolchains = match kw.get("exec_groups") {
+                Some(Value::Dict(d)) => d.lock().unwrap().items().iter().any(|(_, g)| {
+                    matches!(g, Value::Struct(st) if st.fields.get("toolchains").is_some_and(|t| {
+                        zel_starlark::eval::builtins::value_to_sequence(t).is_ok_and(|l| !l.is_empty())
+                    }))
+                }),
+                _ => false,
+            };
+            if nonempty("toolchains") || group_toolchains {
+                return Err(herr(
+                    ctx,
+                    "Rules that can be required for materializers cannot depend on toolchains",
+                ));
+            }
+            if attrs.iter().any(|a| !a.aspects.is_empty()) {
+                return Err(herr(
+                    ctx,
+                    "Rules that can be required for materializes cannot propagate aspects",
+                ));
             }
         }
         if self.cfg.experimental_dormant_deps

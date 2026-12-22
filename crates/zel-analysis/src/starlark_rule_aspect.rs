@@ -891,6 +891,7 @@ fn apply_aspect_path(
         ectx.file_name = rule.extra.location.clone().unwrap_or_else(|| "BUILD".to_string());
         let st2 = st.clone();
         ectx.host = Some(Arc::new(move |c, n, p, k| dispatch(&st2, c, n, p, k)));
+        crate::debug_lines::install_print_handler(&mut ectx);
         let target_v = target_value(current_ct.clone());
         let ret = ectx
             .call_value(

@@ -1101,6 +1101,9 @@ impl ServerRuntime {
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::clone(&client_env);
         }
 
+        // `SkyframeExecutor.sync` resets the loaded-package counter at the start of each command.
+        let _ = self.skyframe.take_successful_package_loads();
+
         // Bazel computes the main repository mapping (resolving the module graph) before any
         // loading/analysis: a failure there aborts the command with its own exit code.
         // For build-family commands inside a workspace, defer these checks until `BuildObserver`
@@ -2818,6 +2821,11 @@ impl ServerRuntime {
             ) {
                 Ok(a) => a,
                 Err(code) => {
+                    // Failing after some roots were streamed (a conflict, an incompatible
+                    // explicit target): the running actions finish, their results are dropped.
+                    if let Some(s) = stream_session.as_mut() {
+                        s.abandon();
+                    }
                     // The workspace status action is a dependency of the whole build and fails
                     // first: without --keep_going its error replaces the analysis failure.
                     if code == ExitCode::BUILD_FAILURE
@@ -2991,10 +2999,7 @@ impl ServerRuntime {
         let analyzed_info_line;
         {
             // `UiStateTracker.analysisComplete`: "Analyzed N targets (X packages loaded, Y targets configured)."
-            let packages: std::collections::HashSet<String> = topo_targets
-                .iter()
-                .map(|t| t.label().package_name().to_string())
-                .collect();
+            let packages_loaded = self.skyframe.take_successful_package_loads();
             // With --keep_going and failed roots the loading-phase label count is reported
             // (failed roots included) and the line lands before the per-root WARNINGs; after a
             // dependency cycle bazel never completes the analysis phase, so there is no line.
@@ -3016,7 +3021,7 @@ impl ServerRuntime {
             };
             let line = format!(
                 "INFO: Analyzed {what} ({} packages loaded, {} {} configured).",
-                zel_events::ui::format_count(packages.len() as u64),
+                zel_events::ui::format_count(packages_loaded as u64),
                 zel_events::ui::format_count(analysis.configured.len() as u64),
                 if analysis.configured.len() == 1 {
                     "target"
@@ -6243,14 +6248,16 @@ pub enum RpcMethod {
     UpdateTerminalSize = 4,
 }
 
-impl RpcMethod {
-    pub fn from_u8(v: u8) -> Option<Self> {
+impl TryFrom<u8> for RpcMethod {
+    type Error = zel_util::invalid_value::InvalidValue;
+
+    fn try_from(v: u8) -> Result<Self, Self::Error> {
         match v {
-            1 => Some(Self::Run),
-            2 => Some(Self::Cancel),
-            3 => Some(Self::Ping),
-            4 => Some(Self::UpdateTerminalSize),
-            _ => None,
+            1 => Ok(Self::Run),
+            2 => Ok(Self::Cancel),
+            3 => Ok(Self::Ping),
+            4 => Ok(Self::UpdateTerminalSize),
+            _ => Err(zel_util::invalid_value::InvalidValue),
         }
     }
 }
@@ -6360,7 +6367,7 @@ fn handle_client_stream(
         return Ok(());
     }
 
-    let method = RpcMethod::from_u8(frame[0]).unwrap_or(RpcMethod::Run);
+    let method = RpcMethod::try_from(frame[0]).unwrap_or(RpcMethod::Run);
     let payload = &frame[1..];
 
     match method {
