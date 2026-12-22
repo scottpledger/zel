@@ -849,6 +849,37 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    /// Removes the test slice and kills the test process on every exit path, panics included.
+    #[cfg(target_os = "linux")]
+    struct RealCgroupCleanup {
+        dirs: Vec<PathBuf>,
+        child: Option<Arc<VirtualCgroup>>,
+        sleeper: Option<std::process::Child>,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl Drop for RealCgroupCleanup {
+        fn drop(&mut self) {
+            if let Some(mut s) = self.sleeper.take() {
+                let _ = s.kill();
+                let _ = s.wait();
+            }
+            // The kernel needs a moment to drop the dead process before rmdir works.
+            for _ in 0..50 {
+                if let Some(c) = &self.child {
+                    c.destroy();
+                }
+                for d in &self.dirs {
+                    let _ = fs::remove_dir(d);
+                }
+                if !self.dirs.iter().any(|d| d.exists()) {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        }
+    }
+
     /// Exercises the real kernel hierarchy (v1, v2 or hybrid) of the test host: creates a child
     /// slice, sets a memory limit, moves a process into it, reads usage back and removes the
     /// slice. Skips itself when the host has no writable cgroup (typical for unprivileged CI).
@@ -863,19 +894,21 @@ mod tests {
             return;
         };
         let name = format!("zel_cg_test_{}", std::process::id());
+        // Every directory `create_child` may create, so a partial failure is cleaned up too.
+        let mut cleanup = RealCgroupCleanup {
+            dirs: root.paths().iter().map(|p| p.join(&name)).collect(),
+            child: None,
+            sleeper: None,
+        };
         let Ok(child) = root.create_child(&name) else {
             eprintln!("skipped: cgroup root is not writable");
             return;
         };
-        if !child.exists() {
-            eprintln!("skipped: cgroup child was not created");
-            let child_paths = child.paths().to_vec();
-            for p in child_paths {
-                let _ = fs::remove_dir(p);
-            }
+        cleanup.child = Some(Arc::clone(&child));
+        let Some(mem) = child.memory().filter(|m| m.exists()) else {
+            eprintln!("skipped: no memory controller");
             return;
-        }
-        let mem = child.memory().expect("memory controller");
+        };
         let limit = 256 * 1024 * 1024;
         match mem.set_max_bytes(limit) {
             Ok(()) => {
@@ -885,26 +918,20 @@ mod tests {
             }
             Err(e) => eprintln!("memory limit not settable here: {e}"),
         }
-        let mut sleeper = std::process::Command::new("sleep")
+        let sleeper = std::process::Command::new("sleep")
             .arg("30")
             .spawn()
             .unwrap();
-        let added = child.add_process(i64::from(sleeper.id()));
-        if added.is_ok() {
-            assert!(child.memory_usage_kb() >= 0);
+        let pid = i64::from(sleeper.id());
+        cleanup.sleeper = Some(sleeper);
+        if child.add_process(pid).is_ok() {
+            // A real read of the controller's usage file (not the 0 fallback of `memory_usage_kb`).
+            let bytes = mem.usage_in_bytes().expect("usage file is readable");
+            assert!(bytes >= 0, "usage {bytes}");
         }
-        let _ = sleeper.kill();
-        let _ = sleeper.wait();
-        // The kernel needs a moment to drop the dead process from the cgroup before rmdir works.
-        for _ in 0..50 {
-            child.destroy();
-            if !child.paths().iter().any(|p| p.exists()) {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
+        drop(cleanup);
         assert!(
-            !child.paths().iter().any(|p| p.exists()),
+            !root.paths().iter().any(|p| p.join(&name).exists()),
             "slice directories were not removed"
         );
     }
