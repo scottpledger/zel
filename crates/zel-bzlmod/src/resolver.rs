@@ -1080,15 +1080,15 @@ mod tests {
         let eager = BzlmodRepoResolver::new(session.rt);
         let lazy = LazyBzlmodResolver::new(cfg);
         for r in [&eager as &dyn RepoResolver, &lazy as &dyn RepoResolver] {
-            // A module repo reports its own module; the root module has an empty version, as in
-            // `RepositoryMappingValue` (the main repo stands for the root module).
+            // A module repo reports its own module; the main repo stands for the root module and
+            // reports the version declared by its `module()` call.
             assert_eq!(
                 r.module_name_and_version(&fmt_repo),
                 Some(("fmt".to_string(), "12.2.1".to_string()))
             );
             assert_eq!(
                 r.module_name_and_version(&RepositoryName::main()),
-                Some(("root".to_string(), String::new()))
+                Some(("root".to_string(), "1.0".to_string()))
             );
         }
     }
