@@ -755,6 +755,38 @@ fn analyze_rule_inner(
                 resolve_ctx_toolchains(&rule.label, &[], &[], &cfg, acfg, &resolver)?.exec_platform,
             );
         }
+        // `RuleContext.getDefaultTemplateVariableProviders`: the `TemplateVariableInfo` of the
+        // targets in the `toolchains` attribute (and the cc toolchain attributes) are Make
+        // variables of the rule, ahead of those of its resolved toolchains. `cc_args` reads them
+        // through `ctx.var`.
+        for attr_name in [
+            "toolchains",
+            ":cc_toolchain",
+            "$toolchains",
+            "$cc_toolchain",
+        ] {
+            let Some(zel_packages::AttrValue::LabelList(labels)) =
+                rule.extra.attr_values.get(attr_name)
+            else {
+                continue;
+            };
+            for label in labels {
+                let ct = resolver.configured_target(label, &cfg)?;
+                if let Some(Value::ProviderInstance { fields, .. }) =
+                    ct.providers.get("TemplateVariableInfo")
+                {
+                    if let Some(Value::Dict(d)) =
+                        fields.get("variables").or_else(|| fields.get("vars"))
+                    {
+                        for (k, v) in d.lock().unwrap().items() {
+                            if let (Value::String(k), Value::String(v)) = (k, v) {
+                                inputs.extra_make_variables.insert(k, v);
+                            }
+                        }
+                    }
+                }
+            }
+        }
         // Exec groups: each group resolves its own toolchains / execution platform
         // (`copy_from_rule` inherits the rule's).
         if let Some(Value::Dict(d)) = spec.kwargs.get("exec_groups") {
