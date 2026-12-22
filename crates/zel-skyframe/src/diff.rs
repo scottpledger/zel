@@ -166,7 +166,7 @@ impl Default for StatDiffAwareness {
 pub(crate) fn is_dirty(key: &SkyKey, value: &dyn crate::SkyValue, fs: &dyn FileSystem) -> bool {
     match key {
         SkyKey::FileState(rp) => {
-            let Some(old) = value.as_any().downcast_ref::<FileStateValue>() else {
+            let Some(old) = value.downcast_ref::<FileStateValue>() else {
                 return true;
             };
             let path = rp.as_path();
@@ -236,7 +236,7 @@ pub(crate) fn is_dirty(key: &SkyKey, value: &dyn crate::SkyValue, fs: &dyn FileS
             }
         }
         SkyKey::DirectoryListingState(rp) => {
-            let Some(old) = value.as_any().downcast_ref::<DirectoryListingStateValue>() else {
+            let Some(old) = value.downcast_ref::<DirectoryListingStateValue>() else {
                 return true;
             };
             match DirectoryListingStateFunction::compute_state(fs, &rp.as_path()) {

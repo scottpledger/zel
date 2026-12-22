@@ -353,11 +353,7 @@ impl ServerRuntime {
             .snapshot_values(&[SkyFunctionName::PACKAGE_LOAD]);
         let _ = writeln!(out, "{} packages", snap.len());
         for (key, val) in snap {
-            match val
-                .as_any()
-                .downcast_ref::<PackageLoadValue>()
-                .map(|v| &v.0)
-            {
+            match val.downcast_ref::<PackageLoadValue>().map(|v| &v.0) {
                 Some(Ok(pkg)) => {
                     // `Package.dump`: the repository-less package name, each rule with
                     // every possible value of every attribute, then the file targets.
@@ -448,11 +444,7 @@ impl ServerRuntime {
             .snapshot_values(&[SkyFunctionName::PACKAGE_LOAD]);
         let mut counts: BTreeMap<String, (usize, usize)> = BTreeMap::new(); // kind -> (rules, actions)
         for (_, val) in &snap {
-            if let Some(Ok(pkg)) = val
-                .as_any()
-                .downcast_ref::<PackageLoadValue>()
-                .map(|v| &v.0)
-            {
+            if let Some(Ok(pkg)) = val.downcast_ref::<PackageLoadValue>().map(|v| &v.0) {
                 for t in pkg.targets.values() {
                     if let zel_packages::Target::Rule(r) = t {
                         counts.entry(r.rule_class.clone()).or_default().0 += 1;

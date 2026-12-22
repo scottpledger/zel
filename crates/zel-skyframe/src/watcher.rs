@@ -882,7 +882,7 @@ mod linux {
                 let p = rp.as_path();
                 let target = p.parent_directory().unwrap_or(p);
                 let expect_exists = !matches!(
-                    value.as_any().downcast_ref::<FileStateValue>(),
+                    value.downcast_ref::<FileStateValue>(),
                     Some(FileStateValue::NonExistent)
                 );
                 Some((rp.root().clone(), target, expect_exists))
@@ -890,7 +890,6 @@ mod linux {
             SkyKey::DirectoryListingState(rp) => {
                 let target = rp.as_path();
                 let expect_exists = value
-                    .as_any()
                     .downcast_ref::<DirectoryListingStateValue>()
                     .map(|d| d.exists)
                     .unwrap_or(true);
