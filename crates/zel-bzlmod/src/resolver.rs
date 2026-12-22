@@ -926,7 +926,7 @@ mod tests {
                     ("type".to_string(), crate::json::Json::str("local_path")),
                     (
                         "path".to_string(),
-                        crate::json::Json::str(src.to_string_lossy().replace('\\', "/")),
+                        crate::json::Json::str(zel_vfs::path_encoding::slash_separated(src)),
                     ),
                 ])
                 .to_compact();
