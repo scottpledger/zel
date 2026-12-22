@@ -2820,6 +2820,11 @@ impl BlazeRuntime {
             ) {
                 Ok(a) => a,
                 Err(code) => {
+                    // Failing after some roots were streamed (a conflict, an incompatible
+                    // explicit target): the running actions finish, their results are dropped.
+                    if let Some(s) = stream_session.as_mut() {
+                        s.abandon();
+                    }
                     // The workspace status action is a dependency of the whole build and fails
                     // first: without --keep_going its error replaces the analysis failure.
                     if code == ExitCode::BUILD_FAILURE
