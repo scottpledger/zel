@@ -5745,7 +5745,7 @@ mod tests {
             ]
         );
         // ...unless a regular entry already occupies the alias.
-        let mut shadowed = ext.clone();
+        let mut shadowed = ext;
         shadowed.insert("_main/external/repo/x/link".into(), "other".into());
         let got =
             super::logged_unresolved_symlink_inputs("bin/t", "_main", true, &shadowed, &unresolved);
