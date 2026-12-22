@@ -77,6 +77,8 @@ ureq = { version = "3", default-features = false, features = ["rustls-no-provide
 webpki-roots = "1"
 libc = "0.2"
 thiserror = "2"
+miniz_oxide = { version = "0.8", default-features = false, features = ["with-alloc"] }
+percent-encoding = "2.3"
 
 # Optimize pure-Rust codecs, hashing, Starlark, Bzlmod, package loading, and analysis in dev/test
 # builds while preserving debug assertions and overflow checks from `profile.dev`.

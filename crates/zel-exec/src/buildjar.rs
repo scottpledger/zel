@@ -855,6 +855,7 @@ pub enum BlazeJavacStatus {
 }
 
 #[derive(Debug, Clone)]
+#[must_use]
 pub struct JavaBuildResult {
     pub status: BlazeJavacStatus,
     pub output: String,

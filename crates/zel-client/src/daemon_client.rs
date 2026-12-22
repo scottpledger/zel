@@ -1506,6 +1506,7 @@ fn product_name() -> String {
 }
 
 /// Result of a `Run` call.
+#[must_use]
 pub struct RunOutcome {
     pub response: RunResponse,
     /// The stream ended without a terminal `finished` message (server died).
