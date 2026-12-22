@@ -197,7 +197,7 @@ pub enum ProtocolFormat {
 pub struct WorkerKey {
     pub args: Vec<String>,
     pub env: BTreeMap<String, String>,
-    pub exec_root: String,
+    pub exec_root: PathBuf,
     pub mnemonic: String,
     /// Combined hash of tool inputs; kept out of pool identity so stale workers are invalidated
     /// and logged when tool files change on disk.
@@ -389,7 +389,7 @@ pub fn create_worker_key(
     spawn: &Spawn,
     worker_args: Vec<String>,
     env: BTreeMap<String, String>,
-    exec_root: &str,
+    exec_root: &Path,
     files_hash: String,
     opts: &WorkerOptions,
     dynamic: bool,
@@ -411,7 +411,7 @@ pub fn create_worker_key(
     WorkerKey {
         args: worker_args,
         env,
-        exec_root: exec_root.to_string(),
+        exec_root: exec_root.to_path_buf(),
         mnemonic,
         worker_files_hash: files_hash,
         worker_files_with_digests: BTreeMap::new(),
@@ -1482,7 +1482,7 @@ impl WorkerProcess {
             std::fs::create_dir_all(&p)?;
             // Pre-stage tool files in the sandboxed root before spawning the worker binary so a
             // relative tool argv[0] or tool runfile exists at process startup.
-            let real_er = Path::new(&key.exec_root);
+            let real_er = key.exec_root.as_path();
             for wf in key.worker_files_with_digests.keys() {
                 let src = real_er.join(wf.path_string());
                 let dst = p.join(wf.path_string());
@@ -1500,7 +1500,7 @@ impl WorkerProcess {
             }
             (p, Some(base))
         } else {
-            (PathBuf::from(&key.exec_root), None)
+            (key.exec_root.clone(), None)
         };
         let log = std::fs::File::create(&log_file)?;
         let mut args = key.args.clone();
@@ -3084,7 +3084,7 @@ impl WorkerSpawnRunner {
             spawn,
             worker_args,
             env.clone(),
-            &self.exec_root.to_string_lossy(),
+            &self.exec_root,
             hash,
             &opts,
             is_dynamic,
@@ -3408,7 +3408,7 @@ mod tests {
                 s,
                 vec![],
                 BTreeMap::new(),
-                "/er",
+                Path::new("/er"),
                 "h".into(),
                 o,
                 dynamic,
@@ -3496,7 +3496,7 @@ mod tests {
         let key = |n: &str| WorkerKey {
             args: vec![script.to_string_lossy().into_owned(), n.into()],
             env: BTreeMap::new(),
-            exec_root: d.join("er").to_string_lossy().into_owned(),
+            exec_root: d.join("er"),
             mnemonic: "Javac".into(),
             worker_files_hash: "h".into(),
             worker_files_with_digests: BTreeMap::new(),
@@ -3551,7 +3551,7 @@ mod tests {
         let key = WorkerKey {
             args: vec![script.to_string_lossy().into_owned()],
             env: BTreeMap::new(),
-            exec_root: d.join("er").to_string_lossy().into_owned(),
+            exec_root: d.join("er"),
             mnemonic: "Javac".into(),
             worker_files_hash: "h".into(),
             worker_files_with_digests: BTreeMap::new(),
@@ -3605,7 +3605,7 @@ mod tests {
         let key = WorkerKey {
             args: vec![script.to_string_lossy().into_owned()],
             env: BTreeMap::new(),
-            exec_root: d.join("er").to_string_lossy().into_owned(),
+            exec_root: d.join("er"),
             mnemonic: "Javac".into(),
             worker_files_hash: "h".into(),
             worker_files_with_digests: BTreeMap::new(),
@@ -3748,7 +3748,7 @@ mod tests {
                 s,
                 vec![],
                 BTreeMap::new(),
-                "/er",
+                Path::new("/er"),
                 "h".into(),
                 o,
                 false,
@@ -3894,7 +3894,7 @@ mod tests {
         let key = WorkerKey {
             args: vec![script.to_string_lossy().into_owned()],
             env: BTreeMap::new(),
-            exec_root: d.join("er").to_string_lossy().into_owned(),
+            exec_root: d.join("er"),
             mnemonic: "Javac".into(),
             worker_files_hash: "h".into(),
             worker_files_with_digests: BTreeMap::new(),
