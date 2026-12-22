@@ -4148,3 +4148,46 @@ fn use_repo_rule_defined_in_its_own_repo_reports_circular_definition() {
         res.err
     );
 }
+
+#[test]
+fn build_does_not_build_runfiles_of_non_executable_top_level_targets() {
+    let w = make_ws("lib-runfiles-not-built");
+    w.write(
+        "defs.bzl",
+        r##"
+def _impl(ctx):
+    lib = ctx.actions.declare_file(ctx.label.name + ".lib")
+    dll = ctx.actions.declare_file(ctx.label.name + ".dll")
+    ctx.actions.write(lib, "static")
+    ctx.actions.write(dll, "dynamic")
+    return [DefaultInfo(
+        files = depset([lib]),
+        default_runfiles = ctx.runfiles(files = [dll]),
+        data_runfiles = ctx.runfiles(files = [dll]),
+    )]
+
+def _bin_impl(ctx):
+    exe = ctx.actions.declare_file(ctx.label.name + ".sh")
+    data = ctx.actions.declare_file(ctx.label.name + ".data")
+    ctx.actions.write(exe, "#!/bin/sh\n", is_executable = True)
+    ctx.actions.write(data, "runfile")
+    return [DefaultInfo(executable = exe, runfiles = ctx.runfiles(files = [data]))]
+
+lib_like = rule(implementation = _impl)
+bin_like = rule(implementation = _bin_impl, executable = True)
+"##,
+    );
+    w.write(
+        "BUILD",
+        "load(':defs.bzl', 'lib_like', 'bin_like')\nlib_like(name = 'l')\nbin_like(name = 'b')\n",
+    );
+    let res = w.run(&["build", "//:l", "//:b"]);
+    assert_eq!(res.code, 0, "{}", res.err);
+    assert!(w.ws.join("bazel-bin/l.lib").exists(), "{}", res.err);
+    assert!(
+        !w.ws.join("bazel-bin/l.dll").exists(),
+        "a library's runfiles must not be built: {}",
+        res.err
+    );
+    assert!(w.ws.join("bazel-bin/b.data").exists(), "{}", res.err);
+}
