@@ -53,7 +53,9 @@ fn dispatch(
         return r;
     }
     if name == "cc_internal.check_private_api" {
-        return zel_builtins::cc_internal::check_private_api_in(ctx, &pos, &kw);
+        return zel_builtins::cc_internal::check_private_api_in(ctx, &pos, &kw, &|| {
+            main_repo_names(st.inputs.resolver.repo_mapping_entries(""))
+        });
     }
     zel_builtins::set_artifact_path_resolver(|v| artifact_of(v).map(|a| a.exec_path.path_string().to_string()));
     // Native part of Bazel's builtins (`cc_internal`, `_builtins.internal.*`, DottedVersion).
@@ -1941,4 +1943,14 @@ mod tests {
             "BUILD"
         );
     }
+}
+
+/// Apparent names under which the main repository is visible in its own repository mapping (the
+/// root module's `repo_name`); `entries` are `(apparent, canonical)` pairs of the main repository.
+fn main_repo_names(entries: Vec<(String, String)>) -> Vec<String> {
+    entries
+        .into_iter()
+        .filter(|(apparent, canonical)| canonical.is_empty() && !apparent.is_empty())
+        .map(|(apparent, _)| apparent)
+        .collect()
 }

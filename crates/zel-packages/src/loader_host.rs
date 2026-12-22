@@ -415,7 +415,16 @@ impl PackageLoader {
             }
         }
         if name == "cc_internal.check_private_api" {
-            return zel_builtins::cc_internal::check_private_api_in(ctx, &pos, &kw)
+            return zel_builtins::cc_internal::check_private_api_in(ctx, &pos, &kw, &|| {
+                    self.cfg
+                        .lookup
+                        .resolver
+                        .mapping(&zel_cmdline::RepositoryName::main())
+                        .entries()
+                        .filter(|(a, c)| c.name().is_empty() && !a.is_empty())
+                        .map(|(a, _)| a.clone())
+                        .collect()
+                })
                 .map_err(|e| herr(ctx, e.0));
         }
         if let Some(r) = zel_builtins::call(name, pos.clone(), kw.clone()) {
