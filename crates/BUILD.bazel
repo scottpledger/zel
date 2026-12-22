@@ -30,7 +30,10 @@ rust_library(
     compile_data = glob(["zel-proto/protos/**/*.proto"]),
     crate_name = "zel_proto",
     edition = "2021",
-    deps = ["@crates//:ruzstd"],
+    deps = [
+        "@crates//:base64",
+        "@crates//:ruzstd",
+    ],
 )
 
 rust_test(
@@ -44,7 +47,10 @@ rust_binary(
     srcs = ["zel-proto/src/bin/zel-flags-dump.rs"],
     crate_name = "zel_flags_dump",
     edition = "2021",
-    deps = [":zel_proto"],
+    deps = [
+        ":zel_proto",
+        "@crates//:base64",
+    ],
 )
 
 rust_binary(
