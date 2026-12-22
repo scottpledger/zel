@@ -560,7 +560,7 @@ fn print_rule_stats(
     let _ = writeln!(out);
 }
 
-impl BlazeRuntime {
+impl ServerRuntime {
     fn sky_dump(&self, mode: &str, filter: &RegexFilter, out: &mut Vec<u8>) -> Result<(), String> {
         use std::io::Write;
         let ev = &self.skyframe.evaluator;
