@@ -2043,6 +2043,9 @@ pub struct WorkerMetricsRow {
     pub mnemonic: String,
     pub key_hash: u64,
     pub worker_id: u64,
+    /// Sorted worker ids of the process: one per `WorkerProxy` for a multiplex worker, else just
+    /// `worker_id` (`WorkerMetrics.worker_ids`).
+    pub worker_ids: Vec<u64>,
     pub actions_executed: u64,
     /// Start of the latest action in ms since the epoch, if the worker ran any.
     pub last_action_start_ms: Option<u64>,
@@ -2060,6 +2063,10 @@ struct KeyPool {
     shrunk: usize,
     /// Multiplex: the single shared process.
     shared: Option<Arc<WorkerProcess>>,
+    /// Multiplex: ids of every `WorkerProxy` created for `shared` (all proxies share one process).
+    proxy_ids: Vec<u64>,
+    /// Multiplex: proxies of `shared` not currently borrowed.
+    proxy_free: Vec<u64>,
     /// FIFO borrowing (`GenericKeyedObjectPool` fairness): the next ticket to hand out, and the
     /// ticket whose holder may try to borrow.
     next_ticket: u64,
@@ -2121,6 +2128,9 @@ pub struct WorkerPool {
 
 pub struct Borrowed {
     pub worker: Arc<WorkerProcess>,
+    /// Multiplex: the proxy handed out for this borrow (`WorkerProxy.getWorkerId`); otherwise the
+    /// worker's own id.
+    pub proxy_id: u64,
 }
 
 fn now_epoch_ms() -> u64 {
@@ -2132,11 +2142,33 @@ fn now_epoch_ms() -> u64 {
 impl Borrowed {
     /// Hands out `worker`, recording the acquisition as its latest action start. `fetch_max`
     /// keeps concurrent multiplex acquisitions from moving the time backwards.
-    fn acquire(worker: Arc<WorkerProcess>) -> Self {
+    fn acquire(worker: Arc<WorkerProcess>, proxy_id: u64) -> Self {
         worker
             .last_action_start_ms
             .fetch_max(now_epoch_ms(), Ordering::Relaxed);
-        Borrowed { worker }
+        Borrowed { worker, proxy_id }
+    }
+}
+
+impl KeyPool {
+    /// Replaces the shared multiplex process, dropping the proxies of the old one.
+    fn set_shared(&mut self, shared: Option<Arc<WorkerProcess>>) {
+        self.shared = shared;
+        self.proxy_ids.clear();
+        self.proxy_free.clear();
+    }
+
+    /// Hands out an idle proxy of the shared process or creates one (`WorkerFactory.create`).
+    fn take_proxy(&mut self) -> u64 {
+        if let Some(id) = self.proxy_free.pop() {
+            return id;
+        }
+        let id = match (&self.shared, self.proxy_ids.is_empty()) {
+            (Some(w), true) => w.id,
+            _ => WORKER_IDS.fetch_add(1, Ordering::SeqCst),
+        };
+        self.proxy_ids.push(id);
+        id
     }
 }
 
@@ -2200,6 +2232,8 @@ impl WorkerPool {
                 acquired: 0,
                 shrunk: 0,
                 shared: None,
+                proxy_ids: Vec::new(),
+                proxy_free: Vec::new(),
                 next_ticket: 0,
                 serving: 0,
                 epoch: self.key_epochs.fetch_add(1, Ordering::SeqCst),
@@ -2224,7 +2258,8 @@ impl WorkerPool {
                         if w.is_alive() {
                             if w.key.worker_files_hash == key.worker_files_hash {
                                 kp.borrowed.push(w.clone());
-                                return Ok(Borrowed::acquire(w));
+                                let proxy = kp.take_proxy();
+                                return Ok(Borrowed::acquire(w, proxy));
                             }
                             let diff = format_worker_files_diff(&w.key, key);
                             eprintln!(
@@ -2232,9 +2267,9 @@ impl WorkerPool {
                                 w.key.mnemonic, w.id
                             );
                             w.destroy();
-                            kp.shared = None;
+                            kp.set_shared(None);
                         } else {
-                            kp.shared = None;
+                            kp.set_shared(None);
                         }
                     }
                     // Started under the pool lock so concurrent borrowers share one process.
@@ -2246,9 +2281,10 @@ impl WorkerPool {
                     ) {
                         Ok(w) => {
                             self.started.fetch_add(1, Ordering::SeqCst);
-                            kp.shared = Some(w.clone());
+                            kp.set_shared(Some(w.clone()));
                             kp.borrowed.push(w.clone());
-                            Ok(Borrowed::acquire(w))
+                            let proxy = kp.take_proxy();
+                            Ok(Borrowed::acquire(w, proxy))
                         }
                         Err(e) => {
                             kp.acquired = kp.acquired.saturating_sub(1);
@@ -2265,7 +2301,8 @@ impl WorkerPool {
                         if w.key.worker_files_hash == key.worker_files_hash {
                             kp.acquired += 1;
                             kp.borrowed.push(w.clone());
-                            return Ok(Borrowed::acquire(w));
+                            let id = w.id;
+                            return Ok(Borrowed::acquire(w, id));
                         }
                         let diff = format_worker_files_diff(&w.key, key);
                         eprintln!(
@@ -2290,7 +2327,8 @@ impl WorkerPool {
                         if let Some(kp2) = st2.get_mut(key) {
                             kp2.borrowed.push(w.clone());
                         }
-                        Ok(Borrowed::acquire(w))
+                        let id = w.id;
+                        Ok(Borrowed::acquire(w, id))
                     }
                     Err(e) => {
                         let mut st2 = self.state.lock().unwrap();
@@ -2317,6 +2355,10 @@ impl WorkerPool {
                 // Postponed memory-pressure eviction: kill on return and shrink the key's pool.
                 kp.shrunk = kp.shrunk.saturating_add(1);
                 b.worker.destroy();
+            } else if b.worker.key.multiplex {
+                if kp.shared.as_ref().is_some_and(|s| s.id == b.worker.id) {
+                    kp.proxy_free.push(b.proxy_id);
+                }
             } else if !b.worker.key.multiplex {
                 if b.worker.is_alive() {
                     kp.idle.push(b.worker);
@@ -2347,7 +2389,7 @@ impl WorkerPool {
                 kp.shrunk = kp.shrunk.saturating_add(1);
             }
             if key.multiplex && kp.shared.as_ref().is_some_and(|s| s.id == wid) {
-                kp.shared = None;
+                kp.set_shared(None);
             }
         }
         self.cv.notify_all();
@@ -2402,7 +2444,14 @@ impl WorkerPool {
                 if !w.is_alive() || !seen.insert(w.id) {
                     continue;
                 }
+                let mut worker_ids = if key.multiplex && !kp.proxy_ids.is_empty() {
+                    kp.proxy_ids.clone()
+                } else {
+                    vec![w.id]
+                };
+                worker_ids.sort_unstable();
                 rows.push(WorkerMetricsRow {
+                    worker_ids,
                     pid: w.pid(),
                     mnemonic: key.mnemonic.clone(),
                     key_hash: worker_key_hash(key),
