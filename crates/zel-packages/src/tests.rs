@@ -2657,6 +2657,43 @@ r = rule(
         Some(AttrValue::Bool(false))
     );
 
+    // The `dynamic_deps_initializer` shape from rules_cc's cc_shared_library: `kwargs | {...}`
+    // introducing a private label_list attribute (llvm-project's `cc_binary`).
+    let ws_priv_dyn = Ws::new(&[
+        (
+            "BUILD",
+            "load(':r.bzl', 'r')\nfilegroup(name = 'd')\nr(name = 'b', deps = [':d'], dyn = [':d'])",
+        ),
+        (
+            "r.bzl",
+            r#"
+def _init(**kwargs):
+    if "dyn" in kwargs:
+        return kwargs | {"_analyzed": kwargs.get("deps", [])}
+    return kwargs
+
+r = rule(
+    implementation = lambda ctx: [],
+    attrs = {
+        "deps": attr.label_list(),
+        "dyn": attr.label_list(),
+        "_analyzed": attr.label_list(),
+    },
+    initializer = _init,
+)
+"#,
+        ),
+    ]);
+    let p_priv_dyn = ws_priv_dyn.load("");
+    assert!(!p_priv_dyn.contains_errors, "{:?}", errors(&p_priv_dyn));
+    assert!(
+        matches!(
+            rule(&p_priv_dyn, "b").attr_or_default("_analyzed"),
+            Some(AttrValue::LabelList(l)) if l.len() == 1 && l[0].name() == "d"
+        ),
+        "the initializer's private `_analyzed` list should hold `:d`"
+    );
+
     // A caller-supplied private attribute stays rejected even when the initializer echoes it.
     let ws_priv_user = Ws::new(&[
         (
