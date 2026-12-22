@@ -1709,6 +1709,7 @@ dependencies = [
 name = "zel-sandbox"
 version = "0.0.1"
 dependencies = [
+ "base64",
  "zel-proto",
  "zel-util",
  "zel-vfs",
