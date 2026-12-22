@@ -2413,9 +2413,16 @@ fn logged_test_inputs(spec: &TestSpec, dir: &Path) -> Vec<(String, bool)> {
     let mut files = Vec::new();
     walk(&spec.runfiles_dir, &mut files);
     let rel = |p: &Path| -> String {
-        p.strip_prefix(&spec.exec_root)
+        let s = p
+            .strip_prefix(&spec.exec_root)
             .map(|r| r.to_string_lossy().into_owned())
-            .unwrap_or_else(|_| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| p.to_string_lossy().into_owned());
+        // Exec paths are slash-separated whatever the platform.
+        if cfg!(windows) {
+            s.replace('\\', "/")
+        } else {
+            s
+        }
     };
     let mut v: Vec<String> = files
         .iter()

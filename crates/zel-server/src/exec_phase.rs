@@ -2618,17 +2618,35 @@ pub(crate) fn runfiles_entries(ct: &ConfiguredTarget, workspace: &str) -> BTreeM
 
 /// Exec paths of unresolved symlink artifacts present in `ct`'s runfiles.
 /// Paths, as the execution log records them, of the runfiles-tree entries that are unresolved
-/// symlinks: `<exe>.runfiles/<runfiles path>` for every entry whose source is one.
+/// symlinks: `<exe>.runfiles/<runfiles path>` for every entry whose source is one, including the
+/// `<workspace>/external/<repo>/...` aliases of `--legacy_external_runfiles`.
 fn logged_unresolved_symlink_inputs(
     exe_exec_path: &str,
+    workspace_name: &str,
+    legacy_external_runfiles: bool,
     entries: &BTreeMap<String, String>,
     unresolved: &BTreeSet<String>,
 ) -> BTreeSet<String> {
-    entries
-        .iter()
-        .filter(|(_, source)| unresolved.contains(source.as_str()))
-        .map(|(path, _)| format!("{exe_exec_path}.runfiles/{path}"))
-        .collect()
+    let mut out = BTreeSet::new();
+    for (path, source) in entries {
+        if !unresolved.contains(source.as_str()) {
+            continue;
+        }
+        out.insert(format!("{exe_exec_path}.runfiles/{path}"));
+        // Same aliasing as `resolve_manifest_entries_with`.
+        if legacy_external_runfiles
+            && !workspace_name.is_empty()
+            && !path.starts_with(&format!("{workspace_name}/"))
+            && !path.starts_with('_')
+        {
+            if let Some((repo, rest)) = path.split_once('/') {
+                out.insert(format!(
+                    "{exe_exec_path}.runfiles/{workspace_name}/external/{repo}/{rest}"
+                ));
+            }
+        }
+    }
+    out
 }
 
 pub(crate) fn runfiles_unresolved_symlinks(ct: &ConfiguredTarget) -> BTreeSet<String> {
@@ -3864,6 +3882,8 @@ pub(crate) fn run_tests(
             // runfiles path.
             unresolved_symlink_inputs: logged_unresolved_symlink_inputs(
                 exe.exec_path.path_string(),
+                input.workspace_name,
+                opt_bool(parsed, "legacy_external_runfiles", false),
                 &entries_map,
                 &unresolved_symlinks,
             ),
@@ -5699,10 +5719,27 @@ mod tests {
         ]
         .into();
         let unresolved: BTreeSet<String> = ["pkg/link".to_string()].into();
-        let got = super::logged_unresolved_symlink_inputs("bin/t", &entries, &unresolved);
+        let got =
+            super::logged_unresolved_symlink_inputs("bin/t", "_main", false, &entries, &unresolved);
         assert_eq!(
             got.into_iter().collect::<Vec<_>>(),
             vec!["bin/t.runfiles/_main/pkg/link".to_string()]
+        );
+        // With legacy external runfiles an external entry is also listed at its alias.
+        let ext: BTreeMap<String, String> = [(
+            "repo/x/link".to_string(),
+            "external/repo/x/link".to_string(),
+        )]
+        .into();
+        let unresolved: BTreeSet<String> = ["external/repo/x/link".to_string()].into();
+        let got =
+            super::logged_unresolved_symlink_inputs("bin/t", "_main", true, &ext, &unresolved);
+        assert_eq!(
+            got.into_iter().collect::<Vec<_>>(),
+            vec![
+                "bin/t.runfiles/_main/external/repo/x/link".to_string(),
+                "bin/t.runfiles/repo/x/link".to_string()
+            ]
         );
     }
 
