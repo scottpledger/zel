@@ -4068,10 +4068,19 @@ impl PackageLoader {
                 if flag("_materializer_rule") {
                     return Err(herr(ctx, "materializer rules cannot be parents"));
                 }
+                // Bazel 9 `StarlarkRuleClassFunctions.createRule`.
+                let Some(parent_name) = pr.name.clone() else {
+                    return Err(herr(
+                        ctx,
+                        "Please export the parent rule before extending it.",
+                    ));
+                };
                 if !pr.extendable {
                     return Err(herr(
                         ctx,
-                        "Cannot inherit from a rule that is not marked extendable = True",
+                        format!(
+                            "The rule '{parent_name}' is not extendable. Only Starlark rules not using deprecated features (like implicit outputs, output to genfiles) may be extended. Special rules like analysis tests or rules using build_settings cannot be extended."
+                        ),
                     ));
                 }
                 if pr.test && !own_test && kw.contains_key("test") {
@@ -4498,7 +4507,10 @@ impl PackageLoader {
         }
         let can_extend = !build_setting && !analysis_test && !skylark_testable && !output_to_genfiles;
         let extendable = match raw_extendable {
-            None => false,
+            // `RuleClass.Builder.build`: a Starlark rule that can be extended at all (no
+            // build_setting, analysis_test, `_skylark_testable` or genfiles output) is
+            // extendable by default, subject to the default allowlist.
+            None => can_extend,
             Some(true) => {
                 if !can_extend {
                     return Err(herr(
