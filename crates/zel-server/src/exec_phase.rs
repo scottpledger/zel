@@ -2640,9 +2640,12 @@ fn logged_unresolved_symlink_inputs(
             && !path.starts_with('_')
         {
             if let Some((repo, rest)) = path.split_once('/') {
-                out.insert(format!(
-                    "{exe_exec_path}.runfiles/{workspace_name}/external/{repo}/{rest}"
-                ));
+                let alias = format!("{workspace_name}/external/{repo}/{rest}");
+                // An entry already mapped at the alias path wins (`or_insert`), so it stays a
+                // regular file.
+                if !entries.contains_key(&alias) {
+                    out.insert(format!("{exe_exec_path}.runfiles/{alias}"));
+                }
             }
         }
     }
@@ -5740,6 +5743,15 @@ mod tests {
                 "bin/t.runfiles/_main/external/repo/x/link".to_string(),
                 "bin/t.runfiles/repo/x/link".to_string()
             ]
+        );
+        // ...unless a regular entry already occupies the alias.
+        let mut shadowed = ext.clone();
+        shadowed.insert("_main/external/repo/x/link".into(), "other".into());
+        let got =
+            super::logged_unresolved_symlink_inputs("bin/t", "_main", true, &shadowed, &unresolved);
+        assert_eq!(
+            got.into_iter().collect::<Vec<_>>(),
+            vec!["bin/t.runfiles/repo/x/link".to_string()]
         );
     }
 
