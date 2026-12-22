@@ -72,6 +72,32 @@ fn target_matches_required_providers(ct: &ConfiguredTarget, groups: &[Vec<String
         })
 }
 
+/// Providers a Starlark rule class advertises through `rule(provides = ...)`; `None` for native
+/// rule classes, whose advertised providers are not tracked (their actual providers are used).
+/// Bazel's `RequiredProviders.isSatisfiedBy` checks an aspect's `required_providers` against the
+/// *advertised* providers of the target's rule class, so a rule that returns a provider without
+/// advertising it does not get the aspect.
+fn starlark_advertised_providers(rc: &zel_packages::RuleClass) -> Option<Vec<String>> {
+    let spec = rc.starlark.as_ref()?;
+    let provides = spec.kwargs.get("provides");
+    Some(
+        provides
+            .and_then(|p| zel_starlark::eval::builtins::value_to_sequence(p).ok())
+            .unwrap_or_default()
+            .iter()
+            .filter_map(zel_packages::provider::provider_key_of)
+            .collect(),
+    )
+}
+
+fn advertised_matches_required_providers(advertised: &[String], groups: &[Vec<String>]) -> bool {
+    groups.is_empty()
+        || groups.iter().any(|g| {
+            g.iter()
+                .all(|k| advertised.contains(&zel_packages::provider::resolve_provider_ref(k)))
+        })
+}
+
 use zel_packages::aspect::{aspect_requires_other, aspect_sees_aspect};
 
 fn is_aspect_required_by_any(
@@ -432,9 +458,14 @@ fn apply_aspect_path(
 
     // `AspectResolutionHelpers.computeAspectCollection`: filter top-down so an aspect required
     // by an already-kept outer aspect is retained if its own dependencies are present.
+    let advertised = starlark_advertised_providers(&rc);
     let mut kept: Vec<(Value, Arc<zel_packages::aspect::AspectDef>)> = Vec::new();
     for (v, def) in path.iter().rev() {
-        if target_matches_required_providers(&base_ct, &def.required_providers)
+        let satisfied = match &advertised {
+            Some(adv) => advertised_matches_required_providers(adv, &def.required_providers),
+            None => target_matches_required_providers(&base_ct, &def.required_providers),
+        };
+        if satisfied
             || is_aspect_required_by_any(def.id, &kept)
         {
             kept.push((v.clone(), def.clone()));
