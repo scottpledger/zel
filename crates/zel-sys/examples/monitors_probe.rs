@@ -2,7 +2,7 @@
 //! `notifyutil -s com.google.bazel.test.thermalpressurelevel 2 -p com.google.bazel.test.thermalpressurelevel`
 //! or send the process `SIGTSTP`/`SIGCONT`. Exits after the number of seconds given as argv[1].
 use std::time::Duration;
-use zel_ffi_bridge::monitors;
+use zel_sys::monitors;
 
 fn main() {
     let secs: u64 = std::env::args()

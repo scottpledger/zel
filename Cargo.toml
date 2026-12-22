@@ -21,7 +21,7 @@ members = [
     "crates/zel-skyframe",
     "crates/zel-server",
     "crates/zel-client",
-    "crates/zel-ffi-bridge",
+    "crates/zel-sys",
 ]
 
 [workspace.package]
@@ -62,7 +62,7 @@ zel-exec = { path = "crates/zel-exec" }
 zel-skyframe = { path = "crates/zel-skyframe" }
 zel-server = { path = "crates/zel-server" }
 zel-client = { path = "crates/zel-client" }
-zel-ffi-bridge = { path = "crates/zel-ffi-bridge" }
+zel-sys = { path = "crates/zel-sys" }
 
 rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "logging"] }
 rustls-native-certs = "0.8"
