@@ -870,7 +870,9 @@ fn decode_deflate(data: &[u8]) -> std::result::Result<Vec<u8>, String> {
             }
         }
     }
-    zel_util::deflate::inflate(data).map(|(out, _)| out)
+    zel_util::deflate::inflate(data)
+        .map(|(out, _)| out)
+        .map_err(String::from)
 }
 
 fn decode_response_body(

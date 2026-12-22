@@ -15,6 +15,43 @@
 //! Pure-Rust DEFLATE (RFC 1951) / gzip (RFC 1952): an LZ77 hash-chain compressor emitting
 //! fixed-Huffman blocks, and a complete inflater (stored, fixed and dynamic blocks).
 
+/// Errors from inflating a raw deflate or gzip stream. `Display` text is stable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum DeflateError {
+    #[error("invalid Huffman code")]
+    InvalidHuffmanCode,
+    #[error("truncated stored block")]
+    TruncatedStoredBlock,
+    #[error("repeat with no previous length")]
+    RepeatWithNoPreviousLength,
+    #[error("bad distance symbol")]
+    BadDistanceSymbol,
+    #[error("distance too far back")]
+    DistanceTooFarBack,
+    #[error("bad literal/length symbol")]
+    BadLiteralLengthSymbol,
+    #[error("invalid deflate block type")]
+    InvalidDeflateBlockType,
+    #[error("not in GZIP format")]
+    NotInGZIPFormat,
+    #[error("truncated gzip trailer")]
+    TruncatedGzipTrailer,
+    #[error("gzip CRC/length mismatch")]
+    GzipCRCLengthMismatch,
+    #[error("unexpected end of deflate stream")]
+    UnexpectedEndOfDeflateStream,
+    #[error("truncated gzip header")]
+    TruncatedGzipHeader,
+    #[error("truncated gzip")]
+    TruncatedGzip,
+}
+
+impl From<DeflateError> for String {
+    fn from(e: DeflateError) -> Self {
+        e.to_string()
+    }
+}
+
 const LEN_BASE: [u16; 29] = [
     3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131,
     163, 195, 227, 258,
@@ -199,12 +236,12 @@ struct BitReader<'a> {
 }
 
 impl BitReader<'_> {
-    fn bits(&mut self, count: u32) -> Result<u32, String> {
+    fn bits(&mut self, count: u32) -> Result<u32, DeflateError> {
         while self.n < count {
             let b = *self
                 .data
                 .get(self.pos)
-                .ok_or("unexpected end of deflate stream")?;
+                .ok_or(DeflateError::UnexpectedEndOfDeflateStream)?;
             self.pos += 1;
             self.acc |= (b as u32) << self.n;
             self.n += 8;
@@ -251,7 +288,7 @@ impl Huffman {
         Self { counts, symbols }
     }
 
-    fn decode(&self, r: &mut BitReader) -> Result<u16, String> {
+    fn decode(&self, r: &mut BitReader) -> Result<u16, DeflateError> {
         let (mut code, mut first, mut index) = (0i32, 0i32, 0i32);
         for len in 1..16 {
             code |= r.bits(1)? as i32;
@@ -264,12 +301,12 @@ impl Huffman {
             first <<= 1;
             code <<= 1;
         }
-        Err("invalid Huffman code".into())
+        Err(DeflateError::InvalidHuffmanCode)
     }
 }
 
 /// Inflates a raw DEFLATE stream; returns the data and the number of input bytes consumed.
-pub fn inflate(data: &[u8]) -> Result<(Vec<u8>, usize), String> {
+pub fn inflate(data: &[u8]) -> Result<(Vec<u8>, usize), DeflateError> {
     let mut r = BitReader {
         data,
         pos: 0,
@@ -283,12 +320,12 @@ pub fn inflate(data: &[u8]) -> Result<(Vec<u8>, usize), String> {
             0 => {
                 r.align();
                 if r.pos + 4 > data.len() {
-                    return Err("truncated stored block".into());
+                    return Err(DeflateError::TruncatedStoredBlock);
                 }
                 let len = u16::from_le_bytes([data[r.pos], data[r.pos + 1]]) as usize;
                 r.pos += 4;
                 if r.pos + len > data.len() {
-                    return Err("truncated stored block".into());
+                    return Err(DeflateError::TruncatedStoredBlock);
                 }
                 out.extend_from_slice(&data[r.pos..r.pos + len]);
                 r.pos += len;
@@ -328,7 +365,7 @@ pub fn inflate(data: &[u8]) -> Result<(Vec<u8>, usize), String> {
                             }
                             16 => {
                                 if i == 0 {
-                                    return Err("repeat with no previous length".into());
+                                    return Err(DeflateError::RepeatWithNoPreviousLength);
                                 }
                                 let prev = lengths[i - 1];
                                 for _ in 0..3 + r.bits(2)? {
@@ -358,23 +395,23 @@ pub fn inflate(data: &[u8]) -> Result<(Vec<u8>, usize), String> {
                             let len = LEN_BASE[s] as usize + r.bits(LEN_EXTRA[s] as u32)? as usize;
                             let ds = dist.decode(&mut r)? as usize;
                             if ds >= 30 {
-                                return Err("bad distance symbol".into());
+                                return Err(DeflateError::BadDistanceSymbol);
                             }
                             let d =
                                 DIST_BASE[ds] as usize + r.bits(DIST_EXTRA[ds] as u32)? as usize;
                             if d > out.len() {
-                                return Err("distance too far back".into());
+                                return Err(DeflateError::DistanceTooFarBack);
                             }
                             for _ in 0..len {
                                 let b = out[out.len() - d];
                                 out.push(b);
                             }
                         }
-                        _ => return Err("bad literal/length symbol".into()),
+                        _ => return Err(DeflateError::BadLiteralLengthSymbol),
                     }
                 }
             }
-            _ => return Err("invalid deflate block type".into()),
+            _ => return Err(DeflateError::InvalidDeflateBlockType),
         }
         if last {
             break;
@@ -384,9 +421,9 @@ pub fn inflate(data: &[u8]) -> Result<(Vec<u8>, usize), String> {
 }
 
 /// Decompresses a gzip stream (single member), verifying CRC and length.
-pub fn gunzip(data: &[u8]) -> Result<Vec<u8>, String> {
+pub fn gunzip(data: &[u8]) -> Result<Vec<u8>, DeflateError> {
     if data.len() < 18 || data[0] != 0x1f || data[1] != 0x8b || data[2] != 8 {
-        return Err("not in GZIP format".into());
+        return Err(DeflateError::NotInGZIPFormat);
     }
     let flags = data[3];
     let mut p = 10;
@@ -396,7 +433,7 @@ pub fn gunzip(data: &[u8]) -> Result<Vec<u8>, String> {
     }
     for bit in [8u8, 16] {
         if flags & bit != 0 {
-            while *data.get(p).ok_or("truncated gzip header")? != 0 {
+            while *data.get(p).ok_or(DeflateError::TruncatedGzipHeader)? != 0 {
                 p += 1;
             }
             p += 1;
@@ -405,15 +442,15 @@ pub fn gunzip(data: &[u8]) -> Result<Vec<u8>, String> {
     if flags & 2 != 0 {
         p += 2;
     }
-    let (out, used) = inflate(data.get(p..).ok_or("truncated gzip")?)?;
+    let (out, used) = inflate(data.get(p..).ok_or(DeflateError::TruncatedGzip)?)?;
     let t = p + used;
     if data.len() < t + 8 {
-        return Err("truncated gzip trailer".into());
+        return Err(DeflateError::TruncatedGzipTrailer);
     }
     let crc = u32::from_le_bytes(data[t..t + 4].try_into().unwrap());
     let isize = u32::from_le_bytes(data[t + 4..t + 8].try_into().unwrap());
     if crc != crc32(&out) || isize != out.len() as u32 {
-        return Err("gzip CRC/length mismatch".into());
+        return Err(DeflateError::GzipCRCLengthMismatch);
     }
     Ok(out)
 }
@@ -506,5 +543,26 @@ mod tests {
         let out = c2.wait_with_output().unwrap();
         t.join().unwrap();
         assert_eq!(gunzip(&out.stdout).unwrap(), data);
+    }
+}
+
+#[cfg(test)]
+mod error_message_tests {
+    use super::*;
+
+    #[test]
+    fn error_messages_are_unchanged() {
+        assert_eq!(
+            gunzip(b"nope").unwrap_err().to_string(),
+            "not in GZIP format"
+        );
+        assert_eq!(
+            inflate(&[]).unwrap_err().to_string(),
+            "unexpected end of deflate stream"
+        );
+        assert_eq!(
+            inflate(&[0x07]).unwrap_err().to_string(),
+            "invalid deflate block type"
+        );
     }
 }
