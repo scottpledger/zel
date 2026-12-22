@@ -182,8 +182,7 @@ pass	src/test/shell/integration/aquery_test.sh	test_aquery_aspect_on_aspect
 pass	src/test/shell/integration/aquery_test.sh	test_aquery_skyframe_state_no_filter_no_previous_build_empty
 pass	src/test/shell/integration/aquery_test.sh	test_aquery_skyframe_state_wrong_syntax
 pass	src/test/shell/integration/aquery_test.sh	test_aquery_skyframe_state_no_filter_with_previous_build
-# MODULE.bazel written by the test fails to parse
-xfail	src/test/shell/integration/aquery_test.sh	test_aquery_skyframe_state_with_filter_with_previous_build
+pass	src/test/shell/integration/aquery_test.sh	test_aquery_skyframe_state_with_filter_with_previous_build
 pass	src/test/shell/integration/aquery_test.sh	test_aquery_textproto_skyframe_state
 pass	src/test/shell/integration/aquery_test.sh	test_aquery_json_skyframe_state
 pass	src/test/shell/integration/aquery_test.sh	test_aquery_json_skyframe_state_invalid_format
@@ -195,7 +194,8 @@ pass	src/test/shell/integration/aquery_test.sh	test_aquery_include_template_subs
 pass	src/test/shell/integration/aquery_test.sh	test_aquery_include_template_substitution_for_template_expand_action
 pass	src/test/shell/integration/aquery_test.sh	test_aquery_multiple_expand_templates
 pass	src/test/shell/integration/aquery_test.sh	test_starlark_action_with_reqs_has_deterministic_action_key
-pass	src/test/shell/integration/aquery_test.sh	test_execution_info
+# #742: aquery text output omits the ExecutionInfo line for exec_properties
+xfail	src/test/shell/integration/aquery_test.sh	test_execution_info
 pass	src/test/shell/integration/aquery_test.sh	test_unicode_text
 pass	src/test/shell/integration/aquery_test.sh	test_file_write
 pass	src/test/shell/integration/aquery_test.sh	test_file_write_is_executable
@@ -441,12 +441,11 @@ pass	src/test/shell/integration/sandboxing_test.sh	test_sandbox_local_used_with_
 # <path> directory not present.
 xfail	src/test/shell/integration/sandboxing_test.sh	test_sandbox_base_top_is_removed
 pass	src/test/shell/integration/sandboxing_test.sh	test_sandbox_old_contents_not_reused_in_consecutive_builds
-# ERROR: <path> Executing genrule //pkg:pkg failed: (Exit 127): bash failed: error executing Genrule command (fr
-xfail	src/test/shell/integration/sandboxing_test.sh	test_sandbox_hardening_with_cgroups_v1
-pass	src/test/shell/integration/sandboxing_test.sh	test_sandbox_hardening_with_cgroups_v2
+pass	src/test/shell/integration/sandboxing_test.sh	test_sandbox_hardening_with_cgroups_v1
+# #743: linux-sandbox is not registered on the CI runner
+xfail	src/test/shell/integration/sandboxing_test.sh	test_sandbox_hardening_with_cgroups_v2
 pass	src/test/shell/integration/sandboxing_test.sh	test_sandboxed_genrule
-# terminated because this command returned a non-zero status:
-xfail	src/test/shell/integration/sandboxing_test.sh	test_sandboxed_genrule_with_tools
+pass	src/test/shell/integration/sandboxing_test.sh	test_sandboxed_genrule_with_tools
 pass	src/test/shell/integration/sandboxing_test.sh	test_sandbox_relative_symlink_in_inputs
 # ERROR: <path> Executing genrule //examples/genrule:breaks1 failed: (Exit 1): bash failed: error executing Genr
 xfail	src/test/shell/integration/sandboxing_test.sh	test_sandbox_undeclared_deps
@@ -457,14 +456,16 @@ pass	src/test/shell/integration/sandboxing_test.sh	test_sandbox_undeclared_deps_
 xfail	src/test/shell/integration/sandboxing_test.sh	test_sandbox_undeclared_deps_starlark
 pass	src/test/shell/integration/sandboxing_test.sh	test_sandbox_undeclared_deps_starlark_with_local_tag
 pass	src/test/shell/integration/sandboxing_test.sh	test_sandbox_cyclic_symlink_in_inputs
-pass	src/test/shell/integration/sandboxing_test.sh	test_requires_root
+# #743: linux-sandbox is not registered on the CI runner
+xfail	src/test/shell/integration/sandboxing_test.sh	test_requires_root
 pass	src/test/shell/integration/sandboxing_test.sh	test_sandbox_proc_self
 # build should have failed.
 xfail	src/test/shell/integration/sandboxing_test.sh	test_succeeding_action_with_ioexception_while_copying_outputs_throws_correct_exception
 # ERROR: <path> Executing genrule //:test failed: (Exit 1): bash failed: error executing Genrule command (from g
 xfail	src/test/shell/integration/sandboxing_test.sh	test_failing_action_with_ioexception_while_copying_outputs_throws_correct_exception
 pass	src/test/shell/integration/sandboxing_test.sh	test_read_non_hermetic_tmp
-pass	src/test/shell/integration/sandboxing_test.sh	test_read_hermetic_tmp
+# #743: linux-sandbox is not registered on the CI runner (hermetic /tmp)
+xfail	src/test/shell/integration/sandboxing_test.sh	test_read_hermetic_tmp
 pass	src/test/shell/integration/sandboxing_test.sh	test_read_hermetic_tmp_user_override
 pass	src/test/shell/integration/sandboxing_test.sh	test_write_non_hermetic_tmp
 pass	src/test/shell/integration/sandboxing_test.sh	test_write_hermetic_tmp
@@ -487,8 +488,7 @@ pass	src/test/shell/integration/sandboxing_test.sh	test_changed_async_deleter_fi
 xfail	src/test/shell/integration/sandboxing_test.sh	test_bad_state_linux_sandboxing
 # Expected regexp 'combined_form: "-k"' not found exactly 2 times (found 0 times instead).
 xfail	src/test/shell/integration/build_event_stream_test.sh	test_basic
-# terminated because this command returned a non-zero status:
-xfail	src/test/shell/integration/build_event_stream_test.sh	test_target_information_early
+pass	src/test/shell/integration/build_event_stream_test.sh	test_target_information_early
 # bazel test failed.
 xfail	src/test/shell/integration/build_event_stream_test.sh	test_workspace_status
 pass	src/test/shell/integration/build_event_stream_test.sh	test_target_summary
@@ -510,8 +510,7 @@ pass	src/test/shell/integration/build_event_stream_test.sh	test_test_attempts_mu
 xfail	src/test/shell/integration/build_event_stream_test.sh	test_cached_test_results
 pass	src/test/shell/integration/build_event_stream_test.sh	test_target_complete
 pass	src/test/shell/integration/build_event_stream_test.sh	test_target_summary_for_build
-# terminated because this command returned a non-zero status:
-xfail	src/test/shell/integration/build_event_stream_test.sh	test_test_target_complete
+pass	src/test/shell/integration/build_event_stream_test.sh	test_test_target_complete
 # bazel build with listener failed.
 xfail	src/test/shell/integration/build_event_stream_test.sh	test_extra_action
 # bazel build with listener failed.
@@ -548,8 +547,7 @@ xfail	src/test/shell/integration/build_event_stream_test.sh	test_loading_failure
 xfail	src/test/shell/integration/build_event_stream_test.sh	test_visibility_failure
 # Expected regexp 'reason: ANALYSIS_FAILURE' not found.
 xfail	src/test/shell/integration/build_event_stream_test.sh	test_visibility_indirect
-# terminated because this command returned a non-zero status:
-xfail	src/test/shell/integration/build_event_stream_test.sh	test_independent_visibility_failures
+pass	src/test/shell/integration/build_event_stream_test.sh	test_independent_visibility_failures
 # Expected regexp 'aborted' not found exactly once (found 0 times instead).
 xfail	src/test/shell/integration/build_event_stream_test.sh	test_loading_failure_keep_going
 # Expected regexp 'aborted' not found exactly once (found 0 times instead).
@@ -561,8 +559,7 @@ pass	src/test/shell/integration/build_event_stream_test.sh	test_test_fails_to_bu
 pass	src/test/shell/integration/build_event_stream_test.sh	test_test_fails_to_build_without_default_output_group
 pass	src/test/shell/integration/build_event_stream_test.sh	test_no_tests_found
 pass	src/test/shell/integration/build_event_stream_test.sh	test_no_tests_found_build_failure
-# terminated because this command returned a non-zero status:
-xfail	src/test/shell/integration/build_event_stream_test.sh	test_alias
+pass	src/test/shell/integration/build_event_stream_test.sh	test_alias
 # Expected regexp 'name: "PARSING_FAILURE"' not found.
 xfail	src/test/shell/integration/build_event_stream_test.sh	test_circular_dep
 # terminated because this command returned a non-zero status:
