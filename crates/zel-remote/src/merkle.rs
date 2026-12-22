@@ -217,6 +217,9 @@ impl MerkleTreeComputer {
                         if *old != node {
                             return Err(bad(format!("conflicting symlink inputs at {}", inp.path)));
                         }
+                    } else {
+                        // `MerkleTreeComputer`: symlinks count as input files (no bytes).
+                        input_files += 1;
                     }
                     if cur.dirs.contains_key(&name) || cur.files.contains_key(&name) {
                         return Err(bad(format!("conflicting inputs at {}", inp.path)));
@@ -269,7 +272,8 @@ impl MerkleTreeComputer {
                 }
             }
         }
-        let (root_dir, root_digest) = self.finish(&root, &mut blobs);
+        // `inputBytes` also covers the serialized size of every `Directory` proto.
+        let (root_dir, root_digest) = self.finish(&root, &mut blobs, &mut input_bytes);
         Ok(MerkleTree {
             root_digest,
             root: root_dir,
@@ -283,10 +287,11 @@ impl MerkleTreeComputer {
         &self,
         b: &DirBuilder,
         blobs: &mut BTreeMap<Digest, BlobSource>,
+        dir_bytes: &mut i64,
     ) -> (Directory, Digest) {
         let mut dir = Directory::default();
         for (name, sub) in &b.dirs {
-            let (_, d) = self.finish(sub, blobs);
+            let (_, d) = self.finish(sub, blobs, dir_bytes);
             dir.directories.push(DirectoryNode {
                 name: name.clone(),
                 digest: Some(d),
@@ -296,6 +301,7 @@ impl MerkleTreeComputer {
         dir.symlinks = b.symlinks.values().cloned().collect();
         let bytes = dir.encode_to_vec();
         let digest = self.digest_fn.digest(&bytes);
+        *dir_bytes += digest.size_bytes;
         if digest.size_bytes > 0 {
             blobs.insert(digest.clone(), BlobSource::Bytes(bytes));
         }
@@ -1153,7 +1159,8 @@ mod tests {
         let names: Vec<_> = t.root.directories.iter().map(|d| d.name.as_str()).collect();
         assert_eq!(names, ["b", "empty"]);
         assert_eq!(t.root.symlinks[0].target, "a.txt");
-        assert_eq!(t.input_files, 4);
+        // Four files and a symlink: symlinks count as input files.
+        assert_eq!(t.input_files, 5);
         // Order of inputs must not change the digest.
         let mut rev = inputs;
         rev.reverse();
@@ -1231,7 +1238,15 @@ mod tests {
             .unwrap();
         let d = DigestFn::Sha256.digest(b"hello");
         assert_eq!(t.blobs.get(&d), Some(&BlobSource::File(p)));
-        assert_eq!(t.input_bytes, 5);
+        // File bytes plus the serialized size of every `Directory` proto (root and `src`).
+        let dir_bytes: i64 = t
+            .blobs
+            .keys()
+            .filter(|k| **k != d)
+            .map(|k| k.size_bytes)
+            .sum();
+        assert_eq!(t.blobs.len(), 3);
+        assert_eq!(t.input_bytes, 5 + dir_bytes);
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
