@@ -29,13 +29,14 @@ backtracking on real patterns (then add a step budget rather than swap the engin
 ## Glob (`zel-vfs` `glob_matches`)
 
 The matcher is ~50 lines. A differential spike against `globset` 0.4 (`literal_separator(true)`)
-over 16 patterns x 15 paths found 17 disagreements, all on cases Bazel's `UnixGlob` defines
-differently from `globset`:
+over 16 patterns x 15 paths found 17 disagreements. The zel matcher was written to follow
+Bazel's `UnixGlob`, and the disagreements are all on edge cases where `globset` behaves
+differently:
 
-- `a/**` and `**/a/**` match `a` itself in Bazel (`**` may match zero path segments, including a
+- `a/**` and `**/a/**` match `a` itself in zel (`**` may match zero path segments, including a
   trailing one); `globset` does not.
-- The empty path is not matched by `*` in Bazel; `globset` matches it.
-- A pattern ending in `/` (`**/`) never matches a file path in Bazel; `globset` matches everything.
+- The empty path is not matched by `*` in zel; `globset` matches it.
+- A pattern ending in `/` (`**/`) never matches a file path in zel; `globset` matches everything.
 
 Matching must also follow Bazel's directory traversal rules (symlinks, excluded directories,
 case sensitivity, sorted results), which live in the walker, not in the pattern matcher, and
@@ -47,5 +48,5 @@ the code it replaces.
 The helpers in zel-options, zel-analysis, zel-exec and zel-bzlmod are thin wrappers over
 `java_regex` (30 call sites) and follow the same decision.
 
-Re-run the spike with the snippet in this PR's description if either `globset` or Bazel's glob
-semantics change.
+The spike was a throwaway crate calling `zel_vfs::glob_matches` and a `globset` matcher over the
+pattern/path grid above; rebuild it if either side's semantics change.
