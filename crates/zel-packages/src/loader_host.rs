@@ -3663,9 +3663,13 @@ impl PackageLoader {
                         ));
                     }
                     if let Some(allowed) = &attr.allowed_values {
+                        // `hasDefault` in `StarlarkRuleClassFunctions.aspect`: the implicit
+                        // defaults of `attr.string` (""), `attr.int` (0) and `attr.bool` (false)
+                        // do not count as a default, so they are not checked against `values`
+                        // (such a parameter is required on the command line instead).
                         let def_str = match &attr.default {
-                            Some(AttrValue::Str(s)) => Some(s.clone()),
-                            Some(AttrValue::Int(i)) => Some(i.to_string()),
+                            Some(AttrValue::Str(s)) if !s.is_empty() => Some(s.clone()),
+                            Some(AttrValue::Int(i)) if *i != 0 => Some(i.to_string()),
                             _ => None,
                         };
                         if let Some(ds) = def_str {

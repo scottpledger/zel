@@ -2402,6 +2402,25 @@ p = rule(implementation = _p)
     ]);
     let e = ws.analyze("//:nothing").unwrap_err();
     assert!(e.contains("Aspect parameter attribute 'x' must have type 'bool', 'int' or 'string' and use the 'values' restriction."), "{e}");
+    // The implicit defaults ("", 0) of `attr.string` / `attr.int` are not checked against `values`
+    // (`hasDefault` in `StarlarkRuleClassFunctions.aspect`); an explicit default still is.
+    let ws = Ws::new(&[
+        (
+            "defs.bzl",
+            "def _a(target, ctx):\n    return []\nok = aspect(implementation = _a, attrs = {\"s\": attr.string(values = [\"a\", \"b\"]), \"i\": attr.int(values = [3, 4])})\n",
+        ),
+        ("BUILD", "load(':defs.bzl', 'ok')\nfilegroup(name = 'nothing')\n"),
+    ]);
+    ws.analyze("//:nothing").unwrap();
+    let ws = Ws::new(&[
+        (
+            "defs.bzl",
+            "def _a(target, ctx):\n    return []\nbad = aspect(implementation = _a, attrs = {\"s\": attr.string(default = \"c\", values = [\"a\", \"b\"])})\n",
+        ),
+        ("BUILD", "load(':defs.bzl', 'bad')\n"),
+    ]);
+    let e = ws.analyze("//:nothing").unwrap_err();
+    assert!(e.contains("Aspect parameter attribute 's' has a bad default value: has to be one of 'a', 'b' instead of 'c'"), "{e}");
     let ws = Ws::new(&[
         ("defs.bzl", "P = provider()\ndef _a(target, ctx):\n    return []\nbad = aspect(implementation = _a, apply_to_generating_rules = True, required_providers = [P])\n"),
         ("BUILD", "load(':defs.bzl', 'bad')\n"),
