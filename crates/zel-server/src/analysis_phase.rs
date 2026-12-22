@@ -507,6 +507,10 @@ impl ServerRuntime {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .clear();
+                self.aspect_action_counts
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clear();
                 if let Some(r) = self.last_resolver.lock().unwrap().as_ref() {
                     r.retain_exec_only();
                     if guard
@@ -2127,11 +2131,48 @@ impl ServerRuntime {
                 .rule_action_counts
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut aspect_counts = self
+                .aspect_action_counts
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             for ct in &configured {
-                counts.insert(
-                    format!("{}@{}", ct.label, ct.configuration.checksum()),
-                    (ct.rule_class.clone(), ct.actions.len()),
-                );
+                let key = format!("{}@{}", ct.label, ct.configuration.checksum());
+                counts.insert(key, (ct.rule_class.clone(), ct.actions.len()));
+            }
+            // Every aspect application analyzed counts, including those whose outputs were not
+            // selected for execution (so these come from `reachable` and the roots, not from
+            // the action-selected `configured`). Applications of one aspect that differ in
+            // path or parameters are distinct (Bazel keys AspectValues by the full AspectKey).
+            for ct in reachable
+                .iter()
+                .map(|c| &**c)
+                .chain(out_roots.iter().flatten().map(|c| &**c))
+            {
+                // An output-file root may only copy the generating rule's aspect: when the
+                // rule's own target (same aspect and configuration) is reachable it is already
+                // counted there. Aspects applied directly to the file (ValidateTarget) still count.
+                if ct.rule_class == "generated file"
+                    && reachable.iter().any(|r| {
+                        r.rule_class != "generated file"
+                            && r.aspect_name == ct.aspect_name
+                            && r.configuration == ct.configuration
+                            && matches!(
+                                zel_analysis::starlark_rule::DepResolver::generating_rule(&*resolver, ct.actual_target_label()),
+                                Ok(Some(l)) if l == *r.actual_target_label()
+                            )
+                    })
+                {
+                    continue;
+                }
+                if let Some(aspect) = &ct.aspect_name {
+                    let key = format!(
+                        "{}@{}%{aspect}%{:?}",
+                        ct.label,
+                        ct.configuration.checksum(),
+                        ct.aspect_path
+                    );
+                    aspect_counts.insert(key, (aspect.clone(), ct.actions.len()));
+                }
             }
         }
         {
