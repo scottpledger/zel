@@ -111,8 +111,10 @@ macro_rules! relative_path_newtype {
             fn decode(
                 r: &mut zel_util::serialization::Reader<'_>,
             ) -> zel_util::serialization::Result<Self> {
-                Self::new(<PathFragment as zel_util::serialization::Decode>::decode(r)?)
-                    .map_err(zel_util::serialization::SerializationError::malformed)
+                // Unchecked like `from_fragment`: decoding must round-trip whatever was encoded.
+                Ok(Self::from_fragment(
+                    <PathFragment as zel_util::serialization::Decode>::decode(r)?,
+                ))
             }
         }
 
@@ -164,10 +166,14 @@ mod tests {
             .encode(&mut b)
             .unwrap();
         assert_eq!(a.into_bytes(), b.into_bytes());
+        // Round-trips even absolute fragments (`from_fragment` is unchecked).
         let mut w = Writer::new();
-        PathFragment::create("/abs").encode(&mut w).unwrap();
+        ExecPath::from_fragment(PathFragment::create("/abs"))
+            .encode(&mut w)
+            .unwrap();
         let bytes = w.into_bytes();
-        assert!(ExecPath::decode(&mut Reader::new(&bytes)).is_err());
+        let back = ExecPath::decode(&mut Reader::new(&bytes)).unwrap();
+        assert_eq!(back.as_str(), "/abs");
     }
 
     #[test]
