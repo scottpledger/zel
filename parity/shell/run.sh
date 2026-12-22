@@ -7,7 +7,12 @@
 # commit in UPSTREAM_COMMIT, verified against upstream.lock, and cached.
 # A shim runfiles tree maps `io_bazel/src/bazel` to zel.
 #
-# Usage: parity/shell/run.sh [--zel=PATH] [--filter=REGEX] [--list]
+# Usage: parity/shell/run.sh [--zel=PATH] [--filter=REGEX] [--shard=I/N] [--list]
+#
+# --shard=I/N runs shard I (1-based) of N. Whole upstream test files are assigned to shards
+# (greedy by case count, so the split is deterministic and balanced), which keeps each
+# file's cases in their original order within one job. N CI jobs together cover the table
+# exactly once.
 set -uo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -15,16 +20,47 @@ ROOT="$(cd "${HERE}/../.." && pwd)"
 ZEL="${ZEL_BIN:-${ROOT}/target/debug/zel}"
 FILTER=""
 LIST=0
+SHARD_INDEX=1
+SHARD_COUNT=1
 for arg in "$@"; do
   case "${arg}" in
     --zel=*) ZEL="${arg#--zel=}" ;;
     --filter=*) FILTER="${arg#--filter=}" ;;
+    --shard=*)
+      spec="${arg#--shard=}"
+      # Exactly one slash, digits on both sides (so 3, 1/2/3 and 1/ are all rejected).
+      if ! [[ "${spec}" =~ ^([0-9]+)/([0-9]+)$ ]]; then
+        echo "invalid --shard (want I/N with 1 <= I <= N): ${spec}" >&2; exit 2
+      fi
+      SHARD_INDEX="${BASH_REMATCH[1]}"
+      SHARD_COUNT="${BASH_REMATCH[2]}"
+      # Force base 10 so a padded value such as 07 is not read as octal, and keep the
+      # canonical form for the string comparisons below.
+      SHARD_INDEX=$((10#${SHARD_INDEX}))
+      SHARD_COUNT=$((10#${SHARD_COUNT}))
+      if (( SHARD_COUNT < 1 || SHARD_INDEX < 1 || SHARD_INDEX > SHARD_COUNT )); then
+        echo "invalid --shard (want I/N with 1 <= I <= N): ${spec}" >&2; exit 2
+      fi ;;
     --list) LIST=1 ;;
     *) echo "unknown argument: ${arg}" >&2; exit 2 ;;
   esac
 done
 COMMIT="$(tr -d '[:space:]' < "${HERE}/UPSTREAM_COMMIT")"
 CACHE="${PARITY_UPSTREAM_CACHE:-${HOME}/.cache/zel-parity/upstream/${COMMIT}}"
+
+# Prints "<test file><TAB><shard>" for every file in cases.tsv. Files are placed largest
+# first (ties by name) on the currently lightest shard, which balances the case counts.
+shard_map() {
+  grep -v '^#' "${HERE}/cases.tsv" | awk -F'\t' -v n="${SHARD_COUNT}" '
+    NF>=3 { count[$2]++ }
+    END {
+      for (f in count) printf "%d\t%s\n", count[f], f | "sort -k1,1nr -k2,2"
+      close("sort -k1,1nr -k2,2")
+    }' | awk -F'\t' -v n="${SHARD_COUNT}" '
+      { best = 1
+        for (k = 2; k <= n; k++) if (load[k] < load[best]) best = k
+        load[best] += $1; print $2 "\t" best }'
+}
 
 sha256_of() { if command -v sha256sum >/dev/null; then sha256sum "$1" | cut -d' ' -f1; else shasum -a 256 "$1" | cut -d' ' -f1; fi; }
 
@@ -46,7 +82,12 @@ fetch_upstream() {
 }
 
 if [[ "${LIST}" == 1 ]]; then
-  grep -v '^#' "${HERE}/cases.tsv" | awk -F'\t' 'NF>=3{print $2" "$3" (expect "$1")"}'
+  MAP_FILE="$(mktemp)"; shard_map > "${MAP_FILE}"
+  grep -v '^#' "${HERE}/cases.tsv" | awk -F'\t' -v n="${SHARD_COUNT}" -v i="${SHARD_INDEX}" \
+    -v map_file="${MAP_FILE}" '
+      BEGIN { while ((getline line < map_file) > 0) { split(line, kv, "\t"); shard[kv[1]] = kv[2] } }
+      NF>=3 && shard[$2] == i { print $2" "$3" (expect "$1")" }'
+  rm -f "${MAP_FILE}"
   exit 0
 fi
 # The wrapper runs from temp directories, so the binary path must be absolute.
@@ -111,9 +152,17 @@ EOS
 chmod +x "${SRC}/io_bazel/src/bazel" "${SRC}/io_bazel/src/test/shell/bin/bazel"
 
 pass=0; xfail=0; failed=0
-while IFS=$'\t' read -r expect path func; do
+SHARD_MAP="$(shard_map)"
+# The table is read on fd 3 and every child gets /dev/null as stdin: a test (or zel) that reads
+# stdin would otherwise swallow the rest of cases.tsv and silently end the loop early.
+rows_seen=0
+while IFS=$'\t' read -r expect path func <&3; do
   [[ -z "${expect}" || "${expect}" == \#* ]] && continue
+  rows_seen=$((rows_seen + 1))
   id="${path##*/}: ${func}"
+  # Shards own whole test files (see shard_map), decided before --filter so the split is the
+  # same for every shard whatever the filter.
+  [[ "$(awk -F'\t' -v f="${path}" '$1 == f { print $2 }' <<<"${SHARD_MAP}")" == "${SHARD_INDEX}" ]] || continue
   if [[ -n "${FILTER}" && ! "${id}" =~ ${FILTER} ]]; then continue; fi
   tdir="${WORK}/run-${pass}-${xfail}-${failed}"
   mkdir -p "${tdir}/tmp" "${tdir}/undeclared"
@@ -121,7 +170,7 @@ while IFS=$'\t' read -r expect path func; do
     RUNFILES_DIR="${SRC}" TEST_SRCDIR="${SRC}" TEST_TMPDIR="${tdir}/tmp" \
     TEST_UNDECLARED_OUTPUTS_DIR="${tdir}/undeclared" TEST_WORKSPACE=_main \
     TESTBRIDGE_TEST_ONLY="${func}" PRODUCT_NAME=bazel BASH_ENV="${SRC}/preload.bash" \
-    bash "${SRC}/io_bazel/${path}" 2>&1)"
+    bash "${SRC}/io_bazel/${path}" </dev/null 2>&1)"
   rc=$?
   if [[ "${expect}" == xfail ]]; then
     if [[ ${rc} -ne 0 ]]; then echo "XFAIL: ${id}"; xfail=$((xfail + 1))
@@ -137,8 +186,13 @@ while IFS=$'\t' read -r expect path func; do
   # Stop the server the test started (workspace and startup flags come from the test's bazelrc).
   if [[ -d "${tdir}/tmp/workspace" ]]; then
     (cd "${tdir}/tmp/workspace" && TEST_TMPDIR="${tdir}/tmp" "${ZEL}" --nohome_rc --nosystem_rc \
-      --bazelrc="${tdir}/tmp/bazelrc" shutdown >/dev/null 2>&1) || true
+      --bazelrc="${tdir}/tmp/bazelrc" shutdown </dev/null >/dev/null 2>&1) || true
   fi
-done < "${HERE}/cases.tsv"
+done 3< "${HERE}/cases.tsv"
+rows_total="$(grep -v '^#' "${HERE}/cases.tsv" | awk -F'\t' 'NF>=3' | wc -l | tr -d ' ')"
+if [[ "${rows_seen}" != "${rows_total}" ]]; then
+  echo "upstream shell parity: read ${rows_seen} of ${rows_total} table rows (the table was cut short)" >&2
+  exit 3
+fi
 echo "upstream shell parity: ${pass} passed, ${xfail} xfail, ${failed} failed"
 [[ ${failed} -eq 0 ]]

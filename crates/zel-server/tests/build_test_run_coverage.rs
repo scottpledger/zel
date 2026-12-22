@@ -2771,6 +2771,38 @@ fn test_keep_going_analysis_failure_analyzed_line_before_warning() {
 }
 
 #[test]
+fn test_command_line_aspect_bzl_need_not_be_a_declared_target() {
+    // `BzlLoadValue` loads `--aspects=//pkg:f.bzl%a` without requiring `f.bzl` as a target.
+    let w = make_ws("aspect-bzl-not-target");
+    w.write(
+        "pkg/f.bzl",
+        "def _impl(target, ctx):\n    return []\n\nmy_aspect = aspect(implementation = _impl)\n",
+    );
+    w.write(
+        "pkg/BUILD",
+        "genrule(name = \"g\", outs = [\"o\"], cmd = \"touch $@\")\n",
+    );
+    let r = w.run(&["build", "--aspects=//pkg:f.bzl%my_aspect", "//pkg:g"]);
+    assert_eq!(r.code, 0, "{}", r.err);
+}
+
+#[test]
+fn test_command_line_aspect_nested_load_error_is_reported() {
+    let w = make_ws("aspect-nested-load");
+    w.write(
+        "pkg/f.bzl",
+        "load(\"//pkg:missing.bzl\", \"x\")\nmy_aspect = aspect(implementation = lambda t, c: [])\n",
+    );
+    w.write(
+        "pkg/BUILD",
+        "genrule(name = \"g\", outs = [\"o\"], cmd = \"touch $@\")\n",
+    );
+    let r = w.run(&["build", "--aspects=//pkg:f.bzl%my_aspect", "//pkg:g"]);
+    assert_ne!(r.code, 0, "{}", r.err);
+    assert!(r.err.contains("missing.bzl"), "{}", r.err);
+}
+
+#[test]
 fn test_unknown_and_missing_aspects_match_bazel() {
     let w = make_ws("aspect-errs");
     w.write(

@@ -1633,6 +1633,7 @@ dependencies = [
 name = "zel-options"
 version = "0.0.1"
 dependencies = [
+ "base64",
  "zel-cmdline",
  "zel-proto",
  "zel-util",
