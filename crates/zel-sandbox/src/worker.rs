@@ -1504,10 +1504,15 @@ impl WorkerProcess {
         };
         let log = std::fs::File::create(&log_file)?;
         let mut args = key.args.clone();
+        // The rebased argv[0], kept as a `PathBuf` so a non-UTF-8 exec root is launched byte-exactly
+        // (`args` is `String`-typed and only carries a lossy copy of it).
+        let mut rebased_arg0: Option<PathBuf> = None;
         if let Some(arg0) = args.first_mut() {
             let p = Path::new(arg0.as_str());
             if !p.is_absolute() && p.parent().is_some_and(|par| !par.as_os_str().is_empty()) {
-                *arg0 = exec_root.join(p).to_string_lossy().into_owned();
+                let joined = exec_root.join(p);
+                *arg0 = joined.to_string_lossy().into_owned();
+                rebased_arg0 = Some(joined);
             }
         }
         // `VirtualCgroupFactory.create(workerId)`: one cgroup per worker, only if something is
@@ -1529,11 +1534,16 @@ impl WorkerProcess {
             let base = work_dir_root.clone().unwrap_or_else(|| exec_root.clone());
             args = hardened_command(h, &exec_root, &base, cgroup.as_deref(), &args)
                 .map_err(std::io::Error::other)?;
+            rebased_arg0 = None;
         }
         #[cfg(windows)]
         let prog = crate::process_wrapper::normalize_windows_argv0(&args[0]);
         #[cfg(not(windows))]
-        let prog = args[0].clone();
+        let prog: std::ffi::OsString = rebased_arg0
+            .map(PathBuf::into_os_string)
+            .unwrap_or_else(|| args[0].clone().into());
+        #[cfg(windows)]
+        let _ = &rebased_arg0;
         let mut cmd = Command::new(&prog);
         cmd.args(&args[1..])
             .current_dir(&exec_root)
