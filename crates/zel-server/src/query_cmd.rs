@@ -276,9 +276,8 @@ impl ServerRuntime {
                 // Streaming prints straight to the client: not with `--output_file` or the
                 // `--experimental_ui_debug_all_events` wrapper, which need the whole output.
                 let streaming = opened_file.is_none()
-                    && !parsed
-                        .get_bool("experimental_ui_debug_all_events")
-                        .unwrap_or(false)
+                    && !zel_options::typed::BuildInvocationOptions::from_parsed(&parsed)
+                        .ui_debug_all_events
                     && crate::live::is_active();
                 let _stream = streaming.then(|| {
                     zel_query::format::set_stream_sink(Some(Box::new(|c: &[u8]| {
@@ -303,9 +302,8 @@ impl ServerRuntime {
                     }
                     return exit_from_code(outcome.exit_code);
                 }
-                if parsed
-                    .get_bool("experimental_ui_debug_all_events")
-                    .unwrap_or(false)
+                if zel_options::typed::BuildInvocationOptions::from_parsed(&parsed)
+                    .ui_debug_all_events
                 {
                     writeln_bytes(stdout, "INFO <no location>: Transports announced:");
                     let text = String::from_utf8_lossy(&outcome.stdout);
