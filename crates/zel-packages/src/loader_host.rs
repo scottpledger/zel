@@ -2080,7 +2080,23 @@ impl PackageLoader {
         st: &Arc<Mutex<PackageState>>,
         rc: &Arc<RuleClass>,
         pos: &[Value],
+        kw: BTreeMap<String, Value>,
+    ) -> HostResult {
+        self.instantiate_rule_with_private(ctx, st, rc, pos, kw, &BTreeSet::new())
+    }
+
+    /// `private_from_initializer` names the private (`_x`) attributes that a rule `initializer`
+    /// returned values for; unlike user-supplied keyword arguments, Bazel's
+    /// `StarlarkRuleClassFunctions` stores those under the private native name (`$x`) instead of
+    /// rejecting them.
+    fn instantiate_rule_with_private(
+        &self,
+        ctx: &mut EvalContext,
+        st: &Arc<Mutex<PackageState>>,
+        rc: &Arc<RuleClass>,
+        pos: &[Value],
         mut kw: BTreeMap<String, Value>,
+        private_from_initializer: &BTreeSet<String>,
     ) -> HostResult {
         if !pos.is_empty() {
             return Err(herr(ctx, format!("{}() accepts no positional arguments", rc.name)));
@@ -2150,7 +2166,7 @@ impl PackageLoader {
                 continue;
             }
             let attr = match rc.attr(k) {
-                Some(a) if !k.starts_with('_') => a.clone(),
+                Some(a) if !k.starts_with('_') || private_from_initializer.contains(k) => a.clone(),
                 Some(_) | None if rc.open && !k.starts_with('_') => {
                     infer_attribute(k, v, &rc.name).map_err(|e| herr(ctx, e))?
                 }
@@ -3682,14 +3698,6 @@ impl PackageLoader {
                             }
                         }
                     }
-                } else if !matches!(attr.ty, AttrType::Label | AttrType::LabelList) {
-                    return Err(herr(
-                        ctx,
-                        format!(
-                            "Aspect attribute '{k}' has unsupported type '{}'; private attributes must be label or label_list",
-                            attr.ty.name()
-                        ),
-                    ));
                 }
                 attrs.push(attr);
             }
@@ -4601,6 +4609,10 @@ impl PackageLoader {
                 ),
             ));
         }
+        let mut initializer_private: BTreeSet<String> = BTreeSet::new();
+        // Private keys the caller supplied itself stay rejected even if an initializer echoes them.
+        let caller_private: BTreeSet<String> =
+            kw.keys().filter(|k| k.starts_with('_')).cloned().collect();
         if !initializers.is_empty() && pos.is_empty() {
             let attr_zero_default = |attr: &Attribute| -> Value {
                 if let Some(d) = &attr.default {
@@ -4654,6 +4666,9 @@ impl PackageLoader {
                             let Value::String(rk) = rk else {
                                 return Err(herr(ctx, "initializer return dict keys must be strings"));
                             };
+                            if rk.starts_with('_') && !caller_private.contains(&rk) {
+                                initializer_private.insert(rk.clone());
+                            }
                             if matches!(rv, Value::None) {
                                 kw.remove(&rk);
                             } else {
@@ -4673,7 +4688,7 @@ impl PackageLoader {
                 }
             }
         }
-        self.instantiate_rule(ctx, st, &rc, &pos, kw)
+        self.instantiate_rule_with_private(ctx, st, &rc, &pos, kw, &initializer_private)
     }
 
     fn define_macro(

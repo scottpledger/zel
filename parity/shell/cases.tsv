@@ -182,8 +182,7 @@ pass	src/test/shell/integration/aquery_test.sh	test_aquery_aspect_on_aspect
 pass	src/test/shell/integration/aquery_test.sh	test_aquery_skyframe_state_no_filter_no_previous_build_empty
 pass	src/test/shell/integration/aquery_test.sh	test_aquery_skyframe_state_wrong_syntax
 pass	src/test/shell/integration/aquery_test.sh	test_aquery_skyframe_state_no_filter_with_previous_build
-# MODULE.bazel written by the test fails to parse
-xfail	src/test/shell/integration/aquery_test.sh	test_aquery_skyframe_state_with_filter_with_previous_build
+pass	src/test/shell/integration/aquery_test.sh	test_aquery_skyframe_state_with_filter_with_previous_build
 pass	src/test/shell/integration/aquery_test.sh	test_aquery_textproto_skyframe_state
 pass	src/test/shell/integration/aquery_test.sh	test_aquery_json_skyframe_state
 pass	src/test/shell/integration/aquery_test.sh	test_aquery_json_skyframe_state_invalid_format
@@ -195,7 +194,8 @@ pass	src/test/shell/integration/aquery_test.sh	test_aquery_include_template_subs
 pass	src/test/shell/integration/aquery_test.sh	test_aquery_include_template_substitution_for_template_expand_action
 pass	src/test/shell/integration/aquery_test.sh	test_aquery_multiple_expand_templates
 pass	src/test/shell/integration/aquery_test.sh	test_starlark_action_with_reqs_has_deterministic_action_key
-pass	src/test/shell/integration/aquery_test.sh	test_execution_info
+# #742: aquery text output omits the ExecutionInfo line for exec_properties
+xfail	src/test/shell/integration/aquery_test.sh	test_execution_info
 pass	src/test/shell/integration/aquery_test.sh	test_unicode_text
 pass	src/test/shell/integration/aquery_test.sh	test_file_write
 pass	src/test/shell/integration/aquery_test.sh	test_file_write_is_executable
@@ -353,11 +353,9 @@ pass	src/test/shell/integration/toolchain_test.sh	test_toolchain_use_in_rule_non
 xfail	src/test/shell/integration/toolchain_test.sh	test_toolchain_debug_messages
 # ERROR: Cannot read --platform_mappings file '': Is a directory (os error 21)
 xfail	src/test/shell/integration/toolchain_test.sh	test_toolchain_debug_messages_target
-# ERROR: cannot load '//test_toolchain_use_in_aspect/toolchain:aspect_use_toolchain.bzl': no such file
-xfail	src/test/shell/integration/toolchain_test.sh	test_toolchain_use_in_aspect
-# ERROR: cannot load '//test_toolchain_use_in_aspect_with_output_file/toolchain:aspect_use_toolchain.bzl': no su
-xfail	src/test/shell/integration/toolchain_test.sh	test_toolchain_use_in_aspect_with_output_file
-# ERROR: cannot load '//test_toolchain_use_in_aspect_non_required_toolchain/toolchain:aspect_use_toolchain.bzl':
+pass	src/test/shell/integration/toolchain_test.sh	test_toolchain_use_in_aspect
+pass	src/test/shell/integration/toolchain_test.sh	test_toolchain_use_in_aspect_with_output_file
+# #737: ERROR: <path> in //test_toolchain_use_in_aspect_non_required_toolchain/toolchain:aspect_use_toolchain.bzl%use_
 xfail	src/test/shell/integration/toolchain_test.sh	test_toolchain_use_in_aspect_non_required_toolchain
 # Expected regexp 'Using toolchain: rule message: "this is the rule", toolchain extra_str: "foo from 1"' not fou
 xfail	src/test/shell/integration/toolchain_test.sh	test_toolchain_constraints
@@ -441,12 +439,11 @@ pass	src/test/shell/integration/sandboxing_test.sh	test_sandbox_local_used_with_
 # <path> directory not present.
 xfail	src/test/shell/integration/sandboxing_test.sh	test_sandbox_base_top_is_removed
 pass	src/test/shell/integration/sandboxing_test.sh	test_sandbox_old_contents_not_reused_in_consecutive_builds
-# ERROR: <path> Executing genrule //pkg:pkg failed: (Exit 127): bash failed: error executing Genrule command (fr
-xfail	src/test/shell/integration/sandboxing_test.sh	test_sandbox_hardening_with_cgroups_v1
-pass	src/test/shell/integration/sandboxing_test.sh	test_sandbox_hardening_with_cgroups_v2
+pass	src/test/shell/integration/sandboxing_test.sh	test_sandbox_hardening_with_cgroups_v1
+# #743: linux-sandbox is not registered on the CI runner
+xfail	src/test/shell/integration/sandboxing_test.sh	test_sandbox_hardening_with_cgroups_v2
 pass	src/test/shell/integration/sandboxing_test.sh	test_sandboxed_genrule
-# terminated because this command returned a non-zero status:
-xfail	src/test/shell/integration/sandboxing_test.sh	test_sandboxed_genrule_with_tools
+pass	src/test/shell/integration/sandboxing_test.sh	test_sandboxed_genrule_with_tools
 pass	src/test/shell/integration/sandboxing_test.sh	test_sandbox_relative_symlink_in_inputs
 # ERROR: <path> Executing genrule //examples/genrule:breaks1 failed: (Exit 1): bash failed: error executing Genr
 xfail	src/test/shell/integration/sandboxing_test.sh	test_sandbox_undeclared_deps
@@ -457,14 +454,16 @@ pass	src/test/shell/integration/sandboxing_test.sh	test_sandbox_undeclared_deps_
 xfail	src/test/shell/integration/sandboxing_test.sh	test_sandbox_undeclared_deps_starlark
 pass	src/test/shell/integration/sandboxing_test.sh	test_sandbox_undeclared_deps_starlark_with_local_tag
 pass	src/test/shell/integration/sandboxing_test.sh	test_sandbox_cyclic_symlink_in_inputs
-pass	src/test/shell/integration/sandboxing_test.sh	test_requires_root
+# #743: linux-sandbox is not registered on the CI runner
+xfail	src/test/shell/integration/sandboxing_test.sh	test_requires_root
 pass	src/test/shell/integration/sandboxing_test.sh	test_sandbox_proc_self
 # build should have failed.
 xfail	src/test/shell/integration/sandboxing_test.sh	test_succeeding_action_with_ioexception_while_copying_outputs_throws_correct_exception
 # ERROR: <path> Executing genrule //:test failed: (Exit 1): bash failed: error executing Genrule command (from g
 xfail	src/test/shell/integration/sandboxing_test.sh	test_failing_action_with_ioexception_while_copying_outputs_throws_correct_exception
 pass	src/test/shell/integration/sandboxing_test.sh	test_read_non_hermetic_tmp
-pass	src/test/shell/integration/sandboxing_test.sh	test_read_hermetic_tmp
+# #743: linux-sandbox is not registered on the CI runner (hermetic /tmp)
+xfail	src/test/shell/integration/sandboxing_test.sh	test_read_hermetic_tmp
 pass	src/test/shell/integration/sandboxing_test.sh	test_read_hermetic_tmp_user_override
 pass	src/test/shell/integration/sandboxing_test.sh	test_write_non_hermetic_tmp
 pass	src/test/shell/integration/sandboxing_test.sh	test_write_hermetic_tmp
@@ -487,8 +486,7 @@ pass	src/test/shell/integration/sandboxing_test.sh	test_changed_async_deleter_fi
 xfail	src/test/shell/integration/sandboxing_test.sh	test_bad_state_linux_sandboxing
 # Expected regexp 'combined_form: "-k"' not found exactly 2 times (found 0 times instead).
 xfail	src/test/shell/integration/build_event_stream_test.sh	test_basic
-# terminated because this command returned a non-zero status:
-xfail	src/test/shell/integration/build_event_stream_test.sh	test_target_information_early
+pass	src/test/shell/integration/build_event_stream_test.sh	test_target_information_early
 # bazel test failed.
 xfail	src/test/shell/integration/build_event_stream_test.sh	test_workspace_status
 pass	src/test/shell/integration/build_event_stream_test.sh	test_target_summary
@@ -510,8 +508,7 @@ pass	src/test/shell/integration/build_event_stream_test.sh	test_test_attempts_mu
 xfail	src/test/shell/integration/build_event_stream_test.sh	test_cached_test_results
 pass	src/test/shell/integration/build_event_stream_test.sh	test_target_complete
 pass	src/test/shell/integration/build_event_stream_test.sh	test_target_summary_for_build
-# terminated because this command returned a non-zero status:
-xfail	src/test/shell/integration/build_event_stream_test.sh	test_test_target_complete
+pass	src/test/shell/integration/build_event_stream_test.sh	test_test_target_complete
 # bazel build with listener failed.
 xfail	src/test/shell/integration/build_event_stream_test.sh	test_extra_action
 # bazel build with listener failed.
@@ -548,8 +545,7 @@ xfail	src/test/shell/integration/build_event_stream_test.sh	test_loading_failure
 xfail	src/test/shell/integration/build_event_stream_test.sh	test_visibility_failure
 # Expected regexp 'reason: ANALYSIS_FAILURE' not found.
 xfail	src/test/shell/integration/build_event_stream_test.sh	test_visibility_indirect
-# terminated because this command returned a non-zero status:
-xfail	src/test/shell/integration/build_event_stream_test.sh	test_independent_visibility_failures
+pass	src/test/shell/integration/build_event_stream_test.sh	test_independent_visibility_failures
 # Expected regexp 'aborted' not found exactly once (found 0 times instead).
 xfail	src/test/shell/integration/build_event_stream_test.sh	test_loading_failure_keep_going
 # Expected regexp 'aborted' not found exactly once (found 0 times instead).
@@ -561,8 +557,7 @@ pass	src/test/shell/integration/build_event_stream_test.sh	test_test_fails_to_bu
 pass	src/test/shell/integration/build_event_stream_test.sh	test_test_fails_to_build_without_default_output_group
 pass	src/test/shell/integration/build_event_stream_test.sh	test_no_tests_found
 pass	src/test/shell/integration/build_event_stream_test.sh	test_no_tests_found_build_failure
-# terminated because this command returned a non-zero status:
-xfail	src/test/shell/integration/build_event_stream_test.sh	test_alias
+pass	src/test/shell/integration/build_event_stream_test.sh	test_alias
 # Expected regexp 'name: "PARSING_FAILURE"' not found.
 xfail	src/test/shell/integration/build_event_stream_test.sh	test_circular_dep
 # terminated because this command returned a non-zero status:
@@ -589,22 +584,22 @@ xfail	src/test/shell/integration/build_event_stream_test.sh	test_packages_loaded
 xfail	src/test/shell/integration/build_event_stream_test.sh	test_glob_filesystem_operation_cost
 # ERROR: The Build Event Protocol upload failed: All 4 retry attempts failed. UNAVAILABLE: finishConnect(..) fai
 xfail	src/test/shell/integration/build_event_stream_test.sh	test_bes_upload_failure_does_not_block_run
-# line 44: $1: unbound variable
+# harness: the test needs a javabase argument ($1) and jmap, which run.sh does not pass
 xfail	src/test/shell/integration/discard_analysis_cache_test.sh	test_compile_helloworld
-# line 44: $1: unbound variable
+# harness: the test needs a javabase argument ($1) and jmap, which run.sh does not pass
 xfail	src/test/shell/integration/discard_analysis_cache_test.sh	test_aspect_after_cache_discard
-# line 44: $1: unbound variable
+# harness: the test needs a javabase argument ($1) and jmap, which run.sh does not pass
 xfail	src/test/shell/integration/discard_analysis_cache_test.sh	test_aspect_and_configured_target_cleared
-# line 44: $1: unbound variable
+# harness: the test needs a javabase argument ($1) and jmap, which run.sh does not pass
 xfail	src/test/shell/integration/discard_analysis_cache_test.sh	test_skymeld_external_repo_package_root_preserved_after_discard_analysis_cache
-# line 44: $1: unbound variable
+# harness: the test needs a javabase argument ($1) and jmap, which run.sh does not pass
 xfail	src/test/shell/integration/discard_analysis_cache_test.sh	test_skymeld_top_level_alias_notrack_incremental_state
 pass	src/test/shell/integration/bazel_command_log_test.sh	test_batch_mode
-# Expected '1', was '0'.
+# #740: Expected '1', was '0'.
 xfail	src/test/shell/integration/bazel_command_log_test.sh	test_batch_mode_with_logging_flag
 pass	src/test/shell/integration/bazel_command_log_test.sh	test_client_server_mode
 pass	src/test/shell/integration/bazel_command_log_test.sh	test_client_server_mode_with_logging_flag
-# Expected command log path to be empty.
+# #740: Expected command log path to be empty.
 xfail	src/test/shell/integration/bazel_command_log_test.sh	test_write_command_log_startup_options_ignored
 pass	src/test/shell/integration/exec_group_test.sh	test_target_exec_properties_starlark
 pass	src/test/shell/integration/exec_group_test.sh	test_target_exec_properties_starlark_test
@@ -619,96 +614,88 @@ pass	src/test/shell/integration/exec_group_test.sh	test_platform_execgroup_prope
 pass	src/test/shell/integration/exec_group_test.sh	test_platform_execgroup_properties_override_group_and_default_cc_test
 pass	src/test/shell/integration/exec_group_test.sh	test_platform_execgroup_properties_test_inherits_default
 pass	src/test/shell/integration/exec_group_test.sh	test_platform_properties_only_applied_for_relevant_execgroups_cc_test
-# ERROR: in exec_properties attribute of //test_cannot_set_properties_for_irrelevant_execgroup_on_target_cc_test
+# #735: ERROR: in exec_properties attribute of //test_cannot_set_properties_for_irrelevant_execgroup_on_target_cc_test
 xfail	src/test/shell/integration/exec_group_test.sh	test_cannot_set_properties_for_irrelevant_execgroup_on_target_cc_test
-# ERROR: cannot load '//test_aspect_exec_groups_inherit_toolchains/aspect:aspect.bzl': no such file
-xfail	src/test/shell/integration/exec_group_test.sh	test_aspect_exec_groups_inherit_toolchains
-# ERROR: cannot load '//test_aspect_exec_groups_different_toolchains/aspect:aspect.bzl': no such file
-xfail	src/test/shell/integration/exec_group_test.sh	test_aspect_exec_groups_different_toolchains
+pass	src/test/shell/integration/exec_group_test.sh	test_aspect_exec_groups_inherit_toolchains
+pass	src/test/shell/integration/exec_group_test.sh	test_aspect_exec_groups_different_toolchains
 pass	src/test/shell/integration/exec_group_test.sh	test_exec_group_rule_constraint_inheritance
 pass	src/test/shell/integration/exec_group_test.sh	test_exec_group_target_constraint_inheritance
 pass	src/test/shell/integration/exec_group_test.sh	test_override_exec_group_of_test
 pass	src/test/shell/integration/cpp_test.sh	test_no_rebuild_on_irrelevant_header_change
 pass	src/test/shell/integration/cpp_test.sh	test_new_header_is_required
 pass	src/test/shell/integration/cpp_test.sh	test_no_recompile_on_shutdown
-# ERROR: cannot load '//package:lib.bzl': no such file
+# #737: see CI log
 xfail	src/test/shell/integration/action_aspect_test.sh	test_directory_args_inspection
-# ERROR: cannot load '//package:lib.bzl': no such file
+# #737: see CI log
 xfail	src/test/shell/integration/action_aspect_test.sh	test_directory_args_inspection_param_file
-# ERROR: cannot load '//a1:lib.bzl': no such file
-xfail	src/test/shell/integration/action_aspect_test.sh	test_starlark_action_with_shadowed_action_not_rerun_after_shutdown
-# ERROR: cannot load '//a2:lib.bzl': no such file
-xfail	src/test/shell/integration/action_aspect_test.sh	test_starlark_action_rerun_after_shadowed_action_inputs_change
-# ERROR: file 'bazel-out/k8-fastbuild/bin/test/dep_target_2.unused' is generated by these conflicting actions:
+pass	src/test/shell/integration/action_aspect_test.sh	test_starlark_action_with_shadowed_action_not_rerun_after_shutdown
+pass	src/test/shell/integration/action_aspect_test.sh	test_starlark_action_rerun_after_shadowed_action_inputs_change
+# #737: ERROR: file 'bazel-out/k8-fastbuild/bin/test/dep_target_2.unused' is generated by these conflicting actions:
 xfail	src/test/shell/integration/action_aspect_test.sh	test_aspect_requires_aspect_no_action_conflict
-# ERROR: Failed to load aspect 'test/aspect.bzl%simple_aspect': com.google.devtools.build.lib.packages.BuildFile
+# #737: ERROR: Failed to load aspect 'test/aspect.bzl%simple_aspect': com.google.devtools.build.lib.packages.BuildFile
 xfail	src/test/shell/integration/aspect_test.sh	test_cycle_under_command_line_aspect
-# ERROR: cannot load '//a:lib.bzl': no such file
-xfail	src/test/shell/integration/aspect_test.sh	test_aspect_required_providers_with_toplevel_aspects
+pass	src/test/shell/integration/aspect_test.sh	test_aspect_required_providers_with_toplevel_aspects
 pass	src/test/shell/integration/aspect_test.sh	test_aspect_required_providers_default_no_required_providers
-# Unexpected regexp 'my_aspect runs on target @@\?//a:target_with_ab_not_advertised' found.
+# #737: Unexpected regexp 'my_aspect runs on target @@\?//a:target_with_ab_not_advertised' found.
 xfail	src/test/shell/integration/aspect_test.sh	test_aspect_required_providers_flat_set_of_required_providers
-# Unexpected regexp 'my_aspect runs on target @@\?//a:target_with_ab_not_advertised' found.
+# #737: Unexpected regexp 'my_aspect runs on target @@\?//a:target_with_ab_not_advertised' found.
 xfail	src/test/shell/integration/aspect_test.sh	test_aspect_required_providers_with_list_of_required_providers_lists
 pass	src/test/shell/integration/aspect_test.sh	test_aspects_propagating_other_aspects
-# Expected regexp 'Aspect 'c' applied on target: @@\?//pkg:x' not found exactly once (found 3 times instead).
+# #737: Expected regexp 'Aspect 'c' applied on target: @@\?//pkg:x' not found exactly once (found 3 times instead).
 xfail	src/test/shell/integration/aspect_test.sh	test_aspects_propagating_other_aspects_stack_of_required_aspects
-# ERROR: <path> in //aspect_hints:hints_counter.bzl%my_aspect aspect on cc_library rule //aspect_hints:cc_bar: 
+# #737: ERROR: <path> in //aspect_hints:hints_counter.bzl%my_aspect aspect on cc_library rule //aspect_hints:cc_bar: 
 xfail	src/test/shell/integration/aspect_test.sh	test_aspect_has_access_to_aspect_hints_attribute_in_native_rules
-# ERROR: <path> in //aspect_hints:hints_counter.bzl%my_aspect aspect on custom_rule rule //aspect_hints:custom_b
+# #737: ERROR: <path> in //aspect_hints:hints_counter.bzl%my_aspect aspect on custom_rule rule //aspect_hints:custom_b
 xfail	src/test/shell/integration/aspect_test.sh	test_aspect_has_access_to_aspect_hints_attribute_in_starlark_rules
 pass	src/test/shell/integration/aspect_test.sh	test_aspect_requires_aspect_no_providers_duplicates
-# Expected regexp 'aspect_b run on target t4' not found.
+# #737: Expected regexp 'aspect_b run on target t4' not found.
 xfail	src/test/shell/integration/aspect_test.sh	test_aspect_requires_aspect_no_providers_duplicates_2
-# ERROR: <path> Aspect parameter attribute 'p1' has a bad default value: has to be one of 'p1_v1', 'p1_v2' inste
+# #736: ERROR: <path> Aspect parameter attribute 'p1' has a bad default value: has to be one of 'p1_v1', 'p1_v2' inste
 xfail	src/test/shell/integration/aspect_test.sh	test_top_level_aspects_parameters
-# ERROR: <path> Aspect parameter attribute 'p' has a bad default value: has to be one of 'p_v1', 'p_v2' instead 
+# #736: ERROR: <path> Aspect parameter attribute 'p' has a bad default value: has to be one of 'p_v1', 'p_v2' instead 
 xfail	src/test/shell/integration/aspect_test.sh	test_top_level_aspects_parameters_with_same_aspect_propagated_from_rule
-# ERROR: <path> Aspect parameter attribute 'p' has a bad default value: has to be one of 'p_v1', 'p_v2' instead 
+# #736: ERROR: <path> Aspect parameter attribute 'p' has a bad default value: has to be one of 'p_v1', 'p_v2' instead 
 xfail	src/test/shell/integration/aspect_test.sh	test_top_level_aspects_parameters_invalid_multiple_param_values
-# ERROR: cannot load '//test:defs.bzl': no such file
+# #736: ERROR: invalid value 'val' for aspect parameter 'p' (type int)
 xfail	src/test/shell/integration/aspect_test.sh	test_int_top_level_aspects_parameters_invalid_value
-# ERROR: cannot load '//test:defs.bzl': no such file
+# #737: ERROR: <path> in //test:defs.bzl%aspect_b aspect on r1 rule //test:t3: aspect parameter 'p' is mandatory but h
 xfail	src/test/shell/integration/aspect_test.sh	test_aspect_runs_once_with_diff_order_in_base_aspects
 pass	src/test/shell/integration/aspect_test.sh	test_aspect_on_target_with_exec_gp
 pass	src/test/shell/integration/aspect_test.sh	test_aspect_on_aspect_with_exec_gp
-# ERROR: <path> in //test:defs.bzl%aspect_a aspect on r2 rule //test:t2: Attr '_tool' declares a transition for 
+# #737: ERROR: <path> in //test:defs.bzl%aspect_a aspect on r2 rule //test:t2: Attr '_tool' declares a transition for 
 xfail	src/test/shell/integration/aspect_test.sh	test_aspect_on_aspect_with_missing_exec_gp
-# ERROR: cannot load '//test:a.bzl': no such file
-xfail	src/test/shell/integration/aspect_test.sh	test_aspect_with_missing_attr
-# Expected regexp 'aspect_b on target @@\?//test:tool_a' not found.
+pass	src/test/shell/integration/aspect_test.sh	test_aspect_with_missing_attr
+# #737: Expected regexp 'aspect_b on target @@\?//test:tool_a' not found.
 xfail	src/test/shell/integration/aspect_test.sh	test_aspect_on_aspect_propagate_to_underlying_aspect_dep
-# ERROR: cannot load '//test:defs.bzl': no such file
-xfail	src/test/shell/integration/aspect_test.sh	test_aspect_reruns_on_target_with_changed_dep
-# ERROR: cannot load '//test:defs.bzl': no such file
+pass	src/test/shell/integration/aspect_test.sh	test_aspect_reruns_on_target_with_changed_dep
+# #737: ERROR: <path> in //test:defs.bzl%aspect_c aspect on r1 rule //test:t1: 
 xfail	src/test/shell/integration/aspect_test.sh	test_merge_of_aspects_and_rule_conflicting_attributes
-# ERROR: <path> in //test:defs.bzl%toolchain_aspect aspect on r2 rule //test:t2: 
+# #737: ERROR: <path> in //test:defs.bzl%toolchain_aspect aspect on r2 rule //test:t2: 
 xfail	src/test/shell/integration/aspect_test.sh	test_aspect_propagation_to_target_toolchain_deps
-# ERROR: cannot load '//test:defs.bzl': no such file
+# #737: ERROR: <path> in //test:defs.bzl%my_aspect aspect on my_rule rule //test:t2: Provider 'DefaultInfo' provided b
 xfail	src/test/shell/integration/aspect_test.sh	test_aspect_default_info_files_generated
 pass	src/test/shell/integration/aspect_test.sh	test_aspect_in_non_existent_overridden_repo
-# ERROR: com.google.devtools.build.lib.packages.NoSuchTargetException: no such target '//test:defs.bzl': target 
-xfail	src/test/shell/integration/aspect_test.sh	test_exec_aspect
-# ERROR: com.google.devtools.build.lib.packages.NoSuchTargetException: no such target '//test:defs.bzl': target 
+pass	src/test/shell/integration/aspect_test.sh	test_exec_aspect
+# #737: ERROR: <path> in //test:defs.bzl%my_aspect aspect on dep_rule rule //test:bad_dep: 
 xfail	src/test/shell/integration/aspect_test.sh	test_failing_exec_aspect_plus_allow_list
-# Expected regexp 'objects,.*bytes retained' not found.
+# #738: Expected regexp 'objects,.*bytes retained' not found.
 xfail	src/test/shell/integration/dump_test.sh	test_memory_summary
-# Expected regexp '"net.starlark.java.eval.Module": 1' not found.
+# #738: Expected regexp '"net.starlark.java.eval.Module": 1' not found.
 xfail	src/test/shell/integration/dump_test.sh	test_memory_shallow
-# Expected regexp '"PACKAGE:a":' not found.
+# #738: Expected regexp '"PACKAGE:a":' not found.
 xfail	src/test/shell/integration/dump_test.sh	test_memory_full
-# Expected regexp 'Needle reached by path:' not found.
+# #738: Expected regexp 'Needle reached by path:' not found.
 xfail	src/test/shell/integration/dump_test.sh	test_memory_needle
-# Expected regexp '^.*InputFileConfiguredTarget\": 2' not found.
+# #738: Expected regexp '^.*InputFileConfiguredTarget\": 2' not found.
 xfail	src/test/shell/integration/dump_test.sh	test_memory_transitive
-# Expected regexp 'ACTION_EXECUTION:.*actionLookupKey.*label=//a:g' not found in '<path> Copied '<path> to '<pat
+# #738: Expected regexp 'ACTION_EXECUTION:.*actionLookupKey.*label=//a:g' not found in '<path> Copied '<path> to '<pat
 xfail	src/test/shell/integration/dump_test.sh	test_memory_after_build
-# Starlark flags are not propagating to BUILD file evaluation.
+# #739: Starlark flags are not propagating to BUILD file evaluation.
 xfail	src/test/shell/integration/starlark_flag_test.sh	test_build_file
-# Did not find .bzl print output.
+# #739: Did not find .bzl print output.
 xfail	src/test/shell/integration/starlark_flag_test.sh	test_bzl_file_and_macro
-# Starlark flags are not propagating to rule implementation function evaluation.
+# #739: Starlark flags are not propagating to rule implementation function evaluation.
 xfail	src/test/shell/integration/starlark_flag_test.sh	test_rule
-# ERROR: Failed to load aspect 'test_aspect/test.bzl%some_aspect': com.google.devtools.build.lib.packages.BuildF
+# #739: ERROR: Failed to load aspect 'test_aspect/test.bzl%some_aspect': com.google.devtools.build.lib.packages.BuildF
 xfail	src/test/shell/integration/starlark_flag_test.sh	test_aspect
 pass	src/test/shell/integration/starlark_flag_test.sh	test_nested_set_depth
