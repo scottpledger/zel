@@ -15,7 +15,7 @@
 //! `config` (`ConfigCommand` + `ConfigCommandOutputFormatter`): lists the configurations in the
 //! Skyframe graph, dumps one (`config <hash>`) or diffs two.
 
-use crate::{writeln_bytes, BlazeRuntime};
+use crate::{writeln_bytes, ServerRuntime};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use zel_options::ParsedCommandOptions;
@@ -167,7 +167,7 @@ fn json_config(c: &ConfigForOutput) -> String {
     )
 }
 
-impl BlazeRuntime {
+impl ServerRuntime {
     fn find_configurations(&self) -> Vec<ConfigForOutput> {
         let mut registered = zel_analysis::registered_configurations();
         if let Some(prev) = self

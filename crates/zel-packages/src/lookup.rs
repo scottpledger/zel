@@ -139,7 +139,7 @@ pub trait RepoResolver: Send + Sync {
 
 /// A per-runtime holder for the external repository resolver of the command currently running.
 ///
-/// Cloning shares the slot. The server owns one slot per `BlazeRuntime` and installs the
+/// Cloning shares the slot. The server owns one slot per `ServerRuntime` and installs the
 /// command's resolver (Bzlmod: fetch-on-demand into `<output_base>/external`) before the command
 /// runs; Skyframe functions registered for that runtime read it, so independent runtimes in one
 /// process never observe each other's resolver.

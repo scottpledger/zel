@@ -3005,7 +3005,7 @@ impl BuildObserver {
                         format!("Error while writing profile file: {e}"),
                     ));
                 } else {
-                    // `BlazeRuntime.initProfiler`: the name follows the compression.
+                    // `ServerRuntime.initProfiler`: the name follows the compression.
                     let name = if *gz {
                         "command.profile.gz"
                     } else {
@@ -3221,7 +3221,10 @@ impl BuildObserver {
             let now_ms = zel_events::now_millis();
             for (r, memory_kb) in &rows {
                 let mut wm = Msg::new("build_event_stream.BuildMetrics.WorkerMetrics");
-                wm.set_uint("worker_ids", r.worker_id);
+                // Repeated: one id per `WorkerProxy` of a multiplex process.
+                for id in &r.worker_ids {
+                    wm.set_uint("worker_ids", *id);
+                }
                 wm.set_uint("process_id", r.pid as u64);
                 wm.set_str("mnemonic", r.mnemonic.clone());
                 wm.set_bool("is_multiplex", r.multiplex);
@@ -4105,7 +4108,7 @@ mod tests {
         assert_ne!(config_id("k8", "opt"), config_id("k8", "dbg"));
     }
 
-    fn runtime(root: &std::path::Path, ws: &std::path::Path) -> crate::BlazeRuntime {
+    fn runtime(root: &std::path::Path, ws: &std::path::Path) -> crate::ServerRuntime {
         use zel_vfs::LocalFileSystem;
         let fs: Arc<dyn FileSystem> = Arc::new(LocalFileSystem::default());
         let dirs = crate::ServerDirectories {
@@ -4114,10 +4117,10 @@ mod tests {
             install_base: PathFragment::create(root.join("ib").to_str().unwrap()),
             output_user_root: PathFragment::create(root.join("ur").to_str().unwrap()),
         };
-        crate::BlazeRuntime::new(dirs, fs, 1)
+        crate::ServerRuntime::new(dirs, fs, 1)
     }
 
-    fn run(rt: &crate::BlazeRuntime, args: &[&str]) -> (i32, String, String) {
+    fn run(rt: &crate::ServerRuntime, args: &[&str]) -> (i32, String, String) {
         let req = zel_proto::command_server::RunRequest {
             cookie: "c".into(),
             arg: args.iter().map(|a| a.as_bytes().to_vec()).collect(),

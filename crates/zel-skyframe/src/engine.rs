@@ -323,7 +323,7 @@ impl EvaluationResult {
     }
 
     pub fn get<T: SkyValue>(&self, key: &SkyKey) -> Option<&T> {
-        self.values.get(key)?.as_any().downcast_ref::<T>()
+        self.values.get(key)?.downcast_ref::<T>()
     }
 }
 
@@ -514,6 +514,7 @@ pub struct ChangeLog {
 
 /// Result of [`InMemoryMemoizingEvaluator::focus`] (`SkyframeFocuser`).
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
+#[must_use]
 pub struct FocusResult {
     /// Active leaves and everything that transitively depends on them (kept in full).
     pub working_set: Vec<SkyKey>,

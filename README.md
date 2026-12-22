@@ -10,7 +10,7 @@ Zel is organized as a Rust workspace under `crates/` (one crate per row below). 
 | :--- | :--- |
 | `zel-proto` | Protobuf wire codecs (`CommandServer`, `FailureDetails`, BEP, REAPI v2, exec log) and gRPC framing |
 | `zel-util` | Hashing, exit codes, platform utilities, JSON, archive/jar/class-file helpers |
-| `zel-vfs` | `PathFragment`, `RootedPath`, `FileSystem` trait and implementations, digest utilities |
+| `zel-vfs` | `PathFragment`, `RootedPath`, `ExecPath`, `RootRelativePath`, `FileSystem` trait and implementations, digest utilities |
 | `zel-events` | `Reporter`/`EventBus`, terminal UI, Build Event Protocol, exec-log writers and profiler events |
 | `zel-cmdline` | `RepositoryName`, `PackageIdentifier`, `Label`, repository mapping and `TargetPattern` parsing |
 | `zel-options` | Startup and command option framework (flag tables generated from Bazel 9.3.2), `.bazelrc` processing, canonicalization, invocation policy |

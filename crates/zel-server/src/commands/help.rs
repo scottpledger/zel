@@ -16,7 +16,7 @@
 //! every topic, with option documentation generated from the option definitions.
 
 use super::{expand_product, info, product_name, COMMANDS};
-use crate::{writeln_bytes, BlazeRuntime};
+use crate::{writeln_bytes, ServerRuntime};
 use std::collections::HashSet;
 use std::fmt::Write as _;
 use zel_options::{
@@ -1255,7 +1255,7 @@ fn everything_as_html() -> String {
     result.replace("%{product}", product_name())
 }
 
-impl BlazeRuntime {
+impl ServerRuntime {
     /// `HelpCommand.exec`.
     pub(crate) fn cmd_help(
         &self,

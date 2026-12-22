@@ -55,6 +55,25 @@ pub type StarlarkTransitionBaseline = Option<(
     Option<Vec<String>>,
 )>;
 
+/// Whether the source configuration of an exec configuration was test-trimmed.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SourceTrimming {
+    /// Derive it from the options (trimmed unless `keep_test_exec`).
+    Inferred,
+    Trimmed,
+    Untrimmed,
+}
+
+impl From<bool> for SourceTrimming {
+    fn from(trimmed: bool) -> Self {
+        if trimmed {
+            Self::Trimmed
+        } else {
+            Self::Untrimmed
+        }
+    }
+}
+
 /// Key identifying a `BuildConfigurationValue` in Skyframe.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct BuildConfigurationKey {
@@ -690,7 +709,7 @@ impl BuildConfigurationKey {
             .is_some_and(|d| d.eq_ignore_ascii_case("full_hash"))
         {
             self.exec_platform_suffix = self
-                .untrimmed_options_for(Some(source_trimmed))
+                .untrimmed_options_for(SourceTrimming::from(source_trimmed))
                 .get("platform_suffix")
                 .map(build_options::ConfigValue::display);
         }
@@ -1383,12 +1402,12 @@ impl BuildConfigurationKey {
     /// test-capable target configuration (all fragments incl. `TestOptions`); for exec
     /// configurations the result of the exec transition (already test-trimmed).
     pub fn untrimmed_build_options(&self) -> build_options::BuildOptions {
-        self.untrimmed_options_for(None)
+        self.untrimmed_options_for(SourceTrimming::Inferred)
     }
 
     /// [`untrimmed_build_options`](Self::untrimmed_build_options); `source_trimmed` overrides whether
     /// an exec configuration's source was test-trimmed (default: it was unless `keep_test_exec`).
-    fn untrimmed_options_for(&self, source_trimmed: Option<bool>) -> build_options::BuildOptions {
+    fn untrimmed_options_for(&self, source_trimmed: SourceTrimming) -> build_options::BuildOptions {
         use build_options::{find_option, BuildOptions, ConfigValue};
         let host_cpu = build_options::auto_host_cpu();
         let mut o = BuildOptions::defaults(host_cpu);
@@ -1560,12 +1579,16 @@ impl BuildConfigurationKey {
             // The source configuration is test-trimmed unless the exec transition applies directly
             // to a test target's attribute (`TestTrimmingTransition` runs after the exec transition
             // on the exec result, so `full_hash` covers the source's trimming state).
-            let source_trimmed = source_trimmed.unwrap_or_else(|| {
-                !self.keep_test_exec
-                    && o.get("trim_test_configuration")
-                        .map(build_options::ConfigValue::display)
-                        != Some("false".into())
-            });
+            let source_trimmed = match source_trimmed {
+                SourceTrimming::Trimmed => true,
+                SourceTrimming::Untrimmed => false,
+                SourceTrimming::Inferred => {
+                    !self.keep_test_exec
+                        && o.get("trim_test_configuration")
+                            .map(build_options::ConfigValue::display)
+                            != Some("false".into())
+                }
+            };
             let mut e = o.exec_trimmed(&platform, source_trimmed);
             for (name, raw) in &self.post_exec {
                 if let Some((_, opt)) = find_option(name) {

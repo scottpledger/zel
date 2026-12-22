@@ -561,6 +561,7 @@ impl<'a, 'b> Walker<'a, 'b> {
 
 /// Result of a glob: matches, plus per-include-pattern emptiness for `allow_empty` checking.
 #[derive(Debug)]
+#[must_use]
 pub struct GlobResult {
     pub matches: Vec<String>,
     /// Include patterns that matched nothing (before applying `exclude`).

@@ -1936,7 +1936,7 @@ fn dispatch_object_inner(
         ));
     }
     if kind == "wasm_module" {
-        let entry = id.parse::<usize>().ok().and_then(|i| rt.get_wasm_module(i));
+        let entry = id.parse::<usize>().ok().and_then(|i| rt.wasm_module(i));
         return match (member, entry) {
             ("path", Some(e)) => Ok(e.path),
             (_, None) => err("invalid wasm_module"),
@@ -1946,7 +1946,7 @@ fn dispatch_object_inner(
         };
     }
     if kind == "wasm_exec_result" {
-        let r = id.parse::<usize>().ok().and_then(|i| rt.get_wasm_result(i));
+        let r = id.parse::<usize>().ok().and_then(|i| rt.wasm_result(i));
         return match (member, r) {
             ("return_code", Some((c, _, _))) => Ok(int_value(c)),
             ("output", Some((_, o, _))) => Ok(str_value(o)),
@@ -1959,7 +1959,7 @@ fn dispatch_object_inner(
     }
     if kind == "exec_result" {
         let idx: usize = id.parse().unwrap_or(usize::MAX);
-        let Some((code, stdout, stderr)) = rt.get_exec_result(idx) else {
+        let Some((code, stdout, stderr)) = rt.exec_result(idx) else {
             return err("invalid exec_result");
         };
         return match member {
@@ -2984,7 +2984,7 @@ fn dispatch_object_inner(
                     let entry = id
                         .parse::<usize>()
                         .ok()
-                        .and_then(|i| rt.get_wasm_module(i))
+                        .and_then(|i| rt.wasm_module(i))
                         .ok_or_else(|| StarlarkError("invalid wasm_module".into()))?;
                     ((*entry.module).clone(), entry.allocate_fn)
                 }

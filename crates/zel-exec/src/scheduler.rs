@@ -29,6 +29,7 @@ pub struct CriticalPathEntry {
 }
 
 #[derive(Debug)]
+#[must_use]
 pub struct ScheduleResult {
     /// One entry per *unique* action (deduplicated by first output), in input order.
     pub actions: Vec<ActionResult>,

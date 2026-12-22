@@ -1766,6 +1766,7 @@ dependencies = [
  "hex",
  "libc",
  "md-5",
+ "percent-encoding",
  "sha1",
  "sha2",
  "thiserror",

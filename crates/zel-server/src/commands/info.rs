@@ -16,7 +16,7 @@
 //! hidden/requires-workspace flags, ordering, `--show_make_env` and key validation.
 
 use super::{not_in_workspace_message, product_name};
-use crate::{writeln_bytes, BlazeRuntime};
+use crate::{writeln_bytes, ServerRuntime};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use zel_options::ParsedCommandOptions;
@@ -378,7 +378,7 @@ fn build_language_proto() -> Vec<u8> {
     out
 }
 
-impl BlazeRuntime {
+impl ServerRuntime {
     pub(crate) fn in_workspace(&self) -> bool {
         !self.dirs.workspace_dir.path_string().is_empty()
     }

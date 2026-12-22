@@ -14,7 +14,7 @@
 
 //! `version` (`VersionCommand` + `BlazeVersionInfo`) and `shutdown` (`ShutdownCommand`).
 
-use crate::{build_label, version_product_prefix, writeln_bytes, BlazeRuntime};
+use crate::{build_label, version_product_prefix, writeln_bytes, ServerRuntime};
 use std::sync::atomic::Ordering;
 use zel_options::ParsedCommandOptions;
 use zel_util::ExitCode;
@@ -76,7 +76,7 @@ pub fn ctime(ts: i64) -> String {
     )
 }
 
-impl BlazeRuntime {
+impl ServerRuntime {
     /// `VersionCommand.exec`.
     pub(crate) fn cmd_version(
         &self,

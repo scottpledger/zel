@@ -30,6 +30,7 @@ pub mod digest_utils;
 pub mod fs_utils;
 pub mod path_encoding;
 pub mod syscall_cache;
+pub mod typed_paths;
 
 pub use digest_utils::*;
 pub use fs_utils::{
