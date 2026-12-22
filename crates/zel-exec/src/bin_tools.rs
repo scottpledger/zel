@@ -241,10 +241,7 @@ mod tests {
             .atomically_write_to(&out_file, DigestFunction::Sha256)
             .unwrap();
         assert_eq!(std::fs::read(&out_file).unwrap(), b"sub-bytes");
-        assert_eq!(
-            dig,
-            inp.metadata(DigestFunction::Sha256).unwrap().digest
-        );
+        assert_eq!(dig, inp.metadata(DigestFunction::Sha256).unwrap().digest);
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
