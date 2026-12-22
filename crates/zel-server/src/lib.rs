@@ -6793,18 +6793,15 @@ genrule(
         assert_eq!(code, 0, "{err}");
         let (code, out, _) = run(&rt, &["dump", "--memory=full,count"]);
         assert_eq!(code, 0);
-        assert!(
-            out.lines().any(|l| l
-                .trim_start()
-                .chars()
-                .next()
-                .is_some_and(|c| c.is_ascii_digit())),
-            "{out}"
-        );
-        let (_, needle, _) = run(&rt, &["dump", "--memory=full,count,needle=no-such-key"]);
-        assert!(needle.trim().is_empty(), "{needle}");
+        // `SkyframeMemoryDumper.dumpFull`: a JSON map keyed by canonical node names.
+        assert!(out.trim_start().starts_with('{'), "{out}");
+        assert!(out.contains("\"PACKAGE:src\": {"), "{out}");
+        // A needle only prints the paths that reach it (to stderr); the dump is unchanged.
+        let (_, needle, err) = run(&rt, &["dump", "--memory=full,count,needle=no-such-class"]);
+        assert!(needle.contains("\"PACKAGE:src\": {"), "{needle}");
+        assert!(!err.contains("Needle reached by path:"), "{err}");
         let (_, bytes, _) = run(&rt, &["dump", "--memory=full,bytes"]);
-        assert!(!bytes.trim().is_empty());
+        assert!(bytes.contains("\"PACKAGE:src\": {"), "{bytes}");
     }
 
     #[test]

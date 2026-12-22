@@ -124,17 +124,25 @@ struct Obj {
     parent: Option<usize>,
 }
 
-/// `SkyKey.getCanonicalName()`: Bazel's function name for package nodes is `PACKAGE` and the
-/// package is printed repository-less for the main repository (`PACKAGE:a`).
+/// `SkyKey.getCanonicalName()` (`<function>:<argument>`). Package nodes use Bazel's `PACKAGE`
+/// function name and print the package repository-less for the main repository
+/// (`PACKAGE:a`); keys whose argument is not a file path print it without zel's display
+/// brackets. Path-based keys keep their display form.
 pub(crate) fn canonical_name(key: &SkyKey) -> String {
     let s = key.to_string();
-    if let Some(arg) = s
-        .strip_prefix("PACKAGE_LOAD:[")
-        .and_then(|r| r.strip_suffix(']'))
-    {
-        return format!("PACKAGE:{}", arg.strip_prefix("//").unwrap_or(arg));
+    let Some((function, arg)) = s.split_once(":[") else {
+        return s;
+    };
+    let Some(arg) = arg.strip_suffix(']') else {
+        return s;
+    };
+    match function {
+        "PACKAGE_LOAD" | "PACKAGE" => {
+            format!("PACKAGE:{}", arg.strip_prefix("//").unwrap_or(arg))
+        }
+        "FILE_STATE" | "FILE" | "DIRECTORY_LISTING_STATE" => s,
+        _ => format!("{function}:{arg}"),
     }
-    s
 }
 
 fn value_class(function: &SkyFunctionName) -> String {
@@ -155,7 +163,7 @@ fn value_class(function: &SkyFunctionName) -> String {
 /// The objects of one node, in discovery order (parents before children).
 fn node_objects(key: &SkyKey, value: &dyn std::any::Any, debug_len: usize) -> Vec<Obj> {
     let function = key.function_name();
-    if function == SkyFunctionName::PACKAGE_LOAD {
+    if function == SkyFunctionName::PACKAGE_LOAD || function == SkyFunctionName::PACKAGE {
         let mut objs = vec![Obj {
             class: format!("{SKYFRAME}.PackageValue"),
             bytes: 16,
@@ -163,7 +171,12 @@ fn node_objects(key: &SkyKey, value: &dyn std::any::Any, debug_len: usize) -> Ve
         }];
         let pkg = value
             .downcast_ref::<PackageLoadValue>()
-            .and_then(|v| v.0.as_ref().ok());
+            .and_then(|v| v.0.as_ref().ok())
+            .or_else(|| {
+                value
+                    .downcast_ref::<zel_skyframe::PackageValue>()
+                    .and_then(|v| v.package.as_ref())
+            });
         let Some(pkg) = pkg else {
             return objs;
         };
@@ -266,13 +279,15 @@ pub(crate) fn dump(
     functions: &[SkyFunctionName],
     mode: &MemoryMode,
 ) -> Result<MemoryDump, String> {
-    let nodes: Vec<(SkyKey, std::sync::Arc<dyn zel_skyframe::SkyValue>)> = ev
+    let mut nodes: Vec<(SkyKey, std::sync::Arc<dyn zel_skyframe::SkyValue>)> = ev
         .snapshot_values(functions)
         .into_iter()
         .filter(|(k, _)| {
             mode.report_precomputed || k.function_name() != SkyFunctionName::PRECOMPUTED
         })
         .collect();
+    // The snapshot is unordered; a stable order keeps the output deterministic.
+    nodes.sort_by_key(|(k, _)| k.to_string());
     let objects_of = |k: &SkyKey, v: &std::sync::Arc<dyn zel_skyframe::SkyValue>| {
         node_objects(k, v.as_any(), format!("{v:?}").len())
     };
@@ -304,7 +319,18 @@ pub(crate) fn dump(
             for o in &objs {
                 st.add(o);
             }
-            per_node.insert(canonical_name(k), st);
+            // A package can be both a `PACKAGE` and a `PACKAGE_LOAD` node here; Bazel has one
+            // `PACKAGE` node, so the more complete of the two is reported.
+            match per_node.entry(canonical_name(k)) {
+                std::collections::btree_map::Entry::Vacant(e) => {
+                    e.insert(st);
+                }
+                std::collections::btree_map::Entry::Occupied(mut e) => {
+                    if st.objects > e.get().objects {
+                        e.insert(st);
+                    }
+                }
+            }
         }
         let mut out = String::from("{");
         for (i, (name, st)) in per_node.iter().enumerate() {
@@ -338,10 +364,16 @@ pub(crate) fn dump(
         SubjectType::Package => {
             format!("PACKAGE:{}", subject.strip_prefix("//").unwrap_or(&subject))
         }
-        SubjectType::StarlarkModule => format!("BZL_LOAD:[{subject}]"),
-        SubjectType::ConfiguredTarget => format!("CONFIGURED_TARGET:[{subject}]"),
+        SubjectType::StarlarkModule => format!("BZL_LOAD:{subject}"),
+        SubjectType::ConfiguredTarget => format!("CONFIGURED_TARGET:{subject}"),
     };
-    let Some(root) = nodes.iter().find(|(k, _)| canonical_name(k) == wanted) else {
+    // Prefer the candidate that models the most objects (a package can be both a `PACKAGE`
+    // and a `PACKAGE_LOAD` node here).
+    let Some(root) = nodes
+        .iter()
+        .filter(|(k, _)| canonical_name(k) == wanted)
+        .max_by_key(|(k, v)| objects_of(k, v).len())
+    else {
         return Err("The requested node is not present".to_string());
     };
     // Transitive closure for `transitive`; the node itself otherwise (a shallow dump excludes
@@ -395,4 +427,43 @@ pub(crate) fn dump(
         stdout: out,
         stderr,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zel_cmdline::PackageIdentifier;
+
+    #[test]
+    fn package_nodes_share_bazels_canonical_name() {
+        let pkg = PackageIdentifier::create_in_main_repo("a").unwrap();
+        assert_eq!(canonical_name(&SkyKey::Package(pkg.clone())), "PACKAGE:a");
+        assert_eq!(
+            canonical_name(&SkyKey::PackageLoad(pkg.clone())),
+            "PACKAGE:a"
+        );
+        assert_eq!(
+            canonical_name(&SkyKey::PackageLookup(pkg)),
+            "PACKAGE_LOOKUP://a"
+        );
+    }
+
+    #[test]
+    fn memory_words_follow_the_converter() {
+        let m = MemoryMode::parse("deep,summary:package://a").unwrap();
+        assert_eq!(m.subject, Some((SubjectType::Package, "//a".to_string())));
+        assert!(MemoryMode::parse("full,count").unwrap().subject.is_none());
+        assert_eq!(
+            MemoryMode::parse("shallow,count").unwrap_err(),
+            "Should be in the form: <flags>:<node type>:<node>"
+        );
+        assert_eq!(
+            MemoryMode::parse("count:package://a").unwrap_err(),
+            "No collection type specified"
+        );
+        assert_eq!(
+            MemoryMode::parse("deep:package://a").unwrap_err(),
+            "No display mode specified"
+        );
+    }
 }
