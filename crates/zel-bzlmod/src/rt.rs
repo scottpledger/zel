@@ -910,7 +910,7 @@ impl Rt {
         st.wasm_modules.len() - 1
     }
 
-    pub fn get_wasm_module(&self, idx: usize) -> Option<WasmModuleEntry> {
+    pub fn wasm_module(&self, idx: usize) -> Option<WasmModuleEntry> {
         self.state.lock().unwrap().wasm_modules.get(idx).cloned()
     }
 
@@ -920,7 +920,7 @@ impl Rt {
         st.wasm_results.len() - 1
     }
 
-    pub fn get_wasm_result(&self, idx: usize) -> Option<(i64, String, String)> {
+    pub fn wasm_result(&self, idx: usize) -> Option<(i64, String, String)> {
         self.state.lock().unwrap().wasm_results.get(idx).cloned()
     }
 
@@ -930,7 +930,7 @@ impl Rt {
         st.exec_results.len() - 1
     }
 
-    pub fn get_exec_result(&self, idx: usize) -> Option<(i32, Vec<u8>, Vec<u8>)> {
+    pub fn exec_result(&self, idx: usize) -> Option<(i32, Vec<u8>, Vec<u8>)> {
         let st = self.state.lock().unwrap();
         st.exec_results.get(idx).cloned()
     }

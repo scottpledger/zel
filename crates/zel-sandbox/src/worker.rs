@@ -1344,8 +1344,8 @@ fn hardened_command(
         mounts.push((target.clone(), source.clone()));
     }
     if !h.inaccessible_paths.is_empty() {
-        let file = crate::linux::get_inaccessible_helper_file(base).map_err(|e| e.to_string())?;
-        let dir = crate::linux::get_inaccessible_helper_dir(base).map_err(|e| e.to_string())?;
+        let file = crate::linux::inaccessible_helper_file(base).map_err(|e| e.to_string())?;
+        let dir = crate::linux::inaccessible_helper_dir(base).map_err(|e| e.to_string())?;
         for p in &h.inaccessible_paths {
             // Follows symlinks: bind-mount validation sees the target's type.
             let is_dir = std::fs::metadata(p).is_ok_and(|m| m.is_dir());
