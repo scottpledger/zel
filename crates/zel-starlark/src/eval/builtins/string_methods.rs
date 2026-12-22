@@ -75,9 +75,12 @@ pub fn eval_string_method_in(
             }
         }
         "elems" => {
+            // Bazel strings are raw byte sequences internally (Latin-1 chars carrying the UTF-8
+            // bytes), so `elems()` yields one 1-byte string per UTF-8 byte; code such as
+            // aspect_tools_telemetry's `sha1.bzl` relies on `ord(c) < 256` for every element.
             let elems: Vec<Value> = s
-                .encode_utf16()
-                .map(|u| Value::String(String::from_utf16_lossy(&[u])))
+                .bytes()
+                .map(|b| Value::String(char::from(b).to_string()))
                 .collect();
             let mut list = StarlarkList::new_in(elems, Arc::clone(mutability));
             list.freeze();
