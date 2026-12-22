@@ -161,6 +161,7 @@ pub struct ActionFailure {
 
 /// Builder for execution configuration (`ExecutorBuilder.java`).
 #[derive(Debug, Clone, Default)]
+#[must_use]
 pub struct ExecutorBuilder {
     action_execution_salt: Option<String>,
 }
@@ -187,6 +188,7 @@ impl ExecutorBuilder {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[must_use]
 pub struct ActionExecutionOutcome {
     pub cache_hit: bool,
     pub exit_code: i32,

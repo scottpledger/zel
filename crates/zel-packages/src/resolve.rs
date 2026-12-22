@@ -214,6 +214,7 @@ pub struct PackageErrors {
 
 /// Result of resolving a list of (signed) target patterns.
 #[derive(Debug, Default)]
+#[must_use]
 pub struct ResolveOutcome {
     /// Resolved targets in first-seen order, duplicates removed, negative patterns subtracted.
     pub targets: Vec<Target>,

@@ -953,6 +953,7 @@ pub fn parse_args(program: &str, args: &[String]) -> Result<ProcessWrapperOption
 /// --stderr=P, --stats=P, --graceful_sigterm, args...]` (durations are whole seconds, like
 /// `Duration.toSeconds()`).
 #[derive(Debug, Clone, Default)]
+#[must_use]
 pub struct CommandLineBuilder {
     pub wrapper: String,
     pub args: Vec<String>,
