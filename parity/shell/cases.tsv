@@ -195,7 +195,7 @@ pass	src/test/shell/integration/aquery_test.sh	test_aquery_include_template_subs
 pass	src/test/shell/integration/aquery_test.sh	test_aquery_multiple_expand_templates
 pass	src/test/shell/integration/aquery_test.sh	test_starlark_action_with_reqs_has_deterministic_action_key
 # #742: aquery text output omits the ExecutionInfo line for exec_properties
-xfail	src/test/shell/integration/aquery_test.sh	test_execution_info
+pass	src/test/shell/integration/aquery_test.sh	test_execution_info
 pass	src/test/shell/integration/aquery_test.sh	test_unicode_text
 pass	src/test/shell/integration/aquery_test.sh	test_file_write
 pass	src/test/shell/integration/aquery_test.sh	test_file_write_is_executable
