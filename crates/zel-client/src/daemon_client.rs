@@ -268,6 +268,7 @@ fn try_fcntl_lock(fd: i32, exclusive: bool) -> Result<bool, io::Error> {
     };
     #[cfg(target_os = "linux")]
     {
+        // SAFETY: `fcntl(F_OFD_SETLK)` reads the live local `fl` flock struct, whose layout matches the kernel's.
         let rc = unsafe { fcntl(fd, F_OFD_SETLK, &mut fl) };
         if rc == 0 {
             return Ok(true);
@@ -279,6 +280,7 @@ fn try_fcntl_lock(fd: i32, exclusive: bool) -> Result<bool, io::Error> {
             _ => return Err(err),
         }
     }
+    // SAFETY: `fcntl(F_SETLK)` reads the live local `fl` flock struct, whose layout matches the kernel's.
     let rc = unsafe { fcntl(fd, F_SETLK, &mut fl) };
     if rc == 0 {
         return Ok(true);
@@ -378,6 +380,7 @@ fn try_lock_fd(_file: &File, _exclusive: bool) -> Result<bool, io::Error> {
 
 #[cfg(unix)]
 fn current_tty() -> Option<String> {
+    // SAFETY: `ttyname` returns null or a pointer to libc-owned storage; it is null-checked and copied out before any other call can invalidate it.
     unsafe {
         if !zel_util::terminal::isatty(0) {
             return None;
@@ -474,6 +477,7 @@ pub fn acquire_lock(
         #[cfg(unix)]
         if batch_mode {
             use std::os::unix::io::AsRawFd;
+            // SAFETY: `fcntl(F_SETFD)` takes only integers and a fd that `file` keeps open.
             unsafe {
                 let _ = fcntl(file.as_raw_fd(), F_SETFD, 0);
             }
@@ -701,6 +705,7 @@ fn get_directory_stat(path: &Path, mode: u32, check_perms: bool) -> io::Result<(
         if link.uid() != unsafe { geteuid() } {
             return Err(io::Error::from_raw_os_error(13));
         }
+        // SAFETY: `umask` takes and returns plain integers; the second call restores the previous mask.
         let mask = unsafe {
             let m = umask(0o022);
             umask(m);
@@ -1393,6 +1398,7 @@ fn start_server(
     .stdout(Stdio::from(out))
     .stderr(Stdio::from(out2));
     #[cfg(unix)]
+    // SAFETY: The `pre_exec` closure runs between fork and exec and only calls `setsid`/`signal`, which are async-signal-safe.
     unsafe {
         cmd.pre_exec(|| {
             sys::setsid_and_ignore_sighup();
@@ -1500,6 +1506,7 @@ fn product_name() -> String {
 }
 
 /// Result of a `Run` call.
+#[must_use]
 pub struct RunOutcome {
     pub response: RunResponse,
     /// The stream ended without a terminal `finished` message (server died).

@@ -1970,12 +1970,20 @@ impl ServerRuntime {
         for w in resolver.take_warnings() {
             writeln_bytes(stderr, &w);
         }
-        let conflicts = zel_analysis::collect_action_conflicts(
-            reachable
-                .iter()
-                .chain(decorated.iter())
-                .flat_map(|ct| ct.typed_actions.iter()),
-        );
+        // Same-output conflicts reject the later-registered action. Actions already streamed to
+        // the executor (as analyzed when their root was submitted) registered first: they
+        // cannot be unbuilt, so the conflict is resolved against the roots that were still
+        // being analyzed (Bazel's Skymeld likewise lets the root checked first win).
+        let streamed = hook
+            .as_deref()
+            .map(crate::skymeld::RootAnalysisHook::streamed_actions)
+            .unwrap_or_default();
+        let (first, rest): (Vec<_>, Vec<_>) = reachable
+            .iter()
+            .chain(decorated.iter())
+            .flat_map(|ct| ct.typed_actions.iter())
+            .partition(|a| streamed.contains(&a.instance_key()));
+        let conflicts = zel_analysis::collect_action_conflicts(first.into_iter().chain(rest));
         for c in &conflicts {
             report_analysis_error(stderr, &c.conflict.message);
         }

@@ -267,6 +267,144 @@ impl StarlarkDebugOptions {
     }
 }
 
+/// Starlark semantics flags applied while loading (`--experimental_starlark_type_*` etc.).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StarlarkTypeOptions {
+    /// `--experimental_starlark_type_syntax` (default `true`).
+    pub type_syntax: bool,
+    /// `--experimental_starlark_type_checking`.
+    pub type_checking: bool,
+    /// `--incompatible_no_implicit_file_export`.
+    pub no_implicit_file_export: bool,
+}
+
+impl StarlarkTypeOptions {
+    /// Flag names read by [`StarlarkTypeOptions::from_parsed`], for schema checks.
+    pub const FLAGS: &'static [&'static str] = &[
+        "experimental_starlark_type_syntax",
+        "experimental_starlark_type_checking",
+        "incompatible_no_implicit_file_export",
+    ];
+
+    pub fn from_parsed(p: &ParsedCommandOptions) -> Self {
+        Self {
+            type_syntax: p
+                .get_bool("experimental_starlark_type_syntax")
+                .unwrap_or(true),
+            type_checking: p
+                .get_bool("experimental_starlark_type_checking")
+                .unwrap_or(false),
+            no_implicit_file_export: p
+                .get_bool("incompatible_no_implicit_file_export")
+                .unwrap_or(false),
+        }
+    }
+}
+
+/// `--client_cwd`, if set and non-empty.
+pub fn client_cwd(p: &ParsedCommandOptions) -> Option<&str> {
+    p.get_str("client_cwd").filter(|s| !s.is_empty())
+}
+
+/// Build event file flags (`--build_event_{text,binary,json}_file`); empty values read as unset.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct BuildEventFileOptions {
+    /// `--build_event_text_file`.
+    pub text_file: Option<String>,
+    /// `--build_event_binary_file`.
+    pub binary_file: Option<String>,
+    /// `--build_event_json_file`.
+    pub json_file: Option<String>,
+}
+
+impl BuildEventFileOptions {
+    /// Flag names read by [`BuildEventFileOptions::from_parsed`], for schema checks.
+    pub const FLAGS: &'static [&'static str] = &[
+        "build_event_text_file",
+        "build_event_binary_file",
+        "build_event_json_file",
+    ];
+
+    pub fn from_parsed(p: &ParsedCommandOptions) -> Self {
+        let non_empty = |name: &str| {
+            p.get_str(name)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        };
+        Self {
+            text_file: non_empty("build_event_text_file"),
+            binary_file: non_empty("build_event_binary_file"),
+            json_file: non_empty("build_event_json_file"),
+        }
+    }
+
+    /// The configured files paired with their flag names, in Bazel's reporting order.
+    pub fn named_files(&self) -> [(&'static str, Option<&str>); 3] {
+        [
+            ("build_event_text_file", self.text_file.as_deref()),
+            ("build_event_binary_file", self.binary_file.as_deref()),
+            ("build_event_json_file", self.json_file.as_deref()),
+        ]
+    }
+}
+
+/// Cache and executor flags that decide whether the invocation id is announced.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct CacheOptions {
+    /// `--remote_cache` is non-empty.
+    pub has_remote_cache: bool,
+    /// `--remote_executor` is non-empty.
+    pub has_remote_executor: bool,
+    /// `--disk_cache`, if non-empty.
+    pub disk_cache: Option<String>,
+}
+
+impl CacheOptions {
+    /// Flag names read by [`CacheOptions::from_parsed`], for schema checks.
+    pub const FLAGS: &'static [&'static str] = &["remote_cache", "remote_executor", "disk_cache"];
+
+    pub fn from_parsed(p: &ParsedCommandOptions) -> Self {
+        let non_empty = |name: &str| p.get_str(name).is_some_and(|v| !v.is_empty());
+        Self {
+            has_remote_cache: non_empty("remote_cache"),
+            has_remote_executor: non_empty("remote_executor"),
+            disk_cache: p
+                .get_str("disk_cache")
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+        }
+    }
+
+    /// Whether any cache or executor is configured (`RemoteModule.beforeCommand`).
+    pub fn any_configured(&self) -> bool {
+        self.has_remote_cache || self.has_remote_executor || self.disk_cache.is_some()
+    }
+}
+
+/// Workspace status flags.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct WorkspaceStatusOptions {
+    /// `--embed_label`, empty when unset.
+    pub embed_label: String,
+    /// `--workspace_status_command`, empty when unset.
+    pub status_command: String,
+}
+
+impl WorkspaceStatusOptions {
+    /// Flag names read by [`WorkspaceStatusOptions::from_parsed`], for schema checks.
+    pub const FLAGS: &'static [&'static str] = &["embed_label", "workspace_status_command"];
+
+    pub fn from_parsed(p: &ParsedCommandOptions) -> Self {
+        Self {
+            embed_label: p.get_str("embed_label").unwrap_or("").to_string(),
+            status_command: p
+                .get_str("workspace_status_command")
+                .unwrap_or("")
+                .to_string(),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -293,6 +431,11 @@ mod tests {
         assert_flags_exist("info", InfoOptions::FLAGS);
         assert_flags_exist("build", BuildInvocationOptions::FLAGS);
         assert_flags_exist("build", StarlarkDebugOptions::FLAGS);
+        assert_flags_exist("build", StarlarkTypeOptions::FLAGS);
+        assert_flags_exist("info", &["client_cwd"]);
+        assert_flags_exist("build", BuildEventFileOptions::FLAGS);
+        assert_flags_exist("build", CacheOptions::FLAGS);
+        assert_flags_exist("build", WorkspaceStatusOptions::FLAGS);
     }
 
     #[test]
@@ -313,6 +456,28 @@ mod tests {
         let o = StarlarkDebugOptions::from_parsed(&p);
         assert!(!o.enabled && !o.verbose_logging && !o.reset_analysis);
         assert_eq!(o.server_port, 7300);
+    }
+
+    #[test]
+    fn starlark_type_defaults() {
+        let p = ParsedCommandOptions::parse_for_command("build", &[]).unwrap();
+        let o = StarlarkTypeOptions::from_parsed(&p);
+        assert!(o.type_syntax && !o.type_checking && !o.no_implicit_file_export);
+        assert_eq!(client_cwd(&p), None);
+    }
+
+    #[test]
+    fn build_options_default_to_unset() {
+        let p = ParsedCommandOptions::parse_for_command("build", &[]).unwrap();
+        assert_eq!(BuildEventFileOptions::from_parsed(&p), Default::default());
+        assert!(!CacheOptions::from_parsed(&p).any_configured());
+        assert_eq!(WorkspaceStatusOptions::from_parsed(&p), Default::default());
+        let p =
+            ParsedCommandOptions::parse_for_command("build", &["--disk_cache=/tmp/dc".to_string()])
+                .unwrap();
+        let c = CacheOptions::from_parsed(&p);
+        assert!(c.any_configured());
+        assert_eq!(c.disk_cache.as_deref(), Some("/tmp/dc"));
     }
 
     #[test]

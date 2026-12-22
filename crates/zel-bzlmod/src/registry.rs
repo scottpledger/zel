@@ -8,6 +8,7 @@ use crate::version::Version;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Mutex;
+use zel_util::percent::percent_decode_lossy as percent_decode;
 
 /// Result of recording registry file hashes: url -> sha256 (`None` if the file did not exist).
 pub type FileHashes = BTreeMap<String, Option<String>>;
@@ -112,29 +113,6 @@ pub fn file_url_to_path(url: &str) -> Result<PathBuf, String> {
         }
     };
     Ok(PathBuf::from(decoded))
-}
-
-fn percent_decode(s: &str) -> String {
-    let b = s.as_bytes();
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < b.len() {
-        if b[i] == b'%'
-            && i + 2 < b.len() + 1
-            && s.is_char_boundary(i + 1)
-            && s.is_char_boundary(i + 3.min(b.len()))
-            && i + 3 <= b.len()
-        {
-            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
-                out.push(v);
-                i += 3;
-                continue;
-            }
-        }
-        out.push(b[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
 }
 
 #[derive(Clone, Default)]

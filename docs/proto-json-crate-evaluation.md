@@ -94,9 +94,9 @@ handling elsewhere. It is an evaluation only: no dependency was added or changed
 
 ## Follow-ups
 
-1. Make `zel-remote/src/credentials.rs` use the shared `zel_proto::json` helpers instead of its
-   own `parse_json_obj` / `json_escape` (no new crate). Tracked as the first slice here if
-   approved.
+1. Done: `zel-remote/src/credentials.rs` now uses the shared `zel_proto::json` parser and
+   `escape` instead of its own copies (no new crate). The JSON parser is now stricter about
+   trailing characters.
 2. If new third-party crates are approved, re-open the `serde_json` swap with golden tests for
    BEP JSON and profile output.
 3. Re-evaluate `prost-reflect` only if `dynamic.rs` or `schema.rs` become a maintenance burden.

@@ -2760,14 +2760,17 @@ fn target_direct_fragments(env: &mut PostEnv<'_>, n: &Node, fragments: &mut BTre
                     for item in &l.lock().unwrap().elements {
                         if let Some(s) = item.as_str() {
                             match s {
+                                // Verified against Bazel 9.3.2: a Starlark rule declaring
+                                // `fragments = ["cpp"|"java"]` reports only the configuration
+                                // fragment (not its Options class), and `"py"`/`"config"` report
+                                // nothing (those fragments are not registered in Bazel 9).
                                 "cpp" => {
                                     fragments.insert("CppConfiguration".to_string());
-                                    fragments.insert("CppOptions".to_string());
                                 }
                                 "java" => {
                                     fragments.insert("JavaConfiguration".to_string());
-                                    fragments.insert("JavaOptions".to_string());
                                 }
+                                "py" | "config" => {}
                                 "platform" => {
                                     fragments.insert("PlatformOptions".to_string());
                                 }

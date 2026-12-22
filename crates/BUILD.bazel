@@ -82,6 +82,7 @@ rust_library(
         "@crates//:libc",
         "@crates//:md-5",
         "@crates//:miniz_oxide",
+        "@crates//:percent-encoding",
         "@crates//:sha1",
         "@crates//:sha2",
         "@crates//:thiserror",

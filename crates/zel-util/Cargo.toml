@@ -12,6 +12,7 @@ zel-proto = { workspace = true }
 blake3 = { workspace = true }
 md-5 = { workspace = true }
 thiserror = { workspace = true }
+percent-encoding = { workspace = true }
 sha1 = { workspace = true }
 sha2 = { workspace = true }
 miniz_oxide = { workspace = true }

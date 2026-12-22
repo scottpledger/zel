@@ -214,6 +214,7 @@ pub struct PackageErrors {
 
 /// Result of resolving a list of (signed) target patterns.
 #[derive(Debug, Default)]
+#[must_use]
 pub struct ResolveOutcome {
     /// Resolved targets in first-seen order, duplicates removed, negative patterns subtracted.
     pub targets: Vec<Target>,
@@ -271,7 +272,7 @@ impl FilteringPolicy {
 }
 
 /// `TargetPatternResolverUtil.getParsingErrorMessage`.
-pub fn get_parsing_error_message(message: &str, original_pattern: Option<&str>) -> String {
+pub fn parsing_error_message(message: &str, original_pattern: Option<&str>) -> String {
     match original_pattern {
         None => message.to_string(),
         Some(p) => format!("while parsing '{p}': {message}"),
@@ -279,7 +280,7 @@ pub fn get_parsing_error_message(message: &str, original_pattern: Option<&str>) 
 }
 
 /// `TargetPatternResolverUtil.getPathFragment`.
-pub fn get_path_fragment(path_prefix: &str) -> Result<PathFragment, String> {
+pub fn path_fragment(path_prefix: &str) -> Result<PathFragment, String> {
     let directory = PathFragment::create(path_prefix);
     if directory.contains_uplevel_references() {
         return Err(format!(

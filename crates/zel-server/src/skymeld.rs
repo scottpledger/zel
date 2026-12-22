@@ -236,7 +236,6 @@ pub(crate) fn can_overlap(
     !(parsed.subcommands
         || any_list("experimental_action_listener")
         || any_list("target_environment")
-        || any_list("output_groups")
         || set("remote_executor")
         || set("remote_cache")
         || set("remote_downloader")
@@ -264,6 +263,12 @@ pub(crate) trait RootAnalysisHook {
     );
     /// Analysis failed without `--keep_going`: the build stops and nothing else is submitted.
     fn analysis_aborted(&mut self);
+    /// `Action::instance_key`s of the actions already analyzed when their root was handed to
+    /// the streaming executor. They cannot be unbuilt, so a conflict must be resolved in their
+    /// favor.
+    fn streamed_actions(&self) -> HashSet<u64> {
+        HashSet::new()
+    }
 }
 
 enum ExecutorMsg {
@@ -398,6 +403,9 @@ pub(crate) struct StreamingSession<'a> {
     conflicts: zel_analysis::conflict_index::ConflictIndex,
     indexed: HashSet<usize>,
     submitted: HashSet<String>,
+    /// Actions of the roots submitted to the executor (see `streamed_actions`), as they were
+    /// when the root was analyzed.
+    streamed: HashSet<u64>,
     watcher: Option<AnalysisOperationWatcher>,
     overlap: u32,
     /// The streamed run was abandoned (a conflict, a target that may be incompatible with the
@@ -433,6 +441,7 @@ impl<'a> StreamingSession<'a> {
             conflicts: Default::default(),
             indexed: HashSet::new(),
             submitted: HashSet::new(),
+            streamed: HashSet::new(),
             watcher: None,
             overlap: overlap_percentage(parsed),
             abandoned: false,
@@ -566,7 +575,17 @@ impl RootAnalysisHook for StreamingSession<'_> {
             executor.submit(fresh);
         }
         self.roots_submitted += 1;
+        self.streamed.extend(
+            reachable
+                .iter()
+                .flat_map(|ct| ct.typed_actions.iter())
+                .map(zel_analysis::Action::instance_key),
+        );
         self.conclude(root);
+    }
+
+    fn streamed_actions(&self) -> HashSet<u64> {
+        self.streamed.clone()
     }
 }
 
@@ -643,6 +662,7 @@ mod tests {
             MAX_OVERLAPPED_ROOTS + 1
         ));
         assert!(overlap("build", &["--aspects=//a:x.bzl%y", "//a:b"], true));
+        assert!(overlap("build", &["--output_groups=+foo", "//a:b"], true));
         assert!(!overlap(
             "build",
             &["--remote_cache=grpc://x", "//a:b"],
