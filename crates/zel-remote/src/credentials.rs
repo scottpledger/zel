@@ -38,6 +38,7 @@ use std::process::{Command, Stdio};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use zel_util::base64_encode;
+use zel_util::percent::percent_decode_lossy as percent_decode_str;
 
 /// Error returned while acquiring or refreshing call credentials.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -437,32 +438,6 @@ pub fn parse_rfc3339_epoch_secs(s: &str) -> Result<i64, String> {
         days * 86400 + i64::from(hour) * 3600 + i64::from(minute) * 60 + i64::from(second.min(59))
             - offset_secs;
     Ok(utc_secs)
-}
-
-fn hex_nibble(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
-}
-fn percent_decode_str(s: &str) -> String {
-    let b = s.as_bytes();
-    let mut out = Vec::with_capacity(b.len());
-    let mut i = 0;
-    while i < b.len() {
-        if b[i] == b'%' && i + 2 < b.len() {
-            if let (Some(hi), Some(lo)) = (hex_nibble(b[i + 1]), hex_nibble(b[i + 2])) {
-                out.push((hi << 4) | lo);
-                i += 3;
-                continue;
-            }
-        }
-        out.push(b[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// Normalizes a URI for credential lookup / helper invocation per Bazel's Credential Helper spec:

@@ -81,6 +81,7 @@ rust_library(
         "@crates//:blake3",
         "@crates//:libc",
         "@crates//:md-5",
+        "@crates//:percent-encoding",
         "@crates//:sha1",
         "@crates//:sha2",
         "@crates//:thiserror",

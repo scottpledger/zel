@@ -44,6 +44,7 @@ pub mod jar;
 pub mod java_regex;
 pub mod json;
 pub mod param_escaper;
+pub mod percent;
 pub mod resource_converter;
 pub mod scratch;
 pub mod serialization;
