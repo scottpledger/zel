@@ -162,7 +162,15 @@ pub fn setting_value(cfg: &BuildConfigurationKey, key: &str) -> Value {
                 }
             }
             other => match cfg.options.get(other) {
-                Some(v) if v == crate::NULL_VALUE => Value::String(String::new()),
+                // A reset (or literal `null`) on a null-default option reads as unset.
+                Some(v)
+                    if v == crate::NULL_VALUE
+                        || (v == "null"
+                            && crate::build_options::find_option(other)
+                                .is_some_and(|(_, o)| o.default == "null")) =>
+                {
+                    Value::String(String::new())
+                }
                 Some(v) => Value::String(v.clone()),
                 None => match cfg.build_options().get(other) {
                     Some(crate::build_options::ConfigValue::Scalar(s)) => Value::String(s.clone()),
@@ -1478,6 +1486,15 @@ mod tests {
         set_setting(&mut c, key, &Value::String("//a:profile".into())).unwrap();
         set_setting(&mut c, key, &Value::None).unwrap();
         assert_eq!(setting_value(&c, key), Value::String(String::new()));
+        // A literal "null" stored on a null-default option is already unset: no legacy marking.
+        let mut l = BuildConfigurationKey::target("k8", "fastbuild");
+        l.options.insert("fdo_optimize".into(), "null".into());
+        l.options.insert(
+            "experimental_output_directory_naming_scheme".into(),
+            "legacy".into(),
+        );
+        set_setting(&mut l, key, &Value::None).unwrap();
+        assert!(l.affected_by_starlark_transition.is_empty());
         // Non-null-default options still reject None.
         let err = set_setting(
             &mut c,
