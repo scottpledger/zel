@@ -116,15 +116,8 @@ pub struct GcLockGuard {
 #[cfg(unix)]
 impl Drop for GcLockGuard {
     fn drop(&mut self) {
-        use std::os::unix::io::AsRawFd;
-        extern "C" {
-            fn flock(fd: i32, operation: i32) -> i32;
-        }
-        const LOCK_UN: i32 = 8;
         // A forked child may still hold a duplicate descriptor until it execs.
-        unsafe {
-            flock(self._file.as_raw_fd(), LOCK_UN);
-        }
+        let _ = self._file.unlock();
     }
 }
 
@@ -725,24 +718,15 @@ pub fn set_executable(_p: &Path, _exec: bool) {}
 
 #[cfg(unix)]
 fn try_lock_exclusive(file: &File) -> io::Result<bool> {
-    use std::os::unix::io::AsRawFd;
-    extern "C" {
-        fn flock(fd: i32, operation: i32) -> i32;
-    }
-    const LOCK_EX: i32 = 2;
-    const LOCK_NB: i32 = 4;
-    let rc = unsafe { flock(file.as_raw_fd(), LOCK_EX | LOCK_NB) };
-    if rc == 0 {
-        Ok(true)
-    } else {
-        let err = io::Error::last_os_error();
-        if err.kind() == io::ErrorKind::WouldBlock
-            || matches!(err.raw_os_error(), Some(11 | 13 | 35))
+    match file.try_lock() {
+        Ok(()) => Ok(true),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(false),
+        Err(std::fs::TryLockError::Error(err))
+            if matches!(err.raw_os_error(), Some(11 | 13 | 35)) =>
         {
             Ok(false)
-        } else {
-            Err(err)
         }
+        Err(std::fs::TryLockError::Error(err)) => Err(err),
     }
 }
 
