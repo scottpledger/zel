@@ -730,12 +730,11 @@ impl LoaderExpander {
                 }
                 _ if explicit
                     && rule_class == "platform"
-                    && self.misconfigured_platform_chain(&t).is_some() =>
+                    && let Some((chain, types)) = self.misconfigured_platform_chain(&t) =>
                 {
                     // `RegisteredExecutionPlatformsCycleReporter`: a registered platform target
                     // (or an alias chain ending in one) that itself requires toolchain
                     // resolution.
-                    let (chain, types) = self.misconfigured_platform_chain(&t).unwrap_or_default();
                     let joined = types
                         .iter()
                         .map(Label::canonical_form)
