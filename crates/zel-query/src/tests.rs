@@ -1167,6 +1167,31 @@ fn aquery_output_commands_escapes_newlines_and_unicode_like_bazel() {
 }
 
 #[test]
+fn aquery_genrule_reports_tool_runfiles_tree_not_its_manifests() {
+    let ws = Ws::new(&[
+        (
+            "pkg/BUILD",
+            "sh_binary(name = 't', srcs = ['t.sh'])\n\
+             genrule(name = 'g', outs = ['g.out'], tools = [':t'], cmd = 'echo > $@')\n",
+        ),
+        ("pkg/t.sh", "#!/bin/sh\n"),
+    ]);
+    let o = ws.post("//pkg:g", |_, _, popts| {
+        popts.aquery = true;
+        popts.output = "text".into();
+    });
+    assert_eq!(o.exit_code, 0, "{:?}", o.stderr);
+    let out = String::from_utf8_lossy(&o.stdout);
+    let inputs = out
+        .lines()
+        .find(|l| l.trim_start().starts_with("Inputs:"))
+        .unwrap_or_else(|| panic!("no Inputs line: {out}"));
+    assert!(inputs.contains("pkg/t.runfiles"), "{inputs}");
+    assert!(!inputs.contains("runfiles_manifest"), "{inputs}");
+    assert!(!inputs.contains("repo_mapping"), "{inputs}");
+}
+
+#[test]
 fn cquery_starlark_real_target_object_and_providers() {
     let ws = tree();
     // `providers(target)` exposes DefaultInfo & FileProvider; string indexing and `'...' in target` error like Bazel.
