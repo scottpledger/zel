@@ -355,7 +355,7 @@ impl ServerRuntime {
                 let (file, name) = spec
                     .rsplit_once('%')
                     .ok_or_else(|| format!("Aspect '{spec}' is unknown"))?;
-                let label = Self::canonical_option_label(loader, file, &rel)?;
+                let label = Self::canonical_bzl_option_label(loader, file, &rel)?;
                 let value = loader.load_bzl_export(&label, name)?;
                 if zel_packages::aspect::aspect_of(&value).is_none() {
                     return Err(format!("'{spec}' is not an aspect"));
@@ -371,6 +371,25 @@ impl ServerRuntime {
         loader: &Arc<PackageLoader>,
         raw: &str,
         relative_dir: &zel_vfs::PathFragment,
+    ) -> Result<Label, String> {
+        Self::canonical_option_label_checked(loader, raw, relative_dir, true)
+    }
+
+    /// Like [`Self::canonical_option_label`] for a `.bzl` file label (`--aspects=//pkg:f.bzl%a`):
+    /// Bazel loads it through `BzlLoadValue`, which needs the package but not a declared target.
+    pub(crate) fn canonical_bzl_option_label(
+        loader: &Arc<PackageLoader>,
+        raw: &str,
+        relative_dir: &zel_vfs::PathFragment,
+    ) -> Result<Label, String> {
+        Self::canonical_option_label_checked(loader, raw, relative_dir, false)
+    }
+
+    fn canonical_option_label_checked(
+        loader: &Arc<PackageLoader>,
+        raw: &str,
+        relative_dir: &zel_vfs::PathFragment,
+        check_target: bool,
     ) -> Result<Label, String> {
         let mapping = loader
             .config()
@@ -412,11 +431,13 @@ impl ServerRuntime {
                 .error_message(label.package_identifier(), &lookup);
             return Err(format!("com.google.devtools.build.lib.packages.BuildFileNotFoundException: no such package '{}': {err}", label.package_name()));
         }
-        if let Ok(pkg) = loader.load_package(label.package_identifier()) {
-            if let Err(msg) = pkg.get_target(label.name(), &*loader.config().lookup.fs) {
-                return Err(format!(
-                    "com.google.devtools.build.lib.packages.NoSuchTargetException: {msg}"
-                ));
+        if check_target {
+            if let Ok(pkg) = loader.load_package(label.package_identifier()) {
+                if let Err(msg) = pkg.get_target(label.name(), &*loader.config().lookup.fs) {
+                    return Err(format!(
+                        "com.google.devtools.build.lib.packages.NoSuchTargetException: {msg}"
+                    ));
+                }
             }
         }
         Ok(label)
@@ -1151,7 +1172,7 @@ impl ServerRuntime {
                         "Invalid aspect '{spec}': must be of the form //pkg:file.bzl%aspect_name"
                     )
                 })?;
-                let label = Self::canonical_option_label(loader, file, &rel)?;
+                let label = Self::canonical_bzl_option_label(loader, file, &rel)?;
                 loader.load_bzl_export(&label, name)
             })();
             match loaded {
@@ -1176,7 +1197,7 @@ impl ServerRuntime {
                     writeln_bytes(stderr, "ERROR: Build did NOT complete successfully");
                     return Err(ExitCode::BUILD_FAILURE);
                 }
-                Err(e) if e.contains("no such target") => {
+                Err(e) if e.contains("no such target") || e.contains("cannot load '") => {
                     let file = spec.rsplit_once('%').map(|(f, _)| f).unwrap_or(&spec);
                     let all = aspect_specs.join(", ");
                     let on = roots

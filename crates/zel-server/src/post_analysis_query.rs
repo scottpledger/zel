@@ -299,7 +299,9 @@ impl ServerRuntime {
                     continue;
                 }
                 if let Some((file, name)) = spec.rsplit_once('%') {
-                    if let Ok(label) = Self::canonical_option_label(resolver.loader(), file, &rel) {
+                    if let Ok(label) =
+                        Self::canonical_bzl_option_label(resolver.loader(), file, &rel)
+                    {
                         if let Ok(v) = resolver.loader().load_bzl_export(&label, name) {
                             popts.top_aspects.push(v);
                         }
