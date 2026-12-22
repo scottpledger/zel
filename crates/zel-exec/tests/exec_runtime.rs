@@ -1316,6 +1316,7 @@ fn streamed_test_output_emits_live_chunks_before_child_exits_and_posts_progress(
         test_tmpdir: None,
         check_sharding_support: false,
         test_runner_fail_fast: false,
+        unresolved_symlink_inputs: Default::default(),
     };
 
     let rt = runtime(
@@ -1455,6 +1456,7 @@ fn streamed_test_output_emits_full_trailers_after_setup_line_cleaning() {
         test_tmpdir: None,
         check_sharding_support: false,
         test_runner_fail_fast: false,
+        unresolved_symlink_inputs: Default::default(),
     };
     let rep1 = Reporter::new();
     let streamed1 = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
@@ -1579,6 +1581,7 @@ fn shards_of_one_test_run_concurrently() {
         test_tmpdir: None,
         check_sharding_support: false,
         test_runner_fail_fast: false,
+        unresolved_symlink_inputs: Default::default(),
     };
     let rep = Reporter::new();
     let te = TestExec {
@@ -1671,6 +1674,7 @@ exit 0
         test_tmpdir: None,
         check_sharding_support: false,
         test_runner_fail_fast: false,
+        unresolved_symlink_inputs: Default::default(),
     };
     let rep = Reporter::new();
     let te = TestExec {
@@ -1884,6 +1888,7 @@ fn sandboxed_flaky_retry_cleans_failed_attempt_extras() {
         test_tmpdir: None,
         check_sharding_support: false,
         test_runner_fail_fast: false,
+        unresolved_symlink_inputs: Default::default(),
     };
     let rep = Reporter::new();
     let te = TestExec {

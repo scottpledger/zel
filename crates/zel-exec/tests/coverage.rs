@@ -232,6 +232,7 @@ fn coverage_spec(d: &Path, script_body: &str, shards: u32) -> TestSpec {
         test_tmpdir: None,
         check_sharding_support: false,
         test_runner_fail_fast: false,
+        unresolved_symlink_inputs: Default::default(),
     }
 }
 

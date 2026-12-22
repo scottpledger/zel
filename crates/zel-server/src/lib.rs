@@ -1623,9 +1623,8 @@ impl BlazeRuntime {
         stderr: &mut Vec<u8>,
     ) -> (observability::BuildObserver, bool) {
         let parsed = ParsedCommandOptions::parse_for_command_best_effort(command, args);
-        let debug_all_events = parsed
-            .get_bool("experimental_ui_debug_all_events")
-            .unwrap_or(false);
+        let debug_all_events =
+            zel_options::typed::BuildInvocationOptions::from_parsed(&parsed).ui_debug_all_events;
         let env_inv_id = self
             .client_env()
             .get("BAZEL_INTERNAL_INVOCATION_ID")
@@ -1841,9 +1840,8 @@ impl BlazeRuntime {
         zel_exec::layout::plant_external_repo_links_with_layout(
             &std::path::PathBuf::from(execroot.path_string()),
             &std::path::PathBuf::from(self.dirs.output_base.path_string()),
-            parsed
-                .get_bool("experimental_sibling_repository_layout")
-                .unwrap_or(false),
+            zel_options::typed::BuildInvocationOptions::from_parsed(parsed)
+                .sibling_repository_layout,
         )
         .ok()?;
         let mut prep_stderr = Vec::new();
@@ -2820,6 +2818,11 @@ impl BlazeRuntime {
             ) {
                 Ok(a) => a,
                 Err(code) => {
+                    // Failing after some roots were streamed (a conflict, an incompatible
+                    // explicit target): the running actions finish, their results are dropped.
+                    if let Some(s) = stream_session.as_mut() {
+                        s.abandon();
+                    }
                     // The workspace status action is a dependency of the whole build and fails
                     // first: without --keep_going its error replaces the analysis failure.
                     if code == ExitCode::BUILD_FAILURE
@@ -3307,9 +3310,8 @@ impl BlazeRuntime {
             writeln_bytes(stderr, "ERROR: Build did NOT complete successfully");
             return ExitCode::BUILD_FAILURE;
         }
-        let debug_all_events = parsed
-            .get_bool("experimental_ui_debug_all_events")
-            .unwrap_or(false);
+        let debug_all_events =
+            zel_options::typed::BuildInvocationOptions::from_parsed(&parsed).ui_debug_all_events;
         let skip_early_pump = parsed.keep_going
             || debug_all_events
             || (parsed.subcommands
@@ -3335,9 +3337,8 @@ impl BlazeRuntime {
         if let Err(e) = zel_exec::layout::plant_external_repo_links_with_layout(
             &std::path::PathBuf::from(execroot.path_string()),
             &std::path::PathBuf::from(self.dirs.output_base.path_string()),
-            parsed
-                .get_bool("experimental_sibling_repository_layout")
-                .unwrap_or(false),
+            zel_options::typed::BuildInvocationOptions::from_parsed(&parsed)
+                .sibling_repository_layout,
         ) {
             writeln_bytes(
                 stderr,
@@ -5548,9 +5549,8 @@ impl BlazeRuntime {
         *stdout = build_stdout;
         // `RunCommand` posts the `ExecRequestEvent` unless `--script_path` is in effect.
         if let Some(req) = exec_request.as_ref().filter(|r| r.script_path.is_none()) {
-            let include_residue = parsed
-                .get_bool("experimental_run_bep_event_include_residue")
-                .unwrap_or(false);
+            let include_residue = zel_options::typed::BuildInvocationOptions::from_parsed(&parsed)
+                .run_bep_event_include_residue;
             let argv = if include_residue {
                 req.argv.clone()
             } else {
@@ -6242,14 +6242,16 @@ pub enum RpcMethod {
     UpdateTerminalSize = 4,
 }
 
-impl RpcMethod {
-    pub fn from_u8(v: u8) -> Option<Self> {
+impl TryFrom<u8> for RpcMethod {
+    type Error = zel_util::invalid_value::InvalidValue;
+
+    fn try_from(v: u8) -> Result<Self, Self::Error> {
         match v {
-            1 => Some(Self::Run),
-            2 => Some(Self::Cancel),
-            3 => Some(Self::Ping),
-            4 => Some(Self::UpdateTerminalSize),
-            _ => None,
+            1 => Ok(Self::Run),
+            2 => Ok(Self::Cancel),
+            3 => Ok(Self::Ping),
+            4 => Ok(Self::UpdateTerminalSize),
+            _ => Err(zel_util::invalid_value::InvalidValue),
         }
     }
 }
@@ -6359,7 +6361,7 @@ fn handle_client_stream(
         return Ok(());
     }
 
-    let method = RpcMethod::from_u8(frame[0]).unwrap_or(RpcMethod::Run);
+    let method = RpcMethod::try_from(frame[0]).unwrap_or(RpcMethod::Run);
     let payload = &frame[1..];
 
     match method {

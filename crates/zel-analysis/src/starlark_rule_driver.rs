@@ -1340,6 +1340,7 @@ pub fn analyze_starlark_rule(
     ectx.file_name = rule.extra.location.clone().unwrap_or_else(|| "BUILD".to_string());
     let st2 = st.clone();
     ectx.host = Some(Arc::new(move |c, n, p, k| dispatch(&st2, c, n, p, k)));
+    crate::debug_lines::install_print_handler(&mut ectx);
     let ret = ectx
         .call_value(spec.implementation.clone(), vec![Value::Host("ctx".into(), st.ctx_id.clone())], BTreeMap::new());
     // `StarlarkRuleContext.close()`: an extended rule's implementation must call `ctx.super()`.

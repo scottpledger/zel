@@ -1749,7 +1749,7 @@ impl ReapiClient {
 
     /// `GetTree` server-streaming RPC with pagination. Returns a `Tree` whose root is the
     /// directory with `root` digest.
-    pub fn get_tree(&self, root: &Digest, meta: &ActionMeta) -> Result<Tree> {
+    pub fn fetch_tree(&self, root: &Digest, meta: &ActionMeta) -> Result<Tree> {
         if root.size_bytes == 0 {
             return Ok(Tree {
                 root: Some(Directory::default()),
@@ -2628,7 +2628,7 @@ mod tests {
             ])
             .unwrap();
         c.ensure_blobs_present(&t.blobs, &meta()).unwrap();
-        let tree = c.get_tree(&t.root_digest, &meta()).unwrap();
+        let tree = c.fetch_tree(&t.root_digest, &meta()).unwrap();
         assert!(
             s.request_count("GetTree") >= 3,
             "pagination issued multiple requests"
@@ -2658,7 +2658,7 @@ mod tests {
             ])
             .unwrap();
         c.ensure_blobs_present(&t.blobs, &meta()).unwrap();
-        let tree = c.get_tree(&t.root_digest, &meta()).unwrap();
+        let tree = c.fetch_tree(&t.root_digest, &meta()).unwrap();
         assert_eq!(
             s.request_count("GetTree"),
             1,
@@ -2679,7 +2679,7 @@ mod tests {
             c.get_tree_page_size = 2;
         });
         s.inject_fault("GetTree", GrpcStatus::new(code::UNAVAILABLE, "flaky"));
-        let tree2 = c.get_tree(&t.root_digest, &meta()).unwrap();
+        let tree2 = c.fetch_tree(&t.root_digest, &meta()).unwrap();
         assert!(
             s.request_count("GetTree") >= 4,
             "multi-frame streaming combined with next_page_token pagination and retry"
