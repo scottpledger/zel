@@ -1631,7 +1631,11 @@ impl Rt {
                     }
                 },
                 Err(e) if owner == "bazel_tools" && e.contains("[unknown repo '") => None,
-                Err(e) if !r.is_empty() && e.contains(&format!("@@{r} -> @@{r}")) => {
+                Err(e) if e.starts_with("ERROR: Circular definition of repositories") => {
+                    // Already rewritten by a nested evaluation of this repo rule.
+                    return Err(e);
+                }
+                Err(e) if !r.is_empty() && is_self_cycle(&e, &r) => {
                     // `BzlmodRepoCycleReporter`: the repo rule's .bzl lives in the repo that the
                     // repo rule itself defines.
                     return Err(format!(
@@ -3012,8 +3016,31 @@ fn replant_symlinks_relative(
     Ok(())
 }
 
+/// Whether a "Circular repository dependency" error ends in the edge `@@repo -> @@repo`, matching
+/// the whole canonical repo name (not a longer one that starts with it).
+fn is_self_cycle(error: &str, repo: &str) -> bool {
+    let edge = format!("@@{repo} -> @@{repo}");
+    error.match_indices(&edge).any(|(i, _)| {
+        error[i + edge.len()..]
+            .chars()
+            .next()
+            .is_none_or(|c| !(c.is_alphanumeric() || matches!(c, '+' | '_' | '-' | '.' | '~')))
+    })
+}
+
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn self_cycle_matches_whole_repo_names_only() {
+        assert!(is_self_cycle(
+            "Circular repository dependency while fetching: @@a -> @@a",
+            "a"
+        ));
+        assert!(is_self_cycle("x: @@a -> @@a\nmore", "a"));
+        assert!(!is_self_cycle("x: @@a -> @@ab", "a"));
+        assert!(!is_self_cycle("x: @@a+ -> @@a+b", "a+"));
+    }
     use super::*;
     use crate::hash::{base64_encode, sha256};
     use crate::registry::testutil::*;
