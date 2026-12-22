@@ -607,24 +607,16 @@ pass	src/test/shell/integration/bazel_command_log_test.sh	test_client_server_mod
 # Expected command log path to be empty.
 xfail	src/test/shell/integration/bazel_command_log_test.sh	test_write_command_log_startup_options_ignored
 pass	src/test/shell/integration/exec_group_test.sh	test_target_exec_properties_starlark
-# Did not find the platform key.
-xfail	src/test/shell/integration/exec_group_test.sh	test_target_exec_properties_starlark_test
+pass	src/test/shell/integration/exec_group_test.sh	test_target_exec_properties_starlark_test
 pass	src/test/shell/integration/exec_group_test.sh	test_target_exec_properties_cc
 pass	src/test/shell/integration/exec_group_test.sh	test_target_exec_properties_cc_test
-# Did not find the platform key.
-xfail	src/test/shell/integration/exec_group_test.sh	test_target_test_properties_sh_test
-# Did not find the platform key.
-xfail	src/test/shell/integration/exec_group_test.sh	test_platform_execgroup_properties_cc_test
-# Did not find the platform key.
-xfail	src/test/shell/integration/exec_group_test.sh	test_starlark_test_has_test_execgroup_by_default
-# Did not find the platform key.
-xfail	src/test/shell/integration/exec_group_test.sh	test_starlark_test_can_define_test_execgroup_manually
-# Did not find the platform key.
-xfail	src/test/shell/integration/exec_group_test.sh	test_platform_execgroup_properties_nongroup_override_cc_test
-# Did not find the platform key.
-xfail	src/test/shell/integration/exec_group_test.sh	test_platform_execgroup_properties_group_override_cc_test
-# Did not find the platform key.
-xfail	src/test/shell/integration/exec_group_test.sh	test_platform_execgroup_properties_override_group_and_default_cc_test
+pass	src/test/shell/integration/exec_group_test.sh	test_target_test_properties_sh_test
+pass	src/test/shell/integration/exec_group_test.sh	test_platform_execgroup_properties_cc_test
+pass	src/test/shell/integration/exec_group_test.sh	test_starlark_test_has_test_execgroup_by_default
+pass	src/test/shell/integration/exec_group_test.sh	test_starlark_test_can_define_test_execgroup_manually
+pass	src/test/shell/integration/exec_group_test.sh	test_platform_execgroup_properties_nongroup_override_cc_test
+pass	src/test/shell/integration/exec_group_test.sh	test_platform_execgroup_properties_group_override_cc_test
+pass	src/test/shell/integration/exec_group_test.sh	test_platform_execgroup_properties_override_group_and_default_cc_test
 pass	src/test/shell/integration/exec_group_test.sh	test_platform_execgroup_properties_test_inherits_default
 pass	src/test/shell/integration/exec_group_test.sh	test_platform_properties_only_applied_for_relevant_execgroups_cc_test
 # ERROR: in exec_properties attribute of //test_cannot_set_properties_for_irrelevant_execgroup_on_target_cc_test
@@ -635,8 +627,7 @@ xfail	src/test/shell/integration/exec_group_test.sh	test_aspect_exec_groups_inhe
 xfail	src/test/shell/integration/exec_group_test.sh	test_aspect_exec_groups_different_toolchains
 pass	src/test/shell/integration/exec_group_test.sh	test_exec_group_rule_constraint_inheritance
 pass	src/test/shell/integration/exec_group_test.sh	test_exec_group_target_constraint_inheritance
-# Did not find the platform key.
-xfail	src/test/shell/integration/exec_group_test.sh	test_override_exec_group_of_test
+pass	src/test/shell/integration/exec_group_test.sh	test_override_exec_group_of_test
 pass	src/test/shell/integration/cpp_test.sh	test_no_rebuild_on_irrelevant_header_change
 pass	src/test/shell/integration/cpp_test.sh	test_new_header_is_required
 pass	src/test/shell/integration/cpp_test.sh	test_no_recompile_on_shutdown

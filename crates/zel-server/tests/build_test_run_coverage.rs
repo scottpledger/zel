@@ -2771,6 +2771,35 @@ fn test_keep_going_analysis_failure_analyzed_line_before_warning() {
 }
 
 #[test]
+fn test_test_spawn_gets_platform_and_target_exec_properties() {
+    // `TestTargetProperties.getExecProperties`: the test exec group inherits the rule's
+    // `exec_compatible_with`, and the platform's and target's `exec_properties` (including
+    // `test.`-prefixed ones) reach the test spawn.
+    let w = make_ws("test-exec-props");
+    w.write(
+        "p/rules.bzl",
+        "def _impl(ctx):\n    f = ctx.actions.declare_file(\"t.sh\")\n    ctx.actions.write(f, \"#!/bin/bash\\n\", is_executable = True)\n    return [DefaultInfo(executable = f)]\n\nmy_test = rule(implementation = _impl, test = True)\n",
+    );
+    w.write(
+        "p/BUILD",
+        "load(\"//p:rules.bzl\", \"my_test\")\nconstraint_setting(name = \"setting\")\nconstraint_value(name = \"local\", constraint_setting = \":setting\")\nmy_test(name = \"a\", exec_properties = {\"key3\": \"v3\"}, exec_compatible_with = [\":local\"])\nplatform(name = \"plat\", exec_properties = {\"key2\": \"v2\", \"test.key9\": \"v9\"}, constraint_values = [\":local\"])\n",
+    );
+    let log_path = w.ws.join("out.json");
+    let log_flag = format!("--execution_log_json_file={}", log_path.display());
+    let r = w.run(&[
+        "test",
+        "--extra_execution_platforms=//p:plat",
+        &log_flag,
+        "//p:a",
+    ]);
+    assert_eq!(r.code, 0, "{}", r.err);
+    let log = std::fs::read_to_string(&log_path).unwrap();
+    for needle in ["key2", "key3", "key9"] {
+        assert!(log.contains(needle), "{needle} missing: {log}");
+    }
+}
+
+#[test]
 fn test_unknown_and_missing_aspects_match_bazel() {
     let w = make_ws("aspect-errs");
     w.write(

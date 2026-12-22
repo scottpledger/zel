@@ -2959,6 +2959,9 @@ pub struct ConfiguredTarget {
     pub test_exec_group: Option<String>,
     /// Execution platform resolved for `test_exec_group` on a test target.
     pub test_execution_platform: Option<String>,
+    /// The target's and execution platform's `exec_properties` for the test exec group
+    /// (`TestTargetProperties.getExecProperties`), applied to the test spawn.
+    pub test_exec_properties: BTreeMap<String, String>,
     /// Resolved default execution platform label of this target (`ToolchainContext.executionPlatform`).
     pub exec_platform: Option<String>,
     /// Resolved named `exec_group` execution platform labels of this target.
@@ -3056,6 +3059,7 @@ impl ConfiguredTarget {
             incompatible: None,
             test_exec_group: None,
             test_execution_platform: None,
+            test_exec_properties: BTreeMap::new(),
             exec_platform: None,
             exec_group_platforms: BTreeMap::new(),
             toolchains: BTreeMap::new(),

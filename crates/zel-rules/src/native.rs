@@ -263,6 +263,12 @@ fn finish(
     ct.typed_actions = actions;
     ct.testonly = n.rule.testonly;
     ct.is_test = n.rule.is_test_rule() && n.rule.rule_class != "test_suite";
+    if ct.is_test {
+        let platform = n.default_exec_platform()?;
+        ct.test_exec_properties =
+            n.resolver
+                .execution_properties(n.rule, n.cfg, Some(&platform), Some("test"))?;
+    }
     Ok(ct)
 }
 

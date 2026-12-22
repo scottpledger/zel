@@ -4003,6 +4003,12 @@ pub(crate) fn run_tests(
                 }
             }
         }
+        // `TestRunnerAction.getExecProperties`: the target's and platform's `exec_properties` for
+        // the `test` exec group reach the test spawn's platform.
+        for (k, v) in &ct.test_exec_properties {
+            info.entry(format!("exec-property:{k}"))
+                .or_insert_with(|| v.clone());
+        }
         let test_strat = opt_last(parsed, "test_strategy");
         let is_exclusive_tag = attrs.tags.iter().any(|t| t == "exclusive");
         let is_exclusive_if_local = attrs.tags.iter().any(|t| t == "exclusive-if-local");
