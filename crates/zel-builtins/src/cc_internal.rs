@@ -110,7 +110,7 @@ pub fn features_method(m: &str, pos: Vec<Value>, kw: Kwargs) -> Result<Value, St
     let recv = pos.first().cloned().unwrap_or(Value::None);
     let tf = cc_features::lookup::<std::sync::Arc<cc_features::ToolchainFeatures>>(
         &recv,
-        cc_features::KIND_FEATURES,
+        cc_features::CcHostKind::ToolchainFeatures,
     )
     .ok_or_else(|| StarlarkError("invalid CcToolchainFeatures".into()))?;
     let tf: std::sync::Arc<cc_features::ToolchainFeatures> = (*tf).clone();
@@ -133,7 +133,7 @@ pub fn features_method(m: &str, pos: Vec<Value>, kw: Kwargs) -> Result<Value, St
                 .collect();
             let fc = tf.configure(&names)?;
             Ok(cc_features::register(
-                cc_features::KIND_FEATURE_CONFIGURATION,
+                cc_features::CcHostKind::FeatureConfiguration,
                 fc,
             ))
         }
@@ -158,7 +158,7 @@ pub fn feature_configuration_method(
     let recv = pos.first().cloned().unwrap_or(Value::None);
     let fc = cc_features::lookup::<cc_features::FeatureConfiguration>(
         &recv,
-        cc_features::KIND_FEATURE_CONFIGURATION,
+        cc_features::CcHostKind::FeatureConfiguration,
     )
     .ok_or_else(|| StarlarkError("invalid FeatureConfiguration".into()))?;
     let feature = match kw.get("feature").or_else(|| pos.get(1)) {
@@ -297,7 +297,7 @@ fn compute_transitive_headers(
 
 /// Looks up the native `HeaderInfoData` backing a `HeaderInfo` Starlark value.
 pub fn get_header_info(v: &Value) -> Option<Arc<HeaderInfoData>> {
-    cc_features::lookup::<HeaderInfoData>(v, "HeaderInfo")
+    cc_features::lookup::<HeaderInfoData>(v, cc_features::CcHostKind::HeaderInfo)
 }
 
 /// Resolves Starlark field access (`header_info.<field>`) on `HeaderInfo`.
@@ -435,7 +435,10 @@ pub fn call(name: &str, pos: Vec<Value>, kw: Kwargs) -> Result<Value, StarlarkEr
                 transitive_headers: Vec::new(),
             };
             data.transitive_headers = data.direct_modular_headers();
-            Ok(cc_features::register("HeaderInfo", data))
+            Ok(cc_features::register(
+                cc_features::CcHostKind::HeaderInfo,
+                data,
+            ))
         }
         "create_header_info_with_deps" => {
             for k in kw.keys() {
@@ -507,7 +510,10 @@ pub fn call(name: &str, pos: Vec<Value>, kw: Kwargs) -> Result<Value, StarlarkEr
             };
             let direct_modular = data.direct_modular_headers();
             data.transitive_headers = compute_transitive_headers(&direct_modular, &data.deps);
-            Ok(cc_features::register("HeaderInfo", data))
+            Ok(cc_features::register(
+                cc_features::CcHostKind::HeaderInfo,
+                data,
+            ))
         }
         "is_tree_artifact" => {
             if let Some(v) = pos.first() {
@@ -597,7 +603,7 @@ pub fn call(name: &str, pos: Vec<Value>, kw: Kwargs) -> Result<Value, StarlarkEr
                 &|v| crate::artifact_path(v),
             )?;
             Ok(cc_features::register(
-                cc_features::KIND_FEATURES,
+                cc_features::CcHostKind::ToolchainFeatures,
                 std::sync::Arc::new(tf),
             ))
         }
@@ -610,7 +616,7 @@ pub fn call(name: &str, pos: Vec<Value>, kw: Kwargs) -> Result<Value, StarlarkEr
                 .and_then(|f| {
                     cc_features::lookup::<std::sync::Arc<cc_features::ToolchainFeatures>>(
                         &f,
-                        cc_features::KIND_FEATURES,
+                        cc_features::CcHostKind::ToolchainFeatures,
                     )
                 })
                 .ok_or_else(|| {
