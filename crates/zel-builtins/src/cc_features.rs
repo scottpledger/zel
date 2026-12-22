@@ -185,6 +185,22 @@ pub struct FeatureConfiguration {
 // ---------------------------------------------------------------------------------------------
 // Parsing
 
+/// Mirrors `PathFragment.createForOs(path, OS.LINUX)` normalization: drops empty and `.` segments
+/// (repeated or trailing slashes), and collapses `a/..`; leading `..` segments are kept.
+fn normalize_exec_path(path: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in path.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." if parts.last().is_some_and(|l| *l != "..") => {
+                parts.pop();
+            }
+            other => parts.push(other),
+        }
+    }
+    parts.join("/")
+}
+
 pub fn parse_chunks(s: &str) -> Res<Vec<Chunk>> {
     let mut out = Vec::new();
     let mut lit = String::new();
@@ -225,7 +241,7 @@ pub fn parse_chunks(s: &str) -> Res<Vec<Chunk>> {
                                 i + 2
                             ));
                         }
-                        out.push(Chunk::Path(path.to_string()));
+                        out.push(Chunk::Path(normalize_exec_path(path)));
                     } else {
                         out.push(Chunk::Var(name));
                     }
@@ -1469,6 +1485,14 @@ mod tests {
                 Chunk::Literal(":".into()),
                 Chunk::Var("v".into()),
             ]
+        );
+        assert_eq!(
+            parse_chunks("%{path:a//./b/../c/}").unwrap(),
+            vec![Chunk::Path("a/c".into())]
+        );
+        assert_eq!(
+            parse_chunks("%{path:../x}").unwrap(),
+            vec![Chunk::Path("../x".into())]
         );
         assert!(parse_chunks("%{path:}")
             .unwrap_err()
