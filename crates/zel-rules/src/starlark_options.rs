@@ -17,13 +17,14 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 use std::sync::Arc;
+use zel_analysis::build_setting_type::BuildSettingType;
 use zel_cmdline::{Label, RepositoryName};
 use zel_options::ParsedCommandOptions;
 use zel_packages::{PackageLoader, Target as PkgTarget};
 
 pub struct ValidatedStarlarkOptions {
     /// Canonical label -> (build setting type, raw value, exact list elements).
-    pub values: BTreeMap<String, (String, String, Option<Vec<String>>)>,
+    pub values: BTreeMap<String, (BuildSettingType, String, Option<Vec<String>>)>,
     /// Canonicalized `--<label>=<value>` lines in sorted label order (for `canonicalize-flags`).
     pub canonical_flags: Vec<String>,
 }
@@ -61,10 +62,23 @@ pub fn parse_and_validate_starlark_options(
     // Entry: (canonical_label, rule, ty, is_flag, is_repeatable_or_multi)
     let mut target_cache: HashMap<
         String,
-        (String, zel_packages::RuleInstance, String, bool, bool),
+        (
+            String,
+            zel_packages::RuleInstance,
+            BuildSettingType,
+            bool,
+            bool,
+        ),
     > = HashMap::new();
-    let mut accumulated: BTreeMap<String, (zel_packages::RuleInstance, String, bool, StarlarkAcc)> =
-        BTreeMap::new();
+    let mut accumulated: BTreeMap<
+        String,
+        (
+            zel_packages::RuleInstance,
+            BuildSettingType,
+            bool,
+            StarlarkAcc,
+        ),
+    > = BTreeMap::new();
 
     for occ in &parsed.raw_starlark_args {
         let (canon_label, rule, ty, is_flag, is_multi) = if let Some(cached) =
@@ -170,9 +184,9 @@ pub fn parse_and_validate_starlark_options(
                 return Err(format!("Unrecognized option: {}", alias_chain.join(" -> ")));
             }
             let (ty, is_flag, is_multi) = if r.rule_class == "label_flag" {
-                ("label".to_string(), true, false)
+                (BuildSettingType::Label, true, false)
             } else if r.rule_class == "label_setting" {
-                ("label".to_string(), false, false)
+                (BuildSettingType::Label, false, false)
             } else if let Some(zel_starlark::Value::Struct(st)) = r
                 .extra
                 .rule_class
@@ -181,8 +195,8 @@ pub fn parse_and_validate_starlark_options(
                 .and_then(|s| s.kwargs.get("build_setting"))
             {
                 let ty = match st.fields.get("_build_setting") {
-                    Some(zel_starlark::Value::String(t)) => t.clone(),
-                    _ => "string".to_string(),
+                    Some(zel_starlark::Value::String(t)) => BuildSettingType::from_decl(t),
+                    _ => BuildSettingType::String,
                 };
                 let is_flag = st.fields.get("flag") == Some(&zel_starlark::Value::Bool(true));
                 let is_multi = st.fields.get("repeatable")
@@ -190,7 +204,7 @@ pub fn parse_and_validate_starlark_options(
                     || st.fields.get("allow_multiple") == Some(&zel_starlark::Value::Bool(true));
                 (ty, is_flag, is_multi)
             } else {
-                ("string".to_string(), false, false)
+                (BuildSettingType::String, false, false)
             };
 
             let canon_label = r.label.canonical_form();
@@ -202,7 +216,7 @@ pub fn parse_and_validate_starlark_options(
         let unparsed_value = match &occ.value {
             Some(v) => v.clone(),
             None => {
-                if ty == "bool" {
+                if ty == BuildSettingType::Bool {
                     if occ.negated {
                         "false".to_string()
                     } else {
@@ -247,8 +261,8 @@ pub fn parse_and_validate_starlark_options(
                 .map_err(|_| format!("While parsing option {canon_label}={unparsed_value}: '{unparsed_value}' is not a label"))
         };
 
-        match ty.as_str() {
-            "bool" => {
+        match ty {
+            BuildSettingType::Bool => {
                 let b = zel_options::convert_boolean(&unparsed_value).map_err(|_| {
                     format!("While parsing option {canon_label}={unparsed_value}: '{unparsed_value}' is not a boolean")
                 })?;
@@ -258,9 +272,9 @@ pub fn parse_and_validate_starlark_options(
                     "false".to_string()
                 };
                 if is_multi {
-                    let entry = accumulated.entry(canon_label).or_insert_with(|| {
-                        (rule, ty.clone(), is_multi, StarlarkAcc::List(Vec::new()))
-                    });
+                    let entry = accumulated
+                        .entry(canon_label)
+                        .or_insert_with(|| (rule, ty, is_multi, StarlarkAcc::List(Vec::new())));
                     if let StarlarkAcc::List(ref mut items) = entry.3 {
                         items.push(val);
                     }
@@ -268,15 +282,15 @@ pub fn parse_and_validate_starlark_options(
                     accumulated.insert(canon_label, (rule, ty, is_multi, StarlarkAcc::Scalar(val)));
                 }
             }
-            "int" => {
+            BuildSettingType::Int => {
                 let n = zel_util::resource_converter::java_decode_long(&unparsed_value).ok_or_else(|| {
                     format!("While parsing option {canon_label}={unparsed_value}: '{unparsed_value}' is not a int")
                 })?;
                 let val = n.to_string();
                 if is_multi {
-                    let entry = accumulated.entry(canon_label).or_insert_with(|| {
-                        (rule, ty.clone(), is_multi, StarlarkAcc::List(Vec::new()))
-                    });
+                    let entry = accumulated
+                        .entry(canon_label)
+                        .or_insert_with(|| (rule, ty, is_multi, StarlarkAcc::List(Vec::new())));
                     if let StarlarkAcc::List(ref mut items) = entry.3 {
                         items.push(val);
                     }
@@ -284,12 +298,12 @@ pub fn parse_and_validate_starlark_options(
                     accumulated.insert(canon_label, (rule, ty, is_multi, StarlarkAcc::Scalar(val)));
                 }
             }
-            "label" => {
+            BuildSettingType::Label => {
                 let val = parse_label_val(&unparsed_value)?;
                 if is_multi {
-                    let entry = accumulated.entry(canon_label).or_insert_with(|| {
-                        (rule, ty.clone(), is_multi, StarlarkAcc::List(Vec::new()))
-                    });
+                    let entry = accumulated
+                        .entry(canon_label)
+                        .or_insert_with(|| (rule, ty, is_multi, StarlarkAcc::List(Vec::new())));
                     if let StarlarkAcc::List(ref mut items) = entry.3 {
                         items.push(val);
                     }
@@ -297,12 +311,12 @@ pub fn parse_and_validate_starlark_options(
                     accumulated.insert(canon_label, (rule, ty, is_multi, StarlarkAcc::Scalar(val)));
                 }
             }
-            "string_list" | "string_set" => {
-                let is_set = ty == "string_set";
+            BuildSettingType::StringList | BuildSettingType::StringSet => {
+                let is_set = ty == BuildSettingType::StringSet;
                 if is_multi {
-                    let entry = accumulated.entry(canon_label).or_insert_with(|| {
-                        (rule, ty.clone(), is_multi, StarlarkAcc::List(Vec::new()))
-                    });
+                    let entry = accumulated
+                        .entry(canon_label)
+                        .or_insert_with(|| (rule, ty, is_multi, StarlarkAcc::List(Vec::new())));
                     if let StarlarkAcc::List(ref mut items) = entry.3 {
                         if !is_set || !items.contains(&unparsed_value) {
                             items.push(unparsed_value);
@@ -326,12 +340,12 @@ pub fn parse_and_validate_starlark_options(
                     accumulated.insert(canon_label, (rule, ty, is_multi, StarlarkAcc::List(list)));
                 }
             }
-            "label_list" => {
+            BuildSettingType::LabelList => {
                 if is_multi {
                     let val = parse_label_val(&unparsed_value)?;
-                    let entry = accumulated.entry(canon_label).or_insert_with(|| {
-                        (rule, ty.clone(), is_multi, StarlarkAcc::List(Vec::new()))
-                    });
+                    let entry = accumulated
+                        .entry(canon_label)
+                        .or_insert_with(|| (rule, ty, is_multi, StarlarkAcc::List(Vec::new())));
                     if let StarlarkAcc::List(ref mut items) = entry.3 {
                         items.push(val);
                     }
@@ -345,9 +359,9 @@ pub fn parse_and_validate_starlark_options(
             }
             _ => {
                 if is_multi {
-                    let entry = accumulated.entry(canon_label).or_insert_with(|| {
-                        (rule, ty.clone(), is_multi, StarlarkAcc::List(Vec::new()))
-                    });
+                    let entry = accumulated
+                        .entry(canon_label)
+                        .or_insert_with(|| (rule, ty, is_multi, StarlarkAcc::List(Vec::new())));
                     if let StarlarkAcc::List(ref mut items) = entry.3 {
                         items.push(unparsed_value);
                     }
@@ -392,7 +406,7 @@ pub fn parse_and_validate_starlark_options(
         };
         let default_rendered = match rule.attr_or_default("build_setting_default") {
             Some(AttrValue::Str(d)) => {
-                if ty == "label" {
+                if ty == BuildSettingType::Label {
                     Some(wrap_multi(resolve_rule_label(&d).unwrap_or(d)))
                 } else {
                     Some(wrap_multi(d))
@@ -405,7 +419,7 @@ pub fn parse_and_validate_starlark_options(
                 "false".to_string()
             })),
             Some(AttrValue::StrList(d)) => {
-                if ty == "label" || ty == "label_list" {
+                if matches!(ty, BuildSettingType::Label | BuildSettingType::LabelList) {
                     let resolved: Vec<String> = d
                         .into_iter()
                         .map(|item| resolve_rule_label(&item).unwrap_or(item))
@@ -428,7 +442,7 @@ pub fn parse_and_validate_starlark_options(
 
         match acc {
             StarlarkAcc::Scalar(v) => {
-                let rendered = zel_analysis::starlark_rule::render_flag_value(&ty, &v);
+                let rendered = zel_analysis::starlark_rule::render_flag_value(ty, &v);
                 if !include_default_values && default_rendered.as_deref() == Some(rendered.as_str())
                 {
                     continue;
@@ -438,14 +452,16 @@ pub fn parse_and_validate_starlark_options(
             }
             StarlarkAcc::List(items) => {
                 let default_items = match rule.attr_or_default("build_setting_default") {
-                    Some(AttrValue::Str(d)) if is_multi => Some(vec![if ty == "label" {
-                        resolve_rule_label(&d).unwrap_or(d)
-                    } else {
-                        d
-                    }]),
+                    Some(AttrValue::Str(d)) if is_multi => {
+                        Some(vec![if ty == BuildSettingType::Label {
+                            resolve_rule_label(&d).unwrap_or(d)
+                        } else {
+                            d
+                        }])
+                    }
                     Some(AttrValue::Int(d)) if is_multi => Some(vec![d.to_string()]),
                     Some(AttrValue::Bool(d)) if is_multi => Some(vec![d.to_string()]),
-                    Some(AttrValue::StrList(d)) if ty == "label_list" => Some(
+                    Some(AttrValue::StrList(d)) if ty == BuildSettingType::LabelList => Some(
                         d.into_iter()
                             .map(|s| resolve_rule_label(&s).unwrap_or(s))
                             .collect(),
