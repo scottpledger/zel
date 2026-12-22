@@ -6563,15 +6563,7 @@ fn redact_run_residue(argv: &[Vec<u8>], residue: &[String]) -> Vec<Vec<u8>> {
 /// `VAR=val` argv words cannot be interpreted as shell variable assignments), leading `~`, or
 /// characters outside `@%+:,./-_~` and ASCII alphanumerics.
 fn shell_escape_word(s: &str) -> String {
-    if !s.is_empty()
-        && !s.starts_with('~')
-        && s.chars()
-            .all(|c| c.is_ascii_alphanumeric() || "@%+:,./-_~".contains(c))
-    {
-        s.to_string()
-    } else {
-        format!("'{}'", s.replace('\'', "'\\''"))
-    }
+    zel_util::shell_escaper::escape_string(s)
 }
 
 #[cfg(test)]

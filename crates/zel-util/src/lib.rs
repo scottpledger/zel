@@ -48,6 +48,7 @@ pub mod percent;
 pub mod resource_converter;
 pub mod scratch;
 pub mod serialization;
+pub mod shell_escaper;
 pub mod singlejar;
 pub mod spawn_status;
 pub mod spellcheck;
