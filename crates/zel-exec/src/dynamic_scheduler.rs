@@ -171,8 +171,21 @@ mod tests {
         // A third branch blocks until it is cancelled.
         let flag = AtomicBool::new(false);
         std::thread::scope(|sc| {
+            // Cancel the blocked branch even if an assertion below fails, otherwise the scope
+            // would wait for it forever and the test would hang instead of failing.
+            struct Cancel<'a>(&'a AtomicBool);
+            impl Drop for Cancel<'_> {
+                fn drop(&mut self) {
+                    self.0.store(true, Ordering::SeqCst);
+                }
+            }
+            let _cancel = Cancel(&flag);
             let h = sc.spawn(|| s.acquire(&|| flag.load(Ordering::SeqCst)).is_none());
-            std::thread::sleep(Duration::from_millis(30));
+            // A fixed sleep is not enough for the thread to queue on slow (Windows CI) runners.
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while s.waiting_len() < 1 && std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(1));
+            }
             assert_eq!(s.waiting_len(), 1);
             flag.store(true, Ordering::SeqCst);
             assert!(h.join().unwrap());
