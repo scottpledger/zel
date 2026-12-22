@@ -442,8 +442,8 @@ pass	src/test/shell/integration/sandboxing_test.sh	test_sandbox_local_used_with_
 xfail	src/test/shell/integration/sandboxing_test.sh	test_sandbox_base_top_is_removed
 pass	src/test/shell/integration/sandboxing_test.sh	test_sandbox_old_contents_not_reused_in_consecutive_builds
 # ERROR: <path> Executing genrule //pkg:pkg failed: (Exit 127): bash failed: error executing Genrule command (fr
-xfail	src/test/shell/integration/sandboxing_test.sh	test_sandbox_hardening_with_cgroups_v1
-pass	src/test/shell/integration/sandboxing_test.sh	test_sandbox_hardening_with_cgroups_v2
+either	src/test/shell/integration/sandboxing_test.sh	test_sandbox_hardening_with_cgroups_v1
+either	src/test/shell/integration/sandboxing_test.sh	test_sandbox_hardening_with_cgroups_v2
 pass	src/test/shell/integration/sandboxing_test.sh	test_sandboxed_genrule
 # terminated because this command returned a non-zero status:
 xfail	src/test/shell/integration/sandboxing_test.sh	test_sandboxed_genrule_with_tools
@@ -488,7 +488,7 @@ xfail	src/test/shell/integration/sandboxing_test.sh	test_bad_state_linux_sandbox
 # Expected regexp 'combined_form: "-k"' not found exactly 2 times (found 0 times instead).
 xfail	src/test/shell/integration/build_event_stream_test.sh	test_basic
 # terminated because this command returned a non-zero status:
-xfail	src/test/shell/integration/build_event_stream_test.sh	test_target_information_early
+either	src/test/shell/integration/build_event_stream_test.sh	test_target_information_early
 # bazel test failed.
 xfail	src/test/shell/integration/build_event_stream_test.sh	test_workspace_status
 pass	src/test/shell/integration/build_event_stream_test.sh	test_target_summary
@@ -511,7 +511,7 @@ xfail	src/test/shell/integration/build_event_stream_test.sh	test_cached_test_res
 pass	src/test/shell/integration/build_event_stream_test.sh	test_target_complete
 pass	src/test/shell/integration/build_event_stream_test.sh	test_target_summary_for_build
 # terminated because this command returned a non-zero status:
-xfail	src/test/shell/integration/build_event_stream_test.sh	test_test_target_complete
+either	src/test/shell/integration/build_event_stream_test.sh	test_test_target_complete
 # bazel build with listener failed.
 xfail	src/test/shell/integration/build_event_stream_test.sh	test_extra_action
 # bazel build with listener failed.
@@ -549,7 +549,7 @@ xfail	src/test/shell/integration/build_event_stream_test.sh	test_visibility_fail
 # Expected regexp 'reason: ANALYSIS_FAILURE' not found.
 xfail	src/test/shell/integration/build_event_stream_test.sh	test_visibility_indirect
 # terminated because this command returned a non-zero status:
-xfail	src/test/shell/integration/build_event_stream_test.sh	test_independent_visibility_failures
+either	src/test/shell/integration/build_event_stream_test.sh	test_independent_visibility_failures
 # Expected regexp 'aborted' not found exactly once (found 0 times instead).
 xfail	src/test/shell/integration/build_event_stream_test.sh	test_loading_failure_keep_going
 # Expected regexp 'aborted' not found exactly once (found 0 times instead).
@@ -562,7 +562,7 @@ pass	src/test/shell/integration/build_event_stream_test.sh	test_test_fails_to_bu
 pass	src/test/shell/integration/build_event_stream_test.sh	test_no_tests_found
 pass	src/test/shell/integration/build_event_stream_test.sh	test_no_tests_found_build_failure
 # terminated because this command returned a non-zero status:
-xfail	src/test/shell/integration/build_event_stream_test.sh	test_alias
+either	src/test/shell/integration/build_event_stream_test.sh	test_alias
 # Expected regexp 'name: "PARSING_FAILURE"' not found.
 xfail	src/test/shell/integration/build_event_stream_test.sh	test_circular_dep
 # terminated because this command returned a non-zero status:

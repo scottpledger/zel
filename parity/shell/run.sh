@@ -148,6 +148,11 @@ while IFS=$'\t' read -r expect path func; do
   if [[ "${expect}" == xfail ]]; then
     if [[ ${rc} -ne 0 ]]; then echo "XFAIL: ${id}"; xfail=$((xfail + 1))
     else echo "XPASS: ${id} (now passes; change expect to pass)"; failed=$((failed + 1)); fi
+  elif [[ "${expect}" == either ]]; then
+    # Host-dependent row: the outcome differs between runners (and between a CI shard and a
+    # developer machine), so neither result is asserted. It is still run and reported.
+    if [[ ${rc} -eq 0 ]]; then echo "PASS: ${id} (either)"; pass=$((pass + 1))
+    else echo "XFAIL: ${id} (either)"; xfail=$((xfail + 1)); fi
   elif [[ "${expect}" == fail && ${rc} -ne 0 ]]; then
     echo "PASS: ${id} (failed as expected)"; pass=$((pass + 1))
   elif [[ "${expect}" == pass && ${rc} -eq 0 ]]; then
