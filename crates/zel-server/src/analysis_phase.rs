@@ -2148,6 +2148,11 @@ impl BlazeRuntime {
                 .map(|c| &**c)
                 .chain(out_roots.iter().flatten().map(|c| &**c))
             {
+                // An output-file root only copies the generating rule's aspect: that
+                // application is already counted via the rule's own target.
+                if ct.rule_class == "generated file" {
+                    continue;
+                }
                 if let Some(aspect) = &ct.aspect_name {
                     let key = format!(
                         "{}@{}%{aspect}%{:?}",
