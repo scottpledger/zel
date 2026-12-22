@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::Duration;
 use zel_proto::command_server::RunRequest;
-use zel_server::{BlazeRuntime, ServerDirectories};
+use zel_server::{ServerDirectories, ServerRuntime};
 use zel_vfs::{FileSystem, LocalFileSystem, PathFragment};
 
 mod common;
@@ -147,7 +147,7 @@ impl Drop for SlowHttpServer {
 
 struct Ws {
     ws: PathBuf,
-    rt: BlazeRuntime,
+    rt: ServerRuntime,
     root: PathBuf,
 }
 
@@ -174,7 +174,7 @@ impl Ws {
         };
         Self {
             ws: ws_dir,
-            rt: BlazeRuntime::new(dirs, fs, 1),
+            rt: ServerRuntime::new(dirs, fs, 1),
             root,
         }
     }
@@ -189,7 +189,7 @@ impl Ws {
             install_base: p("ib"),
             output_user_root: p("ur"),
         };
-        self.rt = BlazeRuntime::new(dirs, fs, 1);
+        self.rt = ServerRuntime::new(dirs, fs, 1);
     }
 
     fn write(&self, rel: &str, content: &str) {

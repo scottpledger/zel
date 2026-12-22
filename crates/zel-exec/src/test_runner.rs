@@ -132,6 +132,9 @@ pub struct TestSpec {
     pub check_sharding_support: bool,
     /// `--[no]test_runner_fail_fast`: exports `TESTBRIDGE_TEST_RUNNER_FAIL_FAST=1`.
     pub test_runner_fail_fast: bool,
+    /// Exec-root relative paths (below the runfiles tree) of the inputs that are unresolved
+    /// symlinks; the execution log records them as links instead of following them.
+    pub unresolved_symlink_inputs: std::collections::BTreeSet<String>,
 }
 
 /// The configuration-level environment layers of a test (`TestPolicy.computeTestEnvironment`).
@@ -1407,7 +1410,7 @@ fn run_attempt(
                     tool_inputs: Default::default(),
                     symlink: None,
                     runfiles_trees: Vec::new(),
-                    unresolved_symlinks: Default::default(),
+                    unresolved_symlinks: spec.unresolved_symlink_inputs.clone(),
                 };
                 let res_info = zel_events::ActionResultInfo {
                     cache_hit: false,
@@ -2410,9 +2413,16 @@ fn logged_test_inputs(spec: &TestSpec, dir: &Path) -> Vec<(String, bool)> {
     let mut files = Vec::new();
     walk(&spec.runfiles_dir, &mut files);
     let rel = |p: &Path| -> String {
-        p.strip_prefix(&spec.exec_root)
+        let s = p
+            .strip_prefix(&spec.exec_root)
             .map(|r| r.to_string_lossy().into_owned())
-            .unwrap_or_else(|_| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| p.to_string_lossy().into_owned());
+        // Exec paths are slash-separated whatever the platform.
+        if cfg!(windows) {
+            s.replace('\\', "/")
+        } else {
+            s
+        }
     };
     let mut v: Vec<String> = files
         .iter()
@@ -2521,6 +2531,7 @@ mod tests {
             test_tmpdir: None,
             check_sharding_support: false,
             test_runner_fail_fast: false,
+            unresolved_symlink_inputs: Default::default(),
         }
     }
 

@@ -306,6 +306,38 @@ inspect(name = "override_order", src = ":override")
 }
 
 #[test]
+fn dump_rules_lists_aspect_table_after_an_aspect_build() {
+    let e = Env::new("dump-rules-aspects");
+    fs::write(
+        e.ws.join("defs.bzl"),
+        "def _impl(target, ctx):\n    return []\n\nmy_aspect = aspect(implementation = _impl)\n",
+    )
+    .unwrap();
+    fs::write(
+        e.ws.join("BUILD"),
+        "exports_files([\"defs.bzl\"])\nfilegroup(name = \"t\", srcs = [\"a.txt\"])\n",
+    )
+    .unwrap();
+    fs::write(e.ws.join("a.txt"), "").unwrap();
+    let b = e.run(&[], &["build", "--aspects=//:defs.bzl%my_aspect", "//:t"]);
+    assert!(b.status.success(), "{}", s(&b.stderr));
+    let d = e.run(&[], &["dump", "--rules"]);
+    let out = s(&d.stdout);
+    let _ = e.run(&[], &["shutdown"]);
+    assert!(d.status.success(), "{}", s(&d.stderr));
+    assert!(out.starts_with("RULE"), "{out}");
+    let aspects = out.split("\n\n").nth(1).unwrap_or_default();
+    assert!(aspects.starts_with("ASPECT"), "{out}");
+    assert!(
+        aspects
+            .lines()
+            .nth(1)
+            .is_some_and(|l| l.starts_with("my_aspect")),
+        "{out}"
+    );
+}
+
+#[test]
 fn dump_packages_lists_rule_attributes_and_only_file_targets() {
     let e = Env::new("dump-packages");
     fs::create_dir_all(e.ws.join("foo/bar")).unwrap();

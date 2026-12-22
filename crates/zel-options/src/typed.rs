@@ -203,6 +203,35 @@ impl InfoOptions {
     }
 }
 
+/// Build-invocation flags read from several places in the server (`build`, `run`, ...).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct BuildInvocationOptions {
+    /// `--experimental_ui_debug_all_events`.
+    pub ui_debug_all_events: bool,
+    /// `--experimental_sibling_repository_layout`.
+    pub sibling_repository_layout: bool,
+    /// `--experimental_run_bep_event_include_residue`.
+    pub run_bep_event_include_residue: bool,
+}
+
+impl BuildInvocationOptions {
+    /// Flag names read by [`BuildInvocationOptions::from_parsed`], for schema checks.
+    pub const FLAGS: &'static [&'static str] = &[
+        "experimental_ui_debug_all_events",
+        "experimental_sibling_repository_layout",
+        "experimental_run_bep_event_include_residue",
+    ];
+
+    pub fn from_parsed(p: &ParsedCommandOptions) -> Self {
+        let flag = |name: &str| p.get_bool(name).unwrap_or(false);
+        Self {
+            ui_debug_all_events: flag("experimental_ui_debug_all_events"),
+            sibling_repository_layout: flag("experimental_sibling_repository_layout"),
+            run_bep_event_include_residue: flag("experimental_run_bep_event_include_residue"),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -227,6 +256,7 @@ mod tests {
         assert_flags_exist("config", ConfigOptions::FLAGS);
         assert_flags_exist("help", HelpVerbosity::FLAGS);
         assert_flags_exist("info", InfoOptions::FLAGS);
+        assert_flags_exist("build", BuildInvocationOptions::FLAGS);
     }
 
     #[test]

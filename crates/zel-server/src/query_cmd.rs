@@ -61,7 +61,7 @@ pub(crate) fn read_query(
     Err("missing query expression. Type 'bazel help query' for syntax and help".to_string())
 }
 
-impl BlazeRuntime {
+impl ServerRuntime {
     /// Option values shared by all three flavours.
     pub(crate) fn query_opts(&self, parsed: &ParsedCommandOptions) -> QueryOpts {
         QueryOpts {
@@ -499,7 +499,7 @@ mod tests {
     use std::fmt::Write as _;
     use zel_vfs::InMemoryFileSystem;
 
-    fn runtime(files: &[(&str, &str)]) -> BlazeRuntime {
+    fn runtime(files: &[(&str, &str)]) -> ServerRuntime {
         let fs = Arc::new(InMemoryFileSystem::default());
         let ws = PathFragment::create("/workspace");
         // A private output base per runtime: tests run in parallel (and other cargo runs share /tmp).
@@ -528,7 +528,7 @@ mod tests {
             install_base: PathFragment::create(&format!("/tmp/ib-query-cmd-{uniq}")),
             output_user_root: PathFragment::create(&format!("/tmp/ur-query-cmd-{uniq}")),
         };
-        BlazeRuntime::new(dirs, fs as Arc<dyn FileSystem>, 1)
+        ServerRuntime::new(dirs, fs as Arc<dyn FileSystem>, 1)
     }
 
     struct Out {
@@ -549,7 +549,7 @@ mod tests {
         }
     }
 
-    fn run(rt: &BlazeRuntime, args: &[&str]) -> Out {
+    fn run(rt: &ServerRuntime, args: &[&str]) -> Out {
         let req = zel_proto::command_server::RunRequest {
             cookie: "c".into(),
             arg: args.iter().map(|a| a.as_bytes().to_vec()).collect(),
@@ -564,7 +564,7 @@ mod tests {
         }
     }
 
-    fn tree() -> BlazeRuntime {
+    fn tree() -> ServerRuntime {
         runtime(&[
             (
                 "lib/BUILD",
