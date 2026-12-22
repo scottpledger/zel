@@ -78,7 +78,9 @@ rust_library(
     edition = "2021",
     deps = [
         ":zel_proto",
+        "@crates//:base64",
         "@crates//:blake3",
+        "@crates//:hex",
         "@crates//:libc",
         "@crates//:md-5",
         "@crates//:sha1",
