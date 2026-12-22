@@ -676,17 +676,26 @@ fn collect(
                         }
                     }
                 }
-                if !matches_filters(&action, &filters) {
-                    continue;
-                }
+                // Filters see the inputs aquery reports.
                 if asp_opt.is_none() && action.mnemonic == "Genrule" {
                     // `GenRule`: the runfiles (middleman) of every executable `tools` entry are inputs.
-                    let extra = tool_runfiles_inputs(env, &n.label, &cfg);
+                    let (extra, hidden) = tool_runfiles_inputs(env, &n.label, &cfg);
+                    // The tree stands for its source manifest and repo mapping, which only order
+                    // the build: `tool.runfiles` is the only runfiles input aquery reports.
+                    action
+                        .inputs
+                        .retain(|i| !hidden.contains(i.exec_path.path_string()));
+                    action
+                        .tools
+                        .retain(|t| !hidden.contains(t.exec_path.path_string()));
                     for art in extra {
                         if !action.inputs.iter().any(|i| i.exec_path == art.exec_path) {
                             action.inputs.push(art);
                         }
                     }
+                }
+                if !matches_filters(&action, &filters) {
+                    continue;
                 }
                 local.push(Entry {
                     action,
@@ -759,17 +768,19 @@ fn collect(
     Ok((out, pre_params))
 }
 
-/// The `<tool>.runfiles` inputs of the executable tools of the genrule `label`.
+/// The `<tool>.runfiles` inputs of the executable tools of the genrule `label`, and the exec
+/// paths of the tools' runfiles manifests and repo mappings they replace.
 fn tool_runfiles_inputs(
     env: &mut PostEnv<'_>,
     label: &Label,
     cfg: &BuildConfigurationKey,
-) -> Vec<Artifact> {
+) -> (Vec<Artifact>, std::collections::HashSet<String>) {
+    let mut hidden = std::collections::HashSet::new();
     let Some(info) = env.info_of(label) else {
-        return Vec::new();
+        return (Vec::new(), hidden);
     };
     let zel_packages::Target::Rule(r) = &info.target else {
-        return Vec::new();
+        return (Vec::new(), hidden);
     };
     let tool_labels: Vec<Label> = crate::target_env::rule_deps(r, true, true)
         .into_iter()
@@ -785,6 +796,10 @@ fn tool_runfiles_inputs(
             continue;
         };
         if let Some(rs) = &ct.runfiles_support {
+            hidden.insert(rs.manifest.exec_path.path_string().to_string());
+            if let Some(rm) = &rs.repo_mapping_manifest {
+                hidden.insert(rm.exec_path.path_string().to_string());
+            }
             let exe = &rs.executable;
             out.push(Artifact {
                 is_source: false,
@@ -801,7 +816,7 @@ fn tool_runfiles_inputs(
             });
         }
     }
-    out
+    (out, hidden)
 }
 
 fn command_line(e: &Entry) -> Vec<String> {

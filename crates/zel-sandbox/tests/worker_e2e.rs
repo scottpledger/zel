@@ -365,6 +365,51 @@ fn sandboxed_multiplex_worker_uses_per_proxy_sandbox_dir() {
 }
 
 #[test]
+fn multiplex_worker_metrics_list_one_id_per_proxy_of_the_shared_process() {
+    let env = setup("mux_ids");
+    let opts = WorkerOptions {
+        multiplex: true,
+        multiplex_sandboxing: true,
+        ..Default::default()
+    };
+    let r = Arc::new(runner(&env, opts));
+    let spawns: Vec<Spawn> = (0..3)
+        .map(|i| {
+            worker_spawn(
+                &env,
+                &format!("mi{i}.out"),
+                &format!("m{i}"),
+                &["--sleep_ms=300"],
+                &[
+                    ("supports-multiplex-workers", "1"),
+                    ("supports-multiplex-sandboxing", "1"),
+                ],
+            )
+        })
+        .collect();
+    std::thread::scope(|sc| {
+        for s in &spawns {
+            let r = r.clone();
+            sc.spawn(move || {
+                assert!(r.exec(s).unwrap().is_ok());
+            });
+        }
+    });
+    let rows = r.pool.live_worker_metrics();
+    assert_eq!(rows.len(), 1, "one shared process");
+    let ids = &rows[0].worker_ids;
+    assert!(
+        ids.len() >= 2,
+        "concurrent borrows get distinct proxies: {ids:?}"
+    );
+    assert!(
+        ids.windows(2).all(|w| w[0] < w[1]),
+        "sorted and unique: {ids:?}"
+    );
+    r.pool.shutdown();
+}
+
+#[test]
 fn worker_no_tools_and_allowlist_enforcement() {
     let env = setup("tools_allow");
     let opts = WorkerOptions {

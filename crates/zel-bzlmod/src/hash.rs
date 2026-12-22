@@ -204,15 +204,6 @@ impl Checksum {
         Checksum::parse_hex(s, Some(Algorithm::Sha256))
     }
 
-    /// Parse either an integrity string or a bare hex digest.
-    pub fn parse(s: &str) -> Result<Checksum, String> {
-        if s.contains('-') {
-            Checksum::parse_integrity(s)
-        } else {
-            Checksum::parse_hex(s, None)
-        }
-    }
-
     pub fn hex(&self) -> String {
         to_hex(&self.digest)
     }
@@ -236,6 +227,19 @@ impl Checksum {
                 to_hex(&actual),
                 self.hex()
             ))
+        }
+    }
+}
+
+impl std::str::FromStr for Checksum {
+    type Err = String;
+
+    /// Parse either an integrity string or a bare hex digest.
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        if s.contains('-') {
+            Checksum::parse_integrity(s)
+        } else {
+            Checksum::parse_hex(s, None)
         }
     }
 }
@@ -370,7 +374,7 @@ mod tests {
             let c = Checksum::parse_integrity(&s).unwrap();
             assert!(c.matches(b"hello"));
             assert!(!c.matches(b"hellO"));
-            assert_eq!(Checksum::parse(&s).unwrap(), c);
+            assert_eq!(str::parse::<Checksum>(&s).unwrap(), c);
         }
     }
 
@@ -425,14 +429,14 @@ mod tests {
     #[test]
     fn hex_parse() {
         let h = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
-        let c = Checksum::parse(h).unwrap();
+        let c = str::parse::<Checksum>(h).unwrap();
         assert_eq!(c.algorithm, Algorithm::Sha256);
         assert!(c.matches(b"abc"));
         assert!(Checksum::sha256_hex(&h.to_uppercase()).is_ok());
         assert!(Checksum::sha256_hex("abcd").is_err());
-        assert!(Checksum::parse("xyz").is_err());
+        assert!(str::parse::<Checksum>("xyz").is_err());
         assert_eq!(
-            Checksum::parse(&sha1_hex(b"a")).unwrap().algorithm,
+            str::parse::<Checksum>(&sha1_hex(b"a")).unwrap().algorithm,
             Algorithm::Sha1
         );
     }
