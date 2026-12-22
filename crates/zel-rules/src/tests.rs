@@ -3925,6 +3925,44 @@ user_rule(name = "s", toolchains = select({"//conditions:default": [":tv"]}))
 }
 
 #[test]
+fn starlark_output_attributes_are_labels_in_ctx_attr() {
+    // `StarlarkAttributesCollection` keeps non-dependency attributes as `Label`s; the Files are
+    // in `ctx.outputs`.
+    let ws = Ws::new(&[
+        (
+            "defs.bzl",
+            r##"
+def _impl(ctx):
+    out = ctx.outputs.out
+    ctx.actions.run_shell(
+        outputs = [out] + ctx.outputs.outs,
+        command = "echo " + ctx.attr.out.name + " " + ctx.attr.outs[0].name + " > " + out.path + " && touch " + ctx.outputs.outs[0].path,
+    )
+    return [DefaultInfo(files = depset([out]))]
+r = rule(
+    implementation = _impl,
+    attrs = {"out": attr.output(), "outs": attr.output_list()},
+)
+"##,
+        ),
+        (
+            "BUILD",
+            r#"
+load(":defs.bzl", "r")
+r(name = "t", out = "a.txt", outs = ["sub/b.txt"])
+"#,
+        ),
+    ]);
+    let cfg = BuildConfigurationKey::target("k8", "fastbuild");
+    let (r, cfg) = ws.resolver_with(cfg, AnalysisConfig::new());
+    let ct = r
+        .analyze(&Label::parse_canonical("//:t").unwrap(), &cfg)
+        .unwrap();
+    let (_, argv, _, _) = spawn_of(&ct, 0);
+    assert!(argv[2].starts_with("echo a.txt sub/b.txt > "), "{argv:?}");
+}
+
+#[test]
 fn external_bzl_helper_rule_resolves_toolchains_in_defining_repo() {
     let fs = Arc::new(InMemoryFileSystem::default());
     let main_root = PathFragment::create("/ws");
