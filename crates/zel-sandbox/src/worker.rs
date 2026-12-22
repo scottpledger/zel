@@ -374,12 +374,19 @@ pub fn supports_worker_cancellation(info: &BTreeMap<String, String>) -> bool {
         .map(|v| v == "1")
         .unwrap_or(false)
 }
+/// `requires-worker-protocol` named a protocol other than `json` or `proto`.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{0} is not a supported worker protocol")]
+pub struct UnsupportedWorkerProtocol(pub String);
+
 /// `Spawns.getWorkerProtocolFormat`: `requires-worker-protocol` = `json` | `proto`.
-pub fn worker_protocol_format(info: &BTreeMap<String, String>) -> Result<ProtocolFormat, String> {
+pub fn worker_protocol_format(
+    info: &BTreeMap<String, String>,
+) -> Result<ProtocolFormat, UnsupportedWorkerProtocol> {
     match info.get("requires-worker-protocol").map(String::as_str) {
         None | Some("proto") => Ok(ProtocolFormat::Proto),
         Some("json") => Ok(ProtocolFormat::Json),
-        Some(o) => Err(format!("{o} is not a supported worker protocol")),
+        Some(o) => Err(UnsupportedWorkerProtocol(o.to_string())),
     }
 }
 
@@ -3044,7 +3051,7 @@ impl WorkerSpawnRunner {
         };
         let protocol = match worker_protocol_format(&spawn.execution_info) {
             Ok(p) => p,
-            Err(m) => return Ok(fail(SpawnStatus::ExecutionFailed, 1, m + "\n")),
+            Err(m) => return Ok(fail(SpawnStatus::ExecutionFailed, 1, m.to_string() + "\n")),
         };
 
         // Update runfiles trees for tool runfiles inputs (and spawn runfiles trees) before borrowing.
@@ -4007,5 +4014,20 @@ mod tests {
         expand_argument(&d, &declared, "--flagfile=a.flags", &mut out).unwrap();
         assert_eq!(out, vec!["--one", "--two"]);
         let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+#[cfg(test)]
+mod protocol_error_tests {
+    use super::*;
+
+    #[test]
+    fn unsupported_protocol_message_is_unchanged() {
+        let mut info = BTreeMap::new();
+        info.insert("requires-worker-protocol".to_string(), "xml".to_string());
+        assert_eq!(
+            worker_protocol_format(&info).unwrap_err().to_string(),
+            "xml is not a supported worker protocol"
+        );
     }
 }
