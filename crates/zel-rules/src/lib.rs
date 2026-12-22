@@ -942,6 +942,14 @@ fn analyze_rule_inner(
         "toolchain" => config::toolchain(&n)?,
         "copy_file" | "rust_binary" | "rust_test" | "rust_library" | "rust_shared_library" => {
             let mut ct = legacy::analyze_legacy(rule, config)?;
+            if ct.is_test {
+                ct.test_exec_properties = resolver.execution_properties(
+                    rule,
+                    config,
+                    Some(&acfg.default_exec_platform()),
+                    Some("test"),
+                )?;
+            }
             ct.providers.insert(
                 "DefaultInfo".into(),
                 zel_analysis::starlark_rule::default_info_provider(
