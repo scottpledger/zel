@@ -61,16 +61,37 @@ pub enum RemoteError {
     Io(io::Error),
     NotFound,
     Other(String),
+    /// `BulkTransferException`: several concurrent transfers failed. Never holds fewer than two
+    /// errors (a single failure is returned as itself).
+    BulkTransfer(Vec<RemoteError>),
 }
 
 impl RemoteError {
+    /// Aggregates the failures of concurrent transfers like `BulkTransferException`: none is
+    /// success, a single failure is returned unchanged, several are combined.
+    pub fn aggregate(mut errors: Vec<RemoteError>) -> Option<RemoteError> {
+        match errors.len() {
+            0 => None,
+            1 => errors.pop(),
+            _ => Some(Self::BulkTransfer(errors)),
+        }
+    }
+
     pub fn is_credential_helper_error(&self) -> bool {
-        matches!(self, Self::Grpc(g) if g.credential_helper_error)
+        match self {
+            Self::Grpc(g) => g.credential_helper_error,
+            Self::BulkTransfer(es) => es.iter().any(Self::is_credential_helper_error),
+            _ => false,
+        }
     }
 
     /// The call was aborted because its caller was cancelled.
     pub fn is_cancelled_by_caller(&self) -> bool {
-        matches!(self, Self::Grpc(g) if g.cancelled_by_caller)
+        match self {
+            Self::Grpc(g) => g.cancelled_by_caller,
+            Self::BulkTransfer(es) => es.iter().all(Self::is_cancelled_by_caller),
+            _ => false,
+        }
     }
 
     pub fn is_capabilities_error(&self) -> bool {
@@ -106,6 +127,16 @@ impl fmt::Display for RemoteError {
             Self::Io(e) => write!(f, "{e}"),
             Self::NotFound => write!(f, "not found in remote cache"),
             Self::Other(s) => write!(f, "{s}"),
+            Self::BulkTransfer(es) => {
+                write!(f, "Multiple errors during bulk transfer:")?;
+                // Unique messages in sorted order, so the text is stable across runs.
+                let msgs: std::collections::BTreeSet<String> =
+                    es.iter().map(ToString::to_string).collect();
+                for m in msgs {
+                    write!(f, "\n{m}")?;
+                }
+                Ok(())
+            }
         }
     }
 }
@@ -1695,23 +1726,25 @@ impl ReapiClient {
             batch.push((d.clone(), data));
         }
         self.batch_update_blobs(&batch, meta)?;
-        let err: Mutex<Option<RemoteError>> = Mutex::new(None);
+        // Every large upload is attempted; failures are aggregated (`BulkTransferException`)
+        // instead of stopping at the first one.
+        let errors: Mutex<Vec<RemoteError>> = Mutex::new(Vec::new());
         for group in large.chunks(4) {
             std::thread::scope(|s| {
                 for (d, src) in group {
-                    let err = &err;
+                    let errors = &errors;
                     s.spawn(move || {
                         if let Err(e) = self.write_source_bytestream(d, src, meta) {
-                            err.lock().unwrap().get_or_insert(e);
+                            errors.lock().unwrap().push(e);
                         }
                     });
                 }
             });
-            if let Some(e) = err.lock().unwrap().take() {
-                return Err(e);
-            }
         }
-        Ok(())
+        match RemoteError::aggregate(errors.into_inner().unwrap()) {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
     }
 
     /// `GetTree` server-streaming RPC with pagination. Returns a `Tree` whose root is the
@@ -2340,6 +2373,24 @@ mod tests {
         assert_eq!(s.request_count("QueryWriteStatus"), 1);
         assert_eq!(s.request_count("Write"), 2);
         assert_eq!(c.find_missing_blobs(&[d], &meta()).unwrap().len(), 0);
+    }
+
+    #[test]
+    fn bulk_transfer_aggregates_only_multiple_failures() {
+        assert!(RemoteError::aggregate(Vec::new()).is_none());
+        let one = RemoteError::aggregate(vec![RemoteError::Other("a".into())]).unwrap();
+        assert!(matches!(one, RemoteError::Other(ref m) if m == "a"));
+        let many = RemoteError::aggregate(vec![
+            RemoteError::NotFound,
+            RemoteError::Other("a".into()),
+            RemoteError::Other("a".into()),
+        ])
+        .unwrap();
+        assert_eq!(
+            many.to_string(),
+            "Multiple errors during bulk transfer:\na\nnot found in remote cache"
+        );
+        assert!(!many.is_cancelled_by_caller());
     }
 
     #[test]

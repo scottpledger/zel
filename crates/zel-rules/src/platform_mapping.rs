@@ -23,7 +23,7 @@ use zel_starlark::Value;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MappedStarlarkFlag {
-    pub ty: String,
+    pub ty: zel_analysis::build_setting_type::BuildSettingType,
     pub value: String,
     pub list_values: Option<Vec<String>>,
     pub is_default: bool,
@@ -273,10 +273,10 @@ impl MappingFlags {
                 } else {
                     cfg.flag_list_values.remove(label);
                 }
-                cfg.flag_types.insert(label.clone(), flag.ty.clone());
+                cfg.flag_types.insert(label.clone(), flag.ty);
             }
             if let Some(changed) = saved_changes.get_mut(label) {
-                *changed = zel_analysis::starlark_rule::render_flag_value(&flag.ty, &flag.value);
+                *changed = zel_analysis::starlark_rule::render_flag_value(flag.ty, &flag.value);
             }
         }
         cfg.transition_changes = saved_changes;

@@ -456,6 +456,12 @@ fn packages_are_cached_across_commands_and_invalidated_by_file_changes() {
     l1.load_package(&pkg("b")).unwrap();
     assert!(a1.targets.contains_key("a"));
     assert_eq!(exec.package_loads(), 2);
+    assert_eq!(exec.take_successful_package_loads(), 2);
+    assert_eq!(
+        exec.take_successful_package_loads(),
+        0,
+        "reading clears the count"
+    );
 
     // Command 2 (fresh loader, like a new command): nothing changed => zero loads.
     let r = exec.sync("opts-v1");
@@ -464,6 +470,11 @@ fn packages_are_cached_across_commands_and_invalidated_by_file_changes() {
     l2.load_package(&pkg("a")).unwrap();
     l2.load_package(&pkg("b")).unwrap();
     assert_eq!(exec.package_loads(), 2, "served from the graph");
+    assert_eq!(
+        exec.take_successful_package_loads(),
+        0,
+        "nothing was reloaded"
+    );
 
     // Edit one BUILD file (size changes), run command 3: only that package is reloaded.
     std::fs::write(
@@ -478,6 +489,7 @@ fn packages_are_cached_across_commands_and_invalidated_by_file_changes() {
     l3.load_package(&pkg("b")).unwrap();
     assert!(a3.targets.contains_key("a2"));
     assert_eq!(exec.package_loads(), 3, "only package a reloaded");
+    assert_eq!(exec.take_successful_package_loads(), 1);
 
     // Deleting the BUILD file turns the package into an error; restoring it recovers.
     std::fs::remove_file(dir.join("b").join("BUILD")).unwrap();

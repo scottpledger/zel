@@ -373,6 +373,12 @@ impl SkyframeExecutor {
         self.pkg_ctx.loads.load(Ordering::SeqCst)
     }
 
+    /// Packages loaded successfully since the last call (clears the count), as Bazel's
+    /// `PackageManager.getAndClearStatistics().getPackagesLoaded()`.
+    pub fn take_successful_package_loads(&self) -> usize {
+        self.pkg_ctx.take_successful_loads()
+    }
+
     /// The `PackageCache` hook to install in `LoaderConfig::package_cache`.
     pub fn package_cache(self: &Arc<Self>) -> Arc<dyn PackageCache> {
         Arc::new(SkyframePackageCache {

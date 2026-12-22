@@ -1697,13 +1697,13 @@ fn build_setting_value(st: &Arc<CtxState>) -> HostResult {
     let (ty, allow_multiple) = match spec.kwargs.get("build_setting") {
         Some(Value::Struct(s)) => {
             let t = match s.fields.get("_build_setting") {
-                Some(Value::String(t)) => t.clone(),
-                _ => "string".to_string(),
+                Some(Value::String(t)) => BuildSettingType::from_decl(t),
+                _ => BuildSettingType::String,
             };
             let mult = matches!(s.fields.get("allow_multiple"), Some(Value::Bool(true)));
             (t, mult)
         }
-        _ => ("string".to_string(), false),
+        _ => (BuildSettingType::String, false),
     };
     let key = st.label.canonical_form();
     if let Some(raw) = st.cfg.flag_values.get(&key) {
@@ -1712,14 +1712,14 @@ fn build_setting_value(st: &Arc<CtxState>) -> HostResult {
                 .iter()
                 .map(|part| {
                     if allow_multiple {
-                        convert_flag_value(&ty, part)
+                        convert_flag_value(ty, part)
                     } else {
                         Ok(Value::String(part.clone()))
                     }
                 })
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(StarlarkError)?;
-            if ty == "string_set" && !allow_multiple {
+            if ty == BuildSettingType::StringSet && !allow_multiple {
                 let set = zel_starlark::StarlarkSet::from_elements(values)?;
                 let value = Value::Set(Arc::new(Mutex::new(set)));
                 value.freeze();
@@ -1730,11 +1730,11 @@ fn build_setting_value(st: &Arc<CtxState>) -> HostResult {
         if allow_multiple {
             let mut items = Vec::new();
             for part in raw.split(',').filter(|s| !s.is_empty()) {
-                items.push(convert_flag_value(&ty, part).map_err(StarlarkError)?);
+                items.push(convert_flag_value(ty, part).map_err(StarlarkError)?);
             }
             return Ok(mk_list(items));
         }
-        return convert_flag_value(&ty, raw).map_err(StarlarkError);
+        return convert_flag_value(ty, raw).map_err(StarlarkError);
     }
     match st.attr_struct {
         Value::Struct(ref s) => {
@@ -1743,7 +1743,7 @@ fn build_setting_value(st: &Arc<CtxState>) -> HostResult {
                 .get("build_setting_default")
                 .cloned()
                 .ok_or_else(|| StarlarkError("build setting has no default".into()))?;
-            if ty == "string_set" {
+            if ty == BuildSettingType::StringSet {
                 if let Some(items) = sequence(&def) {
                     let set = zel_starlark::StarlarkSet::from_elements(items)?;
                     let v = Value::Set(Arc::new(Mutex::new(set)));
@@ -1753,7 +1753,7 @@ fn build_setting_value(st: &Arc<CtxState>) -> HostResult {
             }
             if allow_multiple {
                 Ok(mk_list(vec![def]))
-            } else if ty == "string_set" && !matches!(def, Value::Set(_)) {
+            } else if ty == BuildSettingType::StringSet && !matches!(def, Value::Set(_)) {
                 let mut set = zel_starlark::StarlarkSet::new();
                 if let Ok(seq) = zel_starlark::eval::builtins::value_to_sequence(&def) {
                     for x in seq {
@@ -1772,21 +1772,21 @@ fn build_setting_value(st: &Arc<CtxState>) -> HostResult {
 }
 
 /// The `config.<type>` of a build-setting rule (`string`, `bool`, `int`, `string_list`, ...), if `rule` is one.
-pub fn build_setting_type_of(rule: &zel_packages::RuleInstance) -> Option<String> {
+pub fn build_setting_type_of(rule: &zel_packages::RuleInstance) -> Option<BuildSettingType> {
     let rc = rule.extra.rule_class.as_ref()?;
     if !rc.build_setting {
         return None;
     }
     if rule.rule_class == "label_flag" || rule.rule_class == "label_setting" {
-        return Some("label".to_string());
+        return Some(BuildSettingType::Label);
     }
     let spec = rc.starlark.as_ref()?;
     Some(match spec.kwargs.get("build_setting") {
         Some(Value::Struct(s)) => match s.fields.get("_build_setting") {
-            Some(Value::String(t)) => t.clone(),
-            _ => "string".to_string(),
+            Some(Value::String(t)) => BuildSettingType::from_decl(t),
+            _ => BuildSettingType::String,
         },
-        _ => "string".to_string(),
+        _ => BuildSettingType::String,
     })
 }
 
@@ -1802,16 +1802,16 @@ fn parse_bazel_bool(raw: &str) -> Option<bool> {
 
 /// Java `toString` of a command-line value of a build setting of type `ty` (what `BuildOptions`' Starlark
 /// options map holds): `[a, b]` for lists, canonical integers/booleans, the raw text otherwise.
-pub fn render_flag_value(ty: &str, raw: &str) -> String {
+pub fn render_flag_value(ty: BuildSettingType, raw: &str) -> String {
     match ty {
-        "int" => raw.parse::<i64>().map(|i| i.to_string()).unwrap_or_else(|_| raw.to_string()),
-        "bool" => parse_bazel_bool(raw)
+        BuildSettingType::Int => raw.parse::<i64>().map(|i| i.to_string()).unwrap_or_else(|_| raw.to_string()),
+        BuildSettingType::Bool => parse_bazel_bool(raw)
             .map(|b| b.to_string())
             .unwrap_or_else(|| raw.to_string()),
-        "string_list" | "string_set" => {
+        BuildSettingType::StringList | BuildSettingType::StringSet => {
             if raw.is_empty() {
                 "[]".to_string()
-            } else if ty == "string_set" {
+            } else if ty == BuildSettingType::StringSet {
                 let mut seen = Vec::new();
                 for s in raw.split(',') {
                     if !seen.contains(&s) {
@@ -1828,9 +1828,9 @@ pub fn render_flag_value(ty: &str, raw: &str) -> String {
 }
 
 /// Converts a command-line flag value for a build setting of type `ty` (`config.<ty>`).
-pub fn convert_flag_value(ty: &str, raw: &str) -> Result<Value, String> {
+pub fn convert_flag_value(ty: BuildSettingType, raw: &str) -> Result<Value, String> {
     Ok(match ty {
-        "int" => {
+        BuildSettingType::Int => {
             let trimmed = raw.trim();
             let neg = trimmed.starts_with('-');
             let digits = trimmed.strip_prefix('-').or_else(|| trimmed.strip_prefix('+')).unwrap_or(trimmed);
@@ -1842,18 +1842,18 @@ pub fn convert_flag_value(ty: &str, raw: &str) -> Result<Value, String> {
                 .map_err(|_| format!("expected value of type 'int' for flag value '{raw}'"))?;
             Value::Int(bi)
         }
-        "bool" => Value::Bool(
+        BuildSettingType::Bool => Value::Bool(
             parse_bazel_bool(raw)
                 .ok_or_else(|| format!("expected a boolean for flag value '{raw}'"))?,
         ),
-        "string_list" => {
+        BuildSettingType::StringList => {
             if raw.is_empty() {
                 mk_list(vec![])
             } else {
                 mk_list(raw.split(',').map(|s| Value::String(s.to_string())).collect())
             }
         }
-        "string_set" => {
+        BuildSettingType::StringSet => {
             let items: Vec<Value> = if raw.is_empty() {
                 Vec::new()
             } else {

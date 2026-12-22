@@ -28,15 +28,15 @@ enum Ty {
     StrOrNone,
 }
 
-struct Param {
-    name: &'static str,
+struct Param<'a> {
+    name: &'a str,
     ty: Ty,
     required: bool,
     pos_only: bool,
     kw_only: bool,
 }
 
-fn parse_spec(spec: &str) -> Vec<Param> {
+fn parse_spec(spec: &str) -> Vec<Param<'_>> {
     spec.split_whitespace()
         .map(|tok| {
             let (mut tok, mut pos_only, mut kw_only) = (tok, false, false);
@@ -67,7 +67,7 @@ fn parse_spec(spec: &str) -> Vec<Param> {
                 _ => Ty::Any,
             };
             Param {
-                name: Box::leak(name.to_string().into_boxed_str()),
+                name,
                 ty,
                 required,
                 pos_only,

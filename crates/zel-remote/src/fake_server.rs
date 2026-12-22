@@ -188,7 +188,7 @@ impl Default for FakeReapiServer {
 }
 
 fn verify_blob_hash(hash: &str, data: &[u8], df_proto: i32) -> bool {
-    if let Some(df) = DigestFn::from_proto(df_proto) {
+    if let Ok(df) = DigestFn::try_from(df_proto) {
         if df.hash(data) == hash {
             return true;
         }
@@ -570,7 +570,8 @@ impl FakeReapiServer {
                 .find_map(|u| g.assets.get(u).map(|d| (u.clone(), d.clone())));
             let resp = match found {
                 Some((uri, data)) => {
-                    let d = DigestFn::from_proto(r.digest_function)
+                    let d = DigestFn::try_from(r.digest_function)
+                        .ok()
                         .unwrap_or(DigestFn::Sha256)
                         .digest(&data);
                     g.cas.insert(d.hash.clone(), data);
@@ -602,7 +603,8 @@ impl FakeReapiServer {
                 let d = r
                     .blob_digest
                     .ok_or_else(|| GrpcStatus::new(code::INVALID_ARGUMENT, "missing digest"))?;
-                let df = DigestFn::from_proto(r.digest_function)
+                let df = DigestFn::try_from(r.digest_function)
+                    .ok()
                     .ok_or_else(|| GrpcStatus::new(code::INVALID_ARGUMENT, "digest function"))?;
                 let c = crate::chunking::Chunker::negotiate(
                     &CacheCapabilities {
@@ -650,7 +652,8 @@ impl FakeReapiServer {
                 let d = r
                     .blob_digest
                     .ok_or_else(|| GrpcStatus::new(code::INVALID_ARGUMENT, "missing digest"))?;
-                let df = DigestFn::from_proto(r.digest_function)
+                let df = DigestFn::try_from(r.digest_function)
+                    .ok()
                     .ok_or_else(|| GrpcStatus::new(code::INVALID_ARGUMENT, "digest function"))?;
                 let mut g = self.sh.inner.lock().unwrap();
                 let mut data = Vec::new();
