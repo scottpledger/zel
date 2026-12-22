@@ -72,6 +72,8 @@ ruzstd = "=0.8.1"
 sha2 = { version = "0.10", features = ["oid", "compress"] }
 md-5 = "0.10"
 blake3 = { version = "1", default-features = false, features = ["pure"] }
+hex = "0.4"
+base64 = "0.23"
 sha1 = "0.10"
 ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots", "socks-proxy"] }
 webpki-roots = "1"
