@@ -43,8 +43,21 @@ impl EnvVar {
         }
     }
 
+    /// `EnvVar.Converter.reverseForStarlark`.
+    pub fn render(&self) -> String {
+        match self {
+            EnvVar::Set(n, v) => format!("{n}={v}"),
+            EnvVar::Inherit(n) => n.clone(),
+            EnvVar::Unset(n) => format!("={n}"),
+        }
+    }
+}
+
+impl std::str::FromStr for EnvVar {
+    type Err = String;
+
     /// `EnvVar.Converter.convert`.
-    pub fn parse(input: &str) -> Result<EnvVar, String> {
+    fn from_str(input: &str) -> Result<Self, Self::Err> {
         if input.is_empty() || input == "=" {
             return Err("Variable definitions must be in the form of a 'name=value', 'name', or '=name' assignment".to_string());
         }
@@ -57,15 +70,6 @@ impl EnvVar {
             )),
         }
     }
-
-    /// `EnvVar.Converter.reverseForStarlark`.
-    pub fn render(&self) -> String {
-        match self {
-            EnvVar::Set(n, v) => format!("{n}={v}"),
-            EnvVar::Inherit(n) => n.clone(),
-            EnvVar::Unset(n) => format!("={n}"),
-        }
-    }
 }
 
 /// Parses every `--action_env`-style value; entries that do not convert are skipped (the option
@@ -76,7 +80,7 @@ where
     S: AsRef<str>,
 {
     raw.into_iter()
-        .filter_map(|s| EnvVar::parse(s.as_ref()).ok())
+        .filter_map(|s| str::parse::<EnvVar>(s.as_ref()).ok())
         .collect()
 }
 
@@ -604,18 +608,18 @@ mod tests {
     #[test]
     fn converter_forms() {
         assert_eq!(
-            EnvVar::parse("A=b=c"),
+            str::parse::<EnvVar>("A=b=c"),
             Ok(EnvVar::Set("A".into(), "b=c".into()))
         );
         assert_eq!(
-            EnvVar::parse("A="),
+            str::parse::<EnvVar>("A="),
             Ok(EnvVar::Set("A".into(), String::new()))
         );
-        assert_eq!(EnvVar::parse("A"), Ok(EnvVar::Inherit("A".into())));
-        assert_eq!(EnvVar::parse("=A"), Ok(EnvVar::Unset("A".into())));
-        assert!(EnvVar::parse("").is_err());
-        assert!(EnvVar::parse("=").is_err());
-        assert_eq!(EnvVar::parse("=A").unwrap().render(), "=A");
+        assert_eq!(str::parse::<EnvVar>("A"), Ok(EnvVar::Inherit("A".into())));
+        assert_eq!(str::parse::<EnvVar>("=A"), Ok(EnvVar::Unset("A".into())));
+        assert!(str::parse::<EnvVar>("").is_err());
+        assert!(str::parse::<EnvVar>("=").is_err());
+        assert_eq!(str::parse::<EnvVar>("=A").unwrap().render(), "=A");
     }
 
     #[test]
