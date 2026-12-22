@@ -2321,9 +2321,15 @@ impl ServerRuntime {
                 }
             }
         }
-        // `TargetPatternPhaseFunction.maybeReportDeprecation`.
+        // `TargetPatternPhaseFunction.maybeReportDeprecation` runs after the test determination,
+        // and `--build_tests_only` replaces the targets to build by their tests (a `test_suite`
+        // by the tests it represents), so only test rules are reported then.
+        let build_tests_only = crate::exec_phase::opt_bool(&parsed, "build_tests_only", false);
         for t in &resolved_targets {
             if let zel_packages::Target::Rule(r) = t {
+                if build_tests_only && (!r.is_test_rule() || r.rule_class == "test_suite") {
+                    continue;
+                }
                 // `Rule.isAttributeValueExplicitlySpecified`: a `package(default_deprecation=...)`
                 // value does not count.
                 if r.extra.pkg_default_attrs.iter().any(|a| a == "deprecation") {
