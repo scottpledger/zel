@@ -2052,19 +2052,14 @@ impl ServerRuntime {
                 }
             }
             // `RemoteModule.beforeCommand` reports the invocation id once a cache/executor is set.
-            if ["remote_cache", "remote_executor", "disk_cache"]
-                .iter()
-                .any(|f| parsed.get_str(f).is_some_and(|v| !v.is_empty()))
-            {
+            let cache_opts = zel_options::typed::CacheOptions::from_parsed(&parsed);
+            if cache_opts.any_configured() {
                 writeln_bytes(
                     stderr,
                     &format!("INFO: Invocation ID: {}", obs.invocation_id()),
                 );
             }
-            if let Some(dc) = parsed
-                .get_str("disk_cache")
-                .filter(|s| !s.is_empty() && *s != ".")
-            {
+            if let Some(dc) = cache_opts.disk_cache.as_deref().filter(|s| *s != ".") {
                 let abs = if std::path::Path::new(dc).is_absolute() {
                     std::path::PathBuf::from(dc)
                 } else {
@@ -2102,21 +2097,9 @@ impl ServerRuntime {
             writeln_bytes(stderr, "WARNING: --notrack_incremental_state was specified, but without --nokeep_state_after_build. Inmemory state from this build will not be reusable, but it will not get fully wiped until the beginning of the next build. Use --nokeep_state_after_build to clean up eagerly.");
         }
         // `BuildEventServiceModule`: an unwritable `--build_event_*_file` aborts the command.
-        for (flag, path) in [
-            (
-                "build_event_text_file",
-                parsed.get_str("build_event_text_file"),
-            ),
-            (
-                "build_event_binary_file",
-                parsed.get_str("build_event_binary_file"),
-            ),
-            (
-                "build_event_json_file",
-                parsed.get_str("build_event_json_file"),
-            ),
-        ] {
-            let Some(path) = path.filter(|p| !p.is_empty()) else {
+        let bep_files = zel_options::typed::BuildEventFileOptions::from_parsed(&parsed);
+        for (flag, path) in bep_files.named_files() {
+            let Some(path) = path else {
                 continue;
             };
             let abs = if std::path::Path::new(path).is_absolute() {
@@ -2834,9 +2817,8 @@ impl ServerRuntime {
                     // first: without --keep_going its error replaces the analysis failure.
                     if code == ExitCode::BUILD_FAILURE
                         && !parsed.keep_going
-                        && !parsed
-                            .get_str("workspace_status_command")
-                            .unwrap_or("")
+                        && !zel_options::typed::WorkspaceStatusOptions::from_parsed(&parsed)
+                            .status_command
                             .is_empty()
                         && String::from_utf8_lossy(&stderr[pre_analysis_len..])
                             .contains("failed; build aborted")
@@ -5608,8 +5590,9 @@ impl ServerRuntime {
         parsed: &ParsedCommandOptions,
         output_path: &zel_vfs::PathFragment,
     ) -> Result<(), String> {
-        let embed_label = parsed.get_str("embed_label").unwrap_or("");
-        let status_cmd = parsed.get_str("workspace_status_command").unwrap_or("");
+        let status_opts = zel_options::typed::WorkspaceStatusOptions::from_parsed(parsed);
+        let embed_label = status_opts.embed_label.as_str();
+        let status_cmd = status_opts.status_command.as_str();
 
         let mut stable_map = std::collections::BTreeMap::new();
         let mut volatile_map = std::collections::BTreeMap::new();
