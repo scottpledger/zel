@@ -323,7 +323,7 @@ impl EvaluationResult {
     }
 
     pub fn get<T: SkyValue>(&self, key: &SkyKey) -> Option<&T> {
-        self.values.get(key)?.as_any().downcast_ref::<T>()
+        self.values.get(key)?.downcast_ref::<T>()
     }
 }
 

@@ -236,7 +236,6 @@ pub struct ClientLocks {
 
 #[cfg(unix)]
 extern "C" {
-    fn flock(fd: i32, operation: i32) -> i32;
     fn fcntl(fd: i32, cmd: i32, ...) -> i32;
     fn ttyname(fd: i32) -> *const std::ffi::c_char;
 }
@@ -269,6 +268,7 @@ fn try_fcntl_lock(fd: i32, exclusive: bool) -> Result<bool, io::Error> {
     };
     #[cfg(target_os = "linux")]
     {
+        // SAFETY: `fcntl(F_OFD_SETLK)` reads the live local `fl` flock struct, whose layout matches the kernel's.
         let rc = unsafe { fcntl(fd, F_OFD_SETLK, &mut fl) };
         if rc == 0 {
             return Ok(true);
@@ -280,6 +280,7 @@ fn try_fcntl_lock(fd: i32, exclusive: bool) -> Result<bool, io::Error> {
             _ => return Err(err),
         }
     }
+    // SAFETY: `fcntl(F_SETLK)` reads the live local `fl` flock struct, whose layout matches the kernel's.
     let rc = unsafe { fcntl(fd, F_SETLK, &mut fl) };
     if rc == 0 {
         return Ok(true);
@@ -293,32 +294,31 @@ fn try_fcntl_lock(fd: i32, exclusive: bool) -> Result<bool, io::Error> {
 
 #[cfg(unix)]
 fn try_lock_fd(file: &File, exclusive: bool) -> Result<bool, io::Error> {
-    use std::os::unix::io::AsRawFd;
-    const LOCK_SH: i32 = 1;
-    const LOCK_EX: i32 = 2;
-    const LOCK_NB: i32 = 4;
-    let fd = file.as_raw_fd();
     // On macOS/BSD, fcntl(F_SETLK) (process-scoped) and flock(2) (open-file-description-scoped)
     // share the same vnode lock table with distinct owner IDs, so holding F_WRLCK causes a
     // subsequent flock(LOCK_EX | LOCK_NB) on the same fd to fail with EAGAIN indefinitely.
     #[cfg(not(target_os = "macos"))]
-    if !try_fcntl_lock(fd, exclusive)? {
-        return Ok(false);
-    }
-    let op = if exclusive {
-        LOCK_EX | LOCK_NB
-    } else {
-        LOCK_SH | LOCK_NB
-    };
-    let rc = unsafe { flock(fd, op) };
-    if rc == 0 {
-        Ok(true)
-    } else {
-        let err = io::Error::last_os_error();
-        match err.raw_os_error() {
-            Some(c) if c == 11 || c == 35 || c == 13 => Ok(false), // EAGAIN / EWOULDBLOCK / EACCES
-            _ => Err(err),
+    {
+        use std::os::unix::io::AsRawFd;
+        if !try_fcntl_lock(file.as_raw_fd(), exclusive)? {
+            return Ok(false);
         }
+    }
+    let result = if exclusive {
+        file.try_lock()
+    } else {
+        file.try_lock_shared()
+    };
+    match result {
+        Ok(()) => Ok(true),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(false),
+        // EAGAIN / EWOULDBLOCK / EACCES
+        Err(std::fs::TryLockError::Error(err))
+            if matches!(err.raw_os_error(), Some(11 | 13 | 35)) =>
+        {
+            Ok(false)
+        }
+        Err(std::fs::TryLockError::Error(err)) => Err(err),
     }
 }
 
@@ -380,6 +380,7 @@ fn try_lock_fd(_file: &File, _exclusive: bool) -> Result<bool, io::Error> {
 
 #[cfg(unix)]
 fn current_tty() -> Option<String> {
+    // SAFETY: `ttyname` returns null or a pointer to libc-owned storage; it is null-checked and copied out before any other call can invalidate it.
     unsafe {
         if !zel_util::terminal::isatty(0) {
             return None;
@@ -476,6 +477,7 @@ pub fn acquire_lock(
         #[cfg(unix)]
         if batch_mode {
             use std::os::unix::io::AsRawFd;
+            // SAFETY: `fcntl(F_SETFD)` takes only integers and a fd that `file` keeps open.
             unsafe {
                 let _ = fcntl(file.as_raw_fd(), F_SETFD, 0);
             }
@@ -703,6 +705,7 @@ fn get_directory_stat(path: &Path, mode: u32, check_perms: bool) -> io::Result<(
         if link.uid() != unsafe { geteuid() } {
             return Err(io::Error::from_raw_os_error(13));
         }
+        // SAFETY: `umask` takes and returns plain integers; the second call restores the previous mask.
         let mask = unsafe {
             let m = umask(0o022);
             umask(m);
@@ -1395,6 +1398,7 @@ fn start_server(
     .stdout(Stdio::from(out))
     .stderr(Stdio::from(out2));
     #[cfg(unix)]
+    // SAFETY: The `pre_exec` closure runs between fork and exec and only calls `setsid`/`signal`, which are async-signal-safe.
     unsafe {
         cmd.pre_exec(|| {
             sys::setsid_and_ignore_sighup();

@@ -35,7 +35,7 @@ use std::time::Duration;
 use zel_options::{discover_and_load_rc_files, split_command_line, StartupOptions};
 use zel_proto::command_server::{PingRequest, PingResponse, RunRequest, RunResponse, ServerInfo};
 use zel_proto::grpc_framing::{read_grpc_frame, write_grpc_frame};
-use zel_server::{create_default_runtime, BlazeRuntime, RpcMethod, ServerDirectories};
+use zel_server::{create_default_runtime, RpcMethod, ServerDirectories, ServerRuntime};
 use zel_util::ExitCode;
 use zel_vfs::{FileSystem, PathFragment};
 
@@ -1211,7 +1211,7 @@ pub fn execute_cli_with_exec<O: Write + Send, E: Write + Send>(
         install_base,
         output_user_root,
     };
-    let runtime = BlazeRuntime::new(dirs, fs, std::process::id());
+    let runtime = ServerRuntime::new(dirs, fs, std::process::id());
     let resp = runtime.dispatch_command(&run_req, "batch-cookie");
     drop(client_locks);
     let _ = stdout_writer.write_all(&resp.standard_output);

@@ -292,7 +292,7 @@ thread_local! {
     pub(crate) static TEST_COMMAND: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-impl BlazeRuntime {
+impl ServerRuntime {
     fn platform_mapping(
         &self,
         parsed: &ParsedCommandOptions,
@@ -504,6 +504,10 @@ impl BlazeRuntime {
                 self.bump_state_generation();
                 // The discarded configured targets no longer count towards `dump --rules`.
                 self.rule_action_counts
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clear();
+                self.aspect_action_counts
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .clear();
@@ -1966,12 +1970,20 @@ impl BlazeRuntime {
         for w in resolver.take_warnings() {
             writeln_bytes(stderr, &w);
         }
-        let conflicts = zel_analysis::collect_action_conflicts(
-            reachable
-                .iter()
-                .chain(decorated.iter())
-                .flat_map(|ct| ct.typed_actions.iter()),
-        );
+        // Same-output conflicts reject the later-registered action. Actions already streamed to
+        // the executor (as analyzed when their root was submitted) registered first: they
+        // cannot be unbuilt, so the conflict is resolved against the roots that were still
+        // being analyzed (Bazel's Skymeld likewise lets the root checked first win).
+        let streamed = hook
+            .as_deref()
+            .map(crate::skymeld::RootAnalysisHook::streamed_actions)
+            .unwrap_or_default();
+        let (first, rest): (Vec<_>, Vec<_>) = reachable
+            .iter()
+            .chain(decorated.iter())
+            .flat_map(|ct| ct.typed_actions.iter())
+            .partition(|a| streamed.contains(&a.instance_key()));
+        let conflicts = zel_analysis::collect_action_conflicts(first.into_iter().chain(rest));
         for c in &conflicts {
             report_analysis_error(stderr, &c.conflict.message);
         }
@@ -2127,11 +2139,48 @@ impl BlazeRuntime {
                 .rule_action_counts
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut aspect_counts = self
+                .aspect_action_counts
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             for ct in &configured {
-                counts.insert(
-                    format!("{}@{}", ct.label, ct.configuration.checksum()),
-                    (ct.rule_class.clone(), ct.actions.len()),
-                );
+                let key = format!("{}@{}", ct.label, ct.configuration.checksum());
+                counts.insert(key, (ct.rule_class.clone(), ct.actions.len()));
+            }
+            // Every aspect application analyzed counts, including those whose outputs were not
+            // selected for execution (so these come from `reachable` and the roots, not from
+            // the action-selected `configured`). Applications of one aspect that differ in
+            // path or parameters are distinct (Bazel keys AspectValues by the full AspectKey).
+            for ct in reachable
+                .iter()
+                .map(|c| &**c)
+                .chain(out_roots.iter().flatten().map(|c| &**c))
+            {
+                // An output-file root may only copy the generating rule's aspect: when the
+                // rule's own target (same aspect and configuration) is reachable it is already
+                // counted there. Aspects applied directly to the file (ValidateTarget) still count.
+                if ct.rule_class == "generated file"
+                    && reachable.iter().any(|r| {
+                        r.rule_class != "generated file"
+                            && r.aspect_name == ct.aspect_name
+                            && r.configuration == ct.configuration
+                            && matches!(
+                                zel_analysis::starlark_rule::DepResolver::generating_rule(&*resolver, ct.actual_target_label()),
+                                Ok(Some(l)) if l == *r.actual_target_label()
+                            )
+                    })
+                {
+                    continue;
+                }
+                if let Some(aspect) = &ct.aspect_name {
+                    let key = format!(
+                        "{}@{}%{aspect}%{:?}",
+                        ct.label,
+                        ct.configuration.checksum(),
+                        ct.aspect_path
+                    );
+                    aspect_counts.insert(key, (aspect.clone(), ct.actions.len()));
+                }
             }
         }
         {
@@ -2286,7 +2335,7 @@ fn collect_extra_actions(
 
 pub(crate) use zel_rules::starlark_options::ValidatedStarlarkOptions;
 
-impl BlazeRuntime {
+impl ServerRuntime {
     pub(crate) fn parse_and_validate_starlark_options(
         &self,
         parsed: &ParsedCommandOptions,

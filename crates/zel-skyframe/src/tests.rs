@@ -1223,18 +1223,14 @@ fn repository_directory_value_is_not_comparable_and_marks_dependents_dirty() {
         Environment, RepositoryDirectoryValue, SkyFunction, SkyFunctionError, SkyFunctionName,
         SkyValue,
     };
-    use std::any::Any;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use zel_cmdline::RepositoryName;
 
     #[derive(Debug, PartialEq, Eq)]
     struct CounterVal(usize);
     impl SkyValue for CounterVal {
-        fn as_any(&self) -> &dyn Any {
-            self
-        }
         fn eq_value(&self, other: &dyn SkyValue) -> bool {
-            other.as_any().downcast_ref::<Self>() == Some(self)
+            sky_eq(self, other)
         }
     }
 

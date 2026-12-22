@@ -290,7 +290,7 @@ impl CacheSession {
     }
 }
 
-impl crate::BlazeRuntime {
+impl crate::ServerRuntime {
     /// Opens the analysis cache requested by the command, if any. Validation of the flag
     /// combination happens in `exec_config`, so a backend failure here is a real error.
     pub(crate) fn remote_analysis_cache_session(

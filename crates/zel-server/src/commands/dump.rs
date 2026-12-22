@@ -16,7 +16,7 @@
 //! `--skyframe=summary|count|keys|value|deps|rdeps|function_graph`, `--skykey_filter`,
 //! `--skylark_memory` and `--memory`.
 
-use crate::{writeln_bytes, BlazeRuntime};
+use crate::{writeln_bytes, ServerRuntime};
 use std::collections::BTreeMap;
 use zel_options::ParsedCommandOptions;
 use zel_skyframe::{PackageLoadValue, SkyFunctionName, SkyKey};
@@ -344,7 +344,7 @@ fn group_thousands(n: usize) -> String {
     out
 }
 
-impl BlazeRuntime {
+impl ServerRuntime {
     fn dump_packages(&self, out: &mut Vec<u8>) {
         use std::io::Write;
         let snap = self
@@ -353,11 +353,7 @@ impl BlazeRuntime {
             .snapshot_values(&[SkyFunctionName::PACKAGE_LOAD]);
         let _ = writeln!(out, "{} packages", snap.len());
         for (key, val) in snap {
-            match val
-                .as_any()
-                .downcast_ref::<PackageLoadValue>()
-                .map(|v| &v.0)
-            {
+            match val.downcast_ref::<PackageLoadValue>().map(|v| &v.0) {
                 Some(Ok(pkg)) => {
                     // `Package.dump`: the repository-less package name, each rule with
                     // every possible value of every attribute, then the file targets.
@@ -448,11 +444,7 @@ impl BlazeRuntime {
             .snapshot_values(&[SkyFunctionName::PACKAGE_LOAD]);
         let mut counts: BTreeMap<String, (usize, usize)> = BTreeMap::new(); // kind -> (rules, actions)
         for (_, val) in &snap {
-            if let Some(Ok(pkg)) = val
-                .as_any()
-                .downcast_ref::<PackageLoadValue>()
-                .map(|v| &v.0)
-            {
+            if let Some(Ok(pkg)) = val.downcast_ref::<PackageLoadValue>().map(|v| &v.0) {
                 for t in pkg.targets.values() {
                     if let zel_packages::Target::Rule(r) = t {
                         counts.entry(r.rule_class.clone()).or_default().0 += 1;
@@ -481,42 +473,86 @@ impl BlazeRuntime {
             counts.into_iter().map(|(k, (c, a))| (k, c, a)).collect();
         // Bazel sorts by COUNT desc, then name asc (SkyKeyStats.BY_COUNT_DESC)
         rows.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-        // Mirrors `DumpCommand.printRuleStatsOfType` (without the allocation-tracker
-        // BYTES/EACH columns): names are measured in UTF-16 code units, the name column
-        // is `min(longest, 30)` wide plus two spaces, numbers are right-aligned in ten
-        // columns with `%,d` grouping followed by two spaces, and a blank line ends
-        // the table.
-        let longest_name = rows
-            .iter()
-            .map(|r| r.0.encode_utf16().count())
-            .max()
-            .unwrap_or(0);
-        let name_col = longest_name.min(MAX_RULE_NAME_WIDTH);
-        let pad_after = |s: &str, width: usize| {
-            let n = s.encode_utf16().count();
-            format!("{s}{}", " ".repeat((width + 2).saturating_sub(n)))
-        };
-        let pad_before =
-            |s: &str, width: usize| format!("{}{s}  ", " ".repeat(width.saturating_sub(s.len())));
+        print_rule_stats(out, "RULE", &rows, false);
+
+        // Aspect values (`SkyframeStats.aspectStats`), keyed by aspect class.
+        let mut aspects: BTreeMap<String, (usize, usize)> = BTreeMap::new();
+        for (name, actions) in self
+            .aspect_action_counts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values()
+        {
+            let e = aspects.entry(name.clone()).or_default();
+            e.0 += 1;
+            e.1 += actions;
+        }
+        let mut aspect_rows: Vec<(String, usize, usize)> =
+            aspects.into_iter().map(|(k, (c, a))| (k, c, a)).collect();
+        aspect_rows.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        print_rule_stats(out, "ASPECT", &aspect_rows, true);
+    }
+}
+
+/// Mirrors `DumpCommand.printRuleStatsOfType` (without the allocation-tracker BYTES/EACH
+/// columns): names are measured in UTF-16 code units, the name column is `min(longest, 30)`
+/// wide plus two spaces, numbers are right-aligned in ten columns with `%,d` grouping
+/// followed by two spaces, and a blank line ends the table. Empty tables print nothing.
+/// `trim_key` keeps only the part after the last `%` (aspect names).
+fn print_rule_stats(
+    out: &mut Vec<u8>,
+    header: &str,
+    rows: &[(String, usize, usize)],
+    trim_key: bool,
+) {
+    use std::io::Write;
+    if rows.is_empty() {
+        return;
+    }
+    let shown: Vec<String> = rows
+        .iter()
+        .map(|r| {
+            let name = if trim_key {
+                r.0.rsplit_once('%').map_or(r.0.as_str(), |(_, rest)| rest)
+            } else {
+                r.0.as_str()
+            };
+            truncate_rule_name(name)
+        })
+        .collect();
+    // The column width comes from the untruncated names (as `ruleStats` getName()).
+    let longest_name = rows
+        .iter()
+        .map(|r| r.0.encode_utf16().count())
+        .max()
+        .unwrap_or(0);
+    let name_col = longest_name.min(MAX_RULE_NAME_WIDTH);
+    let pad_after = |s: &str, width: usize| {
+        let n = s.encode_utf16().count();
+        format!("{s}{}", " ".repeat((width + 2).saturating_sub(n)))
+    };
+    let pad_before =
+        |s: &str, width: usize| format!("{}{s}  ", " ".repeat(width.saturating_sub(s.len())));
+    let _ = writeln!(
+        out,
+        "{}{}{}",
+        pad_after(header, name_col),
+        pad_before("COUNT", 10),
+        pad_before("ACTIONS", 10)
+    );
+    for (name, (_, count, actions)) in shown.iter().zip(rows) {
         let _ = writeln!(
             out,
             "{}{}{}",
-            pad_after("RULE", name_col),
-            pad_before("COUNT", 10),
-            pad_before("ACTIONS", 10)
+            pad_after(name, name_col),
+            pad_before(&group_thousands(*count), 10),
+            pad_before(&group_thousands(*actions), 10)
         );
-        for (kind, count, actions) in rows {
-            let _ = writeln!(
-                out,
-                "{}{}{}",
-                pad_after(&truncate_rule_name(&kind), name_col),
-                pad_before(&group_thousands(count), 10),
-                pad_before(&group_thousands(actions), 10)
-            );
-        }
-        let _ = writeln!(out);
     }
+    let _ = writeln!(out);
+}
 
+impl ServerRuntime {
     fn sky_dump(&self, mode: &str, filter: &RegexFilter, out: &mut Vec<u8>) -> Result<(), String> {
         use std::io::Write;
         let ev = &self.skyframe.evaluator;
@@ -795,7 +831,7 @@ fn skyframe_enum_error(value: &str) -> String {
 
 #[cfg(test)]
 mod regex_filter_tests {
-    use super::{group_thousands, truncate_rule_name, RegexFilter};
+    use super::{group_thousands, print_rule_stats, truncate_rule_name, RegexFilter};
 
     #[test]
     fn comma_and_negative_patterns() {
@@ -825,5 +861,38 @@ mod regex_filter_tests {
         let t = truncate_rule_name(long);
         assert_eq!(t, format!("...{}", &long[long.len() - 27..]));
         assert_eq!(t.chars().count(), 30);
+    }
+
+    #[test]
+    fn rule_stats_tables_follow_bazel_layout() {
+        let mut out = Vec::new();
+        print_rule_stats(
+            &mut out,
+            "RULE",
+            &[("cc_library".into(), 1234, 5), ("genrule".into(), 2, 0)],
+            false,
+        );
+        // Name column: 10 (longest) + 2; numbers: right-aligned in 10 + 2.
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            format!(
+                "{:<12}{:>10}  {:>10}  \n{:<12}{:>10}  {:>10}  \n{:<12}{:>10}  {:>10}  \n\n",
+                "RULE", "COUNT", "ACTIONS", "cc_library", "1,234", "5", "genrule", "2", "0"
+            )
+        );
+        // Aspect names keep only the part after the last `%`; the column is sized by the
+        // untruncated names (13 units here); empty tables print nothing.
+        let mut out = Vec::new();
+        print_rule_stats(&mut out, "ASPECT", &[("//a:b.bzl%asp".into(), 3, 4)], true);
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            format!(
+                "{:<15}{:>10}  {:>10}  \n{:<15}{:>10}  {:>10}  \n\n",
+                "ASPECT", "COUNT", "ACTIONS", "asp", "3", "4"
+            )
+        );
+        let mut out = Vec::new();
+        print_rule_stats(&mut out, "ASPECT", &[], true);
+        assert!(out.is_empty());
     }
 }

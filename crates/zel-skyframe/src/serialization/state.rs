@@ -256,7 +256,6 @@ pub fn collect_package_dependencies_diagnosed(
             SkyKey::FileState(path) => {
                 let state = entry
                     .value
-                    .as_any()
                     .downcast_ref::<FileStateValue>()
                     .ok_or("FileState value has an unexpected type")?;
                 out.insert(dependency(
@@ -269,7 +268,6 @@ pub fn collect_package_dependencies_diagnosed(
             SkyKey::DirectoryListingState(path) => {
                 let state = entry
                     .value
-                    .as_any()
                     .downcast_ref::<DirectoryListingStateValue>()
                     .ok_or("DirectoryListing value has an unexpected type")?;
                 out.insert(dependency(

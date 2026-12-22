@@ -164,6 +164,14 @@ fn format_one_value(
     Ok(())
 }
 
+/// Which kind of positional-field numbering a format string has used so far (they cannot mix).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FieldNumbering {
+    Unchosen,
+    Automatic,
+    Manual,
+}
+
 /// Implementation of `str.format(*args, **kwargs)` matching Bazel's `FormatParser.java`.
 pub fn str_format(
     input: &str,
@@ -173,7 +181,7 @@ pub fn str_format(
     let chars: Vec<char> = input.chars().collect();
     let mut output = String::new();
     let mut auto_idx = 0usize;
-    let mut mode: Option<bool> = None; // None: not chosen, Some(true): automatic, Some(false): manual
+    let mut mode = FieldNumbering::Unchosen;
 
     let mut i = 0;
     while i < chars.len() {
@@ -213,13 +221,13 @@ pub fn str_format(
 
             if field.is_empty() {
                 // Automatic numbering
-                if mode == Some(false) {
+                if mode == FieldNumbering::Manual {
                     return Err(StarlarkError(
                         "Cannot mix manual and automatic numbering of positional fields"
                             .to_string(),
                     ));
                 }
-                mode = Some(true);
+                mode = FieldNumbering::Automatic;
                 if auto_idx >= args.len() {
                     return Err(StarlarkError(format!(
                         "No replacement found for index {auto_idx}"
@@ -234,13 +242,13 @@ pub fn str_format(
                 .flatten()
             {
                 // Manual numbering
-                if mode == Some(true) {
+                if mode == FieldNumbering::Automatic {
                     return Err(StarlarkError(
                         "Cannot mix manual and automatic numbering of positional fields"
                             .to_string(),
                     ));
                 }
-                mode = Some(false);
+                mode = FieldNumbering::Manual;
                 if idx < 0 {
                     return Err(StarlarkError(format!(
                         "No replacement found for index {idx}"

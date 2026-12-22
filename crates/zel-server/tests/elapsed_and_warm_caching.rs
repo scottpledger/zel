@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::Duration;
 use zel_proto::command_server::RunRequest;
-use zel_server::{BlazeRuntime, ServerDirectories};
+use zel_server::{ServerDirectories, ServerRuntime};
 use zel_vfs::{FileSystem, LocalFileSystem, PathFragment};
 
 mod common;
@@ -147,7 +147,7 @@ impl Drop for SlowHttpServer {
 
 struct Ws {
     ws: PathBuf,
-    rt: BlazeRuntime,
+    rt: ServerRuntime,
     root: PathBuf,
 }
 
@@ -174,7 +174,7 @@ impl Ws {
         };
         Self {
             ws: ws_dir,
-            rt: BlazeRuntime::new(dirs, fs, 1),
+            rt: ServerRuntime::new(dirs, fs, 1),
             root,
         }
     }
@@ -189,7 +189,7 @@ impl Ws {
             install_base: p("ib"),
             output_user_root: p("ur"),
         };
-        self.rt = BlazeRuntime::new(dirs, fs, 1);
+        self.rt = ServerRuntime::new(dirs, fs, 1);
     }
 
     fn write(&self, rel: &str, content: &str) {
@@ -1153,11 +1153,15 @@ copy_app(
     let r_upd2 = w.rt.last_resolver.lock().unwrap().clone().unwrap();
     assert!(Arc::ptr_eq(&r_upd, &r_upd2));
 
-    // 5. Changing --ignore_dev_dependency MUST invalidate the cached Bzlmod session.
+    // 5. Changing --ignore_dev_dependency MUST invalidate the cached Bzlmod session. The flag
+    //    also drops the root module's own `local_path_override` (as in Bazel), so the dep is
+    //    pointed at v1 from the command line, which stays in effect.
+    let ov_v1_flag = format!("--override_module=dep_mod={}", mod_v1.to_string_lossy());
     let (code, _, err) = w.run(&[
         "build",
         "--lockfile_mode=off",
         "--ignore_dev_dependency",
+        &ov_v1_flag,
         "//:app",
     ]);
     assert_eq!(code, 0, "{err}");
@@ -1173,6 +1177,7 @@ copy_app(
         "build",
         "--lockfile_mode=off",
         "--ignore_dev_dependency",
+        &ov_v1_flag,
         "//:app",
     ]);
     assert_eq!(code, 0, "{err}");
