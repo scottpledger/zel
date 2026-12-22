@@ -17,14 +17,16 @@ pub enum ConvenienceSymlinksMode {
     LogOnly,
 }
 
-impl ConvenienceSymlinksMode {
-    pub fn parse(v: &str) -> Option<Self> {
-        Some(match v.to_ascii_lowercase().as_str() {
+impl std::str::FromStr for ConvenienceSymlinksMode {
+    type Err = zel_util::invalid_value::InvalidValue;
+
+    fn from_str(v: &str) -> Result<Self, Self::Err> {
+        Ok(match v.to_ascii_lowercase().as_str() {
             "normal" | "true" | "1" | "yes" | "y" | "t" => Self::Normal,
             "clean" => Self::Clean,
             "ignore" | "false" | "0" | "no" | "n" | "f" => Self::Ignore,
             "log_only" => Self::LogOnly,
-            _ => return None,
+            _ => return Err(zel_util::invalid_value::InvalidValue),
         })
     }
 }

@@ -113,48 +113,11 @@ fn validate_user_provided_repo_name(name: &str) -> Result<(), String> {
 }
 
 impl ModuleArg {
-    /// `ModuleArgConverter.convert`. The error is the `OptionsParsingException` message.
-    pub fn parse(input: &str) -> Result<ModuleArg, String> {
-        if input.eq_ignore_ascii_case("<root>") {
-            return Ok(ModuleArg::SpecificVersionOfModule(ModuleKey::root()));
-        }
-        if let Some(name) = input.strip_prefix("@@") {
-            validate_canonical_repo_name(name)
-                .map_err(|e| format!("invalid argument '{input}': {e}"))?;
-            return Ok(ModuleArg::CanonicalRepoName(name.to_string()));
-        }
-        if let Some(name) = input.strip_prefix('@') {
-            validate_user_provided_repo_name(name)
-                .map_err(|e| format!("invalid argument '{input}': {e}"))?;
-            return Ok(ModuleArg::ApparentRepoName(name.to_string()));
-        }
-        if let Some(at) = input.find('@') {
-            let module_name = &input[..at];
-            let version_str = &input[at + 1..];
-            if version_str.is_empty() {
-                return Err(format!(
-                    "invalid argument '{input}': use _ for the empty version"
-                ));
-            }
-            let version = if version_str == "_" {
-                Version::empty()
-            } else {
-                Version::parse(version_str)
-                    .map_err(|e| format!("invalid argument '{input}': {e}"))?
-            };
-            return Ok(ModuleArg::SpecificVersionOfModule(ModuleKey::new(
-                module_name,
-                version,
-            )));
-        }
-        Ok(ModuleArg::AllVersionsOfModule(input.to_string()))
-    }
-
     /// `CommaSeparatedModuleArgListConverter.convert`.
     pub fn parse_list(input: &str) -> Result<Vec<ModuleArg>, String> {
         let mut out = vec![];
         for part in split_non_empty(input)? {
-            out.push(ModuleArg::parse(part)?);
+            out.push(str::parse::<ModuleArg>(part)?);
         }
         Ok(out)
     }
@@ -251,6 +214,47 @@ impl ModuleArg {
             },
             ModuleArg::CanonicalRepoName(name) => Ok(vec![(self.to_string(), name.clone())]),
         }
+    }
+}
+
+impl std::str::FromStr for ModuleArg {
+    type Err = String;
+
+    /// `ModuleArgConverter.convert`. The error is the `OptionsParsingException` message.
+    fn from_str(input: &str) -> Result<Self, Self::Err> {
+        if input.eq_ignore_ascii_case("<root>") {
+            return Ok(ModuleArg::SpecificVersionOfModule(ModuleKey::root()));
+        }
+        if let Some(name) = input.strip_prefix("@@") {
+            validate_canonical_repo_name(name)
+                .map_err(|e| format!("invalid argument '{input}': {e}"))?;
+            return Ok(ModuleArg::CanonicalRepoName(name.to_string()));
+        }
+        if let Some(name) = input.strip_prefix('@') {
+            validate_user_provided_repo_name(name)
+                .map_err(|e| format!("invalid argument '{input}': {e}"))?;
+            return Ok(ModuleArg::ApparentRepoName(name.to_string()));
+        }
+        if let Some(at) = input.find('@') {
+            let module_name = &input[..at];
+            let version_str = &input[at + 1..];
+            if version_str.is_empty() {
+                return Err(format!(
+                    "invalid argument '{input}': use _ for the empty version"
+                ));
+            }
+            let version = if version_str == "_" {
+                Version::empty()
+            } else {
+                Version::parse(version_str)
+                    .map_err(|e| format!("invalid argument '{input}': {e}"))?
+            };
+            return Ok(ModuleArg::SpecificVersionOfModule(ModuleKey::new(
+                module_name,
+                version,
+            )));
+        }
+        Ok(ModuleArg::AllVersionsOfModule(input.to_string()))
     }
 }
 
@@ -366,28 +370,11 @@ impl fmt::Display for ExtensionArg {
 }
 
 impl ExtensionArg {
-    /// `ExtensionArgConverter.convert`.
-    pub fn parse(input: &str) -> Result<ExtensionArg, String> {
-        let Some(slash) = input.find('/') else {
-            return Err(format!("Invalid argument {input}: missing .bzl label"));
-        };
-        let percent = match input.find('%') {
-            Some(p) if p >= slash => p,
-            _ => return Err(format!("Invalid argument {input}: missing extension name")),
-        };
-        let module_arg = ModuleArg::parse(&input[..slash])?;
-        Ok(ExtensionArg {
-            module_arg,
-            repo_relative_bzl_label: input[slash..percent].to_string(),
-            extension_name: input[percent + 1..].to_string(),
-        })
-    }
-
     /// `CommaSeparatedExtensionArgListConverter.convert`.
     pub fn parse_list(input: &str) -> Result<Vec<ExtensionArg>, String> {
         let mut out = vec![];
         for part in split_non_empty(input)? {
-            out.push(ExtensionArg::parse(part)?);
+            out.push(str::parse::<ExtensionArg>(part)?);
         }
         Ok(out)
     }
@@ -435,6 +422,27 @@ impl ExtensionArg {
     }
 }
 
+impl std::str::FromStr for ExtensionArg {
+    type Err = String;
+
+    /// `ExtensionArgConverter.convert`.
+    fn from_str(input: &str) -> Result<Self, Self::Err> {
+        let Some(slash) = input.find('/') else {
+            return Err(format!("Invalid argument {input}: missing .bzl label"));
+        };
+        let percent = match input.find('%') {
+            Some(p) if p >= slash => p,
+            _ => return Err(format!("Invalid argument {input}: missing extension name")),
+        };
+        let module_arg = str::parse::<ModuleArg>(&input[..slash])?;
+        Ok(ExtensionArg {
+            module_arg,
+            repo_relative_bzl_label: input[slash..percent].to_string(),
+            extension_name: input[percent + 1..].to_string(),
+        })
+    }
+}
+
 /// Parses `//pkg:name` (or `//pkg`) into its normalized `//pkg:name` form.
 fn parse_repo_relative_label(label: &str) -> Result<String, String> {
     let Some(rest) = label.strip_prefix("//") else {
@@ -468,46 +476,46 @@ mod tests {
     #[test]
     fn parse_module_args() {
         assert_eq!(
-            ModuleArg::parse("<ROOT>").unwrap(),
+            str::parse::<ModuleArg>("<ROOT>").unwrap(),
             ModuleArg::SpecificVersionOfModule(ModuleKey::root())
         );
         assert_eq!(
-            ModuleArg::parse("foo").unwrap(),
+            str::parse::<ModuleArg>("foo").unwrap(),
             ModuleArg::AllVersionsOfModule("foo".into())
         );
         assert_eq!(
-            ModuleArg::parse("@foo").unwrap(),
+            str::parse::<ModuleArg>("@foo").unwrap(),
             ModuleArg::ApparentRepoName("foo".into())
         );
         assert_eq!(
-            ModuleArg::parse("@@foo+").unwrap(),
+            str::parse::<ModuleArg>("@@foo+").unwrap(),
             ModuleArg::CanonicalRepoName("foo+".into())
         );
         assert_eq!(
-            ModuleArg::parse("@@").unwrap(),
+            str::parse::<ModuleArg>("@@").unwrap(),
             ModuleArg::CanonicalRepoName("".into())
         );
         let k = ModuleKey::new("foo", Version::parse("1.2").unwrap());
         assert_eq!(
-            ModuleArg::parse("foo@1.2").unwrap(),
+            str::parse::<ModuleArg>("foo@1.2").unwrap(),
             ModuleArg::SpecificVersionOfModule(k)
         );
         let e = ModuleKey::new("foo", Version::empty());
         assert_eq!(
-            ModuleArg::parse("foo@_").unwrap(),
+            str::parse::<ModuleArg>("foo@_").unwrap(),
             ModuleArg::SpecificVersionOfModule(e)
         );
         assert_eq!(
-            ModuleArg::parse("foo@").unwrap_err(),
+            str::parse::<ModuleArg>("foo@").unwrap_err(),
             "invalid argument 'foo@': use _ for the empty version"
         );
-        assert!(ModuleArg::parse("@a+b")
+        assert!(str::parse::<ModuleArg>("@a+b")
             .unwrap_err()
             .starts_with("invalid argument '@a+b': invalid user-provided repo name 'a+b'"));
-        assert!(ModuleArg::parse("@@a b")
+        assert!(str::parse::<ModuleArg>("@@a b")
             .unwrap_err()
             .contains("invalid repository name 'a b'"));
-        assert!(ModuleArg::parse("foo@1..2")
+        assert!(str::parse::<ModuleArg>("foo@1..2")
             .unwrap_err()
             .starts_with("invalid argument 'foo@1..2': "));
     }
@@ -515,7 +523,7 @@ mod tests {
     #[test]
     fn module_arg_display_round_trips() {
         for s in ["<root>", "foo", "@foo", "@@foo+", "foo@1.0", "foo@_"] {
-            assert_eq!(ModuleArg::parse(s).unwrap().to_string(), s);
+            assert_eq!(str::parse::<ModuleArg>(s).unwrap().to_string(), s);
         }
     }
 
@@ -528,7 +536,7 @@ mod tests {
 
     #[test]
     fn parse_extension_args() {
-        let a = ExtensionArg::parse("@rules_java//java:extensions.bzl%toolchains").unwrap();
+        let a = str::parse::<ExtensionArg>("@rules_java//java:extensions.bzl%toolchains").unwrap();
         assert_eq!(
             a.module_arg,
             ModuleArg::ApparentRepoName("rules_java".into())
@@ -536,21 +544,22 @@ mod tests {
         assert_eq!(a.repo_relative_bzl_label, "//java:extensions.bzl");
         assert_eq!(a.extension_name, "toolchains");
         assert_eq!(a.to_string(), "@rules_java//java:extensions.bzl%toolchains");
-        let b = ExtensionArg::parse("rules_java@6.1.1//java:extensions.bzl%toolchains").unwrap();
+        let b =
+            str::parse::<ExtensionArg>("rules_java@6.1.1//java:extensions.bzl%toolchains").unwrap();
         assert_eq!(
             b.to_string(),
             "rules_java@6.1.1//java:extensions.bzl%toolchains"
         );
         assert_eq!(
-            ExtensionArg::parse("foo").unwrap_err(),
+            str::parse::<ExtensionArg>("foo").unwrap_err(),
             "Invalid argument foo: missing .bzl label"
         );
         assert_eq!(
-            ExtensionArg::parse("foo//x.bzl").unwrap_err(),
+            str::parse::<ExtensionArg>("foo//x.bzl").unwrap_err(),
             "Invalid argument foo//x.bzl: missing extension name"
         );
         assert_eq!(
-            ExtensionArg::parse("a%b/c").unwrap_err(),
+            str::parse::<ExtensionArg>("a%b/c").unwrap_err(),
             "Invalid argument a%b/c: missing extension name"
         );
     }
