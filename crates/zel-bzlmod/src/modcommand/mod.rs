@@ -598,7 +598,7 @@ fn repos_to_show(
         }
     } else {
         for arg in args {
-            let resolved = ModuleArg::parse(arg)
+            let resolved = str::parse::<ModuleArg>(arg)
                 .map_err(bad_args)
                 .and_then(|m| m.resolve_to_repo_names(insp, base_mapping))
                 .map_err(|e| {
@@ -691,7 +691,7 @@ fn validate_early_inner(
         &opts.extension_usages,
         ModuleArg::parse_list,
     )?;
-    let base_module_arg = ModuleArg::parse(&opts.base_module).map_err(|e| {
+    let base_module_arg = str::parse::<ModuleArg>(&opts.base_module).map_err(|e| {
         ModError::raw(
             ModErrorKind::OptionParsing,
             format!(
@@ -811,7 +811,7 @@ fn run_mod_inner(
         }
         "show_extension" => {
             for arg in args {
-                let id = ExtensionArg::parse(arg)
+                let id = str::parse::<ExtensionArg>(arg)
                     .map_err(bad_args)
                     .and_then(|e| e.resolve_to_extension_id(&insp, &base_deps, &base_unused))
                     .map_err(|e| bad_args(format!("In extension argument {arg}: {}", e.message)))?;
@@ -821,7 +821,7 @@ fn run_mod_inner(
         }
         _ => {
             for arg in args {
-                let keys = ModuleArg::parse(arg)
+                let keys = str::parse::<ModuleArg>(arg)
                     .map_err(bad_args)
                     .and_then(|m| {
                         m.resolve_to_module_keys(

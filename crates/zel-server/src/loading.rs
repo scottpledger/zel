@@ -102,11 +102,11 @@ pub(crate) fn opt_list(parsed: &ParsedCommandOptions, name: &str) -> Vec<String>
     out
 }
 
-impl BlazeRuntime {
+impl ServerRuntime {
     /// The client's working directory relative to the workspace root (from `--client_cwd`).
     pub(crate) fn command_relative_dir(&self, parsed: &ParsedCommandOptions) -> PathFragment {
-        match parsed.get_str("client_cwd") {
-            Some(cwd) if !cwd.is_empty() => {
+        match zel_options::typed::client_cwd(parsed) {
+            Some(cwd) => {
                 let pf = PathFragment::create(cwd);
                 if pf.is_absolute() {
                     pf.relative_to(&self.dirs.workspace_dir)
@@ -121,8 +121,8 @@ impl BlazeRuntime {
 
     /// The client's working directory as a host path (used to resolve `--target_pattern_file`).
     pub(crate) fn command_cwd(&self, parsed: &ParsedCommandOptions) -> std::path::PathBuf {
-        match parsed.get_str("client_cwd") {
-            Some(cwd) if !cwd.is_empty() => {
+        match zel_options::typed::client_cwd(parsed) {
+            Some(cwd) => {
                 let pf = PathFragment::create(cwd);
                 if pf.is_absolute() || !self.in_workspace() {
                     std::path::PathBuf::from(pf.path_string())
@@ -233,20 +233,14 @@ impl BlazeRuntime {
         }
         self.skyframe.set_deleted_packages(deleted.clone());
         cfg.lookup.deleted_packages = deleted;
-        cfg.semantics.experimental_starlark_type_syntax = parsed
-            .get_bool("experimental_starlark_type_syntax")
-            .unwrap_or(true);
-        cfg.semantics.experimental_starlark_type_checking = if parsed
-            .get_bool("experimental_starlark_type_checking")
-            .unwrap_or(false)
-        {
+        let type_opts = zel_options::typed::StarlarkTypeOptions::from_parsed(parsed);
+        cfg.semantics.experimental_starlark_type_syntax = type_opts.type_syntax;
+        cfg.semantics.experimental_starlark_type_checking = if type_opts.type_checking {
             "on".to_string()
         } else {
             "off".to_string()
         };
-        cfg.semantics.incompatible_no_implicit_file_export = parsed
-            .get_bool("incompatible_no_implicit_file_export")
-            .unwrap_or(false);
+        cfg.semantics.incompatible_no_implicit_file_export = type_opts.no_implicit_file_export;
         let max_steps = parsed
             .parsed_options
             .get("max_computation_steps")
@@ -924,7 +918,7 @@ mod tests {
     use super::*;
     use zel_vfs::InMemoryFileSystem;
 
-    fn runtime(files: &[(&str, &str)]) -> BlazeRuntime {
+    fn runtime(files: &[(&str, &str)]) -> ServerRuntime {
         let fs = Arc::new(InMemoryFileSystem::default());
         let ws = PathFragment::create("/workspace");
         // A private output base per runtime: tests run in parallel (and other cargo runs share /tmp).
@@ -949,7 +943,7 @@ mod tests {
             install_base: PathFragment::create(&format!("/tmp/ib-loading-{uniq}")),
             output_user_root: PathFragment::create(&format!("/tmp/ur-loading-{uniq}")),
         };
-        BlazeRuntime::new(dirs, fs as Arc<dyn FileSystem>, 1)
+        ServerRuntime::new(dirs, fs as Arc<dyn FileSystem>, 1)
     }
 
     struct Out {
@@ -958,7 +952,7 @@ mod tests {
         stderr: String,
     }
 
-    fn run(rt: &BlazeRuntime, args: &[&str]) -> Out {
+    fn run(rt: &ServerRuntime, args: &[&str]) -> Out {
         let req = zel_proto::command_server::RunRequest {
             cookie: "c".into(),
             arg: args.iter().map(|a| a.as_bytes().to_vec()).collect(),
@@ -973,7 +967,7 @@ mod tests {
         }
     }
 
-    fn tree() -> BlazeRuntime {
+    fn tree() -> ServerRuntime {
         runtime(&[
             (
                 "BUILD",
@@ -1505,7 +1499,7 @@ mod tests {
 
     const ANALYSIS_DEFS: &str = "def _bad(ctx):\n    fail('boom')\nbad_rule = rule(implementation = _bad)\ndef _ok(ctx):\n    out = ctx.actions.declare_file(ctx.label.name + '.txt')\n    ctx.actions.write(out, 'x')\n    return [DefaultInfo(files = depset([out]))]\nok_rule = rule(implementation = _ok)\ndef _top(ctx):\n    return [DefaultInfo(files = depset(ctx.files.deps))]\ntop_rule = rule(implementation = _top, attrs = {'deps': attr.label_list()})\n";
 
-    fn analysis_tree() -> BlazeRuntime {
+    fn analysis_tree() -> ServerRuntime {
         runtime(&[
             ("defs.bzl", ANALYSIS_DEFS),
             (
@@ -1667,7 +1661,7 @@ mod tests {
             install_base: PathFragment::create(base.join("ib").to_str().unwrap()),
             output_user_root: PathFragment::create(base.join("ur").to_str().unwrap()),
         };
-        let rt = BlazeRuntime::new(dirs, fs, 1);
+        let rt = ServerRuntime::new(dirs, fs, 1);
         assert_eq!(rt.skyframe.diff_awareness_name(), "stat");
 
         // 1. Cold build with --watchfs activates WatchFsDiffAwareness.
@@ -1840,7 +1834,7 @@ mod tests {
             install_base: fragment(&base.join("install")),
             output_user_root: fragment(&base.join("user")),
         };
-        let rt = BlazeRuntime::new(dirs, Arc::new(zel_vfs::LocalFileSystem::default()), 1);
+        let rt = ServerRuntime::new(dirs, Arc::new(zel_vfs::LocalFileSystem::default()), 1);
         let probe = Arc::new(ResetProbe {
             watcher: WatchFsDiffAwareness::new(),
             marker: marker.clone(),

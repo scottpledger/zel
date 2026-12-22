@@ -4,7 +4,6 @@
 use crate::cycles::CyclesReporter;
 use crate::engine::*;
 use crate::{SkyFunction, SkyFunctionError, SkyFunctionName, SkyKey, SkyValue};
-use std::any::Any;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -29,11 +28,8 @@ fn name_of(k: &SkyKey) -> String {
 struct Num(i64);
 
 impl SkyValue for Num {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
     fn eq_value(&self, other: &dyn SkyValue) -> bool {
-        other.as_any().downcast_ref::<Self>() == Some(self)
+        crate::sky_eq(self, other)
     }
 }
 
@@ -88,7 +84,7 @@ impl World {
 struct TestFn(Arc<World>);
 
 fn num(v: Option<Arc<dyn SkyValue>>) -> i64 {
-    v.unwrap().as_any().downcast_ref::<Num>().unwrap().0
+    v.unwrap().downcast_ref::<Num>().unwrap().0
 }
 
 impl SkyFunction for TestFn {

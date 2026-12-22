@@ -1089,6 +1089,38 @@ fn cquery_show_config_fragments_direct_and_transitive() {
 }
 
 #[test]
+fn cquery_show_config_fragments_starlark_rule_fragments_match_bazel() {
+    // Bazel 9.3.2: `fragments = ["cpp"|"java"]` reports only the configuration fragment, and
+    // `"py"` / `"config"` report nothing extra.
+    let base = "[BazelRuleClassProvider$StrictActionEnvConfiguration, CoreOptions, ";
+    let ws = Ws::new(&[
+        ("BUILD", ""),
+        (
+            "defs.bzl",
+            "def _impl(ctx): pass\nr_cpp = rule(implementation = _impl, fragments = ['cpp'])\nr_java = rule(implementation = _impl, fragments = ['java'])\nr_py = rule(implementation = _impl, fragments = ['py'])\n",
+        ),
+        (
+            "pkg/BUILD",
+            "load('//:defs.bzl', 'r_cpp', 'r_java', 'r_py')\nr_cpp(name = 'c')\nr_java(name = 'j')\nr_py(name = 'p')\n",
+        ),
+    ]);
+    for (t, mid) in [
+        ("c", "CppConfiguration, "),
+        ("j", "JavaConfiguration, "),
+        ("p", ""),
+    ] {
+        let o = ws.post(&format!("//pkg:{t}"), |_, _, popts| {
+            popts.show_config_fragments = "direct".into();
+        });
+        assert_eq!(o.exit_code, 0, "{:?}", o.stderr);
+        let out = String::from_utf8_lossy(&o.stdout);
+        let want =
+            format!("{base}{mid}PlatformConfiguration, PlatformOptions, ShellConfiguration]");
+        assert!(out.contains(&want), "{t}: {out}");
+    }
+}
+
+#[test]
 fn cquery_config_semantics_rejects_host_and_accepts_target_null() {
     let ws = tree();
     let o = ws.post("config(//lib:data.txt, host)", |_, _, _| {});
@@ -1163,6 +1195,51 @@ fn aquery_output_commands_escapes_newlines_and_unicode_like_bazel() {
     assert!(
         out.contains("\\u000A"),
         "commands output must contain \\u000A for newlines: {out}"
+    );
+}
+
+#[test]
+fn aquery_genrule_reports_tool_runfiles_tree_not_its_manifests() {
+    let ws = Ws::new(&[
+        (
+            "pkg/BUILD",
+            "sh_binary(name = 't', srcs = ['t.sh'])\n\
+             genrule(name = 'g', outs = ['g.out'], tools = [':t'], cmd = 'echo > $@')\n",
+        ),
+        ("pkg/t.sh", "#!/bin/sh\n"),
+    ]);
+    let o = ws.post("//pkg:g", |_, _, popts| {
+        popts.aquery = true;
+        popts.output = "text".into();
+    });
+    assert_eq!(o.exit_code, 0, "{:?}", o.stderr);
+    let out = String::from_utf8_lossy(&o.stdout);
+    let inputs = out
+        .lines()
+        .find(|l| l.trim_start().starts_with("Inputs:"))
+        .unwrap_or_else(|| panic!("no Inputs line: {out}"));
+    assert!(inputs.contains("pkg/t.runfiles"), "{inputs}");
+    assert!(!inputs.contains("runfiles_manifest"), "{inputs}");
+    assert!(!inputs.contains("repo_mapping"), "{inputs}");
+
+    // The proto output and the `inputs()` filter see the same inputs.
+    let proto = ws.post("//pkg:g", |_, _, popts| {
+        popts.aquery = true;
+        popts.output = "textproto".into();
+    });
+    assert_eq!(proto.exit_code, 0, "{:?}", proto.stderr);
+    let proto = String::from_utf8_lossy(&proto.stdout);
+    assert!(proto.contains("label: \"t.runfiles\""), "{proto}");
+    assert!(!proto.contains("t.runfiles_manifest"), "{proto}");
+    assert!(!proto.contains("t.repo_mapping"), "{proto}");
+    let hidden = ws.post("inputs('runfiles_manifest',//pkg:g)", |_, _, popts| {
+        popts.aquery = true;
+        popts.output = "text".into();
+    });
+    assert!(
+        !String::from_utf8_lossy(&hidden.stdout).contains("Genrule"),
+        "{:?}",
+        String::from_utf8_lossy(&hidden.stdout)
     );
 }
 

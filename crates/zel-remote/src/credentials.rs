@@ -37,6 +37,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use zel_proto::json::{self, escape as json_escape, Json};
 use zel_util::base64_encode;
 use zel_util::percent::percent_decode_lossy as percent_decode_str;
 
@@ -99,182 +100,21 @@ impl CallCredentialsProvider for NoCredentialsProvider {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
-enum Json {
-    Null,
-    Bool(bool),
-    Num(f64),
-    Str(String),
-    Arr(Vec<Json>),
-    Obj(BTreeMap<String, Json>),
-}
-
-struct P<'a> {
-    b: &'a [u8],
-    i: usize,
-}
-
-impl P<'_> {
-    fn ws(&mut self) {
-        while self.i < self.b.len() && self.b[self.i].is_ascii_whitespace() {
-            self.i += 1;
-        }
-    }
-    fn expect(&mut self, c: u8) -> Result<(), String> {
-        self.ws();
-        if self.b.get(self.i) == Some(&c) {
-            self.i += 1;
-            Ok(())
-        } else {
-            Err(format!("expected '{}' at offset {}", c as char, self.i))
-        }
-    }
-    fn value(&mut self) -> Result<Json, String> {
-        self.ws();
-        match self.b.get(self.i).copied() {
-            Some(b'{') => {
-                self.i += 1;
-                let mut m = BTreeMap::new();
-                self.ws();
-                if self.b.get(self.i) == Some(&b'}') {
-                    self.i += 1;
-                    return Ok(Json::Obj(m));
-                }
-                loop {
-                    self.ws();
-                    let k = self.string()?;
-                    self.expect(b':')?;
-                    m.insert(k, self.value()?);
-                    self.ws();
-                    match self.b.get(self.i) {
-                        Some(b',') => self.i += 1,
-                        Some(b'}') => {
-                            self.i += 1;
-                            return Ok(Json::Obj(m));
-                        }
-                        _ => return Err("expected ',' or '}'".into()),
-                    }
-                }
-            }
-            Some(b'[') => {
-                self.i += 1;
-                let mut v = Vec::new();
-                self.ws();
-                if self.b.get(self.i) == Some(&b']') {
-                    self.i += 1;
-                    return Ok(Json::Arr(v));
-                }
-                loop {
-                    v.push(self.value()?);
-                    self.ws();
-                    match self.b.get(self.i) {
-                        Some(b',') => self.i += 1,
-                        Some(b']') => {
-                            self.i += 1;
-                            return Ok(Json::Arr(v));
-                        }
-                        _ => return Err("expected ',' or ']'".into()),
-                    }
-                }
-            }
-            Some(b'"') => Ok(Json::Str(self.string()?)),
-            Some(b't') if self.b[self.i..].starts_with(b"true") => {
-                self.i += 4;
-                Ok(Json::Bool(true))
-            }
-            Some(b'f') if self.b[self.i..].starts_with(b"false") => {
-                self.i += 5;
-                Ok(Json::Bool(false))
-            }
-            Some(b'n') if self.b[self.i..].starts_with(b"null") => {
-                self.i += 4;
-                Ok(Json::Null)
-            }
-            Some(c) if c == b'-' || c.is_ascii_digit() => {
-                let s = self.i;
-                while self.i < self.b.len()
-                    && (self.b[self.i] == b'-'
-                        || self.b[self.i] == b'+'
-                        || self.b[self.i] == b'.'
-                        || self.b[self.i] == b'e'
-                        || self.b[self.i] == b'E'
-                        || self.b[self.i].is_ascii_digit())
-                {
-                    self.i += 1;
-                }
-                std::str::from_utf8(&self.b[s..self.i])
-                    .unwrap()
-                    .parse()
-                    .map(Json::Num)
-                    .map_err(|_| "bad number".to_string())
-            }
-            _ => Err(format!("unexpected token at offset {}", self.i)),
-        }
-    }
-    fn string(&mut self) -> Result<String, String> {
-        self.expect(b'"')?;
-        let mut out = Vec::new();
-        while let Some(&c) = self.b.get(self.i) {
-            self.i += 1;
-            match c {
-                b'"' => return String::from_utf8(out).map_err(|e| e.to_string()),
-                b'\\' => {
-                    let e = *self.b.get(self.i).ok_or("bad escape")?;
-                    self.i += 1;
-                    match e {
-                        b'n' => out.push(b'\n'),
-                        b't' => out.push(b'\t'),
-                        b'r' => out.push(b'\r'),
-                        b'b' => out.push(8),
-                        b'f' => out.push(12),
-                        b'/' | b'\\' | b'"' => out.push(e),
-                        b'u' => {
-                            let h = std::str::from_utf8(
-                                self.b.get(self.i..self.i + 4).ok_or("bad \\u")?,
-                            )
-                            .map_err(|e| e.to_string())?;
-                            let cp = u32::from_str_radix(h, 16).map_err(|e| e.to_string())?;
-                            self.i += 4;
-                            let ch = char::from_u32(cp).unwrap_or('\u{fffd}');
-                            let mut buf = [0u8; 4];
-                            out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
-                        }
-                        _ => return Err("bad escape".into()),
-                    }
-                }
-                _ => out.push(c),
-            }
-        }
-        Err("unterminated string".into())
-    }
-}
-
+/// Parses `s` as a JSON object with the shared `zel_proto::json` parser.
 fn parse_json_obj(s: &str) -> Result<BTreeMap<String, Json>, String> {
-    let mut p = P {
-        b: s.as_bytes(),
-        i: 0,
-    };
-    let v = p.value()?;
-    match v {
-        Json::Obj(m) => Ok(m),
+    match json::parse(s.as_bytes())? {
+        Json::Obj(fields) => Ok(fields.into_iter().collect()),
         _ => Err("JSON root is not an object".into()),
     }
 }
 
-fn json_escape(s: &str) -> String {
-    let mut o = String::new();
-    for c in s.chars() {
-        match c {
-            '"' => o.push_str("\\\""),
-            '\\' => o.push_str("\\\\"),
-            '\n' => o.push_str("\\n"),
-            c if (c as u32) < 0x20 => {
-                let _ = write!(o, "\\u{:04x}", c as u32);
-            }
-            c => o.push(c),
-        }
+/// A positive `expires_in` value in seconds (integer or fractional).
+fn positive_seconds(v: Option<&Json>) -> Option<Duration> {
+    match v {
+        Some(Json::Int(secs)) if *secs > 0 => Some(Duration::from_secs(*secs as u64)),
+        Some(Json::Num(secs)) if *secs > 0.0 => Some(Duration::from_secs_f64(*secs)),
+        _ => None,
     }
-    o
 }
 
 /// Structured credential-helper response (`GetCredentialsResponse`), preserving exact header
@@ -288,18 +128,10 @@ pub struct GetCredentialsResponse {
 
 impl GetCredentialsResponse {
     pub fn parse(out: &str) -> Result<Self, String> {
-        let mut parser = P {
-            b: out.as_bytes(),
-            i: 0,
-        };
-        let v = parser.value()?;
-        parser.ws();
-        if parser.i != parser.b.len() {
-            return Err(format!("trailing characters at offset {}", parser.i));
-        }
-        let Json::Obj(m) = v else {
+        let Json::Obj(fields) = json::parse(out.as_bytes())? else {
             return Err("credential helper output is not a JSON object".into());
         };
+        let m: BTreeMap<String, Json> = fields.into_iter().collect();
         let expires_epoch_secs = match m.get("expires") {
             None | Some(Json::Null) => None,
             Some(Json::Str(s)) => Some(parse_rfc3339_epoch_secs(s)?),
@@ -752,7 +584,7 @@ pub fn invoke_credential_helper_process(
         .stdin
         .take()
         .unwrap()
-        .write_all(format!("{{\"uri\":\"{}\"}}", json_escape(uri)).as_bytes())
+        .write_all(format!("{{\"uri\":{}}}", json_escape(uri)).as_bytes())
         .map_err(|e| format!("credential helper '{path}': {e}"))?;
     let out = child.wait_with_output().map_err(|e| e.to_string())?;
     if !out.status.success() {
@@ -882,7 +714,7 @@ fn invoke_helper_process(
     })?;
 
     if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(format!("{{\"uri\":\"{}\"}}", json_escape(uri)).as_bytes());
+        let _ = stdin.write_all(format!("{{\"uri\":{}}}", json_escape(uri)).as_bytes());
     }
 
     let mut stdout_pipe = child.stdout.take().unwrap();
@@ -1239,10 +1071,7 @@ impl GoogleAuthCallCredentialsProvider {
 
         // 1. Direct pre-issued access_token JSON (`{"access_token": "...", "expires_in": 3600}`)
         if let Some(Json::Str(tok)) = obj.get("access_token").or_else(|| obj.get("token")) {
-            let ttl = match obj.get("expires_in") {
-                Some(Json::Num(secs)) if *secs > 0.0 => Some(Duration::from_secs_f64(*secs)),
-                _ => Some(Duration::from_secs(3600)),
-            };
+            let ttl = positive_seconds(obj.get("expires_in")).or(Some(Duration::from_secs(3600)));
             return Ok((tok.clone(), ttl));
         }
 
@@ -1370,7 +1199,7 @@ fn sign_rs256_jwt(
 ) -> Result<String, CredentialError> {
     let header_b64 = base64url_encode(b"{\"alg\":\"RS256\",\"typ\":\"JWT\"}");
     let claims = format!(
-        "{{\"iss\":\"{}\",\"scope\":\"{}\",\"aud\":\"{}\",\"iat\":{},\"exp\":{}}}",
+        "{{\"iss\":{},\"scope\":{},\"aud\":{},\"iat\":{},\"exp\":{}}}",
         json_escape(iss),
         json_escape(scope),
         json_escape(aud),
@@ -1491,10 +1320,7 @@ fn exchange_oauth_token(
             ))
         }
     };
-    let ttl = match obj.get("expires_in") {
-        Some(Json::Num(secs)) if *secs > 0.0 => Some(Duration::from_secs_f64(*secs)),
-        _ => Some(Duration::from_secs(3600)),
-    };
+    let ttl = positive_seconds(obj.get("expires_in")).or(Some(Duration::from_secs(3600)));
     Ok((tok, ttl))
 }
 

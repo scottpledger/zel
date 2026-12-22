@@ -17,7 +17,7 @@
 //! The `linux-sandbox` helper itself (`src/main/tools/linux-sandbox*.cc`: user/mount/net/pid
 //! namespaces, pivot_root, tmpfs) is a C++ program that is not part of this repository's Rust
 //! build; this module builds its exact command line so that, where the helper is installed on a
-//! Linux host, it can be invoked. On other platforms `get_unsupported_reason` reports why the
+//! Linux host, it can be invoked. On other platforms `unsupported_reason` reports why the
 //! `linux-sandbox` strategy is unavailable and it is never registered.
 
 use std::collections::{BTreeMap, HashMap};
@@ -250,7 +250,7 @@ pub fn validate_bind_mounts(bind_mounts: &[(String, String)]) -> Result<(), Stri
 
 /// `LinuxSandboxUtil.getInaccessibleHelperFile`: creates `<sandbox_base>/inaccessibleHelperFile`
 /// and clears executable, writable, and readable permission bits (`0o000`).
-pub fn get_inaccessible_helper_file(sandbox_base: &Path) -> std::io::Result<PathBuf> {
+pub fn inaccessible_helper_file(sandbox_base: &Path) -> std::io::Result<PathBuf> {
     std::fs::create_dir_all(sandbox_base)?;
     let file = sandbox_base.join("inaccessibleHelperFile");
     if let Ok(md) = std::fs::symlink_metadata(&file) {
@@ -277,7 +277,7 @@ pub fn get_inaccessible_helper_file(sandbox_base: &Path) -> std::io::Result<Path
 
 /// `LinuxSandboxUtil.getInaccessibleHelperDir`: creates `<sandbox_base>/inaccessibleHelperDir`
 /// and clears executable, writable, and readable permission bits (`0o000`).
-pub fn get_inaccessible_helper_dir(sandbox_base: &Path) -> std::io::Result<PathBuf> {
+pub fn inaccessible_helper_dir(sandbox_base: &Path) -> std::io::Result<PathBuf> {
     std::fs::create_dir_all(sandbox_base)?;
     let dir = sandbox_base.join("inaccessibleHelperDir");
     if let Ok(md) = std::fs::symlink_metadata(&dir) {
@@ -306,10 +306,10 @@ pub fn create_inaccessible_helpers(
         return (None, None, None);
     }
     let warn_msg = || format!("Could not block access to: {}", block_paths.join(","));
-    let Ok(file) = get_inaccessible_helper_file(sandbox_base) else {
+    let Ok(file) = inaccessible_helper_file(sandbox_base) else {
         return (None, None, Some(warn_msg()));
     };
-    match get_inaccessible_helper_dir(sandbox_base) {
+    match inaccessible_helper_dir(sandbox_base) {
         Ok(d) => (Some(file), Some(d), None),
         Err(_) => (Some(file), None, Some(warn_msg())),
     }
@@ -317,12 +317,12 @@ pub fn create_inaccessible_helpers(
 
 /// Why `linux-sandbox` is unavailable here (`LinuxSandboxedSpawnRunner.getUnsupportedReason`);
 /// `None` means supported.
-pub fn get_unsupported_reason(linux_sandbox_binary: Option<&str>) -> Option<String> {
-    get_unsupported_reason_with(linux_sandbox_binary, None, 15)
+pub fn unsupported_reason(linux_sandbox_binary: Option<&str>) -> Option<String> {
+    unsupported_reason_with(linux_sandbox_binary, None, 15)
 }
 
 /// Live-probed availability check with configurable exec_root and `local_sigkill_grace_seconds`.
-pub fn get_unsupported_reason_with(
+pub fn unsupported_reason_with(
     linux_sandbox_binary: Option<&str>,
     exec_root: Option<&Path>,
     kill_grace_secs: u64,
@@ -444,7 +444,7 @@ mod tests {
     #[test]
     fn unsupported_off_linux() {
         if !cfg!(target_os = "linux") {
-            assert!(get_unsupported_reason(Some("/x"))
+            assert!(unsupported_reason(Some("/x"))
                 .unwrap()
                 .contains("only supported on Linux"));
         }
@@ -470,7 +470,7 @@ mod tests {
         .unwrap();
         std::fs::set_permissions(&ok_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
         assert_eq!(
-            get_unsupported_reason_with(Some(ok_bin.to_str().unwrap()), Some(&d), 12),
+            unsupported_reason_with(Some(ok_bin.to_str().unwrap()), Some(&d), 12),
             None
         );
         let text = std::fs::read_to_string(&log).unwrap();
@@ -480,14 +480,10 @@ mod tests {
         let bad_bin = d.join("bad-sandbox");
         std::fs::write(&bad_bin, "#!/bin/sh\nexit 1\n").unwrap();
         std::fs::set_permissions(&bad_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
-        assert!(
-            get_unsupported_reason_with(Some(bad_bin.to_str().unwrap()), Some(&d), 15).is_some()
-        );
+        assert!(unsupported_reason_with(Some(bad_bin.to_str().unwrap()), Some(&d), 15).is_some());
         // Overwriting the binary after probe still returns the cached failure.
         std::fs::write(&bad_bin, "#!/bin/sh\nexit 0\n").unwrap();
         std::fs::set_permissions(&bad_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
-        assert!(
-            get_unsupported_reason_with(Some(bad_bin.to_str().unwrap()), Some(&d), 15).is_some()
-        );
+        assert!(unsupported_reason_with(Some(bad_bin.to_str().unwrap()), Some(&d), 15).is_some());
     }
 }

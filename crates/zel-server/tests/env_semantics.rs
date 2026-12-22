@@ -1,4 +1,4 @@
-//! Bazel's environment semantics end to end through `BlazeRuntime::dispatch_command`: the client
+//! Bazel's environment semantics end to end through `ServerRuntime::dispatch_command`: the client
 //! environment arrives as `--client_env=NAME=VALUE` arguments (like the C++ client sends it) and
 //! must be the only source of inherited variables (never the server process environment), for
 //! `--action_env`, `--host_action_env`, `--incompatible_strict_action_env`, `--test_env`,
@@ -10,7 +10,7 @@ use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::sync::Arc;
 use zel_proto::command_server::{ExecRequest, RunRequest};
-use zel_server::{BlazeRuntime, ServerDirectories};
+use zel_server::{ServerDirectories, ServerRuntime};
 use zel_vfs::{FileSystem, LocalFileSystem, PathFragment};
 
 /// A variable that only exists in this (the "server") process; it must never reach an action.
@@ -54,7 +54,7 @@ fn shell_loads(rel: &str, content: &str) -> String {
 
 struct Ws {
     ws: PathBuf,
-    rt: BlazeRuntime,
+    rt: ServerRuntime,
 }
 
 fn ws(name: &str) -> Ws {
@@ -82,7 +82,7 @@ fn ws(name: &str) -> Ws {
     };
     Ws {
         ws,
-        rt: BlazeRuntime::new(dirs, fs, 1),
+        rt: ServerRuntime::new(dirs, fs, 1),
     }
 }
 

@@ -20,7 +20,7 @@ use super::*;
 use zel_query::post_analysis::{run_post_analysis, PostOpts};
 use zel_rules::TargetResolver;
 
-impl BlazeRuntime {
+impl ServerRuntime {
     pub(crate) fn cmd_post_analysis_query(
         &self,
         cmd_kind: &str,
@@ -456,7 +456,7 @@ fn aquery_dump_default_file_name(format: &str) -> Option<&'static str> {
     })
 }
 
-impl BlazeRuntime {
+impl ServerRuntime {
     /// `--experimental_aquery_dump_after_build_format` (`BuildTool.dumpSkyframeStateAfterBuild`):
     /// dumps the actions of the analysis state after a successful build, with the fixed
     /// options of `aquery --skyframe_state` (`--noinclude_commandline`, artifacts and pruned

@@ -332,3 +332,260 @@ pass	src/test/shell/integration/target_compatible_with_test.sh	test_dep_on_label
 pass	src/test/shell/integration/target_compatible_with_test.sh	test_building_label_flag_with_incompatible_ref_fails_as_incompatible
 pass	src/test/shell/integration/target_compatible_with_test.sh	test_building_label_flag_with_compatible_ref_succeeds
 pass	src/test/shell/integration/target_compatible_with_test.sh	test_building_label_flag_with_incompatible_ref_implicity_is_skipped
+pass	src/test/shell/integration/toolchain_test.sh	test_toolchain_provider
+pass	src/test/shell/integration/toolchain_test.sh	test_toolchain_use_in_rule
+pass	src/test/shell/integration/toolchain_test.sh	test_toolchain_alias_use_in_rule
+pass	src/test/shell/integration/toolchain_test.sh	test_toolchain_alias_chain_use_in_rule
+pass	src/test/shell/integration/toolchain_test.sh	test_toolchain_type_alias_use_in_toolchain
+pass	src/test/shell/integration/toolchain_test.sh	test_toolchain_type_alias_use_in_rule
+# ERROR: While resolving toolchains for target //test_toolchain_use_in_rule_missing/demo:use: No matching toolch
+xfail	src/test/shell/integration/toolchain_test.sh	test_toolchain_use_in_rule_missing
+# ERROR: While resolving toolchains for target //test_toolchain_use_in_rule_missing_with_custom_toolchain_type_e
+xfail	src/test/shell/integration/toolchain_test.sh	test_toolchain_use_in_rule_missing_with_custom_toolchain_type_error
+# ERROR: While resolving toolchains for target //test_toolchain_use_in_rule_missing_with_custom_platform_error/d
+xfail	src/test/shell/integration/toolchain_test.sh	test_toolchain_use_in_rule_missing_with_custom_platform_error
+pass	src/test/shell/integration/toolchain_test.sh	test_multiple_toolchain_use_in_rule
+pass	src/test/shell/integration/toolchain_test.sh	test_multiple_toolchain_use_in_rule_with_optional_missing
+# ERROR: While resolving toolchains for target //test_multiple_toolchain_use_in_rule_one_missing/demo:use: No ma
+xfail	src/test/shell/integration/toolchain_test.sh	test_multiple_toolchain_use_in_rule_one_missing
+pass	src/test/shell/integration/toolchain_test.sh	test_toolchain_use_in_rule_non_required_toolchain
+# ERROR: Cannot read --platform_mappings file '': Is a directory (os error 21)
+xfail	src/test/shell/integration/toolchain_test.sh	test_toolchain_debug_messages
+# ERROR: Cannot read --platform_mappings file '': Is a directory (os error 21)
+xfail	src/test/shell/integration/toolchain_test.sh	test_toolchain_debug_messages_target
+# ERROR: cannot load '//test_toolchain_use_in_aspect/toolchain:aspect_use_toolchain.bzl': no such file
+xfail	src/test/shell/integration/toolchain_test.sh	test_toolchain_use_in_aspect
+# ERROR: cannot load '//test_toolchain_use_in_aspect_with_output_file/toolchain:aspect_use_toolchain.bzl': no su
+xfail	src/test/shell/integration/toolchain_test.sh	test_toolchain_use_in_aspect_with_output_file
+# ERROR: cannot load '//test_toolchain_use_in_aspect_non_required_toolchain/toolchain:aspect_use_toolchain.bzl':
+xfail	src/test/shell/integration/toolchain_test.sh	test_toolchain_use_in_aspect_non_required_toolchain
+# Expected regexp 'Using toolchain: rule message: "this is the rule", toolchain extra_str: "foo from 1"' not fou
+xfail	src/test/shell/integration/toolchain_test.sh	test_toolchain_constraints
+pass	src/test/shell/integration/toolchain_test.sh	test_register_toolchain_error_invalid_label
+# ERROR: invalid registered toolchain '@@//test_register_toolchain_error_invalid_target/demo:not_a_target': no s
+xfail	src/test/shell/integration/toolchain_test.sh	test_register_toolchain_error_invalid_target
+# ERROR: invalid registered toolchain '@@//test_register_toolchain_error_target_not_a_toolchain/demo:invalid': t
+xfail	src/test/shell/integration/toolchain_test.sh	test_register_toolchain_error_target_not_a_toolchain
+# ERROR: invalid registered toolchain '@@//test_register_toolchain_error_invalid_pattern:bad1': no such target '
+xfail	src/test/shell/integration/toolchain_test.sh	test_register_toolchain_error_invalid_pattern
+# ERROR: //test_toolchain_error_invalid_target/demo:use: toolchain //test_toolchain_error_invalid_target/toolcha
+xfail	src/test/shell/integration/toolchain_test.sh	test_toolchain_error_invalid_target
+pass	src/test/shell/integration/toolchain_test.sh	test_platforms_options_error_invalid_target
+# Build failure expected.
+xfail	src/test/shell/integration/toolchain_test.sh	test_native_rule_target_exec_constraints
+pass	src/test/shell/integration/toolchain_test.sh	test_rule_with_default_execution_constraints
+pass	src/test/shell/integration/toolchain_test.sh	test_target_with_execution_constraints
+pass	src/test/shell/integration/toolchain_test.sh	test_rule_and_target_with_execution_constraints
+pass	src/test/shell/integration/toolchain_test.sh	test_target_setting
+pass	src/test/shell/integration/toolchain_test.sh	test_target_setting_with_transition
+pass	src/test/shell/integration/toolchain_test.sh	test_default_constraint_values
+pass	src/test/shell/integration/toolchain_test.sh	test_make_variables_custom_rule
+pass	src/test/shell/integration/toolchain_test.sh	test_registered_toolchain_cycle
+pass	src/test/shell/integration/toolchain_test.sh	test_target_platform_cycle
+pass	src/test/shell/integration/toolchain_test.sh	test_platform_duplicate_constraint_error
+# ERROR: //test_toolchain_duplicate_constraint_error/toolchain:test: Duplicate constraints detected in execution
+xfail	src/test/shell/integration/toolchain_test.sh	test_toolchain_duplicate_constraint_error
+pass	src/test/shell/integration/toolchain_test.sh	test_exec_transition
+pass	src/test/shell/integration/toolchain_test.sh	test_config_setting_with_constraints
+pass	src/test/shell/integration/toolchain_test.sh	test_config_setting_with_constraints_alias
+pass	src/test/shell/integration/toolchain_test.sh	test_toolchain_modes
+# Expected regexp '<toolchain_context.resolved_labels: //test_deps_includes_exec_group_toolchain/toolchain:test_
+xfail	src/test/shell/integration/toolchain_test.sh	test_deps_includes_exec_group_toolchain
+pass	src/test/shell/integration/toolchain_test.sh	test_two_toolchain_types_resolve_to_same_label
+# ERROR: Target //test_invalid_toolchain_type/demo:toolchain_type was referenced as a toolchain type, but does n
+xfail	src/test/shell/integration/toolchain_test.sh	test_invalid_toolchain_type
+pass	src/test/shell/integration/toolchain_test.sh	test_toolchain_requires_toolchain
+pass	src/test/shell/integration/toolchain_test.sh	test_repository_relative_toolchain_type
+pass	src/test/shell/integration/toolchain_test.sh	test_exec_platform_order_with_mandatory_toolchains
+pass	src/test/shell/integration/toolchain_test.sh	test_exec_platform_order_with_optional_toolchains
+pass	src/test/shell/integration/toolchain_test.sh	test_extra_toolchain_precedence_basic
+pass	src/test/shell/integration/toolchain_test.sh	test_extra_toolchain_precedence_from_bazelrc
+pass	src/test/shell/integration/toolchain_test.sh	test_extra_toolchain_precedence_from_flag
+pass	src/test/shell/integration/toolchain_test.sh	test_extra_toolchain_precedence_multiple
+pass	src/test/shell/integration/toolchain_test.sh	test_extra_toolchain_precedence_multiple_repeated
+pass	src/test/shell/integration/toolchain_test.sh	test_invalid_cpu
+# Expected regexp 'Selected execution platform //test_exec_platform_required_setting/platforms:platform_basic' n
+xfail	src/test/shell/integration/toolchain_test.sh	test_exec_platform_required_setting
+# Unexpected success.
+xfail	src/test/shell/integration/toolchain_test.sh	test_exec_platform_required_setting_cycle
+# Unexpected success.
+xfail	src/test/shell/integration/toolchain_test.sh	test_cross_compile_test_without_matching_exec_platform
+pass	src/test/shell/integration/action_env_test.sh	test_simple
+pass	src/test/shell/integration/action_env_test.sh	test_simple_latest_wins
+pass	src/test/shell/integration/action_env_test.sh	test_simple_latest_wins_removed
+pass	src/test/shell/integration/action_env_test.sh	test_simple_latest_wins_removed_then_added
+pass	src/test/shell/integration/action_env_test.sh	test_client_env
+pass	src/test/shell/integration/action_env_test.sh	test_empty
+pass	src/test/shell/integration/action_env_test.sh	test_redo_action
+pass	src/test/shell/integration/action_env_test.sh	test_latest_wins_arg
+pass	src/test/shell/integration/action_env_test.sh	test_latest_wins_env
+pass	src/test/shell/integration/action_env_test.sh	test_env_freezing
+pass	src/test/shell/integration/action_env_test.sh	test_use_default_shell_env
+pass	src/test/shell/integration/action_env_test.sh	test_use_default_shell_env_and_fixed_env
+pass	src/test/shell/integration/action_env_test.sh	test_action_env_changes_honored
+pass	src/test/shell/integration/action_env_test.sh	test_host_env_using_tools_simple
+pass	src/test/shell/integration/action_env_test.sh	test_host_env_using_tools_latest_wins
+pass	src/test/shell/integration/action_env_test.sh	test_client_env_using_tools
+pass	src/test/shell/integration/action_env_test.sh	test_redo_host_env_using_tools
+pass	src/test/shell/integration/action_env_test.sh	test_latest_wins_arg_using_tools
+pass	src/test/shell/integration/action_env_test.sh	test_latest_wins_env_using_tools
+pass	src/test/shell/integration/action_env_test.sh	test_host_env_using_successive_tools_simple
+pass	src/test/shell/integration/stamping_test.sh	test_source_date_epoch
+pass	src/test/shell/integration/sandboxing_test.sh	test_sandbox_base_keeps_dirs_with_sandbox_debug
+# hangs (never completes) against zel; excluded so CI cannot hang
+# pass	src/test/shell/integration/sandboxing_test.sh	test_succeed_when_executor_not_initialized_with_defaults
+# hangs (never completes) against zel; excluded so CI cannot hang
+# pass	src/test/shell/integration/sandboxing_test.sh	test_succeed_when_executor_not_initialized_with_async_deletions
+pass	src/test/shell/integration/sandboxing_test.sh	test_sandbox_base_can_be_rm_rfed
+pass	src/test/shell/integration/sandboxing_test.sh	test_sandbox_local_used_with_proper_strategy
+# <path> directory not present.
+xfail	src/test/shell/integration/sandboxing_test.sh	test_sandbox_base_top_is_removed
+pass	src/test/shell/integration/sandboxing_test.sh	test_sandbox_old_contents_not_reused_in_consecutive_builds
+# ERROR: <path> Executing genrule //pkg:pkg failed: (Exit 127): bash failed: error executing Genrule command (fr
+xfail	src/test/shell/integration/sandboxing_test.sh	test_sandbox_hardening_with_cgroups_v1
+pass	src/test/shell/integration/sandboxing_test.sh	test_sandbox_hardening_with_cgroups_v2
+pass	src/test/shell/integration/sandboxing_test.sh	test_sandboxed_genrule
+# terminated because this command returned a non-zero status:
+xfail	src/test/shell/integration/sandboxing_test.sh	test_sandboxed_genrule_with_tools
+pass	src/test/shell/integration/sandboxing_test.sh	test_sandbox_relative_symlink_in_inputs
+# ERROR: <path> Executing genrule //examples/genrule:breaks1 failed: (Exit 1): bash failed: error executing Genr
+xfail	src/test/shell/integration/sandboxing_test.sh	test_sandbox_undeclared_deps
+pass	src/test/shell/integration/sandboxing_test.sh	test_sandbox_undeclared_deps_with_local
+pass	src/test/shell/integration/sandboxing_test.sh	test_sandbox_undeclared_deps_with_local_tag
+pass	src/test/shell/integration/sandboxing_test.sh	test_sandbox_undeclared_deps_with_local_tag_no_fallback
+# ERROR: <path> Action bazel-out/k8-fastbuild/bin/examples/genrule/starlark_breaks1.txt failed: (Exit 1): bash f
+xfail	src/test/shell/integration/sandboxing_test.sh	test_sandbox_undeclared_deps_starlark
+pass	src/test/shell/integration/sandboxing_test.sh	test_sandbox_undeclared_deps_starlark_with_local_tag
+pass	src/test/shell/integration/sandboxing_test.sh	test_sandbox_cyclic_symlink_in_inputs
+pass	src/test/shell/integration/sandboxing_test.sh	test_requires_root
+pass	src/test/shell/integration/sandboxing_test.sh	test_sandbox_proc_self
+# build should have failed.
+xfail	src/test/shell/integration/sandboxing_test.sh	test_succeeding_action_with_ioexception_while_copying_outputs_throws_correct_exception
+# ERROR: <path> Executing genrule //:test failed: (Exit 1): bash failed: error executing Genrule command (from g
+xfail	src/test/shell/integration/sandboxing_test.sh	test_failing_action_with_ioexception_while_copying_outputs_throws_correct_exception
+pass	src/test/shell/integration/sandboxing_test.sh	test_read_non_hermetic_tmp
+pass	src/test/shell/integration/sandboxing_test.sh	test_read_hermetic_tmp
+pass	src/test/shell/integration/sandboxing_test.sh	test_read_hermetic_tmp_user_override
+pass	src/test/shell/integration/sandboxing_test.sh	test_write_non_hermetic_tmp
+pass	src/test/shell/integration/sandboxing_test.sh	test_write_hermetic_tmp
+pass	src/test/shell/integration/sandboxing_test.sh	test_write_hermetic_tmp_user_override
+pass	src/test/shell/integration/sandboxing_test.sh	test_repo_contents_cache_under_hermetic_tmp
+# <path> not present.
+xfail	src/test/shell/integration/sandboxing_test.sh	test_sandbox_reuse_stashes_sandbox
+# <path> not present.
+xfail	src/test/shell/integration/sandboxing_test.sh	test_sandbox_reuse_stashes_sandbox_with_changing_hermetic_tmp_and_clean
+# Expected first test to succeed.
+xfail	src/test/shell/integration/sandboxing_test.sh	test_sandbox_reuse_stashes_works_for_actions_creating_inaccessible_dirs_in_runfiles
+pass	src/test/shell/integration/sandboxing_test.sh	test_hermetic_tmp_with_tmp_sandbox_base
+pass	src/test/shell/integration/sandboxing_test.sh	test_hermetic_tmp_with_tmpdir_under_tmp
+# ERROR: Cannot generate coverage report - no coverage information was collected
+xfail	src/test/shell/integration/sandboxing_test.sh	test_runfiles_from_tests_get_reused_and_tmp_clean
+# ERROR: Cannot generate coverage report - no coverage information was collected
+xfail	src/test/shell/integration/sandboxing_test.sh	test_runfiles_from_tests_get_reused_and_tmp_clean_in_mem_stashes
+pass	src/test/shell/integration/sandboxing_test.sh	test_changed_async_deleter_filesystem
+# ERROR: Invalid value for --local_termination_grace_seconds: '-1': '-1' is not an integer
+xfail	src/test/shell/integration/sandboxing_test.sh	test_bad_state_linux_sandboxing
+# Expected regexp 'combined_form: "-k"' not found exactly 2 times (found 0 times instead).
+xfail	src/test/shell/integration/build_event_stream_test.sh	test_basic
+# terminated because this command returned a non-zero status:
+xfail	src/test/shell/integration/build_event_stream_test.sh	test_target_information_early
+# bazel test failed.
+xfail	src/test/shell/integration/build_event_stream_test.sh	test_workspace_status
+pass	src/test/shell/integration/build_event_stream_test.sh	test_target_summary
+# Expected regexp 'test_suite_expansions' not found exactly once (found 0 times instead).
+xfail	src/test/shell/integration/build_event_stream_test.sh	test_suite
+pass	src/test/shell/integration/build_event_stream_test.sh	test_test_summary
+pass	src/test/shell/integration/build_event_stream_test.sh	test_target_summary_for_test
+pass	src/test/shell/integration/build_event_stream_test.sh	test_test_individual_results
+pass	src/test/shell/integration/build_event_stream_test.sh	test_test_attempts
+pass	src/test/shell/integration/build_event_stream_test.sh	test_undeclared_output_annotations
+pass	src/test/shell/integration/build_event_stream_test.sh	test_undeclared_output_annotations_pb
+# Expected regexp 'test_attempt_duration_millis.*[1-9]' not found.
+xfail	src/test/shell/integration/build_event_stream_test.sh	test_test_runtime
+# Expected regexp 'test_attempt_start_millis_epoch.*[1-9]' not found.
+xfail	src/test/shell/integration/build_event_stream_test.sh	test_test_start_times
+pass	src/test/shell/integration/build_event_stream_test.sh	test_test_attempts_multi_runs
+pass	src/test/shell/integration/build_event_stream_test.sh	test_test_attempts_multi_runs_flake_detection
+# Expected regexp 'name:.*test.log' not found.
+xfail	src/test/shell/integration/build_event_stream_test.sh	test_cached_test_results
+pass	src/test/shell/integration/build_event_stream_test.sh	test_target_complete
+pass	src/test/shell/integration/build_event_stream_test.sh	test_target_summary_for_build
+# terminated because this command returned a non-zero status:
+xfail	src/test/shell/integration/build_event_stream_test.sh	test_test_target_complete
+# bazel build with listener failed.
+xfail	src/test/shell/integration/build_event_stream_test.sh	test_extra_action
+# bazel build with listener failed.
+xfail	src/test/shell/integration/build_event_stream_test.sh	test_action_ids
+# Expected regexp '"name":"foo_outputs"' not found.
+xfail	src/test/shell/integration/build_event_stream_test.sh	test_bep_output_groups
+pass	src/test/shell/integration/build_event_stream_test.sh	test_action_timing_details
+# bazel build failed.
+xfail	src/test/shell/integration/build_event_stream_test.sh	test_aspect_artifacts
+# bazel build failed.
+xfail	src/test/shell/integration/build_event_stream_test.sh	test_aspect_target_summary
+# Unexpected regexp 'aborted' found.
+xfail	src/test/shell/integration/build_event_stream_test.sh	test_aspect_with_failing_target_summary
+# Unexpected regexp 'aborted' found.
+xfail	src/test/shell/integration/build_event_stream_test.sh	test_aspect_with_requires_failing_target_summary
+pass	src/test/shell/integration/build_event_stream_test.sh	test_failing_aspect
+# Expected regexp '^completed ' not found exactly once (found 0 times instead).
+xfail	src/test/shell/integration/build_event_stream_test.sh	test_aspect_analysis_failure_no_target_summary
+# Expected regexp '"name":"foo_outputs"' not found.
+xfail	src/test/shell/integration/build_event_stream_test.sh	test_failing_aspect_bep_output_groups
+pass	src/test/shell/integration/build_event_stream_test.sh	test_build_only
+pass	src/test/shell/integration/build_event_stream_test.sh	test_command_whitelisting
+pass	src/test/shell/integration/build_event_stream_test.sh	test_multiple_transports
+pass	src/test/shell/integration/build_event_stream_test.sh	test_basic_json
+# Unexpected regexp 'success: true' found.
+xfail	src/test/shell/integration/build_event_stream_test.sh	test_root_cause_early
+# Unexpected regexp 'success: true' found.
+xfail	src/test/shell/integration/build_event_stream_test.sh	test_root_cause_before_target_summary
+# Expected 3 configurations, found 2..
+xfail	src/test/shell/integration/build_event_stream_test.sh	test_action_conf
+# Expected regexp 'aborted\ {' not found exactly once (found 0 times instead).
+xfail	src/test/shell/integration/build_event_stream_test.sh	test_loading_failure
+# Expected regexp 'reason: ANALYSIS_FAILURE' not found.
+xfail	src/test/shell/integration/build_event_stream_test.sh	test_visibility_failure
+# Expected regexp 'reason: ANALYSIS_FAILURE' not found.
+xfail	src/test/shell/integration/build_event_stream_test.sh	test_visibility_indirect
+# terminated because this command returned a non-zero status:
+xfail	src/test/shell/integration/build_event_stream_test.sh	test_independent_visibility_failures
+# Expected regexp 'aborted' not found exactly once (found 0 times instead).
+xfail	src/test/shell/integration/build_event_stream_test.sh	test_loading_failure_keep_going
+# Expected regexp 'aborted' not found exactly once (found 0 times instead).
+xfail	src/test/shell/integration/build_event_stream_test.sh	test_loading_failure_keep_going_two_targets
+pass	src/test/shell/integration/build_event_stream_test.sh	test_stdout_stderr_reported
+pass	src/test/shell/integration/build_event_stream_test.sh	test_unbuffered_stdout_stderr
+pass	src/test/shell/integration/build_event_stream_test.sh	test_srcfiles
+pass	src/test/shell/integration/build_event_stream_test.sh	test_test_fails_to_build
+pass	src/test/shell/integration/build_event_stream_test.sh	test_test_fails_to_build_without_default_output_group
+pass	src/test/shell/integration/build_event_stream_test.sh	test_no_tests_found
+pass	src/test/shell/integration/build_event_stream_test.sh	test_no_tests_found_build_failure
+# terminated because this command returned a non-zero status:
+xfail	src/test/shell/integration/build_event_stream_test.sh	test_alias
+# Expected regexp 'name: "PARSING_FAILURE"' not found.
+xfail	src/test/shell/integration/build_event_stream_test.sh	test_circular_dep
+# terminated because this command returned a non-zero status:
+xfail	src/test/shell/integration/build_event_stream_test.sh	test_missing_file
+# Expected regexp 'chunk: "foo bar"' not found exactly once (found 0 times instead).
+xfail	src/test/shell/integration/build_event_stream_test.sh	test_tool_command_line
+# Expected regexp '^aborted' not found exactly once (found 0 times instead).
+xfail	src/test/shell/integration/build_event_stream_test.sh	test_noanalyze
+# Expected regexp '^aborted' not found exactly once (found 0 times instead).
+xfail	src/test/shell/integration/build_event_stream_test.sh	test_nobuild
+pass	src/test/shell/integration/build_event_stream_test.sh	test_server_pid
+pass	src/test/shell/integration/build_event_stream_test.sh	test_bep_report_only_important_artifacts
+pass	src/test/shell/integration/build_event_stream_test.sh	test_starlark_flags
+pass	src/test/shell/integration/build_event_stream_test.sh	test_empty_tree_in_named_files
+# Couldn't find top-level named set.
+xfail	src/test/shell/integration/build_event_stream_test.sh	test_tree_to_split_in_named_files
+pass	src/test/shell/integration/build_event_stream_test.sh	test_memory_profile
+# Expected regexp '"skyfunctionName":"PACKAGE","count":' not found.
+xfail	src/test/shell/integration/build_event_stream_test.sh	test_skyframe_stats
+pass	src/test/shell/integration/build_event_stream_test.sh	test_build_metrics
+# Expected regexp 'PROGRESS.*Loading package' not found exactly 5 times (found 6 times instead).
+xfail	src/test/shell/integration/build_event_stream_test.sh	test_packages_loaded_contains_only_successfully_loaded_packages
+# Expected regexp '"packageLoadMetrics":\[{"name":"foo"[^}]*"globFilesystemOperationCost":"41"' not found.
+xfail	src/test/shell/integration/build_event_stream_test.sh	test_glob_filesystem_operation_cost
+# ERROR: The Build Event Protocol upload failed: All 4 retry attempts failed. UNAVAILABLE: finishConnect(..) fai
+xfail	src/test/shell/integration/build_event_stream_test.sh	test_bes_upload_failure_does_not_block_run

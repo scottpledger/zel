@@ -22,7 +22,7 @@ use zel_options::parser::ParsedCommandOptions;
 use zel_rules::project_flags::Message;
 use zel_rules::project_loader::{compute_project_flags, ProjectFlagsInput};
 
-use crate::{exec_phase, BlazeRuntime};
+use crate::{exec_phase, ServerRuntime};
 
 /// Targets the patterns name, as far as they can be told without loading packages: an exact
 /// `//pkg:name` is itself; `//pkg`, `//pkg:all` and `//pkg/...` stand for the package.
@@ -68,7 +68,7 @@ fn pattern_targets(
     out
 }
 
-impl BlazeRuntime {
+impl ServerRuntime {
     /// The flags (and messages) a project file applies to this command, if any.
     pub(crate) fn resolve_project_flags(
         &self,
