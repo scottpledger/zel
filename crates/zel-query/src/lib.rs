@@ -46,6 +46,7 @@ pub mod exit {
 
 /// Everything a finished query command produces.
 #[derive(Debug, Default)]
+#[must_use]
 pub struct QueryOutcome {
     pub stdout: Vec<u8>,
     /// Lines for stderr (without trailing newline), already prefixed (`ERROR: `, `INFO: `, ...).
