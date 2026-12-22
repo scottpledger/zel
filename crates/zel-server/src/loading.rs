@@ -105,8 +105,8 @@ pub(crate) fn opt_list(parsed: &ParsedCommandOptions, name: &str) -> Vec<String>
 impl ServerRuntime {
     /// The client's working directory relative to the workspace root (from `--client_cwd`).
     pub(crate) fn command_relative_dir(&self, parsed: &ParsedCommandOptions) -> PathFragment {
-        match parsed.get_str("client_cwd") {
-            Some(cwd) if !cwd.is_empty() => {
+        match zel_options::typed::client_cwd(parsed) {
+            Some(cwd) => {
                 let pf = PathFragment::create(cwd);
                 if pf.is_absolute() {
                     pf.relative_to(&self.dirs.workspace_dir)
@@ -121,8 +121,8 @@ impl ServerRuntime {
 
     /// The client's working directory as a host path (used to resolve `--target_pattern_file`).
     pub(crate) fn command_cwd(&self, parsed: &ParsedCommandOptions) -> std::path::PathBuf {
-        match parsed.get_str("client_cwd") {
-            Some(cwd) if !cwd.is_empty() => {
+        match zel_options::typed::client_cwd(parsed) {
+            Some(cwd) => {
                 let pf = PathFragment::create(cwd);
                 if pf.is_absolute() || !self.in_workspace() {
                     std::path::PathBuf::from(pf.path_string())
@@ -233,20 +233,14 @@ impl ServerRuntime {
         }
         self.skyframe.set_deleted_packages(deleted.clone());
         cfg.lookup.deleted_packages = deleted;
-        cfg.semantics.experimental_starlark_type_syntax = parsed
-            .get_bool("experimental_starlark_type_syntax")
-            .unwrap_or(true);
-        cfg.semantics.experimental_starlark_type_checking = if parsed
-            .get_bool("experimental_starlark_type_checking")
-            .unwrap_or(false)
-        {
+        let type_opts = zel_options::typed::StarlarkTypeOptions::from_parsed(parsed);
+        cfg.semantics.experimental_starlark_type_syntax = type_opts.type_syntax;
+        cfg.semantics.experimental_starlark_type_checking = if type_opts.type_checking {
             "on".to_string()
         } else {
             "off".to_string()
         };
-        cfg.semantics.incompatible_no_implicit_file_export = parsed
-            .get_bool("incompatible_no_implicit_file_export")
-            .unwrap_or(false);
+        cfg.semantics.incompatible_no_implicit_file_export = type_opts.no_implicit_file_export;
         let max_steps = parsed
             .parsed_options
             .get("max_computation_steps")
