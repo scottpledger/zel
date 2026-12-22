@@ -267,6 +267,45 @@ impl StarlarkDebugOptions {
     }
 }
 
+/// Starlark semantics flags applied while loading (`--experimental_starlark_type_*` etc.).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StarlarkTypeOptions {
+    /// `--experimental_starlark_type_syntax` (default `true`).
+    pub type_syntax: bool,
+    /// `--experimental_starlark_type_checking`.
+    pub type_checking: bool,
+    /// `--incompatible_no_implicit_file_export`.
+    pub no_implicit_file_export: bool,
+}
+
+impl StarlarkTypeOptions {
+    /// Flag names read by [`StarlarkTypeOptions::from_parsed`], for schema checks.
+    pub const FLAGS: &'static [&'static str] = &[
+        "experimental_starlark_type_syntax",
+        "experimental_starlark_type_checking",
+        "incompatible_no_implicit_file_export",
+    ];
+
+    pub fn from_parsed(p: &ParsedCommandOptions) -> Self {
+        Self {
+            type_syntax: p
+                .get_bool("experimental_starlark_type_syntax")
+                .unwrap_or(true),
+            type_checking: p
+                .get_bool("experimental_starlark_type_checking")
+                .unwrap_or(false),
+            no_implicit_file_export: p
+                .get_bool("incompatible_no_implicit_file_export")
+                .unwrap_or(false),
+        }
+    }
+}
+
+/// `--client_cwd`, if set and non-empty.
+pub fn client_cwd(p: &ParsedCommandOptions) -> Option<&str> {
+    p.get_str("client_cwd").filter(|s| !s.is_empty())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -293,6 +332,8 @@ mod tests {
         assert_flags_exist("info", InfoOptions::FLAGS);
         assert_flags_exist("build", BuildInvocationOptions::FLAGS);
         assert_flags_exist("build", StarlarkDebugOptions::FLAGS);
+        assert_flags_exist("build", StarlarkTypeOptions::FLAGS);
+        assert_flags_exist("info", &["client_cwd"]);
     }
 
     #[test]
@@ -313,6 +354,14 @@ mod tests {
         let o = StarlarkDebugOptions::from_parsed(&p);
         assert!(!o.enabled && !o.verbose_logging && !o.reset_analysis);
         assert_eq!(o.server_port, 7300);
+    }
+
+    #[test]
+    fn starlark_type_defaults() {
+        let p = ParsedCommandOptions::parse_for_command("build", &[]).unwrap();
+        let o = StarlarkTypeOptions::from_parsed(&p);
+        assert!(o.type_syntax && !o.type_checking && !o.no_implicit_file_export);
+        assert_eq!(client_cwd(&p), None);
     }
 
     #[test]
