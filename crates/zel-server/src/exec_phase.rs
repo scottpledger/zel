@@ -840,7 +840,12 @@ pub fn worker_metrics_text(output_base: &str) -> String {
         if r.multiplex {
             out.push_str("multiplexed, ");
         }
-        let _ = writeln!(out, "id {}", r.worker_id);
+        let ids: Vec<String> = r.worker_ids.iter().map(u64::to_string).collect();
+        if ids.len() == 1 {
+            let _ = writeln!(out, "id {}", ids[0]);
+        } else {
+            let _ = writeln!(out, "ids [{}]", ids.join(", "));
+        }
     }
     out
 }

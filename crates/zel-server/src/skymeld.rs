@@ -236,7 +236,6 @@ pub(crate) fn can_overlap(
     !(parsed.subcommands
         || any_list("experimental_action_listener")
         || any_list("target_environment")
-        || any_list("output_groups")
         || set("remote_executor")
         || set("remote_cache")
         || set("remote_downloader")
@@ -643,6 +642,7 @@ mod tests {
             MAX_OVERLAPPED_ROOTS + 1
         ));
         assert!(overlap("build", &["--aspects=//a:x.bzl%y", "//a:b"], true));
+        assert!(overlap("build", &["--output_groups=+foo", "//a:b"], true));
         assert!(!overlap(
             "build",
             &["--remote_cache=grpc://x", "//a:b"],

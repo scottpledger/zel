@@ -523,7 +523,10 @@ impl ServerRuntime {
         // Same parsing as `create_convenience_symlinks`: no links exist for `ignore` / `clean`
         // (in any accepted spelling) or for prefixes that create none.
         let mode = exec_phase::opt_last(parsed, "experimental_convenience_symlinks")
-            .and_then(|v| zel_exec::symlinks::ConvenienceSymlinksMode::parse(&v))
+            .and_then(|v| {
+                v.parse::<zel_exec::symlinks::ConvenienceSymlinksMode>()
+                    .ok()
+            })
             .unwrap_or_default();
         if matches!(
             mode,
@@ -668,9 +671,8 @@ impl ServerRuntime {
         parsed: &ParsedCommandOptions,
         stderr: &mut Vec<u8>,
     ) -> Result<(), String> {
-        let port = parsed
-            .get_int("experimental_skylark_debug_server_port")
-            .unwrap_or(7300);
+        let debug_opts = zel_options::typed::StarlarkDebugOptions::from_parsed(parsed);
+        let port = debug_opts.server_port;
         let port = u16::try_from(port).map_err(|_| format!("invalid debug server port: {port}"))?;
         if let Some(active) = zel_starlark::debug::global_port() {
             writeln_bytes(
@@ -680,11 +682,7 @@ impl ServerRuntime {
         } else {
             let server = zel_starlark::debug::DebugServer::bind(port)
                 .map_err(|e| format!("cannot open Starlark debug server on port {port}: {e}"))?;
-            server.set_verbose_logging(
-                parsed
-                    .get_bool("experimental_skylark_debug_verbose_logging")
-                    .unwrap_or(false),
-            );
+            server.set_verbose_logging(debug_opts.verbose_logging);
             writeln_bytes(
                 stderr,
                 &format!(
@@ -697,10 +695,7 @@ impl ServerRuntime {
                 .map_err(|e| format!("Starlark debugger did not attach: {e}"))?;
             zel_starlark::debug::install_global(std::sync::Arc::new(server));
         }
-        if parsed
-            .get_bool("experimental_skylark_debug_reset_analysis")
-            .unwrap_or(false)
-        {
+        if debug_opts.reset_analysis {
             self.skyframe.discard_analysis_cache();
             self.invalidate_analysis_cache();
         }
@@ -2184,10 +2179,7 @@ impl ServerRuntime {
             self,
             parsed.get_bool("discard_analysis_cache").unwrap_or(false),
         );
-        if parsed
-            .get_bool("experimental_skylark_debug")
-            .unwrap_or(false)
-        {
+        if zel_options::typed::StarlarkDebugOptions::from_parsed(&parsed).enabled {
             if let Err(e) = self.start_starlark_debugger(&parsed, stderr) {
                 writeln_bytes(stderr, &format!("ERROR: {e}"));
                 return ExitCode::COMMAND_LINE_ERROR;
@@ -3654,7 +3646,10 @@ impl ServerRuntime {
             ));
             let prefix = parsed.get_str("symlink_prefix");
             let mode = exec_phase::opt_last(&parsed, "experimental_convenience_symlinks")
-                .and_then(|v| zel_exec::symlinks::ConvenienceSymlinksMode::parse(&v))
+                .and_then(|v| {
+                    v.parse::<zel_exec::symlinks::ConvenienceSymlinksMode>()
+                        .ok()
+                })
                 .unwrap_or_default();
             let skip_genfiles =
                 exec_phase::opt_bool(&parsed, "incompatible_skip_genfiles_symlink", true);
