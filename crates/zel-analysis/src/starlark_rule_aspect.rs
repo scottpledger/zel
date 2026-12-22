@@ -829,6 +829,7 @@ fn apply_aspect_path(
             executable_struct: Value::Struct(Arc::new(StructValue::new(aspect_bundle.exe_fields.clone()))),
             outputs_struct: Value::Struct(Arc::new(StructValue::new(BTreeMap::new()))),
             predeclared: Vec::new(),
+            label_list_attrs: BTreeSet::new(),
             default_executable: None,
             default_executable_accessed: Mutex::new(false),
             actions: Mutex::new(Vec::new()),

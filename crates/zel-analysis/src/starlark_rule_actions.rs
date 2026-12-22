@@ -2544,6 +2544,7 @@ fn fresh_execution_state(b: &CtxState) -> Arc<CtxState> {
         executable_struct: b.executable_struct.clone(),
         outputs_struct: b.outputs_struct.clone(),
         predeclared: Vec::new(),
+            label_list_attrs: BTreeSet::new(),
         default_executable: None,
         default_executable_accessed: Mutex::new(false),
         actions: Mutex::new(Vec::new()),
@@ -3243,6 +3244,9 @@ fn add_implicit_location_entries(st: &CtxState, map: &mut BTreeMap<Label, Vec<Ar
         }
     }
     let mut add = |attr: &str, prefer_exe: bool| {
+        if !st.label_list_attrs.contains(attr) {
+            return;
+        }
         for ct in st.deps.get(attr).into_iter().flatten() {
             let files = target_files(ct);
             let values = match (&ct.default_info.executable, prefer_exe) {
