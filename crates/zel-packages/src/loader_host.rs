@@ -1583,7 +1583,9 @@ impl PackageLoader {
             .map(|m| if m.starts_with('@') { format!(":{m}") } else { m })
             .collect();
         matches.sort_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
-        Ok(mk_list(matches.into_iter().map(Value::String).collect()))
+        // `glob()` returns a fresh mutable list (`StarlarkList.copyOf(thread.mutability(), ..)`),
+        // so macros may `append`/`extend` it (e.g. rules_python's `distribution_filegroup`).
+        Ok(mk_mutable_list(matches.into_iter().map(Value::String).collect()))
     }
 
     fn run_glob(
@@ -1703,7 +1705,8 @@ impl PackageLoader {
         };
         let mut m = self.run_glob(ctx, st, &include, &exclude, GlobOp::Subpackages, allow_empty)?;
         m.sort_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
-        Ok(mk_list(m.into_iter().map(Value::String).collect()))
+        // Mutable like `glob()` (`StarlarkList.copyOf(thread.mutability(), ..)`).
+        Ok(mk_mutable_list(m.into_iter().map(Value::String).collect()))
     }
 
     fn native_package(

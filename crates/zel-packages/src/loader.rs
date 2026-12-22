@@ -616,6 +616,10 @@ fn mk_list(v: Vec<Value>) -> Value {
     val
 }
 
+fn mk_mutable_list(v: Vec<Value>) -> Value {
+    Value::List(Arc::new(Mutex::new(StarlarkList::new(v))))
+}
+
 fn mk_dict(items: Vec<(Value, Value)>) -> Value {
     let val = Value::Dict(Arc::new(Mutex::new(
         StarlarkDict::from_entries(items).unwrap_or_default(),
