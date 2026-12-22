@@ -642,13 +642,15 @@ mod imp {
     }
 
     unsafe fn ensure_standard_fds() {
-        let devnull = c"/dev/null".as_ptr();
-        for fd in 0..=2 {
-            if fcntl(fd, F_GETFD) < 0 {
-                let opened = open(devnull, O_RDWR);
-                if opened >= 0 && opened != fd {
-                    let _ = dup2(opened, fd);
-                    let _ = close(opened);
+        unsafe {
+            let devnull = c"/dev/null".as_ptr();
+            for fd in 0..=2 {
+                if fcntl(fd, F_GETFD) < 0 {
+                    let opened = open(devnull, O_RDWR);
+                    if opened >= 0 && opened != fd {
+                        let _ = dup2(opened, fd);
+                        let _ = close(opened);
+                    }
                 }
             }
         }
@@ -690,34 +692,36 @@ mod imp {
     }
 
     unsafe fn bring_up_loopback() -> Result<(), String> {
-        let fd = socket(AF_INET, SOCK_DGRAM, 0);
-        if fd < 0 {
-            return Err(format!(
-                "socket(AF_INET) for loopback failed: {}",
-                std::io::Error::last_os_error()
-            ));
-        }
-        let mut ifr = IfReq {
-            ifr_name: [0u8; 16],
-            ifr_flags: 0,
-            _pad: [0u8; 22],
-        };
-        ifr.ifr_name[0] = b'l';
-        ifr.ifr_name[1] = b'o';
-        let rc_get = ioctl(fd, SIOCGIFFLAGS, &mut ifr as *mut IfReq);
-        if rc_get < 0 {
+        unsafe {
+            let fd = socket(AF_INET, SOCK_DGRAM, 0);
+            if fd < 0 {
+                return Err(format!(
+                    "socket(AF_INET) for loopback failed: {}",
+                    std::io::Error::last_os_error()
+                ));
+            }
+            let mut ifr = IfReq {
+                ifr_name: [0u8; 16],
+                ifr_flags: 0,
+                _pad: [0u8; 22],
+            };
+            ifr.ifr_name[0] = b'l';
+            ifr.ifr_name[1] = b'o';
+            let rc_get = ioctl(fd, SIOCGIFFLAGS, &mut ifr as *mut IfReq);
+            if rc_get < 0 {
+                let err = std::io::Error::last_os_error();
+                let _ = close(fd);
+                return Err(format!("SIOCGIFFLAGS(lo) failed: {err}"));
+            }
+            ifr.ifr_flags |= IFF_UP | IFF_RUNNING;
+            let rc_set = ioctl(fd, SIOCSIFFLAGS, &ifr as *const IfReq);
             let err = std::io::Error::last_os_error();
             let _ = close(fd);
-            return Err(format!("SIOCGIFFLAGS(lo) failed: {err}"));
+            if rc_set < 0 {
+                return Err(format!("SIOCSIFFLAGS(lo) failed: {err}"));
+            }
+            Ok(())
         }
-        ifr.ifr_flags |= IFF_UP | IFF_RUNNING;
-        let rc_set = ioctl(fd, SIOCSIFFLAGS, &ifr as *const IfReq);
-        let err = std::io::Error::last_os_error();
-        let _ = close(fd);
-        if rc_set < 0 {
-            return Err(format!("SIOCSIFFLAGS(lo) failed: {err}"));
-        }
-        Ok(())
     }
 
     unsafe fn ensure_mount_target(src_p: &Path, dst_p: &Path) {
@@ -734,72 +738,74 @@ mod imp {
     }
 
     unsafe fn setup_hermetic_dev(sbx: &Path) -> Result<(), String> {
-        let dev_dir = sbx.join("dev");
-        std::fs::create_dir_all(&dev_dir)
-            .map_err(|e| format!("mkdir {}: {e}", dev_dir.display()))?;
-        for dev_name in ["null", "random", "urandom", "zero", "full", "ptmx"] {
-            let host_dev = PathBuf::from(format!("/dev/{dev_name}"));
-            if std::fs::symlink_metadata(&host_dev).is_err() {
-                continue;
+        unsafe {
+            let dev_dir = sbx.join("dev");
+            std::fs::create_dir_all(&dev_dir)
+                .map_err(|e| format!("mkdir {}: {e}", dev_dir.display()))?;
+            for dev_name in ["null", "random", "urandom", "zero", "full", "ptmx"] {
+                let host_dev = PathBuf::from(format!("/dev/{dev_name}"));
+                if std::fs::symlink_metadata(&host_dev).is_err() {
+                    continue;
+                }
+                let dst_dev = dev_dir.join(dev_name);
+                if !dst_dev.exists() {
+                    let _ = std::fs::File::create(&dst_dev);
+                }
+                let cs = cpath(&host_dev)?;
+                let cd = cpath(&dst_dev)?;
+                if mount(
+                    cs.as_ptr(),
+                    cd.as_ptr(),
+                    std::ptr::null(),
+                    MS_BIND,
+                    std::ptr::null(),
+                ) < 0
+                {
+                    return Err(format!(
+                        "bind mount /dev/{dev_name} -> {}: {}",
+                        dst_dev.display(),
+                        std::io::Error::last_os_error()
+                    ));
+                }
             }
-            let dst_dev = dev_dir.join(dev_name);
-            if !dst_dev.exists() {
-                let _ = std::fs::File::create(&dst_dev);
+            if Path::new("/dev/pts").is_dir() {
+                let dst_pts = dev_dir.join("pts");
+                let _ = std::fs::create_dir_all(&dst_pts);
+                let cd = cpath(&dst_pts)?;
+                let _ = mount(
+                    c"/dev/pts".as_ptr(),
+                    cd.as_ptr(),
+                    std::ptr::null(),
+                    MS_BIND | MS_REC,
+                    std::ptr::null(),
+                );
             }
-            let cs = cpath(&host_dev)?;
-            let cd = cpath(&dst_dev)?;
-            if mount(
-                cs.as_ptr(),
-                cd.as_ptr(),
-                std::ptr::null(),
-                MS_BIND,
-                std::ptr::null(),
-            ) < 0
-            {
-                return Err(format!(
-                    "bind mount /dev/{dev_name} -> {}: {}",
-                    dst_dev.display(),
-                    std::io::Error::last_os_error()
-                ));
+            let dst_shm = dev_dir.join("shm");
+            if std::fs::create_dir_all(&dst_shm).is_ok() {
+                let cd = cpath(&dst_shm)?;
+                let fstype = c"tmpfs".as_ptr();
+                let mode = c"mode=1777".as_ptr() as *const c_void;
+                if mount(fstype, cd.as_ptr(), fstype, MS_NOSUID | MS_NODEV, mode) < 0 {
+                    return Err(format!(
+                        "mount tmpfs on {}: {}",
+                        dst_shm.display(),
+                        std::io::Error::last_os_error()
+                    ));
+                }
             }
+            for (target, link_name) in [
+                ("/proc/self/fd", "fd"),
+                ("/proc/self/fd/0", "stdin"),
+                ("/proc/self/fd/1", "stdout"),
+                ("/proc/self/fd/2", "stderr"),
+            ] {
+                let link_path = dev_dir.join(link_name);
+                if std::fs::symlink_metadata(&link_path).is_err() {
+                    let _ = std::os::unix::fs::symlink(target, &link_path);
+                }
+            }
+            Ok(())
         }
-        if Path::new("/dev/pts").is_dir() {
-            let dst_pts = dev_dir.join("pts");
-            let _ = std::fs::create_dir_all(&dst_pts);
-            let cd = cpath(&dst_pts)?;
-            let _ = mount(
-                c"/dev/pts".as_ptr(),
-                cd.as_ptr(),
-                std::ptr::null(),
-                MS_BIND | MS_REC,
-                std::ptr::null(),
-            );
-        }
-        let dst_shm = dev_dir.join("shm");
-        if std::fs::create_dir_all(&dst_shm).is_ok() {
-            let cd = cpath(&dst_shm)?;
-            let fstype = c"tmpfs".as_ptr();
-            let mode = c"mode=1777".as_ptr() as *const c_void;
-            if mount(fstype, cd.as_ptr(), fstype, MS_NOSUID | MS_NODEV, mode) < 0 {
-                return Err(format!(
-                    "mount tmpfs on {}: {}",
-                    dst_shm.display(),
-                    std::io::Error::last_os_error()
-                ));
-            }
-        }
-        for (target, link_name) in [
-            ("/proc/self/fd", "fd"),
-            ("/proc/self/fd/0", "stdin"),
-            ("/proc/self/fd/1", "stdout"),
-            ("/proc/self/fd/2", "stderr"),
-        ] {
-            let link_path = dev_dir.join(link_name);
-            if std::fs::symlink_metadata(&link_path).is_err() {
-                let _ = std::os::unix::fs::symlink(target, &link_path);
-            }
-        }
-        Ok(())
     }
 
     /// Remounts every mount in `/proc/self/mounts` not in `writable_mounts` with `MS_RDONLY`,
@@ -808,58 +814,60 @@ mod imp {
     unsafe fn make_filesystem_mostly_read_only(
         writable_mounts: &HashSet<String>,
     ) -> Result<(), String> {
-        const EPERM: i32 = 1;
-        const ENOENT: i32 = 2;
-        const EACCES: i32 = 13;
-        const EBUSY: i32 = 16;
-        const ENODEV: i32 = 19;
-        const EINVAL: i32 = 22;
-        const EROFS: i32 = 30;
-        const ESTALE: i32 = 116;
+        unsafe {
+            const EPERM: i32 = 1;
+            const ENOENT: i32 = 2;
+            const EACCES: i32 = 13;
+            const EBUSY: i32 = 16;
+            const ENODEV: i32 = 19;
+            const EINVAL: i32 = 22;
+            const EROFS: i32 = 30;
+            const ESTALE: i32 = 116;
 
-        let raw_mounts = std::fs::read_to_string("/proc/self/mounts")
-            .map_err(|e| format!("read /proc/self/mounts: {e}"))?;
-        for (mnt_dir, base_flags) in parse_proc_mounts(&raw_mounts) {
-            let key = normalize_mnt_key(&mnt_dir);
-            if writable_mounts.contains(&key) {
-                continue;
-            }
-            let Ok(cmnt) = cstr(&mnt_dir) else {
-                continue;
-            };
-            let flags = (base_flags as c_ulong) | MS_RDONLY;
-            let mut rc: c_int = -1;
-            let mut last_err = std::io::Error::last_os_error();
-            for attempt in 0..5 {
-                rc = mount(
-                    std::ptr::null(),
-                    cmnt.as_ptr(),
-                    std::ptr::null(),
-                    flags,
-                    std::ptr::null(),
-                );
-                if rc == 0 {
-                    break;
+            let raw_mounts = std::fs::read_to_string("/proc/self/mounts")
+                .map_err(|e| format!("read /proc/self/mounts: {e}"))?;
+            for (mnt_dir, base_flags) in parse_proc_mounts(&raw_mounts) {
+                let key = normalize_mnt_key(&mnt_dir);
+                if writable_mounts.contains(&key) {
+                    continue;
                 }
-                last_err = std::io::Error::last_os_error();
-                if last_err.raw_os_error() != Some(EBUSY) || attempt == 4 {
-                    break;
+                let Ok(cmnt) = cstr(&mnt_dir) else {
+                    continue;
+                };
+                let flags = (base_flags as c_ulong) | MS_RDONLY;
+                let mut rc: c_int = -1;
+                let mut last_err = std::io::Error::last_os_error();
+                for attempt in 0..5 {
+                    rc = mount(
+                        std::ptr::null(),
+                        cmnt.as_ptr(),
+                        std::ptr::null(),
+                        flags,
+                        std::ptr::null(),
+                    );
+                    if rc == 0 {
+                        break;
+                    }
+                    last_err = std::io::Error::last_os_error();
+                    if last_err.raw_os_error() != Some(EBUSY) || attempt == 4 {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
                 }
-                std::thread::sleep(Duration::from_millis(100));
-            }
-            if rc < 0 {
-                match last_err.raw_os_error() {
-                    Some(EACCES | EPERM | EINVAL | ENOENT | ESTALE | ENODEV | EROFS) => {}
-                    _ => {
-                        return Err(format!(
-                            "remount({}, MS_RDONLY) failed: {last_err}",
-                            mnt_dir
-                        ));
+                if rc < 0 {
+                    match last_err.raw_os_error() {
+                        Some(EACCES | EPERM | EINVAL | ENOENT | ESTALE | ENODEV | EROFS) => {}
+                        _ => {
+                            return Err(format!(
+                                "remount({}, MS_RDONLY) failed: {last_err}",
+                                mnt_dir
+                            ));
+                        }
                     }
                 }
             }
+            Ok(())
         }
-        Ok(())
     }
 
     unsafe fn run_pid1(
@@ -867,263 +875,383 @@ mod imp {
         pipe_from_child: [c_int; 2],
         pipe_to_child: [c_int; 2],
     ) -> ! {
-        let _ = close(pipe_from_child[0]);
-        let _ = close(pipe_to_child[1]);
-        let _ = signal(SIGPIPE, SIG_IGN_HANDLER);
-        if !opt.persistent_process && prctl(PR_SET_PDEATHSIG, SIGKILL as usize, 0, 0, 0) < 0 {
-            let _ = close(pipe_from_child[1]);
-            let _ = close(pipe_to_child[0]);
-            _exit(1);
-        }
-        let _ = setpgid(0, 0);
-        // Two-pipe handshake with the outer supervisor (`SpawnPid1` / `SetupSelfDestruction` in
-        // `linux-sandbox.cc:170-217` and `linux-sandbox-pid1.cc:180-199`): proves the parent was
-        // still alive after `PR_SET_PDEATHSIG` was armed (`getppid()` inside a new PID namespace
-        // is `0`, not the outer supervisor's host PID).
-        let ready: u8 = b'R';
-        let wrote = write(
-            pipe_from_child[1],
-            (&ready as *const u8).cast::<c_void>(),
-            1,
-        );
-        let _ = close(pipe_from_child[1]);
-        if wrote != 1 {
-            let _ = close(pipe_to_child[0]);
-            _exit(1);
-        }
-        let mut go: u8 = 0;
-        let got = read(pipe_to_child[0], (&mut go as *mut u8).cast::<c_void>(), 1);
-        let _ = close(pipe_to_child[0]);
-        if got != 1 {
-            _exit(1);
-        }
-
-        // Create private mount, IPC, UTS, and optional network namespaces inside `pid1` so the
-        // outer supervisor process remains in the host mount namespace when writing `-S` stats.
-        let mut inner_ns = CLONE_NEWNS | CLONE_NEWIPC | CLONE_NEWUTS;
-        if opt.create_netns != NetworkNamespace::NoNetns {
-            inner_ns |= CLONE_NEWNET;
-        }
-        if unshare(inner_ns) < 0 {
-            eprintln!(
-                "linux-sandbox-pid1: unshare(mnt/ipc/uts/net): {}",
-                std::io::Error::last_os_error()
-            );
-            _exit(1);
-        }
-
-        let root_c = c"/".as_ptr();
-        if mount(
-            std::ptr::null(),
-            root_c,
-            std::ptr::null(),
-            MS_REC | MS_PRIVATE,
-            std::ptr::null(),
-        ) < 0
-        {
-            eprintln!(
-                "linux-sandbox-pid1: mount(/, MS_REC|MS_PRIVATE): {}",
-                std::io::Error::last_os_error()
-            );
-            _exit(1);
-        }
-
-        if opt.create_netns == NetworkNamespace::NetnsWithLoopback {
-            if let Err(e) = bring_up_loopback() {
-                eprintln!("linux-sandbox-pid1: {e}");
+        unsafe {
+            let _ = close(pipe_from_child[0]);
+            let _ = close(pipe_to_child[1]);
+            let _ = signal(SIGPIPE, SIG_IGN_HANDLER);
+            if !opt.persistent_process && prctl(PR_SET_PDEATHSIG, SIGKILL as usize, 0, 0, 0) < 0 {
+                let _ = close(pipe_from_child[1]);
+                let _ = close(pipe_to_child[0]);
                 _exit(1);
             }
-        }
+            let _ = setpgid(0, 0);
+            // Two-pipe handshake with the outer supervisor (`SpawnPid1` / `SetupSelfDestruction` in
+            // `linux-sandbox.cc:170-217` and `linux-sandbox-pid1.cc:180-199`): proves the parent was
+            // still alive after `PR_SET_PDEATHSIG` was armed (`getppid()` inside a new PID namespace
+            // is `0`, not the outer supervisor's host PID).
+            let ready: u8 = b'R';
+            let wrote = write(
+                pipe_from_child[1],
+                (&ready as *const u8).cast::<c_void>(),
+                1,
+            );
+            let _ = close(pipe_from_child[1]);
+            if wrote != 1 {
+                let _ = close(pipe_to_child[0]);
+                _exit(1);
+            }
+            let mut go: u8 = 0;
+            let got = read(pipe_to_child[0], (&mut go as *mut u8).cast::<c_void>(), 1);
+            let _ = close(pipe_to_child[0]);
+            if got != 1 {
+                _exit(1);
+            }
 
-        if opt.fake_hostname {
-            let localhost = b"localhost";
-            if sethostname(localhost.as_ptr() as *const c_char, localhost.len()) < 0 {
+            // Create private mount, IPC, UTS, and optional network namespaces inside `pid1` so the
+            // outer supervisor process remains in the host mount namespace when writing `-S` stats.
+            let mut inner_ns = CLONE_NEWNS | CLONE_NEWIPC | CLONE_NEWUTS;
+            if opt.create_netns != NetworkNamespace::NoNetns {
+                inner_ns |= CLONE_NEWNET;
+            }
+            if unshare(inner_ns) < 0 {
                 eprintln!(
-                    "linux-sandbox-pid1: sethostname(localhost): {}",
+                    "linux-sandbox-pid1: unshare(mnt/ipc/uts/net): {}",
                     std::io::Error::last_os_error()
                 );
                 _exit(1);
             }
-        }
 
-        let default_cwd = std::env::current_dir()
-            .ok()
-            .map(|p| p.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "/".to_string());
-        let host_wd = opt.working_dir.as_deref().unwrap_or(&default_cwd);
-
-        let target_cwd = if let Some(sbx_raw) = &opt.hermetic_sandbox_dir {
-            let sbx = normalize_mnt_key(sbx_raw);
-            let sp = Path::new(&sbx);
-            let canon_sbx = std::fs::canonicalize(sp)
-                .ok()
-                .map(|p| normalize_mnt_key(&p.to_string_lossy()));
-            let Ok(cs) = cpath(sp) else {
-                _exit(1);
-            };
+            let root_c = c"/".as_ptr();
             if mount(
-                cs.as_ptr(),
-                cs.as_ptr(),
                 std::ptr::null(),
-                MS_BIND | MS_REC,
+                root_c,
+                std::ptr::null(),
+                MS_REC | MS_PRIVATE,
                 std::ptr::null(),
             ) < 0
             {
                 eprintln!(
-                    "linux-sandbox-pid1: bind mount sandbox root {sbx}: {}",
+                    "linux-sandbox-pid1: mount(/, MS_REC|MS_PRIVATE): {}",
                     std::io::Error::last_os_error()
                 );
                 _exit(1);
             }
 
-            if let Err(e) = setup_hermetic_dev(sp) {
-                eprintln!("linux-sandbox-pid1: {e}");
-                _exit(1);
+            if opt.create_netns == NetworkNamespace::NetnsWithLoopback {
+                if let Err(e) = bring_up_loopback() {
+                    eprintln!("linux-sandbox-pid1: {e}");
+                    _exit(1);
+                }
             }
 
-            let proc_in_sbx = sp.join("proc");
-            let sys_in_sbx = sp.join("sys");
-            let _ = std::fs::create_dir_all(&proc_in_sbx);
-            let _ = std::fs::create_dir_all(&sys_in_sbx);
-            if let Ok(cp) = cpath(&proc_in_sbx) {
-                if opt.persistent_process {
-                    if Path::new("/proc").is_dir() {
-                        let _ = mount(
-                            c"/proc".as_ptr(),
-                            cp.as_ptr(),
-                            std::ptr::null(),
-                            MS_BIND | MS_REC,
-                            std::ptr::null(),
-                        );
-                    }
-                } else if mount(
-                    c"proc".as_ptr(),
-                    cp.as_ptr(),
-                    c"proc".as_ptr(),
-                    MS_NOSUID | MS_NODEV | MS_NOEXEC,
-                    std::ptr::null(),
-                ) < 0
-                {
+            if opt.fake_hostname {
+                let localhost = b"localhost";
+                if sethostname(localhost.as_ptr() as *const c_char, localhost.len()) < 0 {
                     eprintln!(
-                        "linux-sandbox-pid1: mount proc on {}: {}",
-                        proc_in_sbx.display(),
+                        "linux-sandbox-pid1: sethostname(localhost): {}",
                         std::io::Error::last_os_error()
                     );
                     _exit(1);
                 }
             }
-            if let Ok(csys) = cpath(&sys_in_sbx) {
-                if opt.create_netns != NetworkNamespace::NoNetns {
-                    let _ = mount(
-                        c"none".as_ptr(),
-                        csys.as_ptr(),
-                        c"sysfs".as_ptr(),
-                        MS_NOEXEC | MS_NOSUID | MS_NODEV | MS_RDONLY,
-                        std::ptr::null(),
-                    );
-                } else if Path::new("/sys").is_dir() {
-                    let _ = mount(
-                        c"/sys".as_ptr(),
-                        csys.as_ptr(),
-                        std::ptr::null(),
-                        MS_BIND | MS_REC,
-                        std::ptr::null(),
-                    );
-                }
-            }
 
-            for (src, dst) in &opt.bind_mounts {
-                let src_p = Path::new(src);
-                let (host_dst, _in_sbx_dst) = to_hermetic_paths(&sbx, canon_sbx.as_deref(), dst);
-                ensure_mount_target(src_p, &host_dst);
-                let (Ok(cs_m), Ok(cd_m)) = (cpath(src_p), cpath(&host_dst)) else {
+            let default_cwd = std::env::current_dir()
+                .ok()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "/".to_string());
+            let host_wd = opt.working_dir.as_deref().unwrap_or(&default_cwd);
+
+            let target_cwd = if let Some(sbx_raw) = &opt.hermetic_sandbox_dir {
+                let sbx = normalize_mnt_key(sbx_raw);
+                let sp = Path::new(&sbx);
+                let canon_sbx = std::fs::canonicalize(sp)
+                    .ok()
+                    .map(|p| normalize_mnt_key(&p.to_string_lossy()));
+                let Ok(cs) = cpath(sp) else {
                     _exit(1);
                 };
                 if mount(
-                    cs_m.as_ptr(),
-                    cd_m.as_ptr(),
+                    cs.as_ptr(),
+                    cs.as_ptr(),
                     std::ptr::null(),
                     MS_BIND | MS_REC,
                     std::ptr::null(),
                 ) < 0
                 {
                     eprintln!(
-                        "linux-sandbox-pid1: bind mount {} -> {}: {}",
-                        src,
-                        host_dst.display(),
+                        "linux-sandbox-pid1: bind mount sandbox root {sbx}: {}",
                         std::io::Error::last_os_error()
                     );
                     _exit(1);
                 }
-            }
 
-            if chdir(cs.as_ptr()) < 0 {
-                eprintln!(
-                    "linux-sandbox-pid1: chdir({sbx}): {}",
-                    std::io::Error::last_os_error()
-                );
-                _exit(1);
-            }
-            let dot = c".".as_ptr();
-            let pivoted = SYS_PIVOT_ROOT > 0 && syscall(SYS_PIVOT_ROOT, dot, dot) == 0;
-            if pivoted {
-                let _ = chroot(dot);
-                let _ = umount2(dot, MNT_DETACH);
-            } else if chroot(dot) < 0 {
-                eprintln!(
-                    "linux-sandbox-pid1: pivot_root/chroot({sbx}): {}",
-                    std::io::Error::last_os_error()
-                );
-                _exit(1);
-            }
-            let _ = chdir(root_c);
-
-            // Mount `-e` tmpfs, `-W` working_dir, and `-w` writable_files inside the pivoted root
-            // and record both unresolved and canonical inner paths via `insert_writable_mount` so
-            // symlinked targets match `/proc/self/mounts` during `make_filesystem_mostly_read_only`.
-            let mut writable_mounts = HashSet::new();
-            insert_writable_mount(&mut writable_mounts, "/proc");
-            insert_writable_mount(&mut writable_mounts, "/dev/shm");
-            if opt.enable_pty {
-                insert_writable_mount(&mut writable_mounts, "/dev/pts");
-            }
-
-            for tmpfs_dir in &opt.tmpfs_dirs {
-                let (_host_tmpfs, in_sbx_tmpfs) =
-                    to_hermetic_paths(&sbx, canon_sbx.as_deref(), tmpfs_dir);
-                let inner_p = Path::new(&in_sbx_tmpfs);
-                let _ = std::fs::create_dir_all(inner_p);
-                let Ok(cd_t) = cpath(inner_p) else {
+                if let Err(e) = setup_hermetic_dev(sp) {
+                    eprintln!("linux-sandbox-pid1: {e}");
                     _exit(1);
-                };
-                let fstype = c"tmpfs".as_ptr();
-                if mount(
-                    fstype,
-                    cd_t.as_ptr(),
-                    fstype,
-                    MS_NOSUID | MS_NODEV | MS_NOATIME,
-                    std::ptr::null(),
-                ) < 0
-                {
+                }
+
+                let proc_in_sbx = sp.join("proc");
+                let sys_in_sbx = sp.join("sys");
+                let _ = std::fs::create_dir_all(&proc_in_sbx);
+                let _ = std::fs::create_dir_all(&sys_in_sbx);
+                if let Ok(cp) = cpath(&proc_in_sbx) {
+                    if opt.persistent_process {
+                        if Path::new("/proc").is_dir() {
+                            let _ = mount(
+                                c"/proc".as_ptr(),
+                                cp.as_ptr(),
+                                std::ptr::null(),
+                                MS_BIND | MS_REC,
+                                std::ptr::null(),
+                            );
+                        }
+                    } else if mount(
+                        c"proc".as_ptr(),
+                        cp.as_ptr(),
+                        c"proc".as_ptr(),
+                        MS_NOSUID | MS_NODEV | MS_NOEXEC,
+                        std::ptr::null(),
+                    ) < 0
+                    {
+                        eprintln!(
+                            "linux-sandbox-pid1: mount proc on {}: {}",
+                            proc_in_sbx.display(),
+                            std::io::Error::last_os_error()
+                        );
+                        _exit(1);
+                    }
+                }
+                if let Ok(csys) = cpath(&sys_in_sbx) {
+                    if opt.create_netns != NetworkNamespace::NoNetns {
+                        let _ = mount(
+                            c"none".as_ptr(),
+                            csys.as_ptr(),
+                            c"sysfs".as_ptr(),
+                            MS_NOEXEC | MS_NOSUID | MS_NODEV | MS_RDONLY,
+                            std::ptr::null(),
+                        );
+                    } else if Path::new("/sys").is_dir() {
+                        let _ = mount(
+                            c"/sys".as_ptr(),
+                            csys.as_ptr(),
+                            std::ptr::null(),
+                            MS_BIND | MS_REC,
+                            std::ptr::null(),
+                        );
+                    }
+                }
+
+                for (src, dst) in &opt.bind_mounts {
+                    let src_p = Path::new(src);
+                    let (host_dst, _in_sbx_dst) =
+                        to_hermetic_paths(&sbx, canon_sbx.as_deref(), dst);
+                    ensure_mount_target(src_p, &host_dst);
+                    let (Ok(cs_m), Ok(cd_m)) = (cpath(src_p), cpath(&host_dst)) else {
+                        _exit(1);
+                    };
+                    if mount(
+                        cs_m.as_ptr(),
+                        cd_m.as_ptr(),
+                        std::ptr::null(),
+                        MS_BIND | MS_REC,
+                        std::ptr::null(),
+                    ) < 0
+                    {
+                        eprintln!(
+                            "linux-sandbox-pid1: bind mount {} -> {}: {}",
+                            src,
+                            host_dst.display(),
+                            std::io::Error::last_os_error()
+                        );
+                        _exit(1);
+                    }
+                }
+
+                if chdir(cs.as_ptr()) < 0 {
                     eprintln!(
-                        "linux-sandbox-pid1: tmpfs mount {in_sbx_tmpfs}: {}",
+                        "linux-sandbox-pid1: chdir({sbx}): {}",
                         std::io::Error::last_os_error()
                     );
                     _exit(1);
                 }
-                insert_writable_mount(&mut writable_mounts, &in_sbx_tmpfs);
-            }
+                let dot = c".".as_ptr();
+                let pivoted = SYS_PIVOT_ROOT > 0 && syscall(SYS_PIVOT_ROOT, dot, dot) == 0;
+                if pivoted {
+                    let _ = chroot(dot);
+                    let _ = umount2(dot, MNT_DETACH);
+                } else if chroot(dot) < 0 {
+                    eprintln!(
+                        "linux-sandbox-pid1: pivot_root/chroot({sbx}): {}",
+                        std::io::Error::last_os_error()
+                    );
+                    _exit(1);
+                }
+                let _ = chdir(root_c);
 
-            let in_sbx_wd = if let Some(explicit_wd) = &opt.working_dir {
-                let (_host_wd_p, inner_wd) =
-                    to_hermetic_paths(&sbx, canon_sbx.as_deref(), explicit_wd);
-                let inner_wd_p = Path::new(&inner_wd);
-                let _ = std::fs::create_dir_all(inner_wd_p);
-                let canon_wd = std::fs::canonicalize(inner_wd_p)
-                    .ok()
-                    .map(|p| normalize_mnt_key(&p.to_string_lossy()));
-                if inner_wd != "/" && canon_wd.as_deref() != Some("/") {
-                    let Ok(cwd_c) = cpath(inner_wd_p) else {
+                // Mount `-e` tmpfs, `-W` working_dir, and `-w` writable_files inside the pivoted root
+                // and record both unresolved and canonical inner paths via `insert_writable_mount` so
+                // symlinked targets match `/proc/self/mounts` during `make_filesystem_mostly_read_only`.
+                let mut writable_mounts = HashSet::new();
+                insert_writable_mount(&mut writable_mounts, "/proc");
+                insert_writable_mount(&mut writable_mounts, "/dev/shm");
+                if opt.enable_pty {
+                    insert_writable_mount(&mut writable_mounts, "/dev/pts");
+                }
+
+                for tmpfs_dir in &opt.tmpfs_dirs {
+                    let (_host_tmpfs, in_sbx_tmpfs) =
+                        to_hermetic_paths(&sbx, canon_sbx.as_deref(), tmpfs_dir);
+                    let inner_p = Path::new(&in_sbx_tmpfs);
+                    let _ = std::fs::create_dir_all(inner_p);
+                    let Ok(cd_t) = cpath(inner_p) else {
+                        _exit(1);
+                    };
+                    let fstype = c"tmpfs".as_ptr();
+                    if mount(
+                        fstype,
+                        cd_t.as_ptr(),
+                        fstype,
+                        MS_NOSUID | MS_NODEV | MS_NOATIME,
+                        std::ptr::null(),
+                    ) < 0
+                    {
+                        eprintln!(
+                            "linux-sandbox-pid1: tmpfs mount {in_sbx_tmpfs}: {}",
+                            std::io::Error::last_os_error()
+                        );
+                        _exit(1);
+                    }
+                    insert_writable_mount(&mut writable_mounts, &in_sbx_tmpfs);
+                }
+
+                let in_sbx_wd = if let Some(explicit_wd) = &opt.working_dir {
+                    let (_host_wd_p, inner_wd) =
+                        to_hermetic_paths(&sbx, canon_sbx.as_deref(), explicit_wd);
+                    let inner_wd_p = Path::new(&inner_wd);
+                    let _ = std::fs::create_dir_all(inner_wd_p);
+                    let canon_wd = std::fs::canonicalize(inner_wd_p)
+                        .ok()
+                        .map(|p| normalize_mnt_key(&p.to_string_lossy()));
+                    if inner_wd != "/" && canon_wd.as_deref() != Some("/") {
+                        let Ok(cwd_c) = cpath(inner_wd_p) else {
+                            _exit(1);
+                        };
+                        if mount(
+                            cwd_c.as_ptr(),
+                            cwd_c.as_ptr(),
+                            std::ptr::null(),
+                            MS_BIND | MS_REC,
+                            std::ptr::null(),
+                        ) < 0
+                        {
+                            eprintln!(
+                                "linux-sandbox-pid1: bind mount working dir {inner_wd}: {}",
+                                std::io::Error::last_os_error()
+                            );
+                            _exit(1);
+                        }
+                    }
+                    insert_writable_mount(&mut writable_mounts, &inner_wd);
+                    inner_wd
+                } else {
+                    "/".to_string()
+                };
+
+                for w in &opt.writable_files {
+                    let (_host_w, in_sbx_w) = to_hermetic_paths(&sbx, canon_sbx.as_deref(), w);
+                    let inner_w_p = Path::new(&in_sbx_w);
+                    if inner_w_p.exists() {
+                        let canon_w = std::fs::canonicalize(inner_w_p)
+                            .ok()
+                            .map(|p| normalize_mnt_key(&p.to_string_lossy()));
+                        if in_sbx_w != "/" && canon_w.as_deref() != Some("/") {
+                            let Ok(cw) = cpath(inner_w_p) else {
+                                _exit(1);
+                            };
+                            if mount(
+                                cw.as_ptr(),
+                                cw.as_ptr(),
+                                std::ptr::null(),
+                                MS_BIND | MS_REC,
+                                std::ptr::null(),
+                            ) < 0
+                            {
+                                eprintln!(
+                                    "linux-sandbox-pid1: writable bind mount {in_sbx_w}: {}",
+                                    std::io::Error::last_os_error()
+                                );
+                                _exit(1);
+                            }
+                        }
+                        insert_writable_mount(&mut writable_mounts, &in_sbx_w);
+                    }
+                }
+
+                if let Err(e) = make_filesystem_mostly_read_only(&writable_mounts) {
+                    eprintln!("linux-sandbox-pid1: {e}");
+                    _exit(1);
+                }
+                in_sbx_wd
+            } else {
+                let mut writable_mounts = HashSet::new();
+                writable_mounts.insert("/proc".to_string());
+                if opt.enable_pty {
+                    writable_mounts.insert("/dev/pts".to_string());
+                }
+
+                for (src, dst) in &opt.bind_mounts {
+                    let src_p = Path::new(src);
+                    let dst_p = Path::new(dst);
+                    ensure_mount_target(src_p, dst_p);
+                    let (Ok(cs), Ok(cd)) = (cpath(src_p), cpath(dst_p)) else {
+                        _exit(1);
+                    };
+                    if mount(
+                        cs.as_ptr(),
+                        cd.as_ptr(),
+                        std::ptr::null(),
+                        MS_BIND | MS_REC,
+                        std::ptr::null(),
+                    ) < 0
+                    {
+                        eprintln!(
+                            "linux-sandbox-pid1: bind mount {} -> {}: {}",
+                            src,
+                            dst,
+                            std::io::Error::last_os_error()
+                        );
+                        _exit(1);
+                    }
+                }
+
+                for tmpfs_dir in &opt.tmpfs_dirs {
+                    let p = Path::new(tmpfs_dir);
+                    let _ = std::fs::create_dir_all(p);
+                    let Ok(cd) = cpath(p) else {
+                        _exit(1);
+                    };
+                    let fstype = c"tmpfs".as_ptr();
+                    if mount(
+                        fstype,
+                        cd.as_ptr(),
+                        fstype,
+                        MS_NOSUID | MS_NODEV | MS_NOATIME,
+                        std::ptr::null(),
+                    ) < 0
+                    {
+                        eprintln!(
+                            "linux-sandbox-pid1: tmpfs mount {}: {}",
+                            tmpfs_dir,
+                            std::io::Error::last_os_error()
+                        );
+                        _exit(1);
+                    }
+                    insert_writable_mount(&mut writable_mounts, tmpfs_dir);
+                }
+
+                let wd_path = Path::new(host_wd);
+                if wd_path.exists() {
+                    let Ok(cwd_c) = cpath(wd_path) else {
                         _exit(1);
                     };
                     if mount(
@@ -1135,27 +1263,18 @@ mod imp {
                     ) < 0
                     {
                         eprintln!(
-                            "linux-sandbox-pid1: bind mount working dir {inner_wd}: {}",
+                            "linux-sandbox-pid1: bind mount working dir {host_wd}: {}",
                             std::io::Error::last_os_error()
                         );
                         _exit(1);
                     }
+                    insert_writable_mount(&mut writable_mounts, host_wd);
                 }
-                insert_writable_mount(&mut writable_mounts, &inner_wd);
-                inner_wd
-            } else {
-                "/".to_string()
-            };
 
-            for w in &opt.writable_files {
-                let (_host_w, in_sbx_w) = to_hermetic_paths(&sbx, canon_sbx.as_deref(), w);
-                let inner_w_p = Path::new(&in_sbx_w);
-                if inner_w_p.exists() {
-                    let canon_w = std::fs::canonicalize(inner_w_p)
-                        .ok()
-                        .map(|p| normalize_mnt_key(&p.to_string_lossy()));
-                    if in_sbx_w != "/" && canon_w.as_deref() != Some("/") {
-                        let Ok(cw) = cpath(inner_w_p) else {
+                for w in &opt.writable_files {
+                    let wp = Path::new(w);
+                    if std::fs::symlink_metadata(wp).is_ok() {
+                        let Ok(cw) = cpath(wp) else {
                             _exit(1);
                         };
                         if mount(
@@ -1167,211 +1286,103 @@ mod imp {
                         ) < 0
                         {
                             eprintln!(
-                                "linux-sandbox-pid1: writable bind mount {in_sbx_w}: {}",
+                                "linux-sandbox-pid1: writable bind mount {w}: {}",
                                 std::io::Error::last_os_error()
                             );
                             _exit(1);
                         }
+                        insert_writable_mount(&mut writable_mounts, w);
                     }
-                    insert_writable_mount(&mut writable_mounts, &in_sbx_w);
                 }
-            }
 
-            if let Err(e) = make_filesystem_mostly_read_only(&writable_mounts) {
-                eprintln!("linux-sandbox-pid1: {e}");
+                if !opt.persistent_process && Path::new("/proc").is_dir() {
+                    let proc_c = c"/proc".as_ptr();
+                    let proc_fs = c"proc".as_ptr();
+                    let _ = mount(
+                        proc_fs,
+                        proc_c,
+                        proc_fs,
+                        MS_NOSUID | MS_NODEV | MS_NOEXEC,
+                        std::ptr::null(),
+                    );
+                }
+
+                if let Err(e) = make_filesystem_mostly_read_only(&writable_mounts) {
+                    eprintln!("linux-sandbox-pid1: {e}");
+                    _exit(1);
+                }
+                host_wd.to_string()
+            };
+
+            let Ok(cwd_c) = cstr(&target_cwd) else {
                 _exit(1);
-            }
-            in_sbx_wd
-        } else {
-            let mut writable_mounts = HashSet::new();
-            writable_mounts.insert("/proc".to_string());
-            if opt.enable_pty {
-                writable_mounts.insert("/dev/pts".to_string());
-            }
-
-            for (src, dst) in &opt.bind_mounts {
-                let src_p = Path::new(src);
-                let dst_p = Path::new(dst);
-                ensure_mount_target(src_p, dst_p);
-                let (Ok(cs), Ok(cd)) = (cpath(src_p), cpath(dst_p)) else {
-                    _exit(1);
-                };
-                if mount(
-                    cs.as_ptr(),
-                    cd.as_ptr(),
-                    std::ptr::null(),
-                    MS_BIND | MS_REC,
-                    std::ptr::null(),
-                ) < 0
-                {
-                    eprintln!(
-                        "linux-sandbox-pid1: bind mount {} -> {}: {}",
-                        src,
-                        dst,
-                        std::io::Error::last_os_error()
-                    );
-                    _exit(1);
-                }
-            }
-
-            for tmpfs_dir in &opt.tmpfs_dirs {
-                let p = Path::new(tmpfs_dir);
-                let _ = std::fs::create_dir_all(p);
-                let Ok(cd) = cpath(p) else {
-                    _exit(1);
-                };
-                let fstype = c"tmpfs".as_ptr();
-                if mount(
-                    fstype,
-                    cd.as_ptr(),
-                    fstype,
-                    MS_NOSUID | MS_NODEV | MS_NOATIME,
-                    std::ptr::null(),
-                ) < 0
-                {
-                    eprintln!(
-                        "linux-sandbox-pid1: tmpfs mount {}: {}",
-                        tmpfs_dir,
-                        std::io::Error::last_os_error()
-                    );
-                    _exit(1);
-                }
-                insert_writable_mount(&mut writable_mounts, tmpfs_dir);
-            }
-
-            let wd_path = Path::new(host_wd);
-            if wd_path.exists() {
-                let Ok(cwd_c) = cpath(wd_path) else {
-                    _exit(1);
-                };
-                if mount(
-                    cwd_c.as_ptr(),
-                    cwd_c.as_ptr(),
-                    std::ptr::null(),
-                    MS_BIND | MS_REC,
-                    std::ptr::null(),
-                ) < 0
-                {
-                    eprintln!(
-                        "linux-sandbox-pid1: bind mount working dir {host_wd}: {}",
-                        std::io::Error::last_os_error()
-                    );
-                    _exit(1);
-                }
-                insert_writable_mount(&mut writable_mounts, host_wd);
-            }
-
-            for w in &opt.writable_files {
-                let wp = Path::new(w);
-                if std::fs::symlink_metadata(wp).is_ok() {
-                    let Ok(cw) = cpath(wp) else {
-                        _exit(1);
-                    };
-                    if mount(
-                        cw.as_ptr(),
-                        cw.as_ptr(),
-                        std::ptr::null(),
-                        MS_BIND | MS_REC,
-                        std::ptr::null(),
-                    ) < 0
-                    {
-                        eprintln!(
-                            "linux-sandbox-pid1: writable bind mount {w}: {}",
-                            std::io::Error::last_os_error()
-                        );
-                        _exit(1);
-                    }
-                    insert_writable_mount(&mut writable_mounts, w);
-                }
-            }
-
-            if !opt.persistent_process && Path::new("/proc").is_dir() {
-                let proc_c = c"/proc".as_ptr();
-                let proc_fs = c"proc".as_ptr();
-                let _ = mount(
-                    proc_fs,
-                    proc_c,
-                    proc_fs,
-                    MS_NOSUID | MS_NODEV | MS_NOEXEC,
-                    std::ptr::null(),
+            };
+            if chdir(cwd_c.as_ptr()) < 0 {
+                eprintln!(
+                    "linux-sandbox-pid1: chdir({target_cwd}): {}",
+                    std::io::Error::last_os_error()
                 );
-            }
-
-            if let Err(e) = make_filesystem_mostly_read_only(&writable_mounts) {
-                eprintln!("linux-sandbox-pid1: {e}");
                 _exit(1);
             }
-            host_wd.to_string()
-        };
 
-        let Ok(cwd_c) = cstr(&target_cwd) else {
-            _exit(1);
-        };
-        if chdir(cwd_c.as_ptr()) < 0 {
-            eprintln!(
-                "linux-sandbox-pid1: chdir({target_cwd}): {}",
-                std::io::Error::last_os_error()
-            );
-            _exit(1);
-        }
+            let _ = signal(SIGTTIN, SIG_IGN_HANDLER);
+            let _ = signal(SIGTTOU, SIG_IGN_HANDLER);
 
-        let _ = signal(SIGTTIN, SIG_IGN_HANDLER);
-        let _ = signal(SIGTTOU, SIG_IGN_HANDLER);
-
-        let cmd_pid = fork();
-        if cmd_pid < 0 {
-            eprintln!(
-                "linux-sandbox-pid1: fork: {}",
-                std::io::Error::last_os_error()
-            );
-            _exit(1);
-        }
-        if cmd_pid == 0 {
-            let _ = setpgid(0, 0);
-            let _ = tcsetpgrp(0, getpid());
-            reset_child_signals_and_mask();
-            umask(0o022);
-            let c_args: Vec<CString> = opt
-                .args
-                .iter()
-                .map(|s| CString::new(s.as_bytes()).unwrap_or_default())
-                .collect();
-            let mut ptrs: Vec<*const c_char> = c_args.iter().map(|s| s.as_ptr()).collect();
-            ptrs.push(std::ptr::null());
-            let _ = execvp(ptrs[0], ptrs.as_ptr());
-            let err = std::io::Error::last_os_error();
-            eprintln!(
-                "src/main/tools/linux-sandbox-pid1.cc:584: \"execvp({}, ...)\": {err}",
-                opt.args[0]
-            );
-            _exit(1);
-        }
-
-        PID1_FWD_PID.store(cmd_pid, Ordering::SeqCst);
-        let _ = signal(SIGTERM, on_pid1_sig as *const () as usize);
-        let _ = signal(SIGINT, on_pid1_sig as *const () as usize);
-
-        let mut cmd_status: c_int = 1 << 8;
-        loop {
-            let mut st: c_int = 0;
-            let waited = waitpid(-1, &mut st, 0);
-            if waited == cmd_pid {
-                cmd_status = st;
-                break;
+            let cmd_pid = fork();
+            if cmd_pid < 0 {
+                eprintln!(
+                    "linux-sandbox-pid1: fork: {}",
+                    std::io::Error::last_os_error()
+                );
+                _exit(1);
             }
-            if waited < 0 {
-                let e = std::io::Error::last_os_error();
-                if e.kind() == std::io::ErrorKind::Interrupted {
-                    continue;
+            if cmd_pid == 0 {
+                let _ = setpgid(0, 0);
+                let _ = tcsetpgrp(0, getpid());
+                reset_child_signals_and_mask();
+                umask(0o022);
+                let c_args: Vec<CString> = opt
+                    .args
+                    .iter()
+                    .map(|s| CString::new(s.as_bytes()).unwrap_or_default())
+                    .collect();
+                let mut ptrs: Vec<*const c_char> = c_args.iter().map(|s| s.as_ptr()).collect();
+                ptrs.push(std::ptr::null());
+                let _ = execvp(ptrs[0], ptrs.as_ptr());
+                let err = std::io::Error::last_os_error();
+                eprintln!(
+                    "src/main/tools/linux-sandbox-pid1.cc:584: \"execvp({}, ...)\": {err}",
+                    opt.args[0]
+                );
+                _exit(1);
+            }
+
+            PID1_FWD_PID.store(cmd_pid, Ordering::SeqCst);
+            let _ = signal(SIGTERM, on_pid1_sig as *const () as usize);
+            let _ = signal(SIGINT, on_pid1_sig as *const () as usize);
+
+            let mut cmd_status: c_int = 1 << 8;
+            loop {
+                let mut st: c_int = 0;
+                let waited = waitpid(-1, &mut st, 0);
+                if waited == cmd_pid {
+                    cmd_status = st;
+                    break;
                 }
-                break;
+                if waited < 0 {
+                    let e = std::io::Error::last_os_error();
+                    if e.kind() == std::io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    break;
+                }
             }
-        }
-        let _ = kill(-cmd_pid, SIGKILL);
-        if cmd_status & 0x7f == 0 {
-            _exit((cmd_status >> 8) & 0xff);
-        } else {
-            _exit(128 + (cmd_status & 0x7f));
+            let _ = kill(-cmd_pid, SIGKILL);
+            if cmd_status & 0x7f == 0 {
+                _exit((cmd_status >> 8) & 0xff);
+            } else {
+                _exit(128 + (cmd_status & 0x7f));
+            }
         }
     }
 

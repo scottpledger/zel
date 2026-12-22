@@ -3129,10 +3129,10 @@ mod tests {
         st.err_chunks.push("é€".to_string());
         let pairs = BuildEventStreamer::take_out_err(&mut st);
         let expected: Vec<(String, String)> = vec![
-            ("abcd".into(), "".into()),
-            ("efgh".into(), "".into()),
+            ("abcd".into(), String::new()),
+            ("efgh".into(), String::new()),
             ("ij".into(), "é".into()),
-            ("".into(), "€".into()),
+            (String::new(), "€".into()),
         ];
         assert_eq!(pairs, expected);
 

@@ -3906,3 +3906,51 @@ filegroup(name = "root", srcs = [":wanted_child"])
     assert!(full.targets.contains_key("unused_child"));
     assert_eq!(seen.lock().unwrap().len(), 1);
 }
+
+/// `RuleClass.Builder.build`: a Starlark rule that does not set `extendable` is extendable by
+/// default; `extendable = False` opts out, and rules that cannot be extended (build settings)
+/// are rejected as parents.
+#[test]
+fn rule_without_extendable_can_be_a_parent_by_default() {
+    let ws = Ws::new(&[
+        (
+            "BUILD",
+            "load(':r.bzl', 'child_rule')\nchild_rule(name = 'c')",
+        ),
+        (
+            "r.bzl",
+            r#"
+base_rule = rule(implementation = lambda ctx: [])
+child_rule = rule(implementation = lambda ctx: [], parent = base_rule)
+"#,
+        ),
+    ]);
+    let p = ws.load("");
+    assert!(!p.contains_errors, "{:?}", errors(&p));
+
+    let closed = Ws::new(&[
+        ("BUILD", "load(':r.bzl', 'child_rule')"),
+        (
+            "r.bzl",
+            r#"
+base_rule = rule(implementation = lambda ctx: [], extendable = False)
+child_rule = rule(implementation = lambda ctx: [], parent = base_rule)
+"#,
+        ),
+    ]);
+    let e = load_errors(&closed, "").join("\n");
+    assert!(e.contains("is not extendable"), "{e}");
+
+    let setting = Ws::new(&[
+        ("BUILD", "load(':r.bzl', 'child_rule')"),
+        (
+            "r.bzl",
+            r#"
+base_rule = rule(implementation = lambda ctx: [], build_setting = config.string())
+child_rule = rule(implementation = lambda ctx: [], parent = base_rule)
+"#,
+        ),
+    ]);
+    let e = load_errors(&setting, "").join("\n");
+    assert!(e.contains("is not extendable"), "{e}");
+}

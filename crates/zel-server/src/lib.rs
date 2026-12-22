@@ -460,7 +460,7 @@ fn filter_prevent_sleep_flag(
 }
 
 #[cfg(target_os = "macos")]
-type SleepPreventionGuard = zel_ffi_bridge::native::system::SleepPreventionGuard;
+type SleepPreventionGuard = zel_sys::native::system::SleepPreventionGuard;
 #[cfg(not(target_os = "macos"))]
 #[allow(dead_code)]
 struct SleepPreventionGuard;
@@ -471,7 +471,7 @@ fn acquire_sleep_prevention(enabled: bool) -> Result<Option<SleepPreventionGuard
     }
     #[cfg(target_os = "macos")]
     {
-        zel_ffi_bridge::native::system::prevent_sleep()
+        zel_sys::native::system::prevent_sleep()
             .map(Some)
             .map_err(|error| format!("Cannot prevent host sleep: {error}"))
     }
@@ -3126,7 +3126,7 @@ impl ServerRuntime {
         // Action events of the overlapped execution were held until analysis was reported.
         reporter.flush_deferred_action_events();
 
-        let explain_present = parsed.get_str("explain").is_some();
+        let explain_present = zel_options::typed::explain_requested(&parsed);
         let mut printed_test_targets_count = false;
         if explain_present && (command == "test" || command == "coverage") {
             writeln_bytes(
@@ -3145,7 +3145,9 @@ impl ServerRuntime {
         }
 
         let total_targets_count = valid_roots.len();
-        if command == "run" || (command == "build" && parsed.get_str("explain").is_some()) {
+        if command == "run"
+            || (command == "build" && zel_options::typed::explain_requested(&parsed))
+        {
             writeln_bytes(
                 stderr,
                 &format!(
@@ -3636,7 +3638,7 @@ impl ServerRuntime {
                     "bin"
                 }
             ));
-            let prefix = parsed.get_str("symlink_prefix");
+            let prefix = zel_options::typed::symlink_prefix(&parsed);
             let mode = exec_phase::opt_last(&parsed, "experimental_convenience_symlinks")
                 .and_then(|v| {
                     v.parse::<zel_exec::symlinks::ConvenienceSymlinksMode>()
@@ -4037,7 +4039,7 @@ impl ServerRuntime {
         }
 
         if command == "build"
-            && parsed.get_str("explain").is_none()
+            && !zel_options::typed::explain_requested(&parsed)
             && build_out.success
             && !analysis_failed
         {

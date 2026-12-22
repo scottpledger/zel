@@ -3744,7 +3744,8 @@ mod tests {
     #[test]
     fn force_allow_network_overrides_block_network() {
         let mut s = spawn("true", &[], &[]);
-        s.execution_info.insert("block-network".into(), "".into());
+        s.execution_info
+            .insert("block-network".into(), String::new());
         assert!(!requires_network(&s, true));
         let r = SandboxRunner::new(
             SandboxKind::ProcessWrapper,

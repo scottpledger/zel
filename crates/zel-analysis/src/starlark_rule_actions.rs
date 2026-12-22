@@ -710,7 +710,7 @@ fn ctx_method(
             let mut map: BTreeMap<Label, Vec<Artifact>> = BTreeMap::new();
             let mut inputs: Vec<Artifact> = Vec::new();
             if let Some(Value::Dict(d)) = arg(pos, kw, 5, "label_dict") {
-                for (k, v) in d.lock().unwrap().entries.iter() {
+                for (k, v) in &d.lock().unwrap().entries {
                     let Value::Label(key_label) = k else {
                         return err(format!("invalid key {} in 'label_dict'", k.repr()));
                     };
