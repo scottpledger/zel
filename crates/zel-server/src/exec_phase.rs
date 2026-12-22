@@ -241,6 +241,29 @@ fn resolve_windows_sandbox(
     Ok(should_use_windows_sandbox(mode, &path)?.then_some(path))
 }
 
+/// `SandboxModule`: the Docker sandbox needs `--experimental_enable_docker_sandbox`, a `docker`
+/// client on the client's `PATH` and a working `docker info` (`DockerSandboxedSpawnRunner.isSupported`).
+fn resolve_docker_client(
+    parsed: &ParsedCommandOptions,
+    client_env: &BTreeMap<String, String>,
+) -> Option<PathBuf> {
+    if !opt_bool(parsed, "experimental_enable_docker_sandbox", false) {
+        return None;
+    }
+    // The runner executes the client from the sandbox directory, so the path must be absolute.
+    let found = zel_exec::strategy::find_docker_client(client_env)?;
+    let docker = std::path::absolute(&found).unwrap_or(found);
+    let ok = std::process::Command::new(&docker)
+        .arg("info")
+        .envs(client_env)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    ok.then_some(docker)
+}
+
 pub(crate) fn exec_config_with_env(
     parsed: &ParsedCommandOptions,
     client_env: Option<&BTreeMap<String, String>>,
@@ -335,8 +358,17 @@ pub(crate) fn exec_config_with_env(
             .then(PathBuf::new),
     };
     av.windows_sandbox = windows_sandbox.is_some();
-    let any_sandbox =
-        av.linux_sandbox || av.darwin_sandbox || av.process_wrapper_sandbox || av.windows_sandbox;
+    let docker_client = match client_env {
+        Some(env) => resolve_docker_client(parsed, env),
+        // Flag validation only: assume the client exists when the sandbox is enabled.
+        None => opt_bool(parsed, "experimental_enable_docker_sandbox", false).then(PathBuf::new),
+    };
+    av.docker = docker_client.is_some();
+    let any_sandbox = av.linux_sandbox
+        || av.darwin_sandbox
+        || av.process_wrapper_sandbox
+        || av.windows_sandbox
+        || av.docker;
     if !any_sandbox && strategy_opts.spawn_strategy.is_empty() {
         let mut defaults = Vec::new();
         if av.remote_exec {
@@ -490,6 +522,16 @@ pub(crate) fn exec_config_with_env(
             false,
         ),
         windows_sandbox_path: windows_sandbox.map(|p| p.to_string_lossy().into_owned()),
+        docker_client: docker_client
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(|p| p.to_string_lossy().into_owned()),
+        docker_image: opt_last(parsed, "experimental_docker_image").unwrap_or_default(),
+        docker_privileged: opt_bool(parsed, "experimental_docker_privileged", false),
+        docker_use_customized_images: opt_bool(
+            parsed,
+            "experimental_docker_use_customized_images",
+            true,
+        ),
         ..Default::default()
     };
     for p in sandbox_opts
@@ -986,6 +1028,16 @@ pub(crate) fn build_runtime(
                 Some(cfg.kill_delay),
             ));
         }
+    }
+    if cfg.sandbox.docker_client.is_some() {
+        runners.push(SandboxRunner::new(
+            SandboxKind::Docker,
+            &exec_root,
+            &sandbox_base,
+            cfg.sandbox.clone(),
+            client_env.clone(),
+            Some(cfg.kill_delay),
+        ));
     }
     let host = HostResources::detect();
     let resources = ResourceManager::from_options(&cfg.local_resources, cfg.local_test_jobs, &host)

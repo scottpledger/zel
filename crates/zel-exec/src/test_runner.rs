@@ -724,7 +724,8 @@ pub fn synthesize_xml_bytes(
 /// Live tailer for `--test_output=streamed` (`StreamedTestOutput.java` +
 /// `TestLogHelper.FilterTestHeaderOutputStream`).
 pub struct StreamedTestOutput {
-    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Dropping the sender wakes the pump thread immediately so `close` never waits out a poll interval.
+    stop: Option<std::sync::mpsc::Sender<()>>,
     state: std::sync::Arc<std::sync::Mutex<StreamFilterState>>,
     handle: Option<std::thread::JoinHandle<()>>,
     log_path: PathBuf,
@@ -775,24 +776,28 @@ impl StreamedTestOutput {
         if !log_path.exists() {
             std::fs::File::create(&log_path)?;
         }
-        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (stop, stop_rx) = std::sync::mpsc::channel::<()>();
         let state = std::sync::Arc::new(std::sync::Mutex::new(StreamFilterState {
             offset: 0,
             seen_delimiter: false,
             line_buf: Vec::new(),
         }));
-        let stop_bg = stop.clone();
         let state_bg = state.clone();
         let path_bg = log_path.clone();
         let sink_bg = sink.clone();
         let handle = std::thread::spawn(move || {
-            while !stop_bg.load(std::sync::atomic::Ordering::SeqCst) {
+            // The log file is appended to by another process, so it is still polled on a timer,
+            // but the wait is a channel receive that returns as soon as `close` drops the sender.
+            loop {
                 Self::pump_available(&path_bg, &state_bg, sink_bg.as_ref());
-                std::thread::sleep(std::time::Duration::from_millis(100));
+                match stop_rx.recv_timeout(std::time::Duration::from_millis(100)) {
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                    _ => break,
+                }
             }
         });
         Ok(Self {
-            stop,
+            stop: Some(stop),
             state,
             handle: Some(handle),
             log_path,
@@ -825,7 +830,7 @@ impl StreamedTestOutput {
 
     pub fn close(mut self) -> std::io::Result<()> {
         use std::io::Read;
-        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        drop(self.stop.take());
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }

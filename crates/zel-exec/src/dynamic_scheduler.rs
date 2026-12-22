@@ -189,14 +189,23 @@ mod tests {
         let order = Arc::new(Mutex::new(Vec::new()));
         let mut hs = Vec::new();
         for i in 0..3 {
-            let (s, order) = (s.clone(), order.clone());
+            let (sched, order) = (s.clone(), order.clone());
             hs.push(std::thread::spawn(move || {
-                let p = s.acquire(&|| false).unwrap();
+                let p = sched.acquire(&|| false).unwrap();
                 order.lock().unwrap().push(i);
                 std::thread::sleep(Duration::from_millis(10));
                 drop(p);
             }));
-            std::thread::sleep(Duration::from_millis(40));
+            // Wait until this branch is actually queued, so arrival order is deterministic
+            // even on slow runners (a fixed sleep is not enough on Windows CI).
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while s.waiting_len() < i + 1 {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "branch {i} never queued"
+                );
+                std::thread::sleep(Duration::from_millis(1));
+            }
         }
         drop(held);
         for h in hs {

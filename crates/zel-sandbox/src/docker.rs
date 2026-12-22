@@ -101,13 +101,12 @@ impl DockerCommandLineBuilder {
             docker.push("-e".to_string());
             docker.push(format!("{k}={v}"));
         }
-        let base_name = self
-            .sandbox_exec_root
-            .trim_end_matches('/')
-            .rsplit('/')
-            .next()
+        // `Path` splits on both separators on Windows.
+        let base_name = std::path::Path::new(&self.sandbox_exec_root)
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let inside = exec_root_inside_docker(base_name);
+        let inside = exec_root_inside_docker(&base_name);
         docker.push("-v".to_string());
         docker.push(format!("{}:{inside}", self.sandbox_exec_root));
         docker.push("-w".to_string());
@@ -138,6 +137,10 @@ impl DockerCommandLineBuilder {
         }
         docker.push(self.image_name.clone());
         docker.extend(self.command_arguments.iter().cloned());
+        if self.process_wrapper.is_empty() {
+            // No external process-wrapper: the caller enforces the timeout itself.
+            return docker;
+        }
         ProcessWrapperCommandLine {
             wrapper: self.process_wrapper.clone(),
             args: docker,

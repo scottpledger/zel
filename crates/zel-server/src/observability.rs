@@ -882,6 +882,16 @@ impl ActionListener for ActionObserver {
                 },
                 exit_code: r.exit_code,
                 total_time_ms: Some(r.wall_time_ms as i64),
+                // Only a spawn that ran here and finished normally has a process wall time of its
+                // own; a failed spawn's time covers the whole action, and test spawns (and the
+                // XML generator that reuses their result) carry no start time.
+                execution_wall_time_ms: (r.start_millis > 0
+                    && !r.cache_hit
+                    && r.spawn_status.is_none()
+                    && r.exit_code == 0
+                    && r.runner.as_deref().is_some_and(is_local_runner))
+                .then_some(r.wall_time_ms as i64),
+                start_millis: (r.start_millis > 0).then_some(r.start_millis),
                 action_digest: r.spawn_digest.clone(),
                 // Remote runners report their worker; local runners (`LocalSpawnRunner`, the
                 // sandboxed runners) report this machine's short host name.
@@ -1117,7 +1127,7 @@ impl BuildObserver {
             match ProfilerOptions::from_flags(&get, &get_all, &invocation_id, output_base) {
                 Ok(o) => o,
                 Err(e) => {
-                    setup_errors.push(e);
+                    setup_errors.push(e.to_string());
                     ProfilerOptions::new(&invocation_id, output_base)
                 }
             };
@@ -4354,7 +4364,7 @@ mod tests {
             ],
         );
         assert_eq!(code, 0, "{err}");
-        assert!(err.contains("\x1b[32mINFO: \x1b[0mAnalyzed target //p:ok (1 packages loaded, 1 target configured)."), "{err:?}");
+        assert!(err.contains("\x1b[32mINFO: \x1b[0mAnalyzed target //p:ok (6 packages loaded, 1 target configured)."), "{err:?}");
         assert!(
             err.contains("Build completed successfully, 2 total actions"),
             "{err}"

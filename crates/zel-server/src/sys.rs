@@ -475,21 +475,12 @@ pub fn darwin_user_dirs() -> (Option<String>, Option<String>) {
 
 #[cfg(unix)]
 extern "C" {
-    fn isatty(fd: i32) -> i32;
     fn ioctl(fd: i32, req: u64, ...) -> i32;
 }
 
 /// True if `fd` refers to a terminal.
 pub fn is_tty(fd: i32) -> bool {
-    #[cfg(unix)]
-    unsafe {
-        isatty(fd) == 1
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = fd;
-        false
-    }
+    zel_util::terminal::isatty(fd)
 }
 
 /// `blaze_util::IsStandardTerminal`: stdout and stderr are terminals, `TERM` is set and not one
