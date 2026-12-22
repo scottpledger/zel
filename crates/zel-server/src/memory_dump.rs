@@ -311,29 +311,31 @@ pub(crate) fn dump(
     };
 
     if mode.collection == Collection::Full {
-        let mut per_node: BTreeMap<String, Stats> = BTreeMap::new();
+        let mut per_node: BTreeMap<String, (Stats, Vec<Obj>)> = BTreeMap::new();
         for (k, v) in &nodes {
             let objs = objects_of(k, v);
-            trace(&objs);
             let mut st = Stats::default();
             for o in &objs {
                 st.add(o);
             }
             // A package can be both a `PACKAGE` and a `PACKAGE_LOAD` node here; Bazel has one
-            // `PACKAGE` node, so the more complete of the two is reported.
+            // `PACKAGE` node, so the more complete of the two is reported (and traced).
             match per_node.entry(canonical_name(k)) {
                 std::collections::btree_map::Entry::Vacant(e) => {
-                    e.insert(st);
+                    e.insert((st, objs));
                 }
                 std::collections::btree_map::Entry::Occupied(mut e) => {
-                    if st.objects > e.get().objects {
-                        e.insert(st);
+                    if st.objects > e.get().0.objects {
+                        e.insert((st, objs));
                     }
                 }
             }
         }
+        for (_, objs) in per_node.values() {
+            trace(objs);
+        }
         let mut out = String::from("{");
-        for (i, (name, st)) in per_node.iter().enumerate() {
+        for (i, (name, (st, _))) in per_node.iter().enumerate() {
             let _ = write!(
                 out,
                 "{}\n  {}: ",
