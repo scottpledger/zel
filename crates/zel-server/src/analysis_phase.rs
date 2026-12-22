@@ -2980,6 +2980,9 @@ pub(crate) fn configure_toolchain_resolution_debug(parsed: &ParsedCommandOptions
 
 /// Prints the toolchain resolution debug events produced since the last call.
 pub(crate) fn flush_toolchain_resolution_debug(stderr: &mut Vec<u8>) {
+    for line in zel_analysis::debug_lines::take_debug_lines() {
+        writeln_bytes(stderr, &line);
+    }
     for event in zel_rules::toolchain::take_resolution_debug_events() {
         writeln_bytes(stderr, &format!("INFO: {event}"));
     }

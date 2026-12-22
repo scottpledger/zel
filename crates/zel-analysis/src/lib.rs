@@ -31,6 +31,7 @@ mod build_options_table;
 pub mod build_setting_type;
 pub mod command_helper;
 pub mod conflict_index;
+pub mod debug_lines;
 pub mod fragments;
 pub mod javac_options;
 pub mod location;
