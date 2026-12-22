@@ -1089,6 +1089,38 @@ fn cquery_show_config_fragments_direct_and_transitive() {
 }
 
 #[test]
+fn cquery_show_config_fragments_starlark_rule_fragments_match_bazel() {
+    // Bazel 9.3.2: `fragments = ["cpp"|"java"]` reports only the configuration fragment, and
+    // `"py"` / `"config"` report nothing extra.
+    let base = "[BazelRuleClassProvider$StrictActionEnvConfiguration, CoreOptions, ";
+    let ws = Ws::new(&[
+        ("BUILD", ""),
+        (
+            "defs.bzl",
+            "def _impl(ctx): pass\nr_cpp = rule(implementation = _impl, fragments = ['cpp'])\nr_java = rule(implementation = _impl, fragments = ['java'])\nr_py = rule(implementation = _impl, fragments = ['py'])\n",
+        ),
+        (
+            "pkg/BUILD",
+            "load('//:defs.bzl', 'r_cpp', 'r_java', 'r_py')\nr_cpp(name = 'c')\nr_java(name = 'j')\nr_py(name = 'p')\n",
+        ),
+    ]);
+    for (t, mid) in [
+        ("c", "CppConfiguration, "),
+        ("j", "JavaConfiguration, "),
+        ("p", ""),
+    ] {
+        let o = ws.post(&format!("//pkg:{t}"), |_, _, popts| {
+            popts.show_config_fragments = "direct".into();
+        });
+        assert_eq!(o.exit_code, 0, "{:?}", o.stderr);
+        let out = String::from_utf8_lossy(&o.stdout);
+        let want =
+            format!("{base}{mid}PlatformConfiguration, PlatformOptions, ShellConfiguration]");
+        assert!(out.contains(&want), "{t}: {out}");
+    }
+}
+
+#[test]
 fn cquery_config_semantics_rejects_host_and_accepts_target_null() {
     let ws = tree();
     let o = ws.post("config(//lib:data.txt, host)", |_, _, _| {});
