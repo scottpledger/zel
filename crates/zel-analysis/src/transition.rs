@@ -162,6 +162,7 @@ pub fn setting_value(cfg: &BuildConfigurationKey, key: &str) -> Value {
                 }
             }
             other => match cfg.options.get(other) {
+                Some(v) if v == crate::NULL_VALUE => Value::String(String::new()),
                 Some(v) => Value::String(v.clone()),
                 None => match cfg.build_options().get(other) {
                     Some(crate::build_options::ConfigValue::Scalar(s)) => Value::String(s.clone()),
@@ -321,9 +322,16 @@ pub fn set_setting(
                 value.type_name()
             ));
         }
-        if before_java.is_none() {
+        if before_java.is_none() && cfg.options.get(name).is_none_or(|v| v == crate::NULL_VALUE) {
             // Already unset: no change to record.
             return Ok(());
+        }
+        if before_java.is_some()
+            && cfg
+                .option_str("experimental_output_directory_naming_scheme")
+                .is_some_and(|v| v.eq_ignore_ascii_case("legacy"))
+        {
+            cfg.affected_by_starlark_transition.insert(key.to_string());
         }
         cfg.options
             .insert(name.to_string(), crate::NULL_VALUE.to_string());
@@ -1466,6 +1474,10 @@ mod tests {
         assert_ne!(c.mnemonic(), before);
         set_setting(&mut c, key, &Value::None).unwrap();
         assert_eq!(c.mnemonic(), before);
+        // The sentinel does not leak into reads.
+        set_setting(&mut c, key, &Value::String("//a:profile".into())).unwrap();
+        set_setting(&mut c, key, &Value::None).unwrap();
+        assert_eq!(setting_value(&c, key), Value::String(String::new()));
         // Non-null-default options still reject None.
         let err = set_setting(
             &mut c,
