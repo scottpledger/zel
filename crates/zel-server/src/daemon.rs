@@ -17,7 +17,7 @@
 //! Rust stack in `zel-remote`.  Mirrors `GrpcServerImpl.java` / `CommandManager.java` /
 //! `BlazeCommandDispatcher` command locking.
 
-use crate::BlazeRuntime;
+use crate::ServerRuntime;
 use std::collections::HashMap;
 use std::io;
 use std::net::TcpListener;
@@ -58,7 +58,7 @@ pub struct DaemonConfig {
 }
 
 struct Daemon {
-    rt: Arc<BlazeRuntime>,
+    rt: Arc<ServerRuntime>,
     cfg: DaemonConfig,
     /// Description of the client currently holding the command lock (`pid=N`).
     current: Mutex<Option<String>>,
@@ -829,7 +829,7 @@ fn pid_file_matches(d: &Daemon, pid_file: &zel_vfs::PathFragment) -> bool {
 /// pid file.  Returns when the server should exit.
 pub fn serve_grpc(
     listener: TcpListener,
-    runtime: Arc<BlazeRuntime>,
+    runtime: Arc<ServerRuntime>,
     cfg: DaemonConfig,
 ) -> io::Result<()> {
     let addr = listener.local_addr()?.to_string();

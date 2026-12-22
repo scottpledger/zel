@@ -16,7 +16,7 @@
 //! `--skyframe=summary|count|keys|value|deps|rdeps|function_graph`, `--skykey_filter`,
 //! `--skylark_memory` and `--memory`.
 
-use crate::{writeln_bytes, BlazeRuntime};
+use crate::{writeln_bytes, ServerRuntime};
 use std::collections::BTreeMap;
 use zel_options::ParsedCommandOptions;
 use zel_skyframe::{PackageLoadValue, SkyFunctionName, SkyKey};
@@ -344,7 +344,7 @@ fn group_thousands(n: usize) -> String {
     out
 }
 
-impl BlazeRuntime {
+impl ServerRuntime {
     fn dump_packages(&self, out: &mut Vec<u8>) {
         use std::io::Write;
         let snap = self

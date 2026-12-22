@@ -3144,7 +3144,7 @@ pub(crate) struct TestPhaseInput<'a> {
     pub parsed: &'a ParsedCommandOptions,
     pub execroot: &'a PathFragment,
     pub testlogs_dir: &'a PathFragment,
-    /// `PathPrettyPrinter` links (`BlazeRuntime::pretty_path_links`): empty when paths are printed as-is.
+    /// `PathPrettyPrinter` links (`ServerRuntime::pretty_path_links`): empty when paths are printed as-is.
     pub pretty_links: &'a [(String, String)],
     pub output_base: &'a PathFragment,
     pub workspace_dir: &'a PathFragment,

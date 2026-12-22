@@ -3005,7 +3005,7 @@ impl BuildObserver {
                         format!("Error while writing profile file: {e}"),
                     ));
                 } else {
-                    // `BlazeRuntime.initProfiler`: the name follows the compression.
+                    // `ServerRuntime.initProfiler`: the name follows the compression.
                     let name = if *gz {
                         "command.profile.gz"
                     } else {
@@ -4105,7 +4105,7 @@ mod tests {
         assert_ne!(config_id("k8", "opt"), config_id("k8", "dbg"));
     }
 
-    fn runtime(root: &std::path::Path, ws: &std::path::Path) -> crate::BlazeRuntime {
+    fn runtime(root: &std::path::Path, ws: &std::path::Path) -> crate::ServerRuntime {
         use zel_vfs::LocalFileSystem;
         let fs: Arc<dyn FileSystem> = Arc::new(LocalFileSystem::default());
         let dirs = crate::ServerDirectories {
@@ -4114,10 +4114,10 @@ mod tests {
             install_base: PathFragment::create(root.join("ib").to_str().unwrap()),
             output_user_root: PathFragment::create(root.join("ur").to_str().unwrap()),
         };
-        crate::BlazeRuntime::new(dirs, fs, 1)
+        crate::ServerRuntime::new(dirs, fs, 1)
     }
 
-    fn run(rt: &crate::BlazeRuntime, args: &[&str]) -> (i32, String, String) {
+    fn run(rt: &crate::ServerRuntime, args: &[&str]) -> (i32, String, String) {
         let req = zel_proto::command_server::RunRequest {
             cookie: "c".into(),
             arg: args.iter().map(|a| a.as_bytes().to_vec()).collect(),

@@ -4,7 +4,7 @@ use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::sync::Arc;
 use zel_proto::command_server::{ExecRequest, RunRequest};
-use zel_server::{BlazeRuntime, ServerDirectories};
+use zel_server::{ServerDirectories, ServerRuntime};
 use zel_vfs::{FileSystem, LocalFileSystem, PathFragment};
 
 /// A hermetic local registry built once per test process from the vendored closure under
@@ -42,7 +42,7 @@ fn shell_loads(rel: &str, content: &str) -> String {
 struct Ws {
     ws: PathBuf,
     ob: PathBuf,
-    rt: BlazeRuntime,
+    rt: ServerRuntime,
 }
 
 fn make_ws(name: &str) -> Ws {
@@ -70,7 +70,7 @@ fn make_ws(name: &str) -> Ws {
     Ws {
         ws: ws_dir,
         ob,
-        rt: BlazeRuntime::new(dirs, fs, 1),
+        rt: ServerRuntime::new(dirs, fs, 1),
     }
 }
 
@@ -3156,7 +3156,7 @@ fn make_ws_no_root_build(name: &str, module_bazel: &str) -> (PathBuf, Ws) {
         Ws {
             ws: ws_dir,
             ob,
-            rt: BlazeRuntime::new(dirs, fs, 1),
+            rt: ServerRuntime::new(dirs, fs, 1),
         },
     )
 }

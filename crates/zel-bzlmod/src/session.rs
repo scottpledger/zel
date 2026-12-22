@@ -1490,8 +1490,8 @@ const EXIT_FETCH_FAILED: i32 = 8;
 const EXIT_INTERRUPTED: i32 = 8;
 
 /// Resolves the command's host working directory (for `--target_pattern_file`) and workspace-relative
-/// working directory (for relative target patterns) from `--client_cwd`, matching `BlazeRuntime::command_cwd`
-/// and `BlazeRuntime::command_relative_dir`.
+/// working directory (for relative target patterns) from `--client_cwd`, matching `ServerRuntime::command_cwd`
+/// and `ServerRuntime::command_relative_dir`.
 fn command_working_dirs(
     workspace: &Path,
     parsed: &ParsedCommandOptions,
