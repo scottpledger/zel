@@ -319,6 +319,9 @@ pub struct BlazeRuntime {
     /// `label@config` -> (rule class, action count) of every analyzed configured target, for
     /// `dump --rules`. Cleared whenever the analysis cache is invalidated.
     pub(crate) rule_action_counts: Mutex<BTreeMap<String, (String, usize)>>,
+    /// `label@config%aspect` -> (aspect name, action count) of every aspect-decorated configured
+    /// target analyzed so far, for the ASPECT table of `dump --rules`.
+    pub(crate) aspect_action_counts: Mutex<BTreeMap<String, (String, usize)>>,
     /// Output directory name (`BuildConfigurationValue.getOutputDirectoryName`) of the most
     /// recently analyzed top-level configured target per label, for `mobile-install`.
     pub(crate) top_level_output_dirs: Mutex<BTreeMap<String, String>>,
@@ -616,6 +619,7 @@ impl BlazeRuntime {
             invocation_policy: Mutex::new(String::new()),
             last_resolver: Mutex::new(None),
             rule_action_counts: Mutex::new(BTreeMap::new()),
+            aspect_action_counts: Mutex::new(BTreeMap::new()),
             top_level_output_dirs: Mutex::new(BTreeMap::new()),
             state_generation: std::sync::atomic::AtomicU64::new(1),
             last_resolver_gen: std::sync::atomic::AtomicU64::new(0),
@@ -706,6 +710,10 @@ impl BlazeRuntime {
         self.bump_state_generation();
         *self.last_resolver.lock().unwrap() = None;
         self.rule_action_counts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+        self.aspect_action_counts
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clear();

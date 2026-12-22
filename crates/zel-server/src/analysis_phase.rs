@@ -507,6 +507,10 @@ impl BlazeRuntime {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .clear();
+                self.aspect_action_counts
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clear();
                 if let Some(r) = self.last_resolver.lock().unwrap().as_ref() {
                     r.retain_exec_only();
                     if guard
@@ -2127,11 +2131,19 @@ impl BlazeRuntime {
                 .rule_action_counts
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut aspect_counts = self
+                .aspect_action_counts
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             for ct in &configured {
-                counts.insert(
-                    format!("{}@{}", ct.label, ct.configuration.checksum()),
-                    (ct.rule_class.clone(), ct.actions.len()),
-                );
+                let key = format!("{}@{}", ct.label, ct.configuration.checksum());
+                if let Some(aspect) = &ct.aspect_name {
+                    aspect_counts.insert(
+                        format!("{key}%{aspect}"),
+                        (aspect.clone(), ct.actions.len()),
+                    );
+                }
+                counts.insert(key, (ct.rule_class.clone(), ct.actions.len()));
             }
         }
         {
