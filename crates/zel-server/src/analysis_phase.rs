@@ -375,6 +375,25 @@ impl ServerRuntime {
         Self::canonical_option_label_checked(loader, raw, relative_dir, true)
     }
 
+    /// Whether `err` (from loading the aspect spec `spec`) is the loader's own
+    /// `cannot load '<aspect file>': no such file`, and not the same text for a nested load.
+    fn is_missing_top_level_bzl(
+        loader: &Arc<PackageLoader>,
+        spec: &str,
+        relative_dir: &zel_vfs::PathFragment,
+        err: &str,
+    ) -> bool {
+        let Some((file, _)) = spec.rsplit_once('%') else {
+            return false;
+        };
+        Self::canonical_bzl_option_label(loader, file, relative_dir)
+            .map(|l| {
+                err.lines().last()
+                    == Some(format!("cannot load '{}': no such file", l.canonical_form()).as_str())
+            })
+            .unwrap_or(false)
+    }
+
     /// Like [`Self::canonical_option_label`] for a `.bzl` file label (`--aspects=//pkg:f.bzl%a`):
     /// Bazel loads it through `BzlLoadValue`, which needs the package but not a declared target.
     pub(crate) fn canonical_bzl_option_label(
@@ -1197,7 +1216,10 @@ impl ServerRuntime {
                     writeln_bytes(stderr, "ERROR: Build did NOT complete successfully");
                     return Err(ExitCode::BUILD_FAILURE);
                 }
-                Err(e) if e.contains("no such target") || e.contains("cannot load '") => {
+                Err(e)
+                    if e.contains("no such target")
+                        || Self::is_missing_top_level_bzl(loader, &spec, &rel, &e) =>
+                {
                     let file = spec.rsplit_once('%').map(|(f, _)| f).unwrap_or(&spec);
                     let all = aspect_specs.join(", ");
                     let on = roots
