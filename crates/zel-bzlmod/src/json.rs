@@ -237,20 +237,6 @@ impl Json {
         }
     }
 
-    pub fn parse(s: &str) -> Result<Json, String> {
-        let mut p = Parser {
-            b: s.as_bytes(),
-            i: 0,
-        };
-        p.ws();
-        let v = p.value()?;
-        p.ws();
-        if p.i != p.b.len() {
-            return Err(format!("trailing characters at offset {}", p.i));
-        }
-        Ok(v)
-    }
-
     /// Compact serialization.
     pub fn to_compact(&self) -> String {
         let mut s = String::new();
@@ -309,6 +295,24 @@ impl Json {
                 out.push('}');
             }
         }
+    }
+}
+
+impl std::str::FromStr for Json {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let mut p = Parser {
+            b: s.as_bytes(),
+            i: 0,
+        };
+        p.ws();
+        let v = p.value()?;
+        p.ws();
+        if p.i != p.b.len() {
+            return Err(format!("trailing characters at offset {}", p.i));
+        }
+        Ok(v)
     }
 }
 
@@ -511,13 +515,13 @@ mod tests {
     #[test]
     fn roundtrip() {
         let src = r#"{"a":[1,2,{"b":"x\ny\u00e9"}],"c":null,"d":true,"e":{}}"#;
-        let j = Json::parse(src).unwrap();
+        let j = str::parse::<Json>(src).unwrap();
         assert_eq!(j.get("c"), Some(&Json::Null));
         assert_eq!(j.get("a").unwrap().as_arr().unwrap().len(), 3);
-        assert_eq!(Json::parse(&j.to_compact()).unwrap(), j);
+        assert_eq!(str::parse::<Json>(&j.to_compact()).unwrap(), j);
         let p = j.to_pretty(2, false);
         assert!(p.contains("\"e\": {}"));
-        assert_eq!(Json::parse(&p).unwrap(), j);
-        assert!(Json::parse("{").is_err());
+        assert_eq!(str::parse::<Json>(&p).unwrap(), j);
+        assert!(str::parse::<Json>("{").is_err());
     }
 }

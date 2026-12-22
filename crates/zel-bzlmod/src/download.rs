@@ -30,7 +30,75 @@ pub struct Url {
 }
 
 impl Url {
-    pub fn parse(s: &str) -> Result<Url, String> {
+    pub fn path(&self) -> &str {
+        self.path_and_query.split('?').next().unwrap_or("")
+    }
+
+    pub fn host_header(&self) -> String {
+        let h = if self.host.contains(':') {
+            format!("[{}]", self.host)
+        } else {
+            self.host.clone()
+        };
+        match self.port {
+            Some(p) if Some(p) != default_port(&self.scheme) => format!("{}:{}", h, p),
+            _ => h,
+        }
+    }
+
+    pub fn to_url_string(&self) -> String {
+        let h = if self.host.contains(':') {
+            format!("[{}]", self.host)
+        } else {
+            self.host.clone()
+        };
+        let ui = self
+            .userinfo
+            .as_ref()
+            .map(|u| format!("{}@", u))
+            .unwrap_or_default();
+        let port = self.port.map(|p| format!(":{}", p)).unwrap_or_default();
+        format!(
+            "{}://{}{}{}{}",
+            self.scheme, ui, h, port, self.path_and_query
+        )
+    }
+
+    /// Resolve a (possibly relative) redirect location against this URL.
+    pub fn join(&self, loc: &str) -> Result<Url, String> {
+        let mut u = if has_uri_scheme(loc) {
+            str::parse::<Url>(loc)?
+        } else if let Some(rest) = loc.strip_prefix("//") {
+            str::parse::<Url>(&format!("{}://{}", self.scheme, rest))?
+        } else {
+            let mut u = self.clone();
+            if loc.starts_with('/') {
+                u.path_and_query = loc.to_string();
+            } else if loc.starts_with('?') {
+                u.path_and_query = format!("{}{}", self.path(), loc);
+            } else {
+                let dir = match self.path().rfind('/') {
+                    Some(i) => &self.path()[..=i],
+                    None => "/",
+                };
+                u.path_and_query = format!("{}{}", dir, loc);
+            }
+            if let Some(h) = u.path_and_query.find('#') {
+                u.path_and_query.truncate(h);
+            }
+            return Ok(u);
+        };
+        if u.userinfo.is_none() && u.host == self.host && u.port == self.port {
+            u.userinfo = self.userinfo.clone();
+        }
+        Ok(u)
+    }
+}
+
+impl std::str::FromStr for Url {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
         let (scheme, rest) = s
             .split_once(':')
             .ok_or_else(|| format!("Invalid URL (no scheme): {}", s))?;
@@ -98,70 +166,6 @@ impl Url {
             port,
             path_and_query: tail,
         })
-    }
-
-    pub fn path(&self) -> &str {
-        self.path_and_query.split('?').next().unwrap_or("")
-    }
-
-    pub fn host_header(&self) -> String {
-        let h = if self.host.contains(':') {
-            format!("[{}]", self.host)
-        } else {
-            self.host.clone()
-        };
-        match self.port {
-            Some(p) if Some(p) != default_port(&self.scheme) => format!("{}:{}", h, p),
-            _ => h,
-        }
-    }
-
-    pub fn to_url_string(&self) -> String {
-        let h = if self.host.contains(':') {
-            format!("[{}]", self.host)
-        } else {
-            self.host.clone()
-        };
-        let ui = self
-            .userinfo
-            .as_ref()
-            .map(|u| format!("{}@", u))
-            .unwrap_or_default();
-        let port = self.port.map(|p| format!(":{}", p)).unwrap_or_default();
-        format!(
-            "{}://{}{}{}{}",
-            self.scheme, ui, h, port, self.path_and_query
-        )
-    }
-
-    /// Resolve a (possibly relative) redirect location against this URL.
-    pub fn join(&self, loc: &str) -> Result<Url, String> {
-        let mut u = if has_uri_scheme(loc) {
-            Url::parse(loc)?
-        } else if let Some(rest) = loc.strip_prefix("//") {
-            Url::parse(&format!("{}://{}", self.scheme, rest))?
-        } else {
-            let mut u = self.clone();
-            if loc.starts_with('/') {
-                u.path_and_query = loc.to_string();
-            } else if loc.starts_with('?') {
-                u.path_and_query = format!("{}{}", self.path(), loc);
-            } else {
-                let dir = match self.path().rfind('/') {
-                    Some(i) => &self.path()[..=i],
-                    None => "/",
-                };
-                u.path_and_query = format!("{}{}", dir, loc);
-            }
-            if let Some(h) = u.path_and_query.find('#') {
-                u.path_and_query.truncate(h);
-            }
-            return Ok(u);
-        };
-        if u.userinfo.is_none() && u.host == self.host && u.port == self.port {
-            u.userinfo = self.userinfo.clone();
-        }
-        Ok(u)
     }
 }
 
@@ -837,7 +841,7 @@ impl UrlRewriter {
     pub fn amend(&self, urls: &[String]) -> Vec<String> {
         let mut out: Vec<String> = Vec::new();
         for u in urls {
-            let Ok(parsed) = Url::parse(u) else {
+            let Ok(parsed) = str::parse::<Url>(u) else {
                 out.push(u.clone());
                 continue;
             };
@@ -868,7 +872,9 @@ impl UrlRewriter {
                 candidates.push(u.clone());
             }
             for c in candidates {
-                let Ok(cu) = Url::parse(&c) else { continue };
+                let Ok(cu) = str::parse::<Url>(&c) else {
+                    continue;
+                };
                 if self.allow.iter().any(|h| Self::host_matches(&cu, h)) {
                     out.push(c);
                     continue;
@@ -1773,7 +1779,7 @@ impl Downloader {
         };
         if rd.sends_credentials() {
             for url in urls {
-                let credentials = match Url::parse(url) {
+                let credentials = match str::parse::<Url>(url) {
                     Ok(parsed) => self
                         .headers_for(url, req, &parsed)
                         .map_err(|e| e.msg)?
@@ -1959,7 +1965,7 @@ impl Downloader {
         req: &DownloadRequest,
         attempt: u32,
     ) -> Result<Vec<u8>, FetchError> {
-        let parsed = Url::parse(url).map_err(|e| fe(e, false))?;
+        let parsed = str::parse::<Url>(url).map_err(|e| fe(e, false))?;
         match parsed.scheme.as_str() {
             "file" => {
                 let p = file_url_to_path(&parsed).map_err(|e| fe(e, false))?;
@@ -2181,7 +2187,7 @@ impl Downloader {
             let is_gzip_ce = get("content-encoding").is_some_and(|v| {
                 v.eq_ignore_ascii_case("gzip") || v.eq_ignore_ascii_case("x-gzip")
             });
-            let orig_path = Url::parse(orig_url)
+            let orig_path = str::parse::<Url>(orig_url)
                 .map(|u| u.path().to_string())
                 .unwrap_or_default();
             let skip_gunzip = is_gz_extension(&orig_path)
@@ -2731,7 +2737,7 @@ pub(crate) fn resolve_proxy_url(
     url: &str,
     client_env: &BTreeMap<String, String>,
 ) -> Option<String> {
-    let parsed = Url::parse(url).ok()?;
+    let parsed = str::parse::<Url>(url).ok()?;
     if !parsed.host.is_empty() && host_bypassed_by_no_proxy(&parsed.host, client_env) {
         return None;
     }
@@ -2763,7 +2769,7 @@ fn resolve_http_proxy(host: &str, client_env: &BTreeMap<String, String>) -> Opti
     } else {
         format!("http://{raw}")
     };
-    Url::parse(&normalized).ok().filter(|u| {
+    str::parse::<Url>(&normalized).ok().filter(|u| {
         !u.host.is_empty()
             && matches!(
                 u.scheme.as_str(),
@@ -2797,7 +2803,7 @@ fn candidate_file_names(main_url: &str, output: &Path) -> Vec<String> {
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_default();
-    if let Ok(p) = Url::parse(main_url) {
+    if let Ok(p) = str::parse::<Url>(main_url) {
         if let Some(b) = p.path().rsplit('/').next() {
             let b = percent_decode(b);
             if !b.is_empty() && b != out_name {
@@ -2900,27 +2906,27 @@ mod tests {
 
     #[test]
     fn url_parsing() {
-        let u = Url::parse("http://user:pw@Example.com:8080/a/b?x=1#frag").unwrap();
+        let u = str::parse::<Url>("http://user:pw@Example.com:8080/a/b?x=1#frag").unwrap();
         assert_eq!(u.host, "Example.com");
         assert_eq!(u.port, Some(8080));
         assert_eq!(u.userinfo.as_deref(), Some("user:pw"));
         assert_eq!(u.path_and_query, "/a/b?x=1");
         assert_eq!(u.path(), "/a/b");
-        let u = Url::parse("https://h").unwrap();
+        let u = str::parse::<Url>("https://h").unwrap();
         assert_eq!(u.path_and_query, "/");
-        let u = Url::parse("http://[::1]:99/x").unwrap();
+        let u = str::parse::<Url>("http://[::1]:99/x").unwrap();
         assert_eq!(u.host, "::1");
         assert_eq!(u.host_header(), "[::1]:99");
-        assert!(Url::parse("nonsense").is_err());
-        assert!(Url::parse("http://h:abc/").is_err());
-        let base = Url::parse("http://h/a/b/c").unwrap();
+        assert!(str::parse::<Url>("nonsense").is_err());
+        assert!(str::parse::<Url>("http://h:abc/").is_err());
+        let base = str::parse::<Url>("http://h/a/b/c").unwrap();
         assert_eq!(base.join("/z").unwrap().path_and_query, "/z");
         assert_eq!(base.join("d").unwrap().path_and_query, "/a/b/d");
         assert_eq!(base.join("https://o/p").unwrap().host, "o");
         assert_eq!(base.join("//o2/p").unwrap().host, "o2");
 
         // `HttpUtils.mergeUrls` userInfo inheritance across redirects.
-        let authed = Url::parse("http://alice:secret@lol.example/a").unwrap();
+        let authed = str::parse::<Url>("http://alice:secret@lol.example/a").unwrap();
         assert_eq!(
             authed.join("/hi").unwrap().to_url_string(),
             "http://alice:secret@lol.example/hi"
@@ -2960,7 +2966,7 @@ mod tests {
                 .to_url_string(),
             "http://lol.example:81/hi"
         );
-        let authed_port = Url::parse("http://alice:secret@lol.example:8080/a").unwrap();
+        let authed_port = str::parse::<Url>("http://alice:secret@lol.example:8080/a").unwrap();
         assert_eq!(
             authed_port
                 .join("https://lol.example:8080/b")
@@ -2975,7 +2981,7 @@ mod tests {
                 .to_url_string(),
             "https://lol.example:8443/b"
         );
-        let authed_80 = Url::parse("http://alice:secret@lol.example:80/a").unwrap();
+        let authed_80 = str::parse::<Url>("http://alice:secret@lol.example:80/a").unwrap();
         assert_eq!(
             authed_80
                 .join("https://lol.example/b")
@@ -4164,14 +4170,14 @@ mod tests {
     #[test]
     fn file_url_forms() {
         assert_eq!(
-            file_url_to_path(&Url::parse("file:///a/b%20c").unwrap()).unwrap(),
+            file_url_to_path(&str::parse::<Url>("file:///a/b%20c").unwrap()).unwrap(),
             PathBuf::from("/a/b c")
         );
         assert_eq!(
-            file_url_to_path(&Url::parse("file://localhost/a").unwrap()).unwrap(),
+            file_url_to_path(&str::parse::<Url>("file://localhost/a").unwrap()).unwrap(),
             PathBuf::from("/a")
         );
-        assert!(file_url_to_path(&Url::parse("file://remote/a").unwrap()).is_err());
+        assert!(file_url_to_path(&str::parse::<Url>("file://remote/a").unwrap()).is_err());
     }
 
     #[test]
@@ -4987,7 +4993,8 @@ mod tests {
             let mut env_direct = client_env.clone();
             env_direct.insert("http_proxy".to_string(), String::new());
             env_direct.insert("no_proxy".to_string(), "other.example".to_string());
-            let target = Url::parse(&format!("http://127.0.0.1:{port_direct}/step")).unwrap();
+            let target =
+                str::parse::<Url>(&format!("http://127.0.0.1:{port_direct}/step")).unwrap();
             let hop = native_ureq_single_hop(
                 &target,
                 &[],
@@ -5042,7 +5049,7 @@ mod tests {
 
     #[test]
     fn relative_location_with_nested_scheme_stays_on_origin() {
-        let base = Url::parse("https://origin.example:8443/dir/start").unwrap();
+        let base = str::parse::<Url>("https://origin.example:8443/dir/start").unwrap();
         let joined = base
             .join("/auth/step?next=https://other.example/landing#frag")
             .unwrap();
@@ -5269,7 +5276,7 @@ mod tests {
         }
         let (ca_der, server_config) = make_test_https_cert_and_server_cfg();
         let (port, _) = serve_https(5, server_config, |_, _| ok(b"cached"));
-        let url = Url::parse(&format!("https://127.0.0.1:{port}/")).unwrap();
+        let url = str::parse::<Url>(&format!("https://127.0.0.1:{port}/")).unwrap();
         let cache = OnceLock::new();
         let response = native_ureq_single_hop(
             &url,
