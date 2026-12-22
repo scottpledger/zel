@@ -25,6 +25,7 @@ mod install_base_gc;
 mod introspection;
 pub mod live;
 mod loading;
+mod memory_dump;
 mod network_metrics;
 mod observability;
 mod package_metrics;
