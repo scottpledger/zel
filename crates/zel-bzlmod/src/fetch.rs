@@ -285,7 +285,9 @@ impl Rt {
             .add_string(&attrs_json)
             .add_string(os)
             .add_string(arch);
-        if self.opts.require_repo_extension_metadata != "false" {
+        if self.opts.require_repo_extension_metadata
+            != crate::rt::RepoExtensionMetadataRequirement::None
+        {
             fp.add_string(&format!(
                 "REQUIRE_METADATA:{}",
                 self.opts.require_repo_extension_metadata
@@ -3249,7 +3251,8 @@ x = module_extension(implementation = _x)
         e.rt.fetch_repo("+r+plain").unwrap();
         let with_flag = |mode: &str| {
             let mut opts = e.rt.opts.clone();
-            opts.require_repo_extension_metadata = mode.to_string();
+            opts.require_repo_extension_metadata =
+                crate::rt::RepoExtensionMetadataRequirement::from_flag(mode);
             Rt::new(opts, e.rt.resolution.clone())
         };
         for mode in ["all", "root"] {

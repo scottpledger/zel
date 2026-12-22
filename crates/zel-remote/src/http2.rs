@@ -962,7 +962,7 @@ fn reader_loop(sh: Arc<Shared>, mut r: Box<dyn Read + Send>) {
                     let mut st = sh.state.lock().unwrap();
                     st.goaway = true;
                     // Streams the server never processed fail; they are safe to retry.
-                    for (id, s) in st.streams.iter_mut() {
+                    for (id, s) in &mut st.streams {
                         if *id % 2 == 1 && *id > last && !s.remote_ended {
                             s.reset = true;
                             s.events.push_back((Event::Reset(ERR_CANCEL), 0));

@@ -74,6 +74,10 @@ impl RepoResolver for BzlmodRepoResolver {
         RepositoryMapping::new_ordered(entries, owner.clone())
     }
 
+    fn module_name_and_version(&self, repo: &RepositoryName) -> Option<(String, String)> {
+        self.rt.module_name_and_version_of(repo.name())
+    }
+
     fn autoload_module_repo(&self, module_name: &str, repo_name: &str) -> Option<RepositoryName> {
         autoload_module_repo_for_resolution(self, &self.rt.resolution, module_name, repo_name)
     }
@@ -305,6 +309,13 @@ impl RepoResolver for LazyBzlmodResolver {
                 .map(|(a, c)| (a, RepositoryName::create_unvalidated(c)))
                 .collect();
         RepositoryMapping::new_ordered(entries, owner.clone())
+    }
+
+    fn module_name_and_version(&self, repo: &RepositoryName) -> Option<(String, String)> {
+        if !self.cfg.workspace.join("MODULE.bazel").exists() {
+            return None;
+        }
+        self.session()?.rt.module_name_and_version_of(repo.name())
     }
 
     fn autoload_module_repo(&self, module_name: &str, repo_name: &str) -> Option<RepositoryName> {
@@ -1010,5 +1021,75 @@ mod tests {
         assert!(lazy_new
             .autoload_module_repo("rules_android", "rules_android")
             .is_some());
+    }
+    #[test]
+    fn module_name_and_version_report_the_module_of_a_repo() {
+        let base = tmpdir("module-name-version");
+        let reg = base.join("registry");
+        let src = base.join("fmt_src");
+        write(
+            &src,
+            "MODULE.bazel",
+            "module(name = 'fmt', version = '12.2.1')\n",
+        );
+        write(&src, "BUILD.bazel", "");
+        write(&reg, "bazel_registry.json", "{}");
+        write(
+            &reg,
+            "modules/fmt/metadata.json",
+            "{\"versions\": [\"12.2.1\"], \"yanked_versions\": {}}",
+        );
+        write(
+            &reg,
+            "modules/fmt/12.2.1/MODULE.bazel",
+            "module(name = 'fmt', version = '12.2.1')\n",
+        );
+        let source_json = crate::json::Json::Obj(vec![
+            ("type".to_string(), crate::json::Json::str("local_path")),
+            (
+                "path".to_string(),
+                crate::json::Json::str(src.to_string_lossy().replace('\\', "/")),
+            ),
+        ])
+        .to_compact();
+        write(&reg, "modules/fmt/12.2.1/source.json", &source_json);
+        let ws = base.join("ws");
+        write(
+            &ws,
+            "MODULE.bazel",
+            "module(name = 'root', version = '1.0')\nbazel_dep(name = 'fmt', version = '12.2.1')\n",
+        );
+        write(&ws, "BUILD.bazel", "");
+        let parsed = zel_options::ParsedCommandOptions::parse_for_command(
+            "build",
+            &[format!("--registry={}", crate::file_url_for_path(&reg))],
+        )
+        .unwrap();
+        let cfg =
+            BzlmodConfig::from_parsed(&parsed, &ws, &base.join("ob"), std::env::vars().collect())
+                .unwrap();
+        let session = Session::open(cfg.clone()).unwrap_or_else(|e| panic!("{}", e.message));
+        let fmt_repo = session
+            .rt
+            .resolution
+            .canonical_repo_names
+            .iter()
+            .find(|(_, k)| k.name == "fmt")
+            .map(|(c, _)| RepositoryName::create_unvalidated(c.clone()))
+            .expect("fmt repo");
+        let eager = BzlmodRepoResolver::new(session.rt);
+        let lazy = LazyBzlmodResolver::new(cfg);
+        for r in [&eager as &dyn RepoResolver, &lazy as &dyn RepoResolver] {
+            // A module repo reports its own module; the main repo stands for the root module and
+            // reports the version declared by its `module()` call.
+            assert_eq!(
+                r.module_name_and_version(&fmt_repo),
+                Some(("fmt".to_string(), "12.2.1".to_string()))
+            );
+            assert_eq!(
+                r.module_name_and_version(&RepositoryName::main()),
+                Some(("root".to_string(), "1.0".to_string()))
+            );
+        }
     }
 }

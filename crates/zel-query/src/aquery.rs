@@ -724,7 +724,7 @@ fn collect(
                     if let Some(zel_packages::Target::Rule(r)) =
                         env.info_of(&n.label).map(|i| i.target.clone())
                     {
-                        for e in local.iter_mut() {
+                        for e in &mut local {
                             if e.synth == Synth::TestRunner && e.action.key_info.is_none() {
                                 e.action.key_info = Some(std::sync::Arc::new(
                                     zel_analysis::ActionKeyInfo::TestRunner(Box::new(
@@ -737,7 +737,7 @@ fn collect(
                 }
                 if let Some(rs) = &current_ct.runfiles_support {
                     let pkgs = env.tr.transitive_packages(&n.label, &cfg);
-                    for e in local.iter_mut() {
+                    for e in &mut local {
                         if e.action.mnemonic == "RepoMappingManifest" && e.action.key_info.is_none()
                         {
                             use zel_analysis::nested_set::{NSet, STABLE_ORDER};
