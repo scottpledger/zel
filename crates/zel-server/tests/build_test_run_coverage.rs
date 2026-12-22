@@ -4076,7 +4076,7 @@ fn registered_execution_platform_that_requires_toolchains_reports_misconfigured_
     let w = make_ws("misconfigured-platform");
     w.write(
         "MODULE.bazel",
-        "module(name = \"w\")\nregister_execution_platforms(\"//:plat\")\n",
+        "module(name = \"w\")\nregister_execution_platforms(\"//:al\")\n",
     );
     w.write(
         "r.bzl",
@@ -4089,12 +4089,12 @@ user = rule(implementation = _impl, toolchains = ["//:tt"])
     );
     w.write(
         "BUILD",
-        "load(\":r.bzl\", \"needy\", \"user\")\ntoolchain_type(name = \"tt\")\nneedy(name = \"plat\")\nuser(name = \"u\")\n",
+        "load(\":r.bzl\", \"needy\", \"user\")\ntoolchain_type(name = \"tt\")\nneedy(name = \"plat\")\nalias(name = \"al\", actual = \":plat\")\nuser(name = \"u\")\n",
     );
     let res = w.run(&["build", "//:u"]);
     assert_eq!(res.code, 1, "{}", res.err);
     assert!(
-        res.err.contains("ERROR: Misconfigured execution platforms: //:plat is declared as a platform but has inappropriate dependencies. Execution platforms should not have dependencies that themselves require toolchain resolution.\n.-> toolchain types //:tt\n|   RegisteredExecutionPlatforms\n|   //:plat\n`-- toolchain types //:tt"),
+        res.err.contains("ERROR: Misconfigured execution platforms: //:al is declared as a platform but has inappropriate dependencies. Execution platforms should not have dependencies that themselves require toolchain resolution.\n.-> toolchain types //:tt\n|   RegisteredExecutionPlatforms\n|   //:al\n|   //:plat\n`-- toolchain types //:tt"),
         "{}",
         res.err
     );

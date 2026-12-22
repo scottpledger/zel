@@ -565,6 +565,35 @@ fn misconfigured_toolchain_types(t: &Target) -> Option<Vec<Label>> {
 }
 
 impl LoaderExpander {
+    /// The alias chain (the registered target first) ending in a rule that requires toolchains,
+    /// with the toolchain types it requires. Only plain-label `actual`s are followed.
+    fn misconfigured_platform_chain(&self, t: &Target) -> Option<(Vec<Label>, Vec<Label>)> {
+        use zel_packages::attr::AttrValue;
+        let mut chain = vec![t.label().clone()];
+        let mut cur = t.clone();
+        for _ in 0..16 {
+            if let Some(types) = misconfigured_toolchain_types(&cur) {
+                return Some((chain, types));
+            }
+            let Target::Rule(r) = &cur else { return None };
+            if r.rule_class != "alias" {
+                return None;
+            }
+            let Some(AttrValue::Label(Some(next))) = r.attr_or_default("actual") else {
+                return None;
+            };
+            let pkg = self.loader.load_package(next.package_identifier()).ok()?;
+            cur = pkg.targets.get(next.name())?.clone();
+            if chain.contains(cur.label()) {
+                return None;
+            }
+            chain.push(cur.label().clone());
+        }
+        None
+    }
+}
+
+impl LoaderExpander {
     fn expand_one(
         &self,
         p: &str,
@@ -701,20 +730,26 @@ impl LoaderExpander {
                 }
                 _ if explicit
                     && rule_class == "platform"
-                    && misconfigured_toolchain_types(&t).is_some() =>
+                    && self.misconfigured_platform_chain(&t).is_some() =>
                 {
                     // `RegisteredExecutionPlatformsCycleReporter`: a registered platform target
-                    // that itself requires toolchain resolution.
-                    let types = misconfigured_toolchain_types(&t).unwrap_or_default();
+                    // (or an alias chain ending in one) that itself requires toolchain
+                    // resolution.
+                    let (chain, types) = self.misconfigured_platform_chain(&t).unwrap_or_default();
                     let joined = types
                         .iter()
                         .map(Label::canonical_form)
                         .collect::<Vec<_>>()
                         .join(", ");
-                    let label = t.label().canonical_form();
-                    return Err(format!(
-                        "Misconfigured execution platforms: {label} is declared as a platform but has inappropriate dependencies. Execution platforms should not have dependencies that themselves require toolchain resolution.\n.-> toolchain types {joined}\n|   RegisteredExecutionPlatforms\n|   {label}\n`-- toolchain types {joined}"
-                    ));
+                    let mut msg = format!(
+                        "Misconfigured execution platforms: {} is declared as a platform but has inappropriate dependencies. Execution platforms should not have dependencies that themselves require toolchain resolution.\n.-> toolchain types {joined}\n|   RegisteredExecutionPlatforms",
+                        chain[0].canonical_form()
+                    );
+                    for label in &chain {
+                        let _ = write!(msg, "\n|   {}", label.canonical_form());
+                    }
+                    let _ = write!(msg, "\n`-- toolchain types {joined}");
+                    return Err(msg);
                 }
                 _ if explicit => {
                     return Err(format!(
