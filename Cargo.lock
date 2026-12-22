@@ -3,6 +3,12 @@
 version = 4
 
 [[package]]
+name = "adler2"
+version = "2.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
+
+[[package]]
 name = "aead"
 version = "0.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -549,6 +555,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e17592d60ebacc7d5e169f4663c5f84f9161cc90328abcfe8456f41e4dfcb284"
 
 [[package]]
+name = "hex"
+version = "0.4.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
+
+[[package]]
 name = "hkdf"
 version = "0.12.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -659,6 +671,15 @@ name = "memchr"
 version = "2.8.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
+
+[[package]]
+name = "miniz_oxide"
+version = "0.8.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1fa76a2c86f704bdb222d66965fb3d63269ce38518b83cb0575fca855ebb6316"
+dependencies = [
+ "adler2",
+]
 
 [[package]]
 name = "num-bigint-dig"
@@ -1609,16 +1630,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "zel-ffi-bridge"
-version = "0.0.1"
-dependencies = [
- "zel-cmdline",
- "zel-skyframe",
- "zel-util",
- "zel-vfs",
-]
-
-[[package]]
 name = "zel-options"
 version = "0.0.1"
 dependencies = [
@@ -1713,7 +1724,6 @@ dependencies = [
  "zel-cmdline",
  "zel-events",
  "zel-exec",
- "zel-ffi-bridge",
  "zel-options",
  "zel-packages",
  "zel-proto",
@@ -1723,6 +1733,7 @@ dependencies = [
  "zel-sandbox",
  "zel-skyframe",
  "zel-starlark",
+ "zel-sys",
  "zel-util",
  "zel-vfs",
 ]
@@ -1751,13 +1762,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "zel-sys"
+version = "0.0.1"
+dependencies = [
+ "zel-cmdline",
+ "zel-skyframe",
+ "zel-util",
+ "zel-vfs",
+]
+
+[[package]]
 name = "zel-util"
 version = "0.0.1"
 dependencies = [
+ "base64",
  "blake3",
  "criterion",
+ "hex",
  "libc",
  "md-5",
+ "miniz_oxide",
+ "percent-encoding",
  "sha1",
  "sha2",
  "thiserror",

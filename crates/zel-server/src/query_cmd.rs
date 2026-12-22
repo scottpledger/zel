@@ -454,7 +454,7 @@ pub(crate) fn emit_deprecation_warnings(command: &str, args: &[String], stderr: 
                     break 'cand;
                 }
             }
-            for d in ALL_COMMAND_OPTIONS.iter() {
+            for d in ALL_COMMAND_OPTIONS {
                 if !d.commands.contains(&command) {
                     continue;
                 }

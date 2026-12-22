@@ -21,7 +21,7 @@ members = [
     "crates/zel-skyframe",
     "crates/zel-server",
     "crates/zel-client",
-    "crates/zel-ffi-bridge",
+    "crates/zel-sys",
 ]
 
 [workspace.package]
@@ -29,6 +29,9 @@ version = "0.0.1"
 edition = "2021"
 license = "Apache-2.0"
 repository = "https://github.com/scottpledger/zel"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "warn"
 
 [workspace.lints.clippy]
 # Idiom lints that currently pass cleanly; ratchet more in over time (see #342).
@@ -40,6 +43,9 @@ redundant_clone = "warn"
 format_push_string = "warn"
 redundant_closure_for_method_calls = "warn"
 manual_let_else = "warn"
+cloned_instead_of_copied = "warn"
+manual_string_new = "warn"
+explicit_iter_loop = "warn"
 
 [workspace.dependencies]
 zel-proto = { path = "crates/zel-proto" }
@@ -62,7 +68,7 @@ zel-exec = { path = "crates/zel-exec" }
 zel-skyframe = { path = "crates/zel-skyframe" }
 zel-server = { path = "crates/zel-server" }
 zel-client = { path = "crates/zel-client" }
-zel-ffi-bridge = { path = "crates/zel-ffi-bridge" }
+zel-sys = { path = "crates/zel-sys" }
 
 rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "logging"] }
 rustls-native-certs = "0.8"
@@ -72,11 +78,15 @@ ruzstd = "=0.8.1"
 sha2 = { version = "0.10", features = ["oid", "compress"] }
 md-5 = "0.10"
 blake3 = { version = "1", default-features = false, features = ["pure"] }
+hex = "0.4"
+base64 = "0.23"
 sha1 = "0.10"
 ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots", "socks-proxy"] }
 webpki-roots = "1"
 libc = "0.2"
 thiserror = "2"
+miniz_oxide = { version = "0.8", default-features = false, features = ["with-alloc"] }
+percent-encoding = "2.3"
 
 # Optimize pure-Rust codecs, hashing, Starlark, Bzlmod, package loading, and analysis in dev/test
 # builds while preserving debug assertions and overflow checks from `profile.dev`.

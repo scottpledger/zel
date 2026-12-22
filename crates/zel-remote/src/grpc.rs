@@ -27,6 +27,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use zel_proto::reapi::{code, AnyMsg, Message, PreconditionFailure, RetryInfo, RpcStatus};
 use zel_util::base64_decode;
+pub use zel_util::percent::percent_decode_lossy as percent_decode;
 
 /// A gRPC status (non-OK when used as an error).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -233,32 +234,6 @@ pub fn percent_encode(s: &str) -> String {
         }
     }
     out
-}
-
-pub fn percent_decode(s: &str) -> String {
-    fn hex_nibble(b: u8) -> Option<u8> {
-        match b {
-            b'0'..=b'9' => Some(b - b'0'),
-            b'a'..=b'f' => Some(b - b'a' + 10),
-            b'A'..=b'F' => Some(b - b'A' + 10),
-            _ => None,
-        }
-    }
-    let b = s.as_bytes();
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < b.len() {
-        if b[i] == b'%' && i + 2 < b.len() {
-            if let (Some(hi), Some(lo)) = (hex_nibble(b[i + 1]), hex_nibble(b[i + 2])) {
-                out.push((hi << 4) | lo);
-                i += 3;
-                continue;
-            }
-        }
-        out.push(b[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// Length-prefixed gRPC message framing (uncompressed).

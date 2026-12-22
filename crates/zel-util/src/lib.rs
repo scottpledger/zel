@@ -44,9 +44,11 @@ pub mod jar;
 pub mod java_regex;
 pub mod json;
 pub mod param_escaper;
+pub mod percent;
 pub mod resource_converter;
 pub mod scratch;
 pub mod serialization;
+pub mod shell_escaper;
 pub mod singlejar;
 pub mod spawn_status;
 pub mod spellcheck;
@@ -407,84 +409,47 @@ pub mod sha256 {
 }
 
 pub fn to_hex(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for &b in bytes {
-        out.push(HEX[(b >> 4) as usize] as char);
-        out.push(HEX[(b & 0x0f) as usize] as char);
-    }
-    out
+    hex::encode(bytes)
 }
 
+/// Decodes hex (either case); `None` on odd length or a non-hex digit.
 pub fn from_hex(s: &str) -> Option<Vec<u8>> {
-    let b = s.as_bytes();
-    if !b.len().is_multiple_of(2) {
-        return None;
-    }
-    let val = |c: u8| -> Option<u8> {
-        match c {
-            b'0'..=b'9' => Some(c - b'0'),
-            b'a'..=b'f' => Some(c - b'a' + 10),
-            b'A'..=b'F' => Some(c - b'A' + 10),
-            _ => None,
-        }
-    };
-    let mut out = Vec::with_capacity(b.len() / 2);
-    for pair in b.chunks(2) {
-        out.push((val(pair[0])? << 4) | val(pair[1])?);
-    }
-    Some(out)
+    hex::decode(s).ok()
 }
 
+/// Standard-alphabet base64 with `=` padding.
 pub fn base64_encode(data: &[u8]) -> String {
-    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
-    for c in data.chunks(3) {
-        let n = ((c[0] as u32) << 16)
-            | ((*c.get(1).unwrap_or(&0) as u32) << 8)
-            | (*c.get(2).unwrap_or(&0) as u32);
-        out.push(T[(n >> 18) as usize & 63] as char);
-        out.push(T[(n >> 12) as usize & 63] as char);
-        out.push(if c.len() > 1 {
-            T[(n >> 6) as usize & 63] as char
-        } else {
-            '='
-        });
-        out.push(if c.len() > 2 {
-            T[n as usize & 63] as char
-        } else {
-            '='
-        });
-    }
-    out
+    use base64::Engine as _;
+    base64::engine::general_purpose::STANDARD.encode(data)
 }
 
+/// Lenient base64 decoder: accepts the standard or URL-safe alphabet (even
+/// mixed), with or without trailing `=` padding, and non-canonical trailing bits.
 pub fn base64_decode(s: &str) -> Result<Vec<u8>, String> {
-    let s = s.trim_end_matches('=');
-    let mut out = Vec::with_capacity(s.len() * 3 / 4);
-    let mut acc: u32 = 0;
-    let mut bits = 0;
-    for c in s.bytes() {
-        let v = match c {
-            b'A'..=b'Z' => c - b'A',
-            b'a'..=b'z' => c - b'a' + 26,
-            b'0'..=b'9' => c - b'0' + 52,
-            b'+' | b'-' => 62,
-            b'/' | b'_' => 63,
-            _ => return Err(format!("invalid base64 character '{}'", c as char)),
-        };
-        acc = (acc << 6) | v as u32;
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push((acc >> bits) as u8);
-            acc &= (1 << bits) - 1;
+    use base64::engine::general_purpose::{GeneralPurpose, GeneralPurposeConfig};
+    use base64::Engine as _;
+    const LENIENT: GeneralPurpose = GeneralPurpose::new(
+        &base64::alphabet::STANDARD,
+        GeneralPurposeConfig::new()
+            .with_encode_padding(false)
+            .with_decode_padding_mode(base64::engine::DecodePaddingMode::RequireNone)
+            .with_decode_allow_trailing_bits(true),
+    );
+    let normalized: Vec<u8> = s
+        .trim_end_matches('=')
+        .bytes()
+        .map(|c| match c {
+            b'-' => b'+',
+            b'_' => b'/',
+            c => c,
+        })
+        .collect();
+    LENIENT.decode(&normalized).map_err(|e| match e {
+        base64::DecodeError::InvalidByte(_, c) => {
+            format!("invalid base64 character '{}'", c as char)
         }
-    }
-    if s.len() % 4 == 1 {
-        return Err("invalid base64 length".to_string());
-    }
-    Ok(out)
+        _ => "invalid base64 length".to_string(),
+    })
 }
 
 /// Generates a standard RFC 4122 version-4 UUID string (`xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx`).
@@ -625,6 +590,40 @@ impl Fingerprint {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hex_roundtrip_and_edges() {
+        assert_eq!(to_hex(&[0, 0xab, 0xff]), "00abff");
+        assert_eq!(from_hex("00ABff").unwrap(), vec![0, 0xab, 0xff]);
+        assert_eq!(from_hex(""), Some(vec![]));
+        assert!(from_hex("abc").is_none());
+        assert!(from_hex("zz").is_none());
+    }
+
+    #[test]
+    fn base64_lenient_decode_semantics() {
+        assert_eq!(base64_encode(b"foob"), "Zm9vYg==");
+        assert_eq!(base64_decode("Zm9vYg==").unwrap(), b"foob");
+        assert_eq!(base64_decode("Zm9vYg").unwrap(), b"foob");
+        // URL-safe, mixed alphabets, unpadded.
+        assert_eq!(
+            base64_decode("-_-_").unwrap(),
+            base64_decode("+/+/").unwrap()
+        );
+        assert_eq!(base64_decode("-/").unwrap(), base64_decode("+_").unwrap());
+        // Non-canonical trailing bits are tolerated.
+        assert_eq!(base64_decode("Zh").unwrap(), b"f");
+        assert_eq!(base64_decode("").unwrap(), b"");
+        assert_eq!(base64_decode("Z").unwrap_err(), "invalid base64 length");
+        assert_eq!(
+            base64_decode("Z$").unwrap_err(),
+            "invalid base64 character '$'"
+        );
+        assert_eq!(
+            base64_decode("Zm=9").unwrap_err(),
+            "invalid base64 character '='"
+        );
+    }
 
     #[test]
     fn test_md5_test_vectors() {

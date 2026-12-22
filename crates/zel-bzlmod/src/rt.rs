@@ -50,7 +50,7 @@ pub struct ExternalOptions {
     pub incompatible_no_implicit_watch_label: bool,
     pub incompatible_use_cc_configure_from_rules_cc: bool,
     /// `--incompatible_require_repo_extension_metadata`: `false`, `all` or `root`.
-    pub require_repo_extension_metadata: String,
+    pub require_repo_extension_metadata: RepoExtensionMetadataRequirement,
     pub credential_helpers: Vec<(String, PathBuf)>,
 }
 
@@ -85,7 +85,7 @@ impl Default for ExternalOptions {
             incompatible_enable_proto_toolchain_resolution: true,
             incompatible_no_implicit_watch_label: true,
             incompatible_use_cc_configure_from_rules_cc: false,
-            require_repo_extension_metadata: "false".to_string(),
+            require_repo_extension_metadata: RepoExtensionMetadataRequirement::None,
             credential_helpers: Vec::new(),
         }
     }
@@ -94,14 +94,49 @@ impl Default for ExternalOptions {
 /// Most `report_progress` events retained per runtime until drained by `Rt::take_progress`.
 const MAX_PROGRESS_EVENTS: usize = 64;
 
+/// `--incompatible_require_repo_extension_metadata`: which repo rules / extensions must report
+/// metadata (`false`, `all` or `root`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum RepoExtensionMetadataRequirement {
+    #[default]
+    None,
+    All,
+    Root,
+}
+
+impl RepoExtensionMetadataRequirement {
+    /// Parses the flag value; anything but `all` or `root` means no requirement.
+    pub fn from_flag(value: &str) -> Self {
+        match value {
+            "all" => Self::All,
+            "root" => Self::Root,
+            _ => Self::None,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "false",
+            Self::All => "all",
+            Self::Root => "root",
+        }
+    }
+}
+
+impl std::fmt::Display for RepoExtensionMetadataRequirement {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 impl ExternalOptions {
     /// Whether `--incompatible_require_repo_extension_metadata` requires metadata from a repo
     /// rule / extension defined in the root module (`in_root`) or elsewhere.
     pub fn requires_repo_extension_metadata(&self, in_root: bool) -> bool {
-        match self.require_repo_extension_metadata.as_str() {
-            "all" => true,
-            "root" => in_root,
-            _ => false,
+        match self.require_repo_extension_metadata {
+            RepoExtensionMetadataRequirement::All => true,
+            RepoExtensionMetadataRequirement::Root => in_root,
+            RepoExtensionMetadataRequirement::None => false,
         }
     }
 }

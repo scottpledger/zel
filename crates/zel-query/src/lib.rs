@@ -46,6 +46,7 @@ pub mod exit {
 
 /// Everything a finished query command produces.
 #[derive(Debug, Default)]
+#[must_use]
 pub struct QueryOutcome {
     pub stdout: Vec<u8>,
     /// Lines for stderr (without trailing newline), already prefixed (`ERROR: `, `INFO: `, ...).
@@ -81,7 +82,7 @@ pub fn run_query(
     if opts.graphless_query == Some(true) && !streamed {
         outcome.stderr.push(format!(
             "ERROR: --experimental_graphless_query requires --order_output=no or --order_output=auto and an --output option that supports streaming; valid values are: {}",
-            format::FORMATTERS.iter().filter(|f| format::is_streamed(f)).cloned().collect::<Vec<_>>().join(", ")
+            format::FORMATTERS.iter().filter(|f| format::is_streamed(f)).copied().collect::<Vec<_>>().join(", ")
         ));
         outcome.exit_code = exit::COMMAND_LINE_ERROR;
         return outcome;

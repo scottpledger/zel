@@ -1209,7 +1209,7 @@ pub fn write_dot(
         }
         let mut order: Vec<usize> = (0..classes.len()).collect();
         if sort {
-            for c in classes.iter_mut() {
+            for c in &mut classes {
                 c.sort_by(|&a, &b| cmp(&g.nodes[a], &g.nodes[b]));
             }
             // Order classes lexicographically by member labels for determinism.
@@ -1266,7 +1266,7 @@ pub fn write_dot(
             }
             buf
         };
-        for a in csucc.iter_mut() {
+        for a in &mut csucc {
             if sort {
                 a.sort_unstable();
             }

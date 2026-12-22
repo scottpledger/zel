@@ -2168,7 +2168,7 @@ impl PackageLoader {
             return Err("exports.bzl does not define exported_toplevels".into());
         };
         let mut out = BTreeMap::new();
-        for (k, v) in d.lock().unwrap().entries.iter() {
+        for (k, v) in &d.lock().unwrap().entries {
             if let Value::String(name) = k {
                 out.insert(name.clone(), v.clone());
             }
@@ -2367,7 +2367,7 @@ impl PackageLoader {
                 _ => BTreeMap::new(),
             }
         };
-        for (k, v) in d.lock().unwrap().entries.iter() {
+        for (k, v) in &d.lock().unwrap().entries {
             if let Value::String(name) = k {
                 let Some(n) = self.builtin_symbol(name) else {
                     continue;

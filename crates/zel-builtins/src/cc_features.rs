@@ -1373,16 +1373,16 @@ where
         .unwrap()
 }
 
-pub fn register<T: Send + Sync + 'static>(kind: &str, v: T) -> Value {
+pub fn register<T: Send + Sync + 'static>(kind: CcHostKind, v: T) -> Value {
     let r = registry::<T>();
     let mut g = r.lock().unwrap();
     g.push(Arc::new(v));
-    Value::Host(kind.to_string(), (g.len() - 1).to_string())
+    Value::Host(kind.as_str().to_string(), (g.len() - 1).to_string())
 }
 
-pub fn lookup<T: Send + Sync + 'static>(v: &Value, kind: &str) -> Option<Arc<T>> {
+pub fn lookup<T: Send + Sync + 'static>(v: &Value, kind: CcHostKind) -> Option<Arc<T>> {
     match v {
-        Value::Host(k, id) if k == kind => registry::<T>()
+        Value::Host(k, id) if k == kind.as_str() => registry::<T>()
             .lock()
             .unwrap()
             .get(id.parse::<usize>().ok()?)
@@ -1391,17 +1391,34 @@ pub fn lookup<T: Send + Sync + 'static>(v: &Value, kind: &str) -> Option<Arc<T>>
     }
 }
 
-pub const KIND_FEATURES: &str = "cc_toolchain_features";
-pub const KIND_FEATURE_CONFIGURATION: &str = "FeatureConfiguration";
-pub const KIND_VARIABLES: &str = "cc_toolchain_variables";
+/// The `Value::Host` kinds the C++ toolchain natives hand to Starlark.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CcHostKind {
+    ToolchainFeatures,
+    FeatureConfiguration,
+    Variables,
+    HeaderInfo,
+}
+
+impl CcHostKind {
+    /// The host type name (what Starlark sees as the value's type).
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ToolchainFeatures => "cc_toolchain_features",
+            Self::FeatureConfiguration => "FeatureConfiguration",
+            Self::Variables => "cc_toolchain_variables",
+            Self::HeaderInfo => "HeaderInfo",
+        }
+    }
+}
 
 pub fn variables_of(v: &Value) -> Option<Arc<Variables>> {
-    lookup::<Variables>(v, KIND_VARIABLES)
+    lookup::<Variables>(v, CcHostKind::Variables)
 }
 
 /// `cc_toolchain_variables(vars)` / `combine_cc_toolchain_variables(parent, variables)`.
 pub fn make_variables(parent: Option<Arc<Variables>>, map: BTreeMap<String, Value>) -> Value {
-    register(KIND_VARIABLES, Variables { parent, map })
+    register(CcHostKind::Variables, Variables { parent, map })
 }
 
 #[cfg(test)]
@@ -1598,7 +1615,7 @@ mod tests {
 
         let bad_ext = mk_struct(vec![
             ("category_name", Value::String("object_file".into())),
-            ("prefix", Value::String("".into())),
+            ("prefix", Value::String(String::new())),
             ("extension", Value::String(".bad".into())),
         ]);
         let e = ToolchainFeatures::new_with_os(&[], &[], &[bad_ext], "", Some("LINUX"), &|_| None)

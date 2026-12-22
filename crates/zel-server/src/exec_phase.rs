@@ -1439,7 +1439,41 @@ pub(crate) struct PreparedExecution {
     fatal: Option<i32>,
     pub(crate) opts: ExecOptions,
     pub(crate) fs: Arc<dyn FileSystem>,
-    requested_remote_outputs: Vec<String>,
+    pub(crate) requested_remote_outputs: Vec<String>,
+}
+
+/// The outputs `--remote_download_toplevel` must materialize: the files, executables and
+/// runfiles of every top-level target, plus its output groups.
+pub(crate) fn requested_remote_outputs(
+    runtime: Option<&ExecRuntime>,
+    targets: &[ConfiguredTarget],
+    top_level: &HashSet<String>,
+) -> Vec<String> {
+    let mut requested = Vec::new();
+    if runtime
+        .and_then(|rt| rt.remote.as_ref())
+        .is_some_and(|remote| remote.opts.download_mode == DownloadMode::TopLevel)
+    {
+        for ct in targets
+            .iter()
+            .filter(|ct| top_level.contains(&ct.label.canonical_form()))
+        {
+            requested.extend(
+                ct.default_info
+                    .files
+                    .iter()
+                    .chain(ct.default_info.executable.iter())
+                    .chain(ct.default_info.default_runfiles.iter())
+                    .chain(ct.default_info.data_runfiles.iter())
+                    .chain(ct.output_groups.groups.values().flatten())
+                    .filter(|a| !a.is_source)
+                    .map(|a| a.exec_path.path_string().to_string()),
+            );
+        }
+        requested.sort();
+        requested.dedup();
+    }
+    requested
 }
 
 /// Sets up execution. `Err` is the finished outcome of a build that runs no actions (`--nobuild`,
@@ -1712,31 +1746,7 @@ pub(crate) fn prepare_execution(
     {
         fs = Arc::new(remote.action_filesystem(execroot.clone(), base_fs.clone()));
     }
-    let mut requested_remote_outputs = Vec::new();
-    if runtime
-        .as_ref()
-        .and_then(|rt| rt.remote.as_ref())
-        .is_some_and(|remote| remote.opts.download_mode == DownloadMode::TopLevel)
-    {
-        for ct in targets
-            .iter()
-            .filter(|ct| top_level.contains(&ct.label.canonical_form()))
-        {
-            requested_remote_outputs.extend(
-                ct.default_info
-                    .files
-                    .iter()
-                    .chain(ct.default_info.executable.iter())
-                    .chain(ct.default_info.default_runfiles.iter())
-                    .chain(ct.default_info.data_runfiles.iter())
-                    .chain(ct.output_groups.groups.values().flatten())
-                    .filter(|a| !a.is_source)
-                    .map(|a| a.exec_path.path_string().to_string()),
-            );
-        }
-        requested_remote_outputs.sort();
-        requested_remote_outputs.dedup();
-    }
+    let requested_remote_outputs = requested_remote_outputs(runtime.as_deref(), targets, top_level);
     Ok(PreparedExecution {
         started,
         runtime,
@@ -5264,7 +5274,7 @@ pub(crate) fn run_tests(
     // FAILED TO BUILD (NO STATUS without `--keep_going`) in the console summary only; the BEP
     // events keep the real status.
     let bep_results = results.clone();
-    for (label, status, result) in results.iter_mut() {
+    for (label, status, result) in &mut results {
         if input.validation_failed.contains(label) && *status != TestStatus::NoStatus {
             *status = if !parsed.keep_going {
                 TestStatus::NoStatus

@@ -269,7 +269,7 @@ impl Graph {
                 node.dirty = target;
             }
             n += 1;
-            for r in node.rdeps.iter() {
+            for r in &node.rdeps {
                 stack.push((r.clone(), false));
             }
         }
@@ -514,6 +514,7 @@ pub struct ChangeLog {
 
 /// Result of [`InMemoryMemoizingEvaluator::focus`] (`SkyframeFocuser`).
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
+#[must_use]
 pub struct FocusResult {
     /// Active leaves and everything that transitively depends on them (kept in full).
     pub working_set: Vec<SkyKey>,

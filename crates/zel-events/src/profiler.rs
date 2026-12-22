@@ -34,7 +34,20 @@ macro_rules! tasks {
         #[allow(non_camel_case_types)]
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
         pub enum ProfilerTask { $( $v, )* }
-        impl ProfilerTask {
+        impl std::str::FromStr for ProfilerTask {
+    type Err = zel_util::invalid_value::InvalidValue;
+
+    /// Parses an enum value name case-insensitively (`--experimental_profile_additional_tasks`).
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::ALL
+            .iter()
+            .copied()
+            .find(|t| t.enum_name().eq_ignore_ascii_case(s))
+            .ok_or(zel_util::invalid_value::InvalidValue)
+    }
+}
+
+impl ProfilerTask {
             pub const ALL: &'static [ProfilerTask] = &[ $( ProfilerTask::$v, )* ];
             pub fn description(&self) -> &'static str { match self { $( ProfilerTask::$v => $desc, )* } }
             /// Minimum duration in nanoseconds below which events are dropped (-1 = no limit).
@@ -129,14 +142,6 @@ tasks! {
 impl ProfilerTask {
     pub fn is_vfs(&self) -> bool {
         self.enum_name().starts_with("VFS")
-    }
-
-    /// Parses an enum value name case-insensitively (`--experimental_profile_additional_tasks`).
-    pub fn from_name(s: &str) -> Option<Self> {
-        Self::ALL
-            .iter()
-            .copied()
-            .find(|t| t.enum_name().eq_ignore_ascii_case(s))
     }
 
     pub fn from_description(d: &str) -> Option<Self> {
@@ -356,7 +361,7 @@ impl ProfilerOptions {
         let mut additional = Vec::new();
         for v in get_all("experimental_profile_additional_tasks") {
             for name in v.split(',').filter(|s| !s.is_empty()) {
-                additional.push(ProfilerTask::from_name(name).ok_or_else(|| {
+                additional.push(name.parse::<ProfilerTask>().map_err(|_| {
                     ProfilerOptionsError::UnknownTask {
                         name: name.to_string(),
                     }

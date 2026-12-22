@@ -28,7 +28,7 @@ Zel is organized as a Rust workspace under `crates/` (one crate per row below). 
 | `zel-skyframe` | Incremental evaluation graph: evaluator, dirty tracking, cycle detection, file watching |
 | `zel-server` | Persistent daemon, command dispatcher and the non-build commands |
 | `zel-client` | The `zel` CLI client: workspace discovery, server lifecycle, built-in Bazelisk launcher |
-| `zel-ffi-bridge` | C-ABI/JNI bridge exposing selected Rust crates (`zel-vfs`, `zel-cmdline`, `zel-skyframe`, `zel-util`) to Java callers |
+| `zel-sys` | Native system helpers (sleep prevention, system monitors, POSIX file services) for `zel-server`, plus a few C-ABI helpers over `zel-vfs`, `zel-cmdline` and `zel-util` |
 
 ## Installing a release
 

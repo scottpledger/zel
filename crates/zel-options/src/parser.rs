@@ -1033,7 +1033,7 @@ impl ParsedCommandOptions {
             } else if def.uses_boolean_syntax() {
                 ("true".to_string(), 1)
             } else if def.option_type == OptionType::Void {
-                ("".to_string(), 1)
+                (String::new(), 1)
             } else if from_command_line_option_label {
                 if lenient {
                     i += 1;

@@ -1,5 +1,5 @@
 [package]
-name = "zel-ffi-bridge"
+name = "zel-sys"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

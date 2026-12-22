@@ -1221,7 +1221,11 @@ mod tests {
     fn map_defaults_dedup_and_any_json() {
         let mut md = Msg::new("build_event_stream.BuildMetadata");
         md.put_map("metadata", Value::Str("k".into()), Value::Str("v1".into()));
-        md.put_map("metadata", Value::Str("k".into()), Value::Str("".into()));
+        md.put_map(
+            "metadata",
+            Value::Str("k".into()),
+            Value::Str(String::new()),
+        );
         assert_eq!(md.to_json(), r#"{"metadata":{"k":""}}"#);
         assert_eq!(md.to_text(), "metadata {\n  key: \"k\"\n}\n");
         let bin = md.encode_to_vec();

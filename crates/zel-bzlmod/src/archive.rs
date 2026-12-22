@@ -681,7 +681,7 @@ pub(crate) fn maybe_deprefix_symlink(
 ) -> String {
     if target.starts_with('/') {
         let tdp = deprefix(target, prefix, strip_components);
-        let root_norm = root.to_string_lossy().replace('\\', "/");
+        let root_norm = zel_vfs::path_encoding::slash_separated(root);
         let root_trimmed = root_norm.trim_end_matches('/');
         if tdp.segs.is_empty() {
             return if root_trimmed.is_empty() {

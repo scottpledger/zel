@@ -78,9 +78,13 @@ rust_library(
     edition = "2021",
     deps = [
         ":zel_proto",
+        "@crates//:base64",
         "@crates//:blake3",
+        "@crates//:hex",
         "@crates//:libc",
         "@crates//:md-5",
+        "@crates//:miniz_oxide",
+        "@crates//:percent-encoding",
         "@crates//:sha1",
         "@crates//:sha2",
         "@crates//:thiserror",
@@ -497,7 +501,7 @@ rust_library(
         ":zel_cmdline",
         ":zel_events",
         ":zel_exec",
-        ":zel_ffi_bridge_rlib",
+        ":zel_sys_rlib",
         ":zel_options",
         ":zel_packages",
         ":zel_proto",
@@ -595,9 +599,9 @@ alias(
 )
 
 rust_shared_library(
-    name = "zel_ffi_bridge",
-    srcs = glob(["zel-ffi-bridge/src/**/*.rs"]),
-    crate_name = "zel_ffi_bridge",
+    name = "zel_sys",
+    srcs = glob(["zel-sys/src/**/*.rs"]),
+    crate_name = "zel_sys",
     edition = "2021",
     deps = [
         ":zel_cmdline",
@@ -608,9 +612,9 @@ rust_shared_library(
 )
 
 rust_library(
-    name = "zel_ffi_bridge_rlib",
-    srcs = glob(["zel-ffi-bridge/src/**/*.rs"]),
-    crate_name = "zel_ffi_bridge",
+    name = "zel_sys_rlib",
+    srcs = glob(["zel-sys/src/**/*.rs"]),
+    crate_name = "zel_sys",
     edition = "2021",
     deps = [
         ":zel_cmdline",
@@ -621,6 +625,6 @@ rust_library(
 )
 
 rust_test(
-    name = "zel_ffi_bridge_test",
-    crate = ":zel_ffi_bridge",
+    name = "zel_sys_test",
+    crate = ":zel_sys",
 )
