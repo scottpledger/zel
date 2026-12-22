@@ -4041,6 +4041,8 @@ impl PackageLoader {
             }
         }
         let mut initializers: Vec<Value> = Vec::new();
+        let mut initializer_owners: Vec<usize> = Vec::new();
+        let mut own_initializer = false;
         let mut parent_attrs: Vec<Attribute> = Vec::new();
         let mut parent_test = false;
         let mut parent_exec = false;
@@ -4109,6 +4111,7 @@ impl PackageLoader {
                 parent_test = pr.test;
                 parent_exec = pr.executable;
                 initializers.extend(pr.initializers.iter().cloned());
+                initializer_owners.extend(pr.initializer_owners.iter().copied());
                 outputs.extend(pr.outputs.clone());
                 outputs_fn = pr.outputs_fn.clone();
                 parent_kwargs = pr.kwargs.clone();
@@ -4125,6 +4128,7 @@ impl PackageLoader {
                     ));
                 }
                 initializers.push(init.clone());
+                own_initializer = true;
             }
         }
         let mut rest_kwargs = kw.clone();
@@ -4550,6 +4554,9 @@ impl PackageLoader {
             definition_stack.push((fmt_loc(&ctx.last_call_loc), last_func));
         }
         let mut reg = self.registry.lock().unwrap();
+        if own_initializer {
+            initializer_owners.push(reg.rules.len());
+        }
         reg.rules.push(RuleDef {
             name: None,
             explicit_name,
@@ -4562,6 +4569,7 @@ impl PackageLoader {
             build_setting_flag,
             extendable,
             initializers,
+            initializer_owners,
             class: None,
             implementation,
             parent_implementations,
@@ -4584,11 +4592,25 @@ impl PackageLoader {
         };
         pos.remove(0);
         let idx: usize = id.parse().unwrap_or(usize::MAX);
-        let (class, initializers) = {
+        let (class, initializers, mut initializer_labels) = {
             let reg = self.registry.lock().unwrap();
             match reg.rules.get(idx) {
-                Some(r) => (r.class.clone(), r.initializers.clone()),
-                None => (None, Vec::new()),
+                Some(r) => {
+                    // The definition label of the rule that declared each initializer.
+                    let labels: Vec<Option<String>> = r
+                        .initializer_owners
+                        .iter()
+                        .map(|o| {
+                            reg.rules
+                                .get(*o)
+                                .and_then(|d| d.class.as_ref())
+                                .and_then(|c| c.starlark.as_ref())
+                                .map(|s| s.defined_in.clone())
+                        })
+                        .collect();
+                    (r.class.clone(), r.initializers.clone(), labels)
+                }
+                None => (None, Vec::new(), Vec::new()),
             }
         };
         let Some(rc) = class else {
@@ -4641,7 +4663,8 @@ impl PackageLoader {
                     AttrType::Label | AttrType::Output => Value::None,
                 }
             };
-            for init_fn in initializers.into_iter().rev() {
+            initializer_labels.resize(initializers.len(), None);
+            for (init_fn, init_label) in initializers.into_iter().zip(initializer_labels).rev() {
                 let required_params: Vec<String> = match &init_fn {
                     Value::UserFunction(uf) => uf
                         .params
@@ -4675,9 +4698,7 @@ impl PackageLoader {
                             if rk.starts_with('_') && !caller_private.contains(&rk) {
                                 // `BuiltinRestriction.failIfLabelOutsideAllowlist(definitionLabel,
                                 // ALLOWLIST_RULE_EXTENSION_API_EXPERIMENTAL)`.
-                                if let Some(defined_in) =
-                                    rc.starlark.as_ref().map(|s| s.defined_in.as_str())
-                                {
+                                if let Some(defined_in) = init_label.as_deref() {
                                     if !initializer_private_keys_allowed(defined_in) {
                                         return Err(herr(
                                             ctx,

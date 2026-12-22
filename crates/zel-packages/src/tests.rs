@@ -2760,6 +2760,57 @@ r = rule(
         errors(&p_priv_denied)
     );
 
+    // The allowlist applies to the rule that declared the initializer, not to the child.
+    let base_bzl = r#"
+def _init(**kwargs):
+    kwargs["_p"] = True
+    return kwargs
+
+base = rule(
+    implementation = lambda ctx: [],
+    attrs = {"_p": attr.bool(default = False)},
+    initializer = _init,
+    extendable = True,
+)
+"#;
+    let child_bzl = r#"
+load("%BASE%", "base")
+child = rule(implementation = lambda ctx: [], parent = base)
+"#;
+    // Allowlisted parent, non-allowlisted child: allowed.
+    let ws_inh_ok = Ws::new(&[
+        ("BUILD", "load(':child.bzl', 'child')\nchild(name = 'c')"),
+        ("third_party/bazel_rules/rules_cc/BUILD", ""),
+        ("third_party/bazel_rules/rules_cc/base.bzl", base_bzl),
+        (
+            "child.bzl",
+            &child_bzl.replace("%BASE%", "//third_party/bazel_rules/rules_cc:base.bzl"),
+        ),
+    ]);
+    let p_inh_ok = ws_inh_ok.load("");
+    assert!(!p_inh_ok.contains_errors, "{:?}", errors(&p_inh_ok));
+    // Non-allowlisted parent, allowlisted child: denied.
+    let ws_inh_bad = Ws::new(&[
+        (
+            "BUILD",
+            "load('//third_party/bazel_rules/rules_cc:child.bzl', 'child')\nchild(name = 'c')",
+        ),
+        ("base.bzl", base_bzl),
+        ("third_party/bazel_rules/rules_cc/BUILD", ""),
+        (
+            "third_party/bazel_rules/rules_cc/child.bzl",
+            &child_bzl.replace("%BASE%", "//:base.bzl"),
+        ),
+    ]);
+    let p_inh_bad = ws_inh_bad.load("");
+    assert!(
+        errors(&p_inh_bad)
+            .join("\n")
+            .contains("cannot use private API"),
+        "{:?}",
+        errors(&p_inh_bad)
+    );
+
     // 3. Synchronous symbolic macros, `finalizer = True`, `existing_rules()`, recursion,
     // `inherit_attrs`, and macro-scoped default visibility.
     let ws_fin = Ws::new(&[
