@@ -263,9 +263,10 @@ pub(crate) trait RootAnalysisHook {
     );
     /// Analysis failed without `--keep_going`: the build stops and nothing else is submitted.
     fn analysis_aborted(&mut self);
-    /// Canonical labels of the roots whose actions were already handed to the streaming
-    /// executor. They cannot be unbuilt, so a conflict must be resolved in their favor.
-    fn streamed_roots(&self) -> HashSet<String> {
+    /// `Action::instance_key`s of the actions already analyzed when their root was handed to
+    /// the streaming executor. They cannot be unbuilt, so a conflict must be resolved in their
+    /// favor.
+    fn streamed_actions(&self) -> HashSet<u64> {
         HashSet::new()
     }
 }
@@ -402,8 +403,9 @@ pub(crate) struct StreamingSession<'a> {
     conflicts: zel_analysis::conflict_index::ConflictIndex,
     indexed: HashSet<usize>,
     submitted: HashSet<String>,
-    /// Roots whose actions were submitted to the executor (see `streamed_roots`).
-    streamed: HashSet<String>,
+    /// Actions of the roots submitted to the executor (see `streamed_actions`), as they were
+    /// when the root was analyzed.
+    streamed: HashSet<u64>,
     watcher: Option<AnalysisOperationWatcher>,
     overlap: u32,
     /// The streamed run was abandoned (a conflict, a target that may be incompatible with the
@@ -573,11 +575,16 @@ impl RootAnalysisHook for StreamingSession<'_> {
             executor.submit(fresh);
         }
         self.roots_submitted += 1;
-        self.streamed.insert(root.label.canonical_form());
+        self.streamed.extend(
+            reachable
+                .iter()
+                .flat_map(|ct| ct.typed_actions.iter())
+                .map(zel_analysis::Action::instance_key),
+        );
         self.conclude(root);
     }
 
-    fn streamed_roots(&self) -> HashSet<String> {
+    fn streamed_actions(&self) -> HashSet<u64> {
         self.streamed.clone()
     }
 }

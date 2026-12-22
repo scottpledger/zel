@@ -1970,28 +1970,20 @@ impl ServerRuntime {
         for w in resolver.take_warnings() {
             writeln_bytes(stderr, &w);
         }
-        // Same-output conflicts reject the later-registered action. Roots whose actions were
-        // already streamed to the executor registered first: they cannot be unbuilt, so the
-        // conflict is resolved against the roots that were still being analyzed (Bazel's
-        // Skymeld likewise lets the root checked first win).
+        // Same-output conflicts reject the later-registered action. Actions already streamed to
+        // the executor (as analyzed when their root was submitted) registered first: they
+        // cannot be unbuilt, so the conflict is resolved against the roots that were still
+        // being analyzed (Bazel's Skymeld likewise lets the root checked first win).
         let streamed = hook
             .as_deref()
-            .map(crate::skymeld::RootAnalysisHook::streamed_roots)
+            .map(crate::skymeld::RootAnalysisHook::streamed_actions)
             .unwrap_or_default();
-        let mut streamed_first: Vec<Arc<ConfiguredTarget>> = Vec::new();
-        for ct in out_roots.iter().flatten() {
-            if streamed.contains(&ct.label.canonical_form()) {
-                streamed_first.extend(resolver.reachable_targets(std::slice::from_ref(ct)));
-                streamed_first.push(ct.clone());
-            }
-        }
-        let conflicts = zel_analysis::collect_action_conflicts(
-            streamed_first
-                .iter()
-                .chain(reachable.iter())
-                .chain(decorated.iter())
-                .flat_map(|ct| ct.typed_actions.iter()),
-        );
+        let (first, rest): (Vec<_>, Vec<_>) = reachable
+            .iter()
+            .chain(decorated.iter())
+            .flat_map(|ct| ct.typed_actions.iter())
+            .partition(|a| streamed.contains(&a.instance_key()));
+        let conflicts = zel_analysis::collect_action_conflicts(first.into_iter().chain(rest));
         for c in &conflicts {
             report_analysis_error(stderr, &c.conflict.message);
         }
