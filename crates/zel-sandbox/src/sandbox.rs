@@ -336,6 +336,7 @@ fn is_private_owned_dir(path: &Path) -> bool {
     };
     md.is_dir()
         && !md.file_type().is_symlink()
+        // SAFETY: `geteuid` has no preconditions.
         && md.uid() == unsafe { geteuid() }
         && (md.mode() & 0o077) == 0
 }
@@ -347,6 +348,7 @@ fn create_private_dispatch_dir(target_exe: &Path) -> io::Result<PathBuf> {
     use std::os::unix::fs::DirBuilderExt;
 
     let base = std::env::temp_dir();
+    // SAFETY: `geteuid` has no preconditions.
     let uid = unsafe { geteuid() };
     let pid = std::process::id();
     for attempt in 0..32u32 {
@@ -386,6 +388,7 @@ fn self_dispatch_cache_dir(target_exe: &Path) -> io::Result<PathBuf> {
     }
     let dir = create_private_dispatch_dir(target_exe)?;
     map.insert(target_exe.to_path_buf(), dir.clone());
+    // SAFETY: `atexit` is given a plain `extern "C"`-compatible function with no captured state.
     SELF_DISPATCH_CLEANUP_REGISTERED.get_or_init(|| unsafe {
         atexit(cleanup_self_dispatch_private_dirs);
     });
@@ -3117,6 +3120,7 @@ impl SandboxRunner {
                 )));
             }
             #[cfg(unix)]
+            // SAFETY: `getuid`/`getgid` have no preconditions.
             let (uid, gid) = unsafe { (u64::from(getuid()), u64::from(getgid())) };
             #[cfg(not(unix))]
             let (uid, gid) = (0u64, 0u64);
@@ -3740,7 +3744,8 @@ mod tests {
     #[test]
     fn force_allow_network_overrides_block_network() {
         let mut s = spawn("true", &[], &[]);
-        s.execution_info.insert("block-network".into(), "".into());
+        s.execution_info
+            .insert("block-network".into(), String::new());
         assert!(!requires_network(&s, true));
         let r = SandboxRunner::new(
             SandboxKind::ProcessWrapper,

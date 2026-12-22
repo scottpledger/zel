@@ -3844,6 +3844,51 @@ genrule(
 }
 
 #[test]
+fn starlark_rule_var_includes_template_variables_of_toolchains_attribute() {
+    // `cc_args(toolchains = [...])` reads such variables (apple_support's `{ARCH}`) via `ctx.var`.
+    let ws = Ws::new(&[
+        (
+            "defs.bzl",
+            r##"
+def _tv_impl(ctx):
+    return [platform_common.TemplateVariableInfo({"ARCH": "arm64"})]
+tv_rule = rule(implementation = _tv_impl)
+
+def _user_impl(ctx):
+    out = ctx.actions.declare_file(ctx.label.name + ".out")
+    ctx.actions.run_shell(
+        outputs = [out],
+        command = "echo " + ctx.var["ARCH"] + " > " + out.path,
+    )
+    return [DefaultInfo(files = depset([out]))]
+user_rule = rule(implementation = _user_impl)
+"##,
+        ),
+        (
+            "BUILD",
+            r#"
+load(":defs.bzl", "tv_rule", "user_rule")
+tv_rule(name = "tv")
+user_rule(name = "u", toolchains = [":tv"])
+user_rule(name = "s", toolchains = select({"//conditions:default": [":tv"]}))
+"#,
+        ),
+    ]);
+    let cfg = BuildConfigurationKey::target("k8", "fastbuild");
+    let (r, cfg) = ws.resolver_with(cfg, AnalysisConfig::new());
+    let ct = r
+        .analyze(&Label::parse_canonical("//:u").unwrap(), &cfg)
+        .unwrap();
+    let (_, argv, _, _) = spawn_of(&ct, 0);
+    assert!(argv[2].starts_with("echo arm64 > "), "{argv:?}");
+    let ct = r
+        .analyze(&Label::parse_canonical("//:s").unwrap(), &cfg)
+        .unwrap();
+    let (_, argv, _, _) = spawn_of(&ct, 0);
+    assert!(argv[2].starts_with("echo arm64 > "), "{argv:?}");
+}
+
+#[test]
 fn starlark_output_attributes_are_labels_in_ctx_attr() {
     // `StarlarkAttributesCollection` keeps non-dependency attributes as `Label`s; the Files are
     // in `ctx.outputs`.

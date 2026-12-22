@@ -625,11 +625,11 @@ ga_root = getattr(Label("@rules_foo//:t"), "workspace_root")
         .unwrap();
     assert_eq!(
         default_ctx.globals.get("c_main"),
-        Some(&Value::String("".into()))
+        Some(&Value::String(String::new()))
     );
     assert_eq!(
         default_ctx.globals.get("c_ws"),
-        Some(&Value::String("".into()))
+        Some(&Value::String(String::new()))
     );
     assert_eq!(
         default_ctx.globals.get("c_foo"),
@@ -649,11 +649,11 @@ ga_root = getattr(Label("@rules_foo//:t"), "workspace_root")
     );
     assert_eq!(
         default_ctx.globals.get("r_main"),
-        Some(&Value::String("".into()))
+        Some(&Value::String(String::new()))
     );
     assert_eq!(
         default_ctx.globals.get("r_ws"),
-        Some(&Value::String("".into()))
+        Some(&Value::String(String::new()))
     );
     assert_eq!(
         default_ctx.globals.get("r_foo"),
@@ -686,11 +686,11 @@ ga_root = getattr(Label("@rules_foo//:t"), "workspace_root")
         .unwrap();
     assert_eq!(
         sibling_ctx.globals.get("r_main"),
-        Some(&Value::String("".into()))
+        Some(&Value::String(String::new()))
     );
     assert_eq!(
         sibling_ctx.globals.get("r_ws"),
-        Some(&Value::String("".into()))
+        Some(&Value::String(String::new()))
     );
     assert_eq!(
         sibling_ctx.globals.get("r_foo"),
@@ -807,7 +807,7 @@ def defining():
         .call_value(function, vec![], BTreeMap::new())
         .unwrap();
     if let Value::Tuple(items) = result {
-        for item in items.iter() {
+        for item in &items {
             if let Value::Label(label) = item {
                 assert_eq!(label.repository().name(), "canonical+");
             } else {

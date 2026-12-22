@@ -1744,7 +1744,10 @@ mod tests {
             "protocopt".into(),
             crate::NativeSetting {
                 raw: "--foo=a,b,".into(),
-                value: crate::build_options::ConfigValue::List(vec!["--foo=a,b".into(), "".into()]),
+                value: crate::build_options::ConfigValue::List(vec![
+                    "--foo=a,b".into(),
+                    String::new(),
+                ]),
             },
         );
         set_scalar(&mut cfg, "strict_proto_deps", "strict");
@@ -1840,7 +1843,10 @@ mod tests {
             "jvmopt".into(),
             crate::NativeSetting {
                 raw: "-Dfoo=a,b".into(),
-                value: crate::build_options::ConfigValue::List(vec!["-Dfoo=a,b".into(), "".into()]),
+                value: crate::build_options::ConfigValue::List(vec![
+                    "-Dfoo=a,b".into(),
+                    String::new(),
+                ]),
             },
         );
         set_scalar(&mut cfg, "java_deps", "false");

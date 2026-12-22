@@ -952,6 +952,7 @@ fn poll_fd_ready(fd: std::os::unix::io::RawFd) -> io::Result<bool> {
         events: POLLIN,
         revents: 0,
     };
+    // SAFETY: `poll` reads one `pollfd` from the live local `pfd` and the count passed is 1.
     let rc = unsafe { poll(&mut pfd, 1, 0) };
     if rc < 0 {
         let e = io::Error::last_os_error();
@@ -3784,14 +3785,14 @@ mod tests {
 
     #[test]
     fn instances_flag_parsing() {
-        assert_eq!(parse_instances_flag("3").unwrap(), ("".to_string(), 3));
+        assert_eq!(parse_instances_flag("3").unwrap(), (String::new(), 3));
         assert_eq!(
             parse_instances_flag("Javac=2").unwrap(),
             ("Javac".to_string(), 2)
         );
         assert!(parse_instances_flag("x").is_err());
         let o = WorkerOptions {
-            max_instances: vec![("".into(), 6), ("Javac".into(), 2)],
+            max_instances: vec![(String::new(), 6), ("Javac".into(), 2)],
             ..Default::default()
         };
         assert_eq!(o.max_instances_for("Javac"), 2);

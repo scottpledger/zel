@@ -708,7 +708,7 @@ impl ServerRuntime {
                     value: zel_analysis::build_options::ConfigValue::List(aliases),
                 },
             );
-            for (n, s) in native.iter_mut() {
+            for (n, s) in &mut native {
                 if let Some(r) = key.options.get(n) {
                     s.raw = r.clone();
                 }
@@ -1097,7 +1097,11 @@ impl ServerRuntime {
                         .map(|l| format!("{l}: "))
                         .unwrap_or_default();
                     let l = r.label.canonical_form();
-                    if let Some((prefix, last)) = e.rsplit_once("\nERROR: ") {
+                    if e.starts_with("Misconfigured execution platforms: ") {
+                        // `RegisteredExecutionPlatformsCycleReporter` reports the cycle itself,
+                        // without a target location.
+                        writeln_bytes(stderr, &format!("ERROR: {e}"));
+                    } else if let Some((prefix, last)) = e.rsplit_once("\nERROR: ") {
                         writeln_bytes(stderr, prefix);
                         writeln_bytes(
                             stderr,
@@ -2791,7 +2795,7 @@ pub(crate) fn select_actions(
     }
     let mut seen: HashSet<String> = HashSet::new();
     // Seed from manifest actions' inputs too.
-    for &(ti, ai) in needed.clone().iter() {
+    for &(ti, ai) in &needed.clone() {
         push_action_inputs(&mut work, &all[ti].actions[ai]);
     }
     while let Some(p) = work.pop() {

@@ -220,7 +220,7 @@ impl OptionValue {
                 parts.join(",")
             }
             Self::Entry(k, v) => format!("{k}={}", v.to_string_repr()),
-            Self::Void => "".to_string(),
+            Self::Void => String::new(),
         }
     }
 }
