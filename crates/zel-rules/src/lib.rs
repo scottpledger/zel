@@ -765,12 +765,21 @@ fn analyze_rule_inner(
             "$toolchains",
             "$cc_toolchain",
         ] {
-            let Some(zel_packages::AttrValue::LabelList(labels)) =
-                rule.extra.attr_values.get(attr_name)
-            else {
+            let Some(raw) = rule.extra.attr_values.get(attr_name) else {
                 continue;
             };
-            for label in labels {
+            // `toolchains` is configurable: resolve any `select()` first.
+            let resolved = zel_analysis::select::resolve_select(
+                raw,
+                attr_name,
+                rule,
+                &cfg,
+                resolver.as_ref(),
+            )?;
+            let zel_packages::AttrValue::LabelList(labels) = resolved else {
+                continue;
+            };
+            for label in &labels {
                 let ct = resolver.configured_target(label, &cfg)?;
                 if let Some(Value::ProviderInstance { fields, .. }) =
                     ct.providers.get("TemplateVariableInfo")

@@ -3870,6 +3870,7 @@ user_rule = rule(implementation = _user_impl)
 load(":defs.bzl", "tv_rule", "user_rule")
 tv_rule(name = "tv")
 user_rule(name = "u", toolchains = [":tv"])
+user_rule(name = "s", toolchains = select({"//conditions:default": [":tv"]}))
 "#,
         ),
     ]);
@@ -3877,6 +3878,11 @@ user_rule(name = "u", toolchains = [":tv"])
     let (r, cfg) = ws.resolver_with(cfg, AnalysisConfig::new());
     let ct = r
         .analyze(&Label::parse_canonical("//:u").unwrap(), &cfg)
+        .unwrap();
+    let (_, argv, _, _) = spawn_of(&ct, 0);
+    assert!(argv[2].starts_with("echo arm64 > "), "{argv:?}");
+    let ct = r
+        .analyze(&Label::parse_canonical("//:s").unwrap(), &cfg)
         .unwrap();
     let (_, argv, _, _) = spawn_of(&ct, 0);
     assert!(argv[2].starts_with("echo arm64 > "), "{argv:?}");
