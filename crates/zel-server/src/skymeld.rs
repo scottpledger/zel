@@ -203,7 +203,7 @@ pub(crate) const MAX_OVERLAPPED_ROOTS: usize = 256;
 
 /// Whether this build may overlap execution with analysis. Skymeld itself must be effective, and
 /// the build must not use a feature that needs the whole analysis result before any action runs:
-/// top-level aspects, extra actions, remote execution or caching, workspace status commands,
+/// extra actions, remote execution or caching, workspace status commands,
 /// `--check_up_to_date`, `--subcommands`, or several package
 /// roots, or more than [`MAX_OVERLAPPED_ROOTS`] top-level targets. Everything else keeps the
 /// sequential path.
@@ -221,11 +221,8 @@ pub(crate) fn can_overlap(
     {
         return false;
     }
-    // The derived output filter needs the requested labels; sibling layouts re-link on every run.
-    let derived_filter = opt_last(parsed, "output_filter").is_none()
-        && opt_last(parsed, "auto_output_filter")
-            .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "packages" | "subpackages"));
-    if derived_filter || opt_bool(parsed, "experimental_sibling_repository_layout", false) {
+    // Sibling layouts re-link on every run.
+    if opt_bool(parsed, "experimental_sibling_repository_layout", false) {
         return false;
     }
     if !opt_bool(parsed, "build", true) || !opt_bool(parsed, "analyze", true) {
@@ -237,8 +234,6 @@ pub(crate) fn can_overlap(
     let set = |name: &str| opt_last(parsed, name).is_some_and(|v| !v.is_empty());
     let any_list = |name: &str| !opt_list(parsed, name).is_empty();
     !(parsed.subcommands
-        || any_list("aspects")
-        || any_list("exec_aspects")
         || any_list("experimental_action_listener")
         || any_list("target_environment")
         || any_list("output_groups")
@@ -613,7 +608,7 @@ mod tests {
         assert!(!overlap("build", &["//a:b"], false));
         assert!(!overlap("build", &["--nobuild", "//a:b"], true));
         assert!(!overlap("build", &["--subcommands", "//a:b"], true));
-        assert!(!overlap(
+        assert!(overlap(
             "build",
             &["--auto_output_filter=packages", "//a:b"],
             true
@@ -640,7 +635,7 @@ mod tests {
             true,
             MAX_OVERLAPPED_ROOTS + 1
         ));
-        assert!(!overlap("build", &["--aspects=//a:x.bzl%y", "//a:b"], true));
+        assert!(overlap("build", &["--aspects=//a:x.bzl%y", "//a:b"], true));
         assert!(!overlap(
             "build",
             &["--remote_cache=grpc://x", "//a:b"],

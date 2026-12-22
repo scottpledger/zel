@@ -633,6 +633,12 @@ impl ExecRuntime {
                     None => return Err("windows-sandbox is not available".into()),
                 }
             }
+            strategy::StrategyKind::Docker => {
+                match self.sandbox_runner(zel_sandbox::sandbox::SandboxKind::Docker) {
+                    Some(r) => r.exec_with(spawn, hooks),
+                    None => return Err("docker is not available".into()),
+                }
+            }
             strategy::StrategyKind::ProcessWrapperSandbox => {
                 match self.sandbox_runner(zel_sandbox::sandbox::SandboxKind::ProcessWrapper) {
                     Some(r) => r.exec_with(spawn, hooks),
@@ -2282,6 +2288,76 @@ fn with_include_extraction_threshold(
     info
 }
 
+/// Runs `grep-includes` extractions as `GrepIncludes` spawns through the strategy registry
+/// (`SpawnIncludeScanner.extractInclusions`), so a remote executor can read headers that exist
+/// only in the remote cache.
+struct GrepSpawnRunner<'a> {
+    runtime: &'a Arc<ExecRuntime>,
+    execroot: &'a PathFragment,
+    fs: &'a dyn FileSystem,
+    reporter: &'a Reporter,
+}
+
+impl<'a> GrepSpawnRunner<'a> {
+    /// `Some` only when the build executes remotely; local-only builds run the tool directly.
+    fn for_runtime(
+        runtime: Option<&'a Arc<ExecRuntime>>,
+        execroot: &'a PathFragment,
+        fs: &'a dyn FileSystem,
+        reporter: &'a Reporter,
+    ) -> Option<Self> {
+        let runtime = runtime?;
+        if runtime.remote.is_none() || !runtime.registry.remote_exec_enabled() {
+            return None;
+        }
+        Some(Self {
+            runtime,
+            execroot,
+            fs,
+            reporter,
+        })
+    }
+
+    /// `command` is `[grep-includes, <input>, <output>, <c++|swig>]`.
+    fn run(&self, command: &[String]) -> io::Result<()> {
+        let [tool, input, output, ..] = command else {
+            return Err(io::Error::other("malformed grep-includes command"));
+        };
+        let spawn = zel_sandbox::Spawn {
+            mnemonic: "GrepIncludes".to_string(),
+            owner_label: String::new(),
+            argv: command.to_vec(),
+            inputs: vec![PathFragment::create(tool), PathFragment::create(input)],
+            tool_inputs: vec![PathFragment::create(tool)],
+            outputs: vec![PathFragment::create(output)],
+            ..Default::default()
+        };
+        let description = format!("Extracting include lines from {input}");
+        match self
+            .runtime
+            .execute(&spawn, &description, self.execroot, self.fs, self.reporter)
+        {
+            // The extraction output is tiny and read right back, so fetch it even when
+            // `--remote_download_outputs` leaves intermediate outputs in the remote cache.
+            Ok(Ok(result)) if result.exit_code == 0 => self
+                .runtime
+                .materialize_remote_outputs(
+                    std::slice::from_ref(output),
+                    self.execroot.path_string(),
+                )
+                .map(|_| ())
+                .map_err(io::Error::other),
+            Ok(Ok(result)) => Err(io::Error::other(format!(
+                "exit status {}",
+                result.exit_code
+            ))),
+            Ok(Err(error)) => Err(error),
+            Err(message) => Err(io::Error::other(message)),
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn scan_compile_inputs(
     mnemonic: &str,
     argv: &[String],
@@ -2290,6 +2366,7 @@ fn scan_compile_inputs(
     tools: &[Artifact],
     execroot: &PathFragment,
     fs: &dyn FileSystem,
+    spawn_runner: Option<&GrepSpawnRunner<'_>>,
 ) -> Option<std::collections::HashSet<PathFragment>> {
     if !execution_info.contains_key("zel-include-scanning") {
         return None;
@@ -2333,6 +2410,12 @@ fn scan_compile_inputs(
     // Files over `zel-include-extraction-threshold` bytes (0 = all files) are extracted by running
     // the toolchain's `grep-includes` (`zel-grep-includes`) instead of the in-process parser.
     let run_tool = |command: &[String]| -> std::io::Result<()> {
+        // With a remote executor the extraction runs as a `GrepIncludes` spawn through the
+        // strategy registry (`SpawnIncludeScanner`), so generated headers that only exist in the
+        // remote cache never have to be downloaded.
+        if let Some(runner) = spawn_runner {
+            return runner.run(command);
+        }
         // Resolve the tool against the exec root (not the server's directory) and run it with a
         // minimal environment.
         let tool = execroot.get_relative_str(&command[0]);
@@ -2371,6 +2454,9 @@ fn scan_compile_inputs(
     let threshold_extractor = include_scanning::ThresholdIncludeExtractor {
         threshold: threshold.unwrap_or(0),
         remote: &grep,
+        // A remote spawn trusts `grep-includes`; reading a visible remote header here would
+        // download it.
+        parse_readable_locally: spawn_runner.is_none(),
     };
     let extractor: &dyn include_scanning::IncludeExtractor = if threshold.is_some() && grep_declared
     {
@@ -2880,6 +2966,7 @@ fn execute_action_with_rewind(
             action_tools,
             execroot,
             fs,
+            GrepSpawnRunner::for_runtime(opts.runtime.as_ref(), execroot, fs, reporter).as_ref(),
         ),
         _ => None,
     };
@@ -5525,6 +5612,7 @@ mod tests {
             &tools,
             &execroot,
             &fs,
+            None,
         )
         .unwrap();
         let mut spawn = Spawn {

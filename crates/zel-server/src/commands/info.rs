@@ -296,8 +296,8 @@ fn build_language_proto() -> Vec<u8> {
             varint(&mut a, disc);
             varint(&mut a, 3 << 3);
             varint(&mut a, attr.mandatory as u64);
-            // `AllowedRuleClassInfo`: only emitted when the predicate is known (SPECIFIED, 2);
-            // Zel's native schemas do not record "any rule" vs. an unmodeled restriction.
+            // `AllowedRuleClassInfo` is set for every label-typed attribute: policy ANY (1) unless
+            // the attribute restricts the target rule classes (SPECIFIED, 2).
             if matches!(
                 attr.ty,
                 AttrType::Label
@@ -306,15 +306,18 @@ fn build_language_proto() -> Vec<u8> {
                     | AttrType::StringKeyedLabelDict
                     | AttrType::LabelListDict
             ) {
-                if let Some(classes) = &attr.allowed_rule_classes {
-                    let mut info = Vec::new();
-                    varint(&mut info, 1 << 3);
-                    varint(&mut info, 2);
-                    for c in classes {
-                        field_bytes(&mut info, 2, c.as_bytes());
+                let mut info = Vec::new();
+                varint(&mut info, 1 << 3);
+                match &attr.allowed_rule_classes {
+                    Some(classes) => {
+                        varint(&mut info, 2);
+                        for c in classes {
+                            field_bytes(&mut info, 2, c.as_bytes());
+                        }
                     }
-                    field_bytes(&mut a, 4, &info);
+                    None => varint(&mut info, 1),
                 }
+                field_bytes(&mut a, 4, &info);
             }
             if matches!(
                 attr.ty,
@@ -383,10 +386,9 @@ impl BlazeRuntime {
     fn collect_info_items(&self, parsed: &ParsedCommandOptions) -> BTreeMap<String, InfoItem> {
         let p = product_name();
         let desc: BTreeMap<String, String> = info_key_descriptions().into_iter().collect();
-        let cpu = parsed
-            .get_str("cpu")
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
+        let info_opts = zel_options::typed::InfoOptions::from_parsed(parsed);
+        let cpu = info_opts
+            .cpu
             .unwrap_or_else(|| Self::host_cpu().to_string());
         let mode = parsed.compilation_mode.clone();
         let cfg_mnemonic = self
@@ -785,9 +787,7 @@ impl BlazeRuntime {
             }
         }
         let print_keys = residue.len() != 1;
-        let is_proto_output = parsed
-            .get_str("info_output_type")
-            .is_some_and(|s| s.eq_ignore_ascii_case("response_proto"));
+        let is_proto_output = zel_options::typed::InfoOptions::from_parsed(&parsed).response_proto;
 
         let (mut unknown, mut unsupported) = (Vec::<String>::new(), Vec::<String>::new());
         if is_proto_output {
@@ -825,10 +825,9 @@ impl BlazeRuntime {
                     }
                 }
             }
-            let client_cwd = parsed
-                .get_str("client_cwd")
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| self.dirs.workspace_dir.path_string());
+            let client_cwd = zel_options::typed::InfoOptions::from_parsed(&parsed)
+                .client_cwd
+                .unwrap_or_else(|| self.dirs.workspace_dir.path_string().to_string());
             let mut path_to_replace = vec![
                 zel_proto::command_server::PathToReplace {
                     r#type: zel_proto::command_server::PathToReplaceType::OutputBase,
@@ -941,5 +940,99 @@ mod build_language_tests {
         let listener = find(&bytes, b":action_listener", genrule).expect(":action_listener");
         let aspect_hints = find(&bytes, b"aspect_hints", genrule).expect("aspect_hints");
         assert!(setup < listener && listener < aspect_hints);
+    }
+
+    fn read_varint(b: &[u8], i: &mut usize) -> u64 {
+        let (mut r, mut shift) = (0u64, 0);
+        loop {
+            let c = b[*i];
+            *i += 1;
+            r |= u64::from(c & 0x7f) << shift;
+            shift += 7;
+            if c < 0x80 {
+                return r;
+            }
+        }
+    }
+
+    /// Length-delimited fields numbered `field` and the varint fields numbered `field`.
+    fn fields(b: &[u8], field: u64) -> (Vec<&[u8]>, Vec<u64>) {
+        let (mut i, mut bytes, mut ints) = (0, Vec::new(), Vec::new());
+        while i < b.len() {
+            let key = read_varint(b, &mut i);
+            if key & 7 == 0 {
+                let v = read_varint(b, &mut i);
+                if key >> 3 == field {
+                    ints.push(v);
+                }
+            } else {
+                let n = read_varint(b, &mut i) as usize;
+                if key >> 3 == field {
+                    bytes.push(&b[i..i + n]);
+                }
+                i += n;
+            }
+        }
+        (bytes, ints)
+    }
+
+    /// `BuildLanguageInfoItem` sets `allowed_rule_classes` on every label-typed attribute: policy ANY
+    /// (1) when the attribute accepts any rule class.
+    #[test]
+    fn build_language_label_attributes_carry_the_any_policy() {
+        let proto = build_language_proto();
+        let rules = fields(&proto, 1).0;
+        let genrule = rules
+            .into_iter()
+            .find(|r| fields(r, 1).0[0] == b"genrule")
+            .expect("genrule");
+        let attrs = fields(genrule, 2).0;
+        let srcs = attrs
+            .into_iter()
+            .find(|a| fields(a, 1).0[0] == b"srcs")
+            .expect("srcs");
+        let info = fields(srcs, 4).0;
+        assert_eq!(info.len(), 1, "srcs has allowed_rule_classes");
+        assert_eq!(fields(info[0], 1).1, vec![1], "policy ANY");
+        assert!(fields(info[0], 2).0.is_empty());
+    }
+
+    /// Attributes that restrict their targets' rule classes report SPECIFIED (2) and the classes.
+    #[test]
+    fn build_language_restricted_attributes_carry_the_specified_policy() {
+        let proto = build_language_proto();
+        let allowed = |rule: &str, attr: &str| -> (u64, Vec<String>) {
+            let rules = fields(&proto, 1).0;
+            let r = rules
+                .into_iter()
+                .find(|r| fields(r, 1).0[0] == rule.as_bytes())
+                .unwrap_or_else(|| panic!("{rule}"));
+            let a = fields(r, 2)
+                .0
+                .into_iter()
+                .find(|a| fields(a, 1).0[0] == attr.as_bytes())
+                .unwrap_or_else(|| panic!("{rule}.{attr}"));
+            let info = fields(a, 4).0;
+            assert_eq!(info.len(), 1, "{rule}.{attr} has allowed_rule_classes");
+            let names = fields(info[0], 2)
+                .0
+                .into_iter()
+                .map(|n| String::from_utf8(n.to_vec()).unwrap())
+                .collect();
+            (fields(info[0], 1).1[0], names)
+        };
+        assert_eq!(
+            allowed("genrule", "compatible_with"),
+            (2, vec!["environment".to_string()])
+        );
+        assert_eq!(
+            allowed("constraint_value", "constraint_setting"),
+            (2, vec!["constraint_setting".to_string()])
+        );
+        assert_eq!(
+            allowed("action_listener", "extra_actions"),
+            (2, vec!["extra_action".to_string()])
+        );
+        assert_eq!(allowed("genrule", "visibility"), (1, vec![]));
     }
 }

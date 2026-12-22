@@ -217,17 +217,42 @@ fn build_options_entries(cfg: &zel_analysis::BuildConfigurationKey) -> Vec<(Valu
     entries
 }
 
-pub(crate) fn validate_options(popts: &PostOpts) -> Result<(String, &'static str, bool), String> {
+/// Invalid `--starlark:*` options. `Display` text is what the CLI prints.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub(crate) enum StarlarkOptionError {
+    #[error("You must not specify both --starlark:expr and --starlark:file")]
+    BothExprAndFile,
+    #[error("invalid --starlark:file: failed to read {path}")]
+    UnreadableFile { path: String },
+    #[error("invalid --starlark:expr: {message}")]
+    InvalidExpr { message: String },
+    /// Evaluation or `format` definition problem; `prefix` is `invalid --starlark:expr: `
+    /// or `invalid --starlark:file: `.
+    #[error("{prefix}{message}")]
+    InvalidFormat {
+        prefix: &'static str,
+        message: String,
+    },
+}
+
+impl From<StarlarkOptionError> for String {
+    fn from(e: StarlarkOptionError) -> Self {
+        e.to_string()
+    }
+}
+
+pub(crate) fn validate_options(
+    popts: &PostOpts,
+) -> Result<(String, &'static str, bool), StarlarkOptionError> {
     let both = !popts.starlark_expr.is_empty() && !popts.starlark_file.is_empty();
     if both {
-        return Err("You must not specify both --starlark:expr and --starlark:file".to_string());
+        return Err(StarlarkOptionError::BothExprAndFile);
     }
     let (source, prefix, is_expr) = if !popts.starlark_file.is_empty() {
         if popts.starlark_file_source.is_empty() {
-            return Err(format!(
-                "invalid --starlark:file: failed to read {}",
-                popts.starlark_file
-            ));
+            return Err(StarlarkOptionError::UnreadableFile {
+                path: popts.starlark_file.clone(),
+            });
         }
         (
             format!("{PRELUDE}{}", popts.starlark_file_source),
@@ -245,20 +270,26 @@ pub(crate) fn validate_options(popts: &PostOpts) -> Result<(String, &'static str
             &format!("{expr}\n"),
         );
         if let Some(first) = parse_errs.first() {
-            return Err(format!("invalid --starlark:expr: {}", first.message));
+            return Err(StarlarkOptionError::InvalidExpr {
+                message: first.message.clone(),
+            });
         }
         let expr_tokens = zel_starlark::Lexer::new("--starlark:expr", expr)
             .lex_all()
             .map_err(|e| {
                 let s = e.to_string();
                 let cleaned = s.split_once(": ").map(|(_, r)| r).unwrap_or(&s);
-                format!("invalid --starlark:expr: {cleaned}")
+                StarlarkOptionError::InvalidExpr {
+                    message: cleaned.to_string(),
+                }
             })?;
         let mut expr_parser = zel_starlark::Parser::new(expr_tokens);
         expr_parser.parse_standalone_expr().map_err(|e| {
             let s = e.0.trim();
             let cleaned = s.split_once(": ").map(|(_, r)| r).unwrap_or(s);
-            format!("invalid --starlark:expr: {cleaned}")
+            StarlarkOptionError::InvalidExpr {
+                message: cleaned.to_string(),
+            }
         })?;
         (
             format!("{PRELUDE}def format(target): return ({expr})\n"),
@@ -286,24 +317,38 @@ pub(crate) fn validate_options(popts: &PostOpts) -> Result<(String, &'static str
         } else {
             msg
         };
-        format!("{prefix}{cleaned}")
+        StarlarkOptionError::InvalidFormat {
+            prefix,
+            message: cleaned.to_string(),
+        }
     })?;
     match ctx.globals.get("format") {
-        None => return Err(format!("{prefix}file does not define 'format'")),
+        None => {
+            return Err(StarlarkOptionError::InvalidFormat {
+                prefix,
+                message: "file does not define 'format'".to_string(),
+            })
+        }
         Some(Value::UserFunction(def)) => {
             if def.params.len() != 1
                 || def.params[0].is_args
                 || def.params[0].is_kwargs
                 || def.params[0].is_kw_only
             {
-                return Err(format!("{prefix}'format' function must take 1 argument"));
+                return Err(StarlarkOptionError::InvalidFormat {
+                    prefix,
+                    message: "'format' function must take 1 argument".to_string(),
+                });
             }
         }
         Some(other) => {
-            return Err(format!(
-                "{prefix}expected function value for 'format', got {}",
-                other.type_name()
-            ));
+            return Err(StarlarkOptionError::InvalidFormat {
+                prefix,
+                message: format!(
+                    "expected function value for 'format', got {}",
+                    other.type_name()
+                ),
+            });
         }
     }
     Ok((source, prefix, is_expr))
@@ -1226,4 +1271,38 @@ pub(crate) fn run(
     }
     zel_starlark::set_ambiguous_label_stringification(false);
     Ok(out.into_bytes())
+}
+
+#[cfg(test)]
+mod option_error_tests {
+    use super::*;
+
+    #[test]
+    fn option_error_messages_are_unchanged() {
+        assert_eq!(
+            StarlarkOptionError::BothExprAndFile.to_string(),
+            "You must not specify both --starlark:expr and --starlark:file"
+        );
+        assert_eq!(
+            StarlarkOptionError::UnreadableFile {
+                path: "f.bzl".into()
+            }
+            .to_string(),
+            "invalid --starlark:file: failed to read f.bzl"
+        );
+        assert_eq!(
+            StarlarkOptionError::InvalidFormat {
+                prefix: "invalid --starlark:expr: ",
+                message: "boom".into()
+            }
+            .to_string(),
+            "invalid --starlark:expr: boom"
+        );
+        assert_eq!(
+            String::from(StarlarkOptionError::InvalidExpr {
+                message: "x".into()
+            }),
+            "invalid --starlark:expr: x"
+        );
+    }
 }

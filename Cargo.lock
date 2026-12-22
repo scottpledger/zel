@@ -1583,6 +1583,7 @@ name = "zel-events"
 version = "0.0.1"
 dependencies = [
  "ruzstd",
+ "thiserror",
  "zel-proto",
  "zel-remote",
  "zel-util",
@@ -1651,6 +1652,7 @@ dependencies = [
 name = "zel-query"
 version = "0.0.1"
 dependencies = [
+ "thiserror",
  "zel-analysis",
  "zel-cmdline",
  "zel-packages",

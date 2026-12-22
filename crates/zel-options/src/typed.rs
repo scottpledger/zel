@@ -127,6 +127,82 @@ impl CanonicalizeFlagsOptions {
     }
 }
 
+/// Options read by the `config` command.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ConfigOptions {
+    /// `--output=json` (case-insensitive); otherwise text.
+    pub json: bool,
+    /// `--dump_all`.
+    pub dump_all: bool,
+}
+
+impl ConfigOptions {
+    /// Flag names read by [`ConfigOptions::from_parsed`], for schema checks.
+    pub const FLAGS: &'static [&'static str] = &["output", "dump_all"];
+
+    pub fn from_parsed(p: &ParsedCommandOptions) -> Self {
+        Self {
+            json: p
+                .get_str("output")
+                .is_some_and(|s| s.eq_ignore_ascii_case("json")),
+            dump_all: p.get_bool("dump_all").unwrap_or(false),
+        }
+    }
+}
+
+/// `--help_verbosity` of the `help` command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HelpVerbosity {
+    Short,
+    Medium,
+    Long,
+}
+
+impl HelpVerbosity {
+    /// Flag names read by [`HelpVerbosity::from_parsed`], for schema checks.
+    pub const FLAGS: &'static [&'static str] = &["help_verbosity"];
+
+    /// Unset or unrecognized values give [`HelpVerbosity::Medium`].
+    pub fn from_parsed(p: &ParsedCommandOptions) -> Self {
+        match p.get_str("help_verbosity") {
+            Some(v) if v.eq_ignore_ascii_case("long") => Self::Long,
+            Some(v) if v.eq_ignore_ascii_case("short") => Self::Short,
+            _ => Self::Medium,
+        }
+    }
+}
+
+/// Options read by the `info` command.
+#[derive(Debug, Clone, PartialEq)]
+pub struct InfoOptions {
+    /// `--cpu`, if non-empty.
+    pub cpu: Option<String>,
+    /// `--client_cwd`, if non-empty.
+    pub client_cwd: Option<String>,
+    /// `--info_output_type=response_proto` (case-insensitive).
+    pub response_proto: bool,
+}
+
+impl InfoOptions {
+    /// Flag names read by [`InfoOptions::from_parsed`], for schema checks.
+    pub const FLAGS: &'static [&'static str] = &["cpu", "client_cwd", "info_output_type"];
+
+    pub fn from_parsed(p: &ParsedCommandOptions) -> Self {
+        let non_empty = |name: &str| {
+            p.get_str(name)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        };
+        Self {
+            cpu: non_empty("cpu"),
+            client_cwd: non_empty("client_cwd"),
+            response_proto: p
+                .get_str("info_output_type")
+                .is_some_and(|s| s.eq_ignore_ascii_case("response_proto")),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -148,6 +224,9 @@ mod tests {
         assert_flags_exist("version", VersionOptions::FLAGS);
         assert_flags_exist("shutdown", ShutdownOptions::FLAGS);
         assert_flags_exist("canonicalize-flags", CanonicalizeFlagsOptions::FLAGS);
+        assert_flags_exist("config", ConfigOptions::FLAGS);
+        assert_flags_exist("help", HelpVerbosity::FLAGS);
+        assert_flags_exist("info", InfoOptions::FLAGS);
     }
 
     #[test]

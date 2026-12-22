@@ -278,52 +278,17 @@ fn bind_with(
 /// `SpellChecker.suggest`: the most similar word (case-insensitive), if close enough.
 fn suggest<'a>(input: &str, words: &[&'a str]) -> Option<&'a str> {
     let mut best = None;
-    let mut best_d = std::cmp::min(5, input.chars().count().div_ceil(2)) as i64;
+    let mut best_d = std::cmp::min(5, input.chars().count().div_ceil(2));
     let input = input.to_lowercase();
     for w in words {
-        let d = edit_distance(&input, &w.to_lowercase(), best_d);
-        if d >= 0 && d < best_d {
-            best_d = d;
-            best = Some(*w);
+        if let Some(d) = zel_util::spellcheck::edit_distance(&input, &w.to_lowercase(), best_d) {
+            if d < best_d {
+                best_d = d;
+                best = Some(*w);
+            }
         }
     }
     best
-}
-
-/// `SpellChecker.editDistance`: Levenshtein distance, or -1 when it exceeds `max`.
-fn edit_distance(s1: &str, s2: &str, max: i64) -> i64 {
-    if s1 == s2 {
-        return 0;
-    }
-    let a: Vec<char> = s1.chars().collect();
-    let b: Vec<char> = s2.chars().collect();
-    if (a.len() as i64 - b.len() as i64).abs() > max {
-        return -1;
-    }
-    let mut row: Vec<i64> = (0..=b.len() as i64).collect();
-    for i in 1..=a.len() {
-        row[0] = i as i64;
-        let mut best_in_row = row[0];
-        let mut previous = i as i64 - 1;
-        for j in 1..=b.len() {
-            let old = row[j];
-            row[j] = std::cmp::min(
-                previous + if a[i - 1] == b[j - 1] { 0 } else { 1 },
-                1 + std::cmp::min(row[j - 1], row[j]),
-            );
-            previous = old;
-            best_in_row = best_in_row.min(row[j]);
-        }
-        if best_in_row > max {
-            return -1;
-        }
-    }
-    let r = row[b.len()];
-    if r <= max {
-        r
-    } else {
-        -1
-    }
 }
 
 /// Binds arguments against an ad-hoc spec (used for methods of non-context objects such as `path`).

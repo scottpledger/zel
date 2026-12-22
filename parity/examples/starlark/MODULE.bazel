@@ -1,0 +1,3 @@
+module(name = "io_bazel_parity_starlark", repo_name = "io_bazel")
+
+register_toolchains("//examples/starlark:hello_toolchain")

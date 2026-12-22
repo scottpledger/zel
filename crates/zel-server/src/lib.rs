@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Bazel Server runtime, `CommandDispatcher`, `BlazeDirectories`, and `CommandServer` RPC daemon.
+//! Bazel Server runtime, `CommandDispatcher`, `ServerDirectories`, and `CommandServer` RPC daemon.
 //! Mirrors `src/main/java/com/google/devtools/build/lib/server` and `build/lib/runtime`.
 
 mod analysis_phase;
@@ -113,14 +113,14 @@ pub fn version_product_prefix() -> &'static str {
 
 /// Directory layout for a Bazel server instance, matching `BlazeDirectories.java`.
 #[derive(Debug, Clone)]
-pub struct BlazeDirectories {
+pub struct ServerDirectories {
     pub workspace_dir: PathFragment,
     pub output_base: PathFragment,
     pub install_base: PathFragment,
     pub output_user_root: PathFragment,
 }
 
-impl BlazeDirectories {
+impl ServerDirectories {
     pub fn workspace_name(&self) -> &str {
         let base = self.workspace_dir.base_name();
         if base.is_empty() {
@@ -285,7 +285,7 @@ pub struct TerminalSizeUpdate {
 }
 
 pub struct BlazeRuntime {
-    pub dirs: BlazeDirectories,
+    pub dirs: ServerDirectories,
     pub fs: Arc<dyn FileSystem>,
     /// Persistent incremental graph: package loading is memoized across commands and
     /// invalidated by per-command file-system diffs (see `loading.rs`).
@@ -561,7 +561,7 @@ impl BlazeRuntime {
 }
 
 impl BlazeRuntime {
-    pub fn new(dirs: BlazeDirectories, fs: Arc<dyn FileSystem>, server_pid: u32) -> Self {
+    pub fn new(dirs: ServerDirectories, fs: Arc<dyn FileSystem>, server_pid: u32) -> Self {
         crate::remote_analysis_cache::prime_binary_identity();
         // The `genquery` rule evaluates its query with the query engine.
         zel_rules::set_genquery_hook(Box::new(|loader, expr, scope, strict, opts| {
@@ -1800,13 +1800,12 @@ impl BlazeRuntime {
         config: &zel_analysis::BuildConfigurationKey,
         package_roots: &[zel_vfs::PathFragment],
         reporter: &Arc<zel_events::Reporter>,
-        implicit_labels: &std::collections::HashSet<String>,
+        top_level: &std::collections::HashSet<String>,
     ) -> Option<(
         exec_phase::PreparedExecution,
         Vec<u8>,
         skymeld::StreamingSession<'a>,
     )> {
-        let _ = implicit_labels;
         let execroot = execroot.clone();
         let cpu = config.cpu.as_str();
         let bin_dir = self.dirs.bazel_bin(cpu, &parsed.compilation_mode);
@@ -1852,7 +1851,7 @@ impl BlazeRuntime {
             &self.dirs.workspace_dir,
             &self.fs,
             reporter,
-            &std::collections::HashSet::new(),
+            top_level,
             &mut prep_stderr,
             &self.client_env(),
         )
@@ -2781,13 +2780,19 @@ impl BlazeRuntime {
             workspace_is_only_root,
             resolved_targets.len(),
         ) {
+            // `--auto_output_filter` is derived from the requested labels, which are known now.
+            let requested: std::collections::HashSet<String> = resolved_targets
+                .iter()
+                .map(|t| t.label().canonical_form())
+                .filter(|l| !implicit_labels.contains(l))
+                .collect();
             if let Some((prep, prep_stderr, session)) = self.start_streaming_execution(
                 &stream_execroot,
                 &parsed,
                 &config,
                 &package_roots,
                 reporter,
-                &implicit_labels,
+                &requested,
             ) {
                 // Actions start finishing before analysis completes, and their `ActionExecuted`
                 // events resolve the primary output under the execroot.
@@ -6427,7 +6432,7 @@ pub fn create_default_runtime(
     install_base: PathFragment,
     output_user_root: PathFragment,
 ) -> Arc<BlazeRuntime> {
-    let dirs = BlazeDirectories {
+    let dirs = ServerDirectories {
         workspace_dir,
         output_base,
         install_base,
@@ -6661,7 +6666,7 @@ genrule(
         )
         .unwrap();
 
-        let dirs = BlazeDirectories {
+        let dirs = ServerDirectories {
             workspace_dir: ws,
             output_base: ob,
             install_base: ib,
@@ -6925,7 +6930,7 @@ genrule(
         .unwrap();
         let real_fs = Arc::new(LocalFileSystem::new(zel_vfs::DigestHashFunction::Sha256));
         let rt2 = BlazeRuntime::new(
-            BlazeDirectories {
+            ServerDirectories {
                 workspace_dir: PathFragment::create(ws.to_str().unwrap()),
                 output_base: PathFragment::create(tmp.join("ob").to_str().unwrap()),
                 install_base: PathFragment::create(&tmp.join("ib").to_string_lossy()),
@@ -7073,7 +7078,7 @@ genrule(
         )
         .unwrap();
         let fs: Arc<dyn FileSystem> = Arc::new(LocalFileSystem::default());
-        let dirs = BlazeDirectories {
+        let dirs = ServerDirectories {
             workspace_dir: PathFragment::create(ws.to_str().unwrap()),
             output_base: PathFragment::create(root.join("ob").to_str().unwrap()),
             install_base: PathFragment::create(root.join("ib").to_str().unwrap()),
