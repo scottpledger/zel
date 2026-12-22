@@ -516,14 +516,10 @@ xfail	src/test/shell/integration/build_event_stream_test.sh	test_action_ids
 # Expected regexp '"name":"foo_outputs"' not found.
 xfail	src/test/shell/integration/build_event_stream_test.sh	test_bep_output_groups
 pass	src/test/shell/integration/build_event_stream_test.sh	test_action_timing_details
-# bazel build failed.
-xfail	src/test/shell/integration/build_event_stream_test.sh	test_aspect_artifacts
-# bazel build failed.
-xfail	src/test/shell/integration/build_event_stream_test.sh	test_aspect_target_summary
-# Unexpected regexp 'aborted' found.
-xfail	src/test/shell/integration/build_event_stream_test.sh	test_aspect_with_failing_target_summary
-# Unexpected regexp 'aborted' found.
-xfail	src/test/shell/integration/build_event_stream_test.sh	test_aspect_with_requires_failing_target_summary
+pass	src/test/shell/integration/build_event_stream_test.sh	test_aspect_artifacts
+pass	src/test/shell/integration/build_event_stream_test.sh	test_aspect_target_summary
+pass	src/test/shell/integration/build_event_stream_test.sh	test_aspect_with_failing_target_summary
+pass	src/test/shell/integration/build_event_stream_test.sh	test_aspect_with_requires_failing_target_summary
 pass	src/test/shell/integration/build_event_stream_test.sh	test_failing_aspect
 # Expected regexp '^completed ' not found exactly once (found 0 times instead).
 xfail	src/test/shell/integration/build_event_stream_test.sh	test_aspect_analysis_failure_no_target_summary
