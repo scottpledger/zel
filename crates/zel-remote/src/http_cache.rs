@@ -1374,6 +1374,14 @@ mod tests {
                         return;
                     }
                     let method = req_line.split_whitespace().next().unwrap_or("");
+                    // Count the attempt as soon as the request line arrived: the 80ms client
+                    // timeout can fire (and reset the connection on Windows) before the headers
+                    // and body are read.
+                    if method == "PUT" {
+                        put_conn.fetch_add(1, Ordering::SeqCst);
+                    } else if method == "GET" {
+                        get_conn.fetch_add(1, Ordering::SeqCst);
+                    }
                     let mut clen = 0usize;
                     loop {
                         let mut h = String::new();
@@ -1389,11 +1397,6 @@ mod tests {
                     if clen > 0 {
                         let mut body = vec![0u8; clen];
                         let _ = br.read_exact(&mut body);
-                    }
-                    if method == "PUT" {
-                        put_conn.fetch_add(1, Ordering::SeqCst);
-                    } else if method == "GET" {
-                        get_conn.fetch_add(1, Ordering::SeqCst);
                     }
                     // Hold the socket open without responding until the test finishes.
                     let (lock, cv) = &*release_conn;
@@ -1448,6 +1451,13 @@ mod tests {
             RemoteError::Io(e) => assert_eq!(e.kind(), io::ErrorKind::TimedOut, "{e}"),
             other => panic!("expected TimedOut Io error, got {other:?}"),
         }
+        let wait_for = |counter: &AtomicU64, want: u64| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while counter.load(Ordering::SeqCst) < want && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        wait_for(&put_attempts, 1);
         assert_eq!(put_attempts.load(Ordering::SeqCst), 1);
 
         // Download timeout (`DownloadTimeoutException` parity): retries `max_retries` times then fails.
@@ -1462,6 +1472,7 @@ mod tests {
             RemoteError::Io(e) => assert_eq!(e.kind(), io::ErrorKind::TimedOut, "{e}"),
             other => panic!("expected TimedOut Io error, got {other:?}"),
         }
+        wait_for(&get_attempts, 2);
         assert_eq!(get_attempts.load(Ordering::SeqCst), 2);
 
         *release.0.lock().unwrap() = true;

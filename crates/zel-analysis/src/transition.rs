@@ -218,7 +218,7 @@ fn sync_env_config(cfg: &mut BuildConfigurationKey, name: &str, value: &Value) {
         items
             .iter()
             .filter_map(|i| stringify(i).ok())
-            .filter_map(|s| zel_util::action_env::EnvVar::parse(&s).ok())
+            .filter_map(|s| str::parse::<zel_util::action_env::EnvVar>(&s).ok())
             .collect()
     };
     match name {
