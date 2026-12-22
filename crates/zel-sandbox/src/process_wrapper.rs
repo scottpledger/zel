@@ -262,6 +262,7 @@ static GOT_SIGTERM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBoo
 #[cfg(unix)]
 extern "C" fn on_wrapper_sigterm(sig: i32) {
     #[cfg(target_os = "linux")]
+    // SAFETY: `signal` re-arms our own `extern "C"` handler; plain integers and a function address.
     unsafe {
         let _ = signal(sig, on_wrapper_sigterm as *const () as usize);
     }
@@ -285,6 +286,7 @@ impl SigtermGuard {
                 prev: 0,
             };
         }
+        // SAFETY: `signal` installs our own `extern "C"` handler; plain integers and a function address.
         let prev = unsafe { signal(SIGTERM, on_wrapper_sigterm as *const () as usize) };
         Self {
             installed: prev != usize::MAX,
@@ -297,6 +299,7 @@ impl SigtermGuard {
 impl Drop for SigtermGuard {
     fn drop(&mut self) {
         if self.installed {
+            // SAFETY: `signal` restores the handler value `signal` returned earlier.
             unsafe {
                 let _ = signal(SIGTERM, self.prev);
             }
@@ -793,6 +796,7 @@ fn scan_double(s: &str) -> Option<f64> {
     }
     let c = std::ffi::CString::new(s).ok()?;
     let mut end = std::ptr::null_mut();
+    // SAFETY: `strtod` reads a NUL-terminated `CString` and writes a pointer into `end`, a live local.
     let value = unsafe { strtod(c.as_ptr(), &mut end) };
     (end != c.as_ptr().cast_mut()).then_some(value)
 }
@@ -1184,6 +1188,7 @@ pub fn open_redirect(path: &str) -> std::io::Result<std::fs::File> {
 fn linux_reparented_children() -> Vec<i32> {
     let raw = std::fs::read_to_string("/proc/thread-self/children")
         .or_else(|_| {
+            // SAFETY: `getpid` has no preconditions.
             std::fs::read_to_string(format!("/proc/self/task/{}/children", unsafe { getpid() }))
         })
         .unwrap_or_default();
@@ -1206,6 +1211,7 @@ fn kill_everything_once(pgid: u32, sig: i32, include_subreaper_children: bool) {
                 break;
             }
             for child_pid in children {
+                // SAFETY: `kill` takes plain integers and no pointers.
                 unsafe {
                     let _ = kill(-child_pid, sig);
                     let _ = kill(child_pid, sig);
@@ -1238,6 +1244,7 @@ pub fn run_standalone(opt: &ProcessWrapperOptions) -> std::io::Result<(Terminati
     STANDALONE_WRAPPER_SIG.store(0, std::sync::atomic::Ordering::SeqCst);
 
     #[cfg(unix)]
+    // SAFETY: `signal` installs our own `extern "C"` handlers; plain integers and function addresses.
     unsafe {
         let _ = signal(SIGALRM, on_wrapper_signal as *const () as usize);
         let _ = signal(SIGTERM, on_wrapper_signal as *const () as usize);
@@ -1245,6 +1252,7 @@ pub fn run_standalone(opt: &ProcessWrapperOptions) -> std::io::Result<(Terminati
     }
 
     #[cfg(target_os = "linux")]
+    // SAFETY: `prctl(PR_SET_CHILD_SUBREAPER)` takes only integers.
     unsafe {
         const PR_SET_CHILD_SUBREAPER: i32 = 36;
         let _ = prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0);
@@ -1271,6 +1279,7 @@ pub fn run_standalone(opt: &ProcessWrapperOptions) -> std::io::Result<(Terminati
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
+        // SAFETY: The `pre_exec` closure runs between fork and exec and only calls async-signal-safe functions (`sigaction`/`sigprocmask`/`setsid`).
         unsafe {
             cmd.pre_exec(|| {
                 reset_child_signals_and_mask();
@@ -1309,6 +1318,7 @@ pub fn run_standalone(opt: &ProcessWrapperOptions) -> std::io::Result<(Terminati
             }
             #[cfg(not(target_os = "macos"))]
             {
+                // SAFETY: `wait4` writes into the live locals `status` and `ru`, which match the C layouts.
                 let r = unsafe { wait4(pid, &mut status, WNOHANG, &mut ru) };
                 if r == pid {
                     break;
@@ -1369,6 +1379,7 @@ pub fn run_standalone(opt: &ProcessWrapperOptions) -> std::io::Result<(Terminati
             loop {
                 let mut sub_status: i32 = 0;
                 let mut sub_ru = Rusage::default();
+                // SAFETY: `wait4` writes into the live locals `sub_status` and `sub_ru`, which match the C layouts.
                 let r = unsafe { wait4(-1, &mut sub_status, 0, &mut sub_ru) };
                 if r < 0 {
                     let e = std::io::Error::last_os_error();
@@ -1478,6 +1489,7 @@ pub fn main_entry(argv: &[String]) -> ! {
     };
     if let Some(sig) = wrapper_sig {
         #[cfg(unix)]
+        // SAFETY: `sig` is a valid signal number and we exit right after.
         unsafe {
             reraise_signal_to_self(sig);
         }
@@ -1486,6 +1498,7 @@ pub fn main_entry(argv: &[String]) -> ! {
     match termination {
         Termination::Signaled(sig) => {
             #[cfg(unix)]
+            // SAFETY: `sig` is a valid signal number and we exit right after.
             unsafe {
                 reraise_signal_to_self(sig);
             }
