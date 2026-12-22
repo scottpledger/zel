@@ -1387,11 +1387,12 @@ impl ServerRuntime {
 
         // Output base bookkeeping: `command.log` (output of the last command, only with
         // `--write_command_log`) and the server log analog of `java.log`.
-        // `clean` does neither (otherwise it could not delete the output base), and the
-        // client's `--nowrite_command_log` (its own `shutdown`) disables both.
+        // `clean` writes neither (otherwise it could not delete the output base). The client's
+        // `--nowrite_command_log` (sent with its own `shutdown`) only disables the server log; a
+        // startup option never decides about `command.log`.
         let ob = std::path::Path::new(self.dirs.output_base.path_string());
         let bookkeeping = output_base_bookkeeping_enabled(&startup, command);
-        if write_command_log && bookkeeping {
+        if write_command_log {
             let _ = zel_exec::layout::ensure_output_base_layout(
                 ob,
                 Some(std::path::Path::new(self.dirs.install_base.path_string())),

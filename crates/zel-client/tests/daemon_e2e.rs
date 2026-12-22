@@ -913,6 +913,14 @@ fn command_log_is_opt_in_and_the_startup_option_is_ignored() {
     let o = e.run(&["--write_command_log"], &["version"]);
     assert_eq!(o.status.code(), Some(0), "{}", s(&o.stderr));
     assert!(!e.ob.join("command.log").exists());
+
+    // Startup options never decide about the log: the command option wins.
+    let o = e.run(
+        &["--nowrite_command_log"],
+        &["version", "--write_command_log"],
+    );
+    assert_eq!(o.status.code(), Some(0), "{}", s(&o.stderr));
+    assert!(e.ob.join("command.log").exists());
 }
 
 #[test]
