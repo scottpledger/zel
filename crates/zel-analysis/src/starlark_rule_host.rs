@@ -1491,8 +1491,8 @@ fn ctx_attr(st: &Arc<CtxState>, attr: &str) -> HostResult {
             root: ArtifactRoot::Bin,
             is_unresolved_symlink: false,
             is_constant_metadata: false,
-            exec_path: PathFragment::create("bazel-out/stable-status.txt"),
-            root_relative_path: PathFragment::create("stable-status.txt"),
+            exec_path: zel_vfs::typed_paths::ExecPath::from_fragment(PathFragment::create("bazel-out/stable-status.txt")),
+            root_relative_path: zel_vfs::typed_paths::RootRelativePath::from_fragment(PathFragment::create("stable-status.txt")),
             owner_label: st.label.clone(),
         }),
         "version_file" => file_value(&Artifact {
@@ -1501,8 +1501,8 @@ fn ctx_attr(st: &Arc<CtxState>, attr: &str) -> HostResult {
             root: ArtifactRoot::Bin,
             is_unresolved_symlink: false,
             is_constant_metadata: true,
-            exec_path: PathFragment::create("bazel-out/volatile-status.txt"),
-            root_relative_path: PathFragment::create("volatile-status.txt"),
+            exec_path: zel_vfs::typed_paths::ExecPath::from_fragment(PathFragment::create("bazel-out/volatile-status.txt")),
+            root_relative_path: zel_vfs::typed_paths::RootRelativePath::from_fragment(PathFragment::create("volatile-status.txt")),
             owner_label: st.label.clone(),
         }),
         "build_file_path" => {

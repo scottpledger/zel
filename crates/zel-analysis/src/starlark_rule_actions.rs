@@ -1316,16 +1316,16 @@ fn actions_method(
                 root: ArtifactRoot::Bin,
                 is_unresolved_symlink: false,
                 is_constant_metadata: is_volatile,
-                exec_path: PathFragment::create(if is_volatile {
+                exec_path: zel_vfs::typed_paths::ExecPath::from_fragment(PathFragment::create(if is_volatile {
                     "bazel-out/volatile-status.txt"
                 } else {
                     "bazel-out/stable-status.txt"
-                }),
-                root_relative_path: PathFragment::create(if is_volatile {
+                })),
+                root_relative_path: zel_vfs::typed_paths::RootRelativePath::from_fragment(PathFragment::create(if is_volatile {
                     "volatile-status.txt"
                 } else {
                     "stable-status.txt"
-                }),
+                })),
                 owner_label: st.label.clone(),
             };
             let out_v = declare_ext(
@@ -3097,8 +3097,8 @@ fn eval_template_ctx_method(
                 root: dir.root,
                 is_unresolved_symlink: false,
                 is_constant_metadata: false,
-                exec_path: dir.exec_path.get_relative_str(&norm),
-                root_relative_path: dir.root_relative_path.get_relative_str(&norm),
+                exec_path: zel_vfs::typed_paths::ExecPath::from_fragment(dir.exec_path.get_relative_str(&norm)),
+                root_relative_path: zel_vfs::typed_paths::RootRelativePath::from_fragment(dir.root_relative_path.get_relative_str(&norm)),
                 owner_label: dir.owner_label,
             };
             st.declared_files

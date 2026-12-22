@@ -1735,8 +1735,12 @@ fn collect_tree_children(
                 root: parent_art.root,
                 is_unresolved_symlink: false,
                 is_constant_metadata: false,
-                exec_path: parent_art.exec_path.get_relative_str(rel),
-                root_relative_path: parent_art.root_relative_path.get_relative_str(rel),
+                exec_path: zel_vfs::typed_paths::ExecPath::from_fragment(
+                    parent_art.exec_path.get_relative_str(rel),
+                ),
+                root_relative_path: zel_vfs::typed_paths::RootRelativePath::from_fragment(
+                    parent_art.root_relative_path.get_relative_str(rel),
+                ),
                 owner_label: owner.clone(),
             };
             out.push((rel.to_string(), child_art));
@@ -2374,8 +2378,14 @@ fn scan_compile_inputs(
     let spawn = zel_sandbox::Spawn {
         mnemonic: mnemonic.to_string(),
         argv: argv.to_vec(),
-        inputs: inputs.iter().map(|input| input.exec_path.clone()).collect(),
-        tool_inputs: tools.iter().map(|tool| tool.exec_path.clone()).collect(),
+        inputs: inputs
+            .iter()
+            .map(|input| input.exec_path.clone().into_fragment())
+            .collect(),
+        tool_inputs: tools
+            .iter()
+            .map(|tool| tool.exec_path.clone().into_fragment())
+            .collect(),
         execution_info: execution_info.clone(),
         ..Default::default()
     };
@@ -4060,18 +4070,23 @@ fn execute_action_with_rewind(
                                 spawn_outputs
                                     .iter()
                                     .filter(|a| a.exec_path.path_string() != spec.deps_proto)
-                                    .map(|a| a.exec_path.clone())
+                                    .map(|a| a.exec_path.clone().into_fragment())
                                     .collect()
                             };
                             (ins, opt)
                         }
                         None => (
-                            inputs.iter().map(|a| a.exec_path.clone()).collect(),
+                            inputs
+                                .iter()
+                                .map(|a| a.exec_path.clone().into_fragment())
+                                .collect(),
                             Vec::new(),
                         ),
                     };
-                let tool_paths: Vec<PathFragment> =
-                    tools.iter().map(|a| a.exec_path.clone()).collect();
+                let tool_paths: Vec<PathFragment> = tools
+                    .iter()
+                    .map(|a| a.exec_path.clone().into_fragment())
+                    .collect();
                 for tp in &tool_paths {
                     if let Some(spec) = opts.tool_runfiles.get(tp.path_string()) {
                         let er_path = std::path::Path::new(execroot.path_string());
@@ -4108,7 +4123,7 @@ fn execute_action_with_rewind(
                 let symlink_inputs: Vec<PathFragment> = inputs
                     .iter()
                     .filter(|a| a.is_unresolved_symlink)
-                    .map(|a| a.exec_path.clone())
+                    .map(|a| a.exec_path.clone().into_fragment())
                     .collect();
                 let mut spawn_execution_info = execution_info.clone();
                 if force_rewind {
@@ -4122,11 +4137,14 @@ fn execute_action_with_rewind(
                     env: env.clone(),
                     inputs: attempt_inputs,
                     optional_outputs,
-                    outputs: spawn_outputs.iter().map(|a| a.exec_path.clone()).collect(),
+                    outputs: spawn_outputs
+                        .iter()
+                        .map(|a| a.exec_path.clone().into_fragment())
+                        .collect(),
                     output_dirs: spawn_outputs
                         .iter()
                         .filter(|a| a.is_tree_artifact)
-                        .map(|a| a.exec_path.clone())
+                        .map(|a| a.exec_path.clone().into_fragment())
                         .collect(),
                     execution_info: spawn_execution_info,
                     kill_delay: opts.runtime.as_ref().and_then(|r| r.kill_delay),
@@ -5618,8 +5636,11 @@ mod tests {
         let mut spawn = Spawn {
             argv,
             mnemonic: "CppCompile".into(),
-            inputs: inputs.iter().map(|input| input.exec_path.clone()).collect(),
-            tool_inputs: vec![tool.exec_path],
+            inputs: inputs
+                .iter()
+                .map(|input| input.exec_path.clone().into_fragment())
+                .collect(),
+            tool_inputs: vec![tool.exec_path.into_fragment()],
             ..Default::default()
         };
         prune_scanned_include_inputs(&mut spawn, Some(&reachable));
@@ -6221,11 +6242,12 @@ mod tests {
                         root: self.out_dir.root,
                         is_unresolved_symlink: false,
                         is_constant_metadata: false,
-                        exec_path: self.out_dir.exec_path.get_relative_str(&out_rel),
-                        root_relative_path: self
-                            .out_dir
-                            .root_relative_path
-                            .get_relative_str(&out_rel),
+                        exec_path: zel_vfs::typed_paths::ExecPath::from_fragment(
+                            self.out_dir.exec_path.get_relative_str(&out_rel),
+                        ),
+                        root_relative_path: zel_vfs::typed_paths::RootRelativePath::from_fragment(
+                            self.out_dir.root_relative_path.get_relative_str(&out_rel),
+                        ),
                         owner_label: self.owner.clone(),
                     };
                     let env = BTreeMap::from([

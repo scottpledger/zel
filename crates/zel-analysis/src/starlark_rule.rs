@@ -1637,8 +1637,12 @@ def _rule_impl(ctx):
                 root: in_dir.root,
                 is_unresolved_symlink: false,
                 is_constant_metadata: false,
-                exec_path: in_dir.exec_path.get_relative_str("sub/item.txt"),
-                root_relative_path: in_dir.root_relative_path.get_relative_str("sub/item.txt"),
+                exec_path: zel_vfs::typed_paths::ExecPath::from_fragment(
+                    in_dir.exec_path.get_relative_str("sub/item.txt"),
+                ),
+                root_relative_path: zel_vfs::typed_paths::RootRelativePath::from_fragment(
+                    in_dir.root_relative_path.get_relative_str("sub/item.txt"),
+                ),
                 owner_label: in_dir.owner_label.clone(),
             };
             let mut discovered = BTreeMap::new();

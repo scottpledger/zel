@@ -300,11 +300,15 @@ fn executable_actions(
         root,
         is_unresolved_symlink: false,
         is_constant_metadata: false,
-        exec_path: zel_vfs::PathFragment::create(&rs.runfiles_dir),
-        root_relative_path: zel_vfs::PathFragment::create(&format!(
-            "{}.runfiles",
-            rs.executable.root_relative_path.path_string()
+        exec_path: zel_vfs::typed_paths::ExecPath::from_fragment(zel_vfs::PathFragment::create(
+            &rs.runfiles_dir,
         )),
+        root_relative_path: zel_vfs::typed_paths::RootRelativePath::from_fragment(
+            zel_vfs::PathFragment::create(&format!(
+                "{}.runfiles",
+                rs.executable.root_relative_path.path_string()
+            )),
+        ),
         owner_label: label.clone(),
     };
     let mut st = Action::new(
@@ -381,8 +385,12 @@ fn executable_actions(
             root,
             is_unresolved_symlink: false,
             is_constant_metadata: false,
-            exec_path: zel_vfs::PathFragment::create(&format!("{logs}/{name}")),
-            root_relative_path: zel_vfs::PathFragment::create(&format!("{log_rel_prefix}/{name}")),
+            exec_path: zel_vfs::typed_paths::ExecPath::from_fragment(
+                zel_vfs::PathFragment::create(&format!("{logs}/{name}")),
+            ),
+            root_relative_path: zel_vfs::typed_paths::RootRelativePath::from_fragment(
+                zel_vfs::PathFragment::create(&format!("{log_rel_prefix}/{name}")),
+            ),
             owner_label: label.clone(),
         };
         let tools_prefix = if sibling_repository_layout {
@@ -396,8 +404,12 @@ fn executable_actions(
             root: zel_analysis::ArtifactRoot::Source,
             is_unresolved_symlink: false,
             is_constant_metadata: false,
-            exec_path: zel_vfs::PathFragment::create(&format!("{tools_prefix}/{p}")),
-            root_relative_path: zel_vfs::PathFragment::create(p),
+            exec_path: zel_vfs::typed_paths::ExecPath::from_fragment(
+                zel_vfs::PathFragment::create(&format!("{tools_prefix}/{p}")),
+            ),
+            root_relative_path: zel_vfs::typed_paths::RootRelativePath::from_fragment(
+                zel_vfs::PathFragment::create(p),
+            ),
             owner_label: label.clone(),
         };
         let mut tr = Action::new(
@@ -807,11 +819,15 @@ fn tool_runfiles_inputs(
                 root: exe.root,
                 is_unresolved_symlink: false,
                 is_constant_metadata: false,
-                exec_path: zel_vfs::PathFragment::create(&rs.runfiles_dir),
-                root_relative_path: zel_vfs::PathFragment::create(&format!(
-                    "{}.runfiles",
-                    exe.root_relative_path.path_string()
-                )),
+                exec_path: zel_vfs::typed_paths::ExecPath::from_fragment(
+                    zel_vfs::PathFragment::create(&rs.runfiles_dir),
+                ),
+                root_relative_path: zel_vfs::typed_paths::RootRelativePath::from_fragment(
+                    zel_vfs::PathFragment::create(&format!(
+                        "{}.runfiles",
+                        exe.root_relative_path.path_string()
+                    )),
+                ),
                 owner_label: exe.owner_label.clone(),
             });
         }
