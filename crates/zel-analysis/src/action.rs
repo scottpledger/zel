@@ -148,15 +148,7 @@ pub const DEFAULT_PARAM_FILE_THRESHOLD: i32 = 32768;
 
 /// Shell-quotes one argument for [`ParamFileFormat::Shell`] (`ShellEscaper.escapeString`).
 pub fn shell_escape(s: &str) -> String {
-    // `ShellEscaper.escape`: safe chars `@%-_+:,./` + ASCII alphanumerics, plus `~` unless leading.
-    let safe = |c: char| c.is_ascii_alphanumeric() || "@%-_+:,./".contains(c);
-    if !s.is_empty()
-        && (s.chars().all(safe) || (!s.starts_with('~') && s.chars().all(|c| safe(c) || c == '~')))
-    {
-        s.to_string()
-    } else {
-        format!("'{}'", s.replace('\'', "'\\''"))
-    }
+    zel_util::shell_escaper::escape_string(s)
 }
 
 /// Quotes one argument for [`ParamFileFormat::GccQuoted`] (`GccParamFileEscaper.escapeString`).
