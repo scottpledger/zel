@@ -2149,14 +2149,17 @@ impl BlazeRuntime {
                 .chain(out_roots.iter().flatten().map(|c| &**c))
             {
                 // An output-file root may only copy the generating rule's aspect: when the
-                // rule's own target (same aspect, path, configuration) is reachable it is already
+                // rule's own target (same aspect and configuration) is reachable it is already
                 // counted there. Aspects applied directly to the file (ValidateTarget) still count.
                 if ct.rule_class == "generated file"
                     && reachable.iter().any(|r| {
                         r.rule_class != "generated file"
                             && r.aspect_name == ct.aspect_name
-                            && r.aspect_path == ct.aspect_path
                             && r.configuration == ct.configuration
+                            && matches!(
+                                zel_analysis::starlark_rule::DepResolver::generating_rule(&*resolver, ct.actual_target_label()),
+                                Ok(Some(l)) if l == *r.actual_target_label()
+                            )
                     })
                 {
                     continue;
