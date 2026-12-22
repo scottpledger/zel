@@ -236,7 +236,6 @@ pub struct ClientLocks {
 
 #[cfg(unix)]
 extern "C" {
-    fn flock(fd: i32, operation: i32) -> i32;
     fn fcntl(fd: i32, cmd: i32, ...) -> i32;
     fn ttyname(fd: i32) -> *const std::ffi::c_char;
 }
@@ -293,32 +292,31 @@ fn try_fcntl_lock(fd: i32, exclusive: bool) -> Result<bool, io::Error> {
 
 #[cfg(unix)]
 fn try_lock_fd(file: &File, exclusive: bool) -> Result<bool, io::Error> {
-    use std::os::unix::io::AsRawFd;
-    const LOCK_SH: i32 = 1;
-    const LOCK_EX: i32 = 2;
-    const LOCK_NB: i32 = 4;
-    let fd = file.as_raw_fd();
     // On macOS/BSD, fcntl(F_SETLK) (process-scoped) and flock(2) (open-file-description-scoped)
     // share the same vnode lock table with distinct owner IDs, so holding F_WRLCK causes a
     // subsequent flock(LOCK_EX | LOCK_NB) on the same fd to fail with EAGAIN indefinitely.
     #[cfg(not(target_os = "macos"))]
-    if !try_fcntl_lock(fd, exclusive)? {
-        return Ok(false);
-    }
-    let op = if exclusive {
-        LOCK_EX | LOCK_NB
-    } else {
-        LOCK_SH | LOCK_NB
-    };
-    let rc = unsafe { flock(fd, op) };
-    if rc == 0 {
-        Ok(true)
-    } else {
-        let err = io::Error::last_os_error();
-        match err.raw_os_error() {
-            Some(c) if c == 11 || c == 35 || c == 13 => Ok(false), // EAGAIN / EWOULDBLOCK / EACCES
-            _ => Err(err),
+    {
+        use std::os::unix::io::AsRawFd;
+        if !try_fcntl_lock(file.as_raw_fd(), exclusive)? {
+            return Ok(false);
         }
+    }
+    let result = if exclusive {
+        file.try_lock()
+    } else {
+        file.try_lock_shared()
+    };
+    match result {
+        Ok(()) => Ok(true),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(false),
+        // EAGAIN / EWOULDBLOCK / EACCES
+        Err(std::fs::TryLockError::Error(err))
+            if matches!(err.raw_os_error(), Some(11 | 13 | 35)) =>
+        {
+            Ok(false)
+        }
+        Err(std::fs::TryLockError::Error(err)) => Err(err),
     }
 }
 
