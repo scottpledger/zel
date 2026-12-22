@@ -1952,14 +1952,16 @@ fn merge_coverage(spec: &TestSpec, files: &[PathBuf]) -> std::io::Result<()> {
             let Some(merger) = &spec.lcov_merger else {
                 return Ok(());
             };
-            let list = spec.test_log_dir.join("coverage_reports.tmp");
+            // The guard removes the list on every exit path, including a failed spawn (`?`).
+            let list =
+                zel_util::scratch::ScratchPath::new(spec.test_log_dir.join("coverage_reports.tmp"));
             let text: Vec<String> = files.iter().map(|f| s(f)).collect();
-            std::fs::write(&list, text.join("\n"))?;
+            std::fs::write(list.path(), text.join("\n"))?;
             let status = std::process::Command::new(merger)
-                .arg(format!("--reports_file={}", s(&list)))
+                .arg(format!("--reports_file={}", s(list.path())))
                 .arg(format!("--output_file={}", s(&out)))
                 .status()?;
-            let _ = std::fs::remove_file(&list);
+            drop(list);
             if !status.success() {
                 return Err(std::io::Error::other("lcov merger failed"));
             }
@@ -2517,6 +2519,19 @@ mod tests {
             check_sharding_support: false,
             test_runner_fail_fast: false,
         }
+    }
+
+    #[test]
+    fn merge_coverage_removes_reports_list_when_merger_cannot_spawn() {
+        let mut spec = setup("merge_cov_spawn_fail", "#!/bin/sh\nexit 0\n");
+        std::fs::create_dir_all(&spec.test_log_dir).unwrap();
+        spec.lcov_merger = Some(spec.test_log_dir.join("no_such_merger"));
+        let files = [
+            spec.test_log_dir.join("a.dat"),
+            spec.test_log_dir.join("b.dat"),
+        ];
+        assert!(merge_coverage(&spec, &files).is_err());
+        assert!(!spec.test_log_dir.join("coverage_reports.tmp").exists());
     }
 
     #[cfg(unix)]
