@@ -145,10 +145,12 @@ pub struct ActionConfig {
 }
 
 /// A string with `%{var}` references (`StringChunk`s).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Chunk {
     Literal(String),
     Var(String),
+    /// `%{path:<exec path>}`: a literal relative exec path (Bazel's `RelativePathChunk`).
+    Path(String),
 }
 
 /// `CcToolchainFeatures`.
@@ -210,7 +212,23 @@ pub fn parse_chunks(s: &str) -> Res<Vec<Chunk>> {
                             "Invalid toolchain configuration: empty variable name in '{s}'"
                         ));
                     }
-                    out.push(Chunk::Var(name));
+                    if let Some(path) = name.strip_prefix("path:") {
+                        if path.is_empty() {
+                            return err(format!(
+                                "Invalid toolchain configuration: expected path after 'path:' at position {} while parsing a flag containing '{s}'",
+                                i + 2
+                            ));
+                        }
+                        if path.starts_with('/') {
+                            return err(format!(
+                                "Invalid toolchain configuration: expected relative Unix-style path after 'path:' at position {} while parsing a flag containing '{s}'",
+                                i + 2
+                            ));
+                        }
+                        out.push(Chunk::Path(path.to_string()));
+                    } else {
+                        out.push(Chunk::Var(name));
+                    }
                     i += 2 + end + 1;
                 }
                 _ => {
@@ -1085,6 +1103,7 @@ impl Scope<'_> {
             match c {
                 Chunk::Literal(l) => s.push_str(l),
                 Chunk::Var(v) => s.push_str(&string_value(v, &self.get(v, path_of)?)?),
+                Chunk::Path(p) => s.push_str(p),
             }
         }
         Ok(s)
@@ -1437,6 +1456,28 @@ mod tests {
 
     fn mk_list(items: Vec<Value>) -> Value {
         Value::List(Arc::new(Mutex::new(StarlarkList::new(items))))
+    }
+
+    #[test]
+    fn parses_path_chunks_as_literal_exec_paths() {
+        let chunks = parse_chunks("-f=%{path:bazel-out/bin/x.modulemap}:%{v}").unwrap();
+        assert_eq!(
+            chunks,
+            vec![
+                Chunk::Literal("-f=".into()),
+                Chunk::Path("bazel-out/bin/x.modulemap".into()),
+                Chunk::Literal(":".into()),
+                Chunk::Var("v".into()),
+            ]
+        );
+        assert!(parse_chunks("%{path:}")
+            .unwrap_err()
+            .0
+            .contains("expected path after 'path:'"));
+        assert!(parse_chunks("%{path:/abs}")
+            .unwrap_err()
+            .0
+            .contains("expected relative Unix-style path"));
     }
 
     #[test]
