@@ -83,6 +83,7 @@ rust_library(
         "@crates//:md-5",
         "@crates//:sha1",
         "@crates//:sha2",
+        "@crates//:thiserror",
     ],
 )
 
