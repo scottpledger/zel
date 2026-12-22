@@ -942,14 +942,6 @@ fn analyze_rule_inner(
         "toolchain" => config::toolchain(&n)?,
         "copy_file" | "rust_binary" | "rust_test" | "rust_library" | "rust_shared_library" => {
             let mut ct = legacy::analyze_legacy(rule, config)?;
-            if ct.is_test {
-                ct.test_exec_properties = resolver.execution_properties(
-                    rule,
-                    config,
-                    Some(&acfg.default_exec_platform()),
-                    Some("test"),
-                )?;
-            }
             ct.providers.insert(
                 "DefaultInfo".into(),
                 zel_analysis::starlark_rule::default_info_provider(
@@ -1020,6 +1012,17 @@ fn analyze_rule_inner(
                     .insert("test".to_string(), BTreeMap::new());
             }
         }
+    }
+    // Legacy (toolchain-less) tests have no analysis-time exec properties: resolve them for the
+    // test exec group's platform chosen above.
+    if rule.rule_class == "rust_test" && ct.is_test {
+        let platform = ct
+            .exec_group_platforms
+            .get("test")
+            .cloned()
+            .unwrap_or_else(|| acfg.default_exec_platform());
+        ct.test_exec_properties =
+            resolver.execution_properties(rule, config, Some(&platform), Some("test"))?;
     }
     if ct.incompatible.is_none()
         && !is_plat
