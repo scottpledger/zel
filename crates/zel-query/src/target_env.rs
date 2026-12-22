@@ -847,17 +847,17 @@ fn concat_values(vs: &[AttrValue]) -> Option<AttrValue> {
                 AttrValue::OutputList(a)
             }
             (AttrValue::IntList(mut a), AttrValue::IntList(b)) => {
-                a.extend(b.iter().cloned());
+                a.extend(b.iter().copied());
                 AttrValue::IntList(a)
             }
             (AttrValue::StrDict(mut a), AttrValue::StrDict(b)) => {
-                for (k, v) in b.iter() {
+                for (k, v) in b {
                     zel_packages::attr::dict_insert(&mut a, k.clone(), v.clone());
                 }
                 AttrValue::StrDict(a)
             }
             (AttrValue::StrListDict(mut a), AttrValue::StrListDict(b)) => {
-                for (k, v) in b.iter() {
+                for (k, v) in b {
                     zel_packages::attr::dict_insert(&mut a, k.clone(), v.clone());
                 }
                 AttrValue::StrListDict(a)

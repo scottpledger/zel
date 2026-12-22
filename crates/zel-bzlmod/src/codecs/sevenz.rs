@@ -334,7 +334,7 @@ fn read_substreams(r: &mut Rd, si: &mut StreamsInfo) -> Result<(), String> {
     let mut counts = vec![1usize; nf];
     let mut id = r.u8()?;
     if id == K_NUM_UNPACK_STREAM {
-        for c in counts.iter_mut() {
+        for c in &mut counts {
             *c = r.count()?;
         }
         id = r.u8()?;
@@ -387,7 +387,7 @@ fn read_substreams(r: &mut Rd, si: &mut StreamsInfo) -> Result<(), String> {
                 let mut it = d.into_iter();
                 for (i, f) in si.folders.iter().enumerate() {
                     if !(counts[i] == 1 && f.crc.is_some()) {
-                        for slot in crcs[i].iter_mut() {
+                        for slot in &mut crcs[i] {
                             *slot = it.next().unwrap();
                         }
                     }

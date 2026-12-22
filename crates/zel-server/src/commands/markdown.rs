@@ -743,7 +743,7 @@ fn parse_inline(text: &str, refs: &HashMap<String, (String, Option<String>)>) ->
         }
     }
     flush!();
-    for n in nodes.iter_mut() {
+    for n in &mut nodes {
         if let Node::Open(_) = n {
             *n = Node::Text("[".to_string());
         }

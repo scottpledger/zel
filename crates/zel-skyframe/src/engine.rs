@@ -269,7 +269,7 @@ impl Graph {
                 node.dirty = target;
             }
             n += 1;
-            for r in node.rdeps.iter() {
+            for r in &node.rdeps {
                 stack.push((r.clone(), false));
             }
         }
