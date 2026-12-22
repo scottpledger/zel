@@ -1656,6 +1656,7 @@ dependencies = [
 name = "zel-proto"
 version = "0.0.1"
 dependencies = [
+ "base64",
  "ruzstd",
 ]
 
