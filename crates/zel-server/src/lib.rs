@@ -1623,9 +1623,8 @@ impl BlazeRuntime {
         stderr: &mut Vec<u8>,
     ) -> (observability::BuildObserver, bool) {
         let parsed = ParsedCommandOptions::parse_for_command_best_effort(command, args);
-        let debug_all_events = parsed
-            .get_bool("experimental_ui_debug_all_events")
-            .unwrap_or(false);
+        let debug_all_events =
+            zel_options::typed::BuildInvocationOptions::from_parsed(&parsed).ui_debug_all_events;
         let env_inv_id = self
             .client_env()
             .get("BAZEL_INTERNAL_INVOCATION_ID")
@@ -1841,9 +1840,8 @@ impl BlazeRuntime {
         zel_exec::layout::plant_external_repo_links_with_layout(
             &std::path::PathBuf::from(execroot.path_string()),
             &std::path::PathBuf::from(self.dirs.output_base.path_string()),
-            parsed
-                .get_bool("experimental_sibling_repository_layout")
-                .unwrap_or(false),
+            zel_options::typed::BuildInvocationOptions::from_parsed(parsed)
+                .sibling_repository_layout,
         )
         .ok()?;
         let mut prep_stderr = Vec::new();
@@ -3312,9 +3310,8 @@ impl BlazeRuntime {
             writeln_bytes(stderr, "ERROR: Build did NOT complete successfully");
             return ExitCode::BUILD_FAILURE;
         }
-        let debug_all_events = parsed
-            .get_bool("experimental_ui_debug_all_events")
-            .unwrap_or(false);
+        let debug_all_events =
+            zel_options::typed::BuildInvocationOptions::from_parsed(&parsed).ui_debug_all_events;
         let skip_early_pump = parsed.keep_going
             || debug_all_events
             || (parsed.subcommands
@@ -3340,9 +3337,8 @@ impl BlazeRuntime {
         if let Err(e) = zel_exec::layout::plant_external_repo_links_with_layout(
             &std::path::PathBuf::from(execroot.path_string()),
             &std::path::PathBuf::from(self.dirs.output_base.path_string()),
-            parsed
-                .get_bool("experimental_sibling_repository_layout")
-                .unwrap_or(false),
+            zel_options::typed::BuildInvocationOptions::from_parsed(&parsed)
+                .sibling_repository_layout,
         ) {
             writeln_bytes(
                 stderr,
@@ -5553,9 +5549,8 @@ impl BlazeRuntime {
         *stdout = build_stdout;
         // `RunCommand` posts the `ExecRequestEvent` unless `--script_path` is in effect.
         if let Some(req) = exec_request.as_ref().filter(|r| r.script_path.is_none()) {
-            let include_residue = parsed
-                .get_bool("experimental_run_bep_event_include_residue")
-                .unwrap_or(false);
+            let include_residue = zel_options::typed::BuildInvocationOptions::from_parsed(&parsed)
+                .run_bep_event_include_residue;
             let argv = if include_residue {
                 req.argv.clone()
             } else {
