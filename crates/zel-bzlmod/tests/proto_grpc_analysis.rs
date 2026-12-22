@@ -206,7 +206,8 @@ toolchain(
         nofetch: false,
         credential_helpers: vec![],
         incompatible_use_cc_configure_from_rules_cc: true,
-        incompatible_require_repo_extension_metadata: "false".to_string(),
+        incompatible_require_repo_extension_metadata:
+            zel_bzlmod::rt::RepoExtensionMetadataRequirement::None,
     };
 
     let session = Session::open(cfg).unwrap_or_else(|e| panic!("Session::open: {}", e.message));
