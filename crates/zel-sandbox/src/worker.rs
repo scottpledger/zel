@@ -952,6 +952,7 @@ fn poll_fd_ready(fd: std::os::unix::io::RawFd) -> io::Result<bool> {
         events: POLLIN,
         revents: 0,
     };
+    // SAFETY: `poll` reads one `pollfd` from the live local `pfd` and the count passed is 1.
     let rc = unsafe { poll(&mut pfd, 1, 0) };
     if rc < 0 {
         let e = io::Error::last_os_error();
