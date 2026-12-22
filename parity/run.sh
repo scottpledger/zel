@@ -51,13 +51,14 @@ for ws in "${SCRIPT_DIR}"/examples/*/; do
   [[ -f "${ws}/cases.tsv" ]] || continue
   mkdir -p "${WORK}/${name}"
   cp -R "${ws}" "${WORK}/${name}/ws"
-  while IFS=$'\t' read -r expect cmd target needle; do
+  # Table on fd 3 and /dev/null stdin for zel, so a child that reads stdin cannot swallow rows.
+  while IFS=$'\t' read -r expect cmd target needle <&3; do
     [[ -z "${expect}" || "${expect}" == \#* ]] && continue
     id="${name}: ${cmd} ${target}"
     if [[ -n "${FILTER}" && ! "${id}" =~ ${FILTER} ]]; then continue; fi
     if [[ "${LIST}" == 1 ]]; then echo "${id} (expect ${expect})"; continue; fi
     out="$(cd "${WORK}/${name}/ws" && "${ZEL}" --output_base="${WORK}/${name}/ob" \
-      "${cmd}" ${SPAWN_FLAG[@]+"${SPAWN_FLAG[@]}"} "${target}" 2>&1)"
+      "${cmd}" ${SPAWN_FLAG[@]+"${SPAWN_FLAG[@]}"} "${target}" </dev/null 2>&1)"
     rc=$?
     ok=1
     # xfail: a known divergence from Bazel. It must keep failing; an
@@ -79,7 +80,7 @@ for ws in "${SCRIPT_DIR}"/examples/*/; do
       echo "${out}" | tail -20 | sed 's/^/    /'
       failed=$((failed + 1))
     fi
-  done < "${ws}/cases.tsv"
+  done 3< "${ws}/cases.tsv"
 done
 [[ "${LIST}" == 1 ]] && exit 0
 echo "parity: ${pass} passed, ${xfail} xfail, ${failed} failed"
