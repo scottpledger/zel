@@ -28,11 +28,12 @@ for arg in "$@"; do
     --filter=*) FILTER="${arg#--filter=}" ;;
     --shard=*)
       spec="${arg#--shard=}"
-      SHARD_INDEX="${spec%%/*}"
-      SHARD_COUNT="${spec##*/}"
-      if ! [[ "${SHARD_INDEX}" =~ ^[0-9]+$ && "${SHARD_COUNT}" =~ ^[0-9]+$ ]]; then
+      # Exactly one slash, digits on both sides (so 3, 1/2/3 and 1/ are all rejected).
+      if ! [[ "${spec}" =~ ^([0-9]+)/([0-9]+)$ ]]; then
         echo "invalid --shard (want I/N with 1 <= I <= N): ${spec}" >&2; exit 2
       fi
+      SHARD_INDEX="${BASH_REMATCH[1]}"
+      SHARD_COUNT="${BASH_REMATCH[2]}"
       # Force base 10 so a padded value such as 07 is not read as octal, and keep the
       # canonical form for the string comparisons below.
       SHARD_INDEX=$((10#${SHARD_INDEX}))
