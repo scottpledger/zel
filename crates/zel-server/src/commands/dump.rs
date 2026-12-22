@@ -733,7 +733,7 @@ impl ServerRuntime {
             }
         }
         writeln_bytes(stderr, &format!("WARNING: {WARNING_MESSAGE}"));
-        let failure = ExitCode::SUCCESS;
+        let mut failure = ExitCode::SUCCESS;
         if flag("packages") {
             self.dump_packages(stdout);
             stdout.push(b'\n');
@@ -797,12 +797,24 @@ impl ServerRuntime {
                 writeln_bytes(stderr, "ERROR: No display mode specified");
                 return ExitCode::COMMAND_LINE_ERROR;
             }
-            // Native Rust values are not object graphs: nodes are accounted per SkyFunction, with
-            // the debug rendering length standing in for retained bytes.
-            let opts = crate::introspection::parse_memory_words(&mode);
-            let rows =
-                crate::introspection::memory_stats(&self.skyframe.evaluator, SKY_FUNCTIONS, &opts);
-            stdout.extend_from_slice(crate::introspection::render_memory(&rows, &opts).as_bytes());
+            let parsed = match crate::memory_dump::MemoryMode::parse(&mode) {
+                Ok(m) => m,
+                Err(e) => {
+                    writeln_bytes(stderr, &format!("ERROR: {e}"));
+                    return ExitCode::COMMAND_LINE_ERROR;
+                }
+            };
+            match crate::memory_dump::dump(&self.skyframe.evaluator, SKY_FUNCTIONS, &parsed) {
+                Ok(d) => {
+                    stdout.extend_from_slice(d.stdout.as_bytes());
+                    stderr.extend_from_slice(d.stderr.as_bytes());
+                }
+                Err(e) => {
+                    // `DumpCommand.dumpSkyframeMemory`: `SKYFRAME_MEMORY_DUMP_FAILED`.
+                    writeln_bytes(stderr, &format!("ERROR: {e}."));
+                    failure = ExitCode::ANALYSIS_FAILURE;
+                }
+            }
         }
         if skyframe != "off" {
             let filter_src = val("skykey_filter").unwrap_or_else(|| ".*".into());
