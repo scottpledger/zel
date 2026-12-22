@@ -4041,11 +4041,17 @@ fn build_tests_only_reports_deprecation_only_for_tests() {
         r#"
 genrule(name = "old", outs = ["old.out"], cmd = "echo o > $@", deprecation = "old lib")
 sh_test(name = "old_test", srcs = ["t.sh"], deprecation = "old test")
+test_suite(name = "old_suite", tests = [":old_test"], deprecation = "old suite")
 "#,
     );
     w.write("t.sh", "#!/bin/sh\nexit 0\n");
     let res = w.run(&["build", "--build_tests_only", "//:all"]);
     assert_eq!(res.code, 0, "{}", res.err);
+    assert!(
+        !res.err.contains("target '//:old_suite' is deprecated"),
+        "{}",
+        res.err
+    );
     assert!(
         !res.err.contains("target '//:old' is deprecated"),
         "{}",
