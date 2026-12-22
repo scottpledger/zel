@@ -2110,6 +2110,38 @@ top = rule(implementation = _top, attrs = {"deps": attr.label_list(aspects = [as
 }
 
 #[test]
+fn omitted_values_parameter_without_default_is_a_missing_mandatory_attribute() {
+    let ws = Ws::new(&[
+        (
+            "defs.bzl",
+            r#"
+def _asp(target, ctx):
+    return []
+asp = aspect(
+    implementation = _asp,
+    attrs = {"suffix": attr.string(values = ["txt", "log"])},
+)
+"#,
+        ),
+        ("BUILD", "filegroup(name = \"fg\")\n"),
+    ]);
+    let r = ws.resolver();
+    let asp = r
+        .loader()
+        .load_bzl_export(&Label::parse_canonical("//:defs.bzl").unwrap(), "asp")
+        .unwrap();
+    let cfg = BuildConfigurationKey::target("k8", "fastbuild");
+    let l = Label::parse_canonical("//:fg").unwrap();
+    let e = r
+        .analyze_with_aspects(&l, &cfg, std::slice::from_ref(&asp), &Default::default())
+        .unwrap_err();
+    assert!(
+        e.contains("Missing mandatory attribute 'suffix' for aspect '//:defs.bzl%asp'."),
+        "{e}"
+    );
+}
+
+#[test]
 fn top_level_aspect_with_actions_output_groups_and_parameters() {
     let ws = Ws::new(&[
         (

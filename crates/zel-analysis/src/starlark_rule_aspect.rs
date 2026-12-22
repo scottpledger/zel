@@ -747,6 +747,24 @@ fn apply_aspect_path(
                 .get(&a.name)
                 .cloned()
                 .or_else(|| a.default.clone());
+            // A parameter without an explicit default (the implicit "" / 0 / false of
+            // `attr.string` / `attr.int` / `attr.bool`) is required
+            // (`requiredParams` in `StarlarkRuleClassFunctions.aspect`): when it is omitted and
+            // the implicit value is not one of its `values`, report it as missing rather than as
+            // an invalid value.
+            let implicit_default = matches!(&v, Some(AttrValue::Str(s)) if s.is_empty())
+                || matches!(&v, Some(AttrValue::Int(0)));
+            if !params.contains_key(&a.name)
+                && implicit_default
+                && v.as_ref()
+                    .is_some_and(|v| validate_aspect_allowed_value(a, v, None).is_err())
+            {
+                return Err(wrap(format!(
+                    "Missing mandatory attribute '{}' for aspect '{}'.",
+                    a.name,
+                    def.display_id()
+                )));
+            }
             match v {
                 Some(v) => {
                     validate_aspect_allowed_value(a, &v, None).map_err(wrap)?;
