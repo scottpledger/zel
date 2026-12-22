@@ -1342,7 +1342,7 @@ impl TargetResolver {
                         match baseline {
                             Some((value, ty, items)) => {
                                 out.flag_values.insert(key.clone(), value.clone());
-                                out.flag_types.insert(key.clone(), ty.clone());
+                                out.flag_types.insert(key.clone(), *ty);
                                 if let Some(items) = items {
                                     out.flag_list_values.insert(key.clone(), items.clone());
                                 } else {

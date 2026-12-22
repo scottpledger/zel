@@ -36,8 +36,17 @@ pub enum DigestFn {
     GitSha1,
 }
 
+impl TryFrom<i32> for DigestFn {
+    type Error = zel_util::invalid_value::InvalidValue;
+
+    /// Maps a REAPI `DigestFunction.Value`; `UNKNOWN` means SHA-256 (the REAPI default).
+    fn try_from(val: i32) -> Result<Self, Self::Error> {
+        Self::from_proto_value(val).ok_or(zel_util::invalid_value::InvalidValue)
+    }
+}
+
 impl DigestFn {
-    pub fn from_proto(val: i32) -> Option<Self> {
+    fn from_proto_value(val: i32) -> Option<Self> {
         match val {
             digest_function::UNKNOWN | digest_function::SHA256 => Some(Self::Sha256),
             digest_function::SHA1 => Some(Self::Sha1),
@@ -262,7 +271,7 @@ mod tests {
             ),
         ] {
             assert_eq!(str::parse::<DigestFn>(name).unwrap(), function);
-            assert_eq!(DigestFn::from_proto(value), Some(function));
+            assert_eq!(DigestFn::try_from(value), Ok(function));
             assert_eq!(function.enum_value(), value);
             assert_eq!(function.hex_len(), length);
             assert_eq!(function.digest(b"hello").hash.len(), length);

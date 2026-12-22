@@ -468,7 +468,10 @@ flag = rule(implementation = _impl, build_setting = config.string(flag = True), 
         let resolver = resolver_for(fs, root);
         let mut cfg = BuildConfigurationKey::target("k8", "fastbuild");
         cfg.flag_values.insert("//:flag".into(), "value".into());
-        cfg.flag_types.insert("//:flag".into(), "string".into());
+        cfg.flag_types.insert(
+            "//:flag".into(),
+            zel_analysis::build_setting_type::BuildSettingType::String,
+        );
         let error = resolver
             .analyze(&Label::parse_canonical("//:target").unwrap(), &cfg)
             .unwrap_err();
@@ -573,7 +576,10 @@ exec_parent(name = "exec_parent", dep = ":inside")
         let mut cfg = BuildConfigurationKey::target("k8", "fastbuild");
         if let Some(value) = baseline {
             cfg.flag_values.insert("//proj:flag".into(), value.into());
-            cfg.flag_types.insert("//proj:flag".into(), "string".into());
+            cfg.flag_types.insert(
+                "//proj:flag".into(),
+                zel_analysis::build_setting_type::BuildSettingType::String,
+            );
         }
         let mut list_cfg = BuildConfigurationKey::target("k8", "fastbuild");
         list_cfg
@@ -583,9 +589,10 @@ exec_parent(name = "exec_parent", dep = ":inside")
             "//proj:list_flag".into(),
             vec!["one,two".into(), "three".into()],
         );
-        list_cfg
-            .flag_types
-            .insert("//proj:list_flag".into(), "string_list".into());
+        list_cfg.flag_types.insert(
+            "//proj:list_flag".into(),
+            zel_analysis::build_setting_type::BuildSettingType::StringList,
+        );
         for (name, expected) in [
             ("list_inside_parent", "changed:list"),
             ("list_outside_parent", "one,two:three"),
@@ -635,7 +642,10 @@ exec_parent(name = "exec_parent", dep = ":inside")
     let mut cfg = BuildConfigurationKey::target("k8", "fastbuild");
     cfg.flag_values
         .insert("//proj:flag".into(), "baseline".into());
-    cfg.flag_types.insert("//proj:flag".into(), "string".into());
+    cfg.flag_types.insert(
+        "//proj:flag".into(),
+        zel_analysis::build_setting_type::BuildSettingType::String,
+    );
     cfg.options.insert(
         "incompatible_exclude_starlark_flags_from_exec_config".into(),
         "true".into(),

@@ -237,11 +237,26 @@ impl SlimProfile {
     }
 }
 
+/// Invalid `--slim_profile` / profiler flag values.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ProfilerOptionsError {
+    #[error("Invalid --slim_profile value: {value}")]
+    InvalidSlimProfile { value: String },
+    #[error("Unknown profiler task: {name}")]
+    UnknownTask { name: String },
+}
+
+impl From<ProfilerOptionsError> for String {
+    fn from(e: ProfilerOptionsError) -> Self {
+        e.to_string()
+    }
+}
+
 impl std::str::FromStr for SlimProfile {
-    type Err = String;
+    type Err = ProfilerOptionsError;
 
     /// Parses `true`/`false`/`yes`/`no`/`1`/`0` or `<n>[k|m|g]`/`<n>` byte size.
-    fn from_str(s: &str) -> Result<Self, String> {
+    fn from_str(s: &str) -> Result<Self, ProfilerOptionsError> {
         match s.to_ascii_lowercase().as_str() {
             "true" | "yes" | "1" | "always" => return Ok(Self::ALWAYS),
             "false" | "no" | "0" | "never" | "" => return Ok(Self::DISABLED),
@@ -262,7 +277,9 @@ impl std::str::FromStr for SlimProfile {
                 enabled: true,
                 size_limit: n * mul,
             })
-            .map_err(|_| format!("Invalid --slim_profile value: {s}"))
+            .map_err(|_| ProfilerOptionsError::InvalidSlimProfile {
+                value: s.to_string(),
+            })
     }
 }
 
@@ -329,7 +346,7 @@ impl ProfilerOptions {
         get_all: &dyn Fn(&str) -> Vec<String>,
         build_id: &str,
         output_base: &str,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, ProfilerOptionsError> {
         let b = |n: &str, d: bool| match get(n).map(|s| s.trim().to_ascii_lowercase()).as_deref() {
             Some("0") | Some("false") | Some("f") | Some("no") | Some("n") => false,
             Some("1") | Some("true") | Some("t") | Some("yes") | Some("y") => true,
@@ -339,10 +356,11 @@ impl ProfilerOptions {
         let mut additional = Vec::new();
         for v in get_all("experimental_profile_additional_tasks") {
             for name in v.split(',').filter(|s| !s.is_empty()) {
-                additional.push(
-                    ProfilerTask::from_name(name)
-                        .ok_or_else(|| format!("Unknown profiler task: {name}"))?,
-                );
+                additional.push(ProfilerTask::from_name(name).ok_or_else(|| {
+                    ProfilerOptionsError::UnknownTask {
+                        name: name.to_string(),
+                    }
+                })?);
             }
         }
         let mut o = Self::new(build_id, output_base);
@@ -2047,5 +2065,28 @@ mod tests {
         p.log_simple_task(1_000, 100, ProfilerTask::VFS_STAT, "/pkg/BUILD");
         let s = String::from_utf8(p.to_bytes()).unwrap();
         assert!(s.contains("\"/pkg/BUILD\""), "{s}");
+    }
+}
+
+#[cfg(test)]
+mod options_error_tests {
+    use super::*;
+
+    #[test]
+    fn options_error_messages_are_unchanged() {
+        assert_eq!(
+            str::parse::<SlimProfile>("zzz").unwrap_err().to_string(),
+            "Invalid --slim_profile value: zzz"
+        );
+        assert_eq!(
+            ProfilerOptionsError::UnknownTask { name: "x".into() }.to_string(),
+            "Unknown profiler task: x"
+        );
+        assert_eq!(
+            str::parse::<crate::bep::BesUploadMode>("bogus")
+                .unwrap_err()
+                .to_string(),
+            "Cannot convert 'bogus' to BesUploadMode; value must be one of [wait_for_upload_complete, nowait_for_upload_complete, fully_async]"
+        );
     }
 }
