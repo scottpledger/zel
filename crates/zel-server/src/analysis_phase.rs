@@ -2137,13 +2137,26 @@ impl BlazeRuntime {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             for ct in &configured {
                 let key = format!("{}@{}", ct.label, ct.configuration.checksum());
-                if let Some(aspect) = &ct.aspect_name {
-                    aspect_counts.insert(
-                        format!("{key}%{aspect}"),
-                        (aspect.clone(), ct.actions.len()),
-                    );
-                }
                 counts.insert(key, (ct.rule_class.clone(), ct.actions.len()));
+            }
+            // Every aspect application analyzed counts, including those whose outputs were not
+            // selected for execution (so these come from `reachable` and the roots, not from
+            // the action-selected `configured`). Applications of one aspect that differ in
+            // path or parameters are distinct (Bazel keys AspectValues by the full AspectKey).
+            for ct in reachable
+                .iter()
+                .map(|c| &**c)
+                .chain(out_roots.iter().flatten().map(|c| &**c))
+            {
+                if let Some(aspect) = &ct.aspect_name {
+                    let key = format!(
+                        "{}@{}%{aspect}%{:?}",
+                        ct.label,
+                        ct.configuration.checksum(),
+                        ct.aspect_path
+                    );
+                    aspect_counts.insert(key, (aspect.clone(), ct.actions.len()));
+                }
             }
         }
         {
