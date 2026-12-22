@@ -83,7 +83,7 @@ impl PathActionInput {
         Ok(d)
     }
 
-    pub fn get_metadata(&self, digest_fn: DigestFunction) -> io::Result<BinToolMetadata> {
+    pub fn metadata(&self, digest_fn: DigestFunction) -> io::Result<BinToolMetadata> {
         let _guard = self.lock.lock().unwrap();
         if let Some(m) = self.metadata.lock().unwrap().clone() {
             return Ok(m);
@@ -171,11 +171,11 @@ impl BinTools {
         Ok(Self::for_embedded_bin(embedded_binaries_root, &tools))
     }
 
-    pub fn get_action_input(&self, embedded_path: &str) -> Option<&Arc<PathActionInput>> {
+    pub fn action_input(&self, embedded_path: &str) -> Option<&Arc<PathActionInput>> {
         self.action_inputs.get(embedded_path)
     }
 
-    pub fn get_embedded_path(&self, embedded_path: &str) -> Option<PathBuf> {
+    pub fn embedded_path(&self, embedded_path: &str) -> Option<PathBuf> {
         if !self.embedded_tools.iter().any(|t| t == embedded_path) {
             return None;
         }
@@ -208,34 +208,34 @@ mod tests {
                 "sub/tool".into(),
             ],
         );
-        assert!(bt.get_action_input("embedded_tools/skip.sh").is_none());
+        assert!(bt.action_input("embedded_tools/skip.sh").is_none());
         assert_eq!(
-            bt.get_action_input("process-wrapper")
+            bt.action_input("process-wrapper")
                 .unwrap()
                 .exec_path
                 .path_string(),
             "_bin/process-wrapper"
         );
         assert_eq!(
-            bt.get_action_input("sub/../escape_up")
+            bt.action_input("sub/../escape_up")
                 .unwrap()
                 .exec_path
                 .path_string(),
             "_bin/escape_up"
         );
         assert_eq!(
-            bt.get_action_input("/abs/override")
+            bt.action_input("/abs/override")
                 .unwrap()
                 .exec_path
                 .path_string(),
             "/abs/override"
         );
         assert_eq!(
-            bt.get_embedded_path("process-wrapper").unwrap(),
+            bt.embedded_path("process-wrapper").unwrap(),
             emb.join("process-wrapper")
         );
 
-        let inp = bt.get_action_input("sub/tool").unwrap();
+        let inp = bt.action_input("sub/tool").unwrap();
         let out_file = er.join(inp.exec_path.path_string());
         let dig = inp
             .atomically_write_to(&out_file, DigestFunction::Sha256)
@@ -243,7 +243,7 @@ mod tests {
         assert_eq!(std::fs::read(&out_file).unwrap(), b"sub-bytes");
         assert_eq!(
             dig,
-            inp.get_metadata(DigestFunction::Sha256).unwrap().digest
+            inp.metadata(DigestFunction::Sha256).unwrap().digest
         );
         #[cfg(unix)]
         {
