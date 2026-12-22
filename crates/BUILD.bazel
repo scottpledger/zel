@@ -203,13 +203,14 @@ emit() {
     rel=$${rel%.zel_data}
     echo "    (\\"$$rel\\", include_bytes!(\\"$$up$$f\\")),"
     case "$$rel" in
-      tools/launcher/windows-x86_64/*.exe) arch=x86_64 ;;
-      tools/launcher/windows-arm64/*.exe) arch=aarch64 ;;
+      tools/launcher/windows-x86_64/*.exe|tools/def_parser/windows-x86_64/*.exe) arch=x86_64 ;;
+      tools/launcher/windows-arm64/*.exe|tools/def_parser/windows-arm64/*.exe) arch=aarch64 ;;
       *) continue ;;
     esac
     base=$${rel##*/}
+    tooldir=$${rel#tools/}; tooldir=$${tooldir%%/*}
     echo "    #[cfg(target_arch = \\"$$arch\\")]"
-    echo "    (\\"tools/launcher/$$base\\", include_bytes!(\\"$$up$$f\\")),"
+    echo "    (\\"tools/$$tooldir/$$base\\", include_bytes!(\\"$$up$$f\\")),"
   done
   echo "];"
 }

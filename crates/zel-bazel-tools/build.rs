@@ -43,18 +43,22 @@ fn table(out: &mut String, name: &str, root: &Path, prebuilt: Option<&Path>) {
     if let Some(prebuilt) = prebuilt {
         println!("cargo:rerun-if-changed={}", prebuilt.display());
         for (arch, rust_arch) in [("windows-x86_64", "x86_64"), ("windows-arm64", "aarch64")] {
-            for name in ["launcher.exe", "launcher_maker.exe"] {
+            for (dir, name) in [
+                ("launcher", "launcher.exe"),
+                ("launcher", "launcher_maker.exe"),
+                ("def_parser", "def_parser.exe"),
+            ] {
                 let path = prebuilt.join(arch).join(name);
                 let _ = writeln!(
                     out,
                     "    ({:?}, include_bytes!({:?})),",
-                    format!("tools/launcher/{arch}/{name}"),
+                    format!("tools/{dir}/{arch}/{name}"),
                     path.to_string_lossy()
                 );
                 let _ =
                     write!(out,
                     "    #[cfg(target_arch = {rust_arch:?})]\n    ({:?}, include_bytes!({:?})),\n",
-                    format!("tools/launcher/{name}"),
+                    format!("tools/{dir}/{name}"),
                     path.to_string_lossy()
                 );
             }

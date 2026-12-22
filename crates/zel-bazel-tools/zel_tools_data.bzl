@@ -20,10 +20,14 @@ def _zel_bazel_tools_data_impl(rctx):
     _walk_and_link(rctx, crate_dir.get_child("resources"), "zel_res")
     _walk_and_link(rctx, crate_dir.get_child("builtins"), "zel_blt")
     for arch in ["windows-x86_64", "windows-arm64"]:
-        for name in ["launcher.exe", "launcher_maker.exe"]:
+        for tool, name in [
+            ("launcher", "launcher.exe"),
+            ("launcher", "launcher_maker.exe"),
+            ("def_parser", "def_parser.exe"),
+        ]:
             rctx.symlink(
                 crate_dir.get_child("prebuilt").get_child(arch).get_child(name),
-                "zel_res/tools/launcher/" + arch + "/" + name + ".zel_data",
+                "zel_res/tools/" + tool + "/" + arch + "/" + name + ".zel_data",
             )
     rctx.file(
         "BUILD.bazel",
