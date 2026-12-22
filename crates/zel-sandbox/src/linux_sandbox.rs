@@ -617,6 +617,7 @@ mod imp {
     extern "C" fn on_pid1_sig(sig: c_int) {
         let child = PID1_FWD_PID.load(Ordering::SeqCst);
         if child > 0 {
+            // SAFETY: `kill` takes plain integers and no pointers; a stale pid at worst signals nothing or fails with ESRCH.
             unsafe {
                 let _ = kill(-child, sig);
                 let _ = kill(child, sig);
@@ -1379,6 +1380,7 @@ mod imp {
     ) -> Result<(Termination, Option<i32>), String> {
         OUTER_SIG.store(0, Ordering::SeqCst);
 
+        // SAFETY: `ensure_standard_fds` only opens and dup2s descriptors 0-2; we are single-threaded here, before any fork.
         unsafe {
             ensure_standard_fds();
         }
@@ -1387,6 +1389,7 @@ mod imp {
             let f = open_redirect(p).map_err(|e| format!("redirect stdout '{p}': {e}"))?;
             let raw = f.into_raw_fd();
             if raw != 1 {
+                // SAFETY: `dup2`/`close` operate on a descriptor we just obtained and own.
                 unsafe {
                     let _ = dup2(raw, 1);
                     let _ = close(raw);
@@ -1397,6 +1400,7 @@ mod imp {
             let f = open_redirect(p).map_err(|e| format!("redirect stderr '{p}': {e}"))?;
             let raw = f.into_raw_fd();
             if raw != 2 {
+                // SAFETY: `dup2`/`close` operate on a descriptor we just obtained and own.
                 unsafe {
                     let _ = dup2(raw, 2);
                     let _ = close(raw);
@@ -1404,13 +1408,16 @@ mod imp {
             }
         }
 
+        // SAFETY: `getpid` has no preconditions.
         let outer_pid = unsafe { getpid() };
         // Place this sandbox supervisor (and therefore its forked `pid1` and `cmd_pid` children)
         // into all requested `-C` cgroups while still in the host user, mount, and PID namespaces.
         join_cgroups(&opt.cgroups_dirs, outer_pid)?;
         let tty_gid = opt.enable_pty.then(lookup_tty_gid);
 
+        // SAFETY: `geteuid` has no preconditions.
         let host_uid = unsafe { geteuid() };
+        // SAFETY: `getegid` has no preconditions.
         let host_gid = unsafe { getegid() };
 
         let mut ns_flags = CLONE_NEWUSER;
@@ -1418,6 +1425,7 @@ mod imp {
             ns_flags |= CLONE_NEWPID;
         }
 
+        // SAFETY: `unshare` takes only flags; failure is handled below.
         if unsafe { unshare(ns_flags) } < 0 {
             return Err(format!(
                 "unshare namespaces failed: {}",
@@ -1432,6 +1440,7 @@ mod imp {
             tty_gid,
         )?;
 
+        // SAFETY: `signal` installs handlers with the right C ABI (or SIG_IGN); these are plain integers and function addresses.
         unsafe {
             let _ = signal(SIGTTIN, SIG_IGN_HANDLER);
             let _ = signal(SIGTTOU, SIG_IGN_HANDLER);
@@ -1442,13 +1451,16 @@ mod imp {
 
         let mut pipe_from_child = [-1_i32; 2];
         let mut pipe_to_child = [-1_i32; 2];
+        // SAFETY: `pipe` writes two ints into `pipe_from_child`, which has exactly two elements.
         if unsafe { pipe(pipe_from_child.as_mut_ptr()) } < 0 {
             return Err(format!(
                 "pipe(from_child) failed: {}",
                 std::io::Error::last_os_error()
             ));
         }
+        // SAFETY: `pipe` writes two ints into `pipe_to_child`, which has exactly two elements.
         if unsafe { pipe(pipe_to_child.as_mut_ptr()) } < 0 {
+            // SAFETY: Closing the two descriptors `pipe` just returned, which we own.
             unsafe {
                 let _ = close(pipe_from_child[0]);
                 let _ = close(pipe_from_child[1]);
@@ -1460,9 +1472,11 @@ mod imp {
         }
 
         let started = Instant::now();
+        // SAFETY: `fork` is called while this supervisor is single-threaded, so the child may keep running Rust code.
         let pid1 = unsafe { fork() };
         if pid1 < 0 {
             let err = std::io::Error::last_os_error();
+            // SAFETY: Closing the pipe descriptors created above, which we own.
             unsafe {
                 let _ = close(pipe_from_child[0]);
                 let _ = close(pipe_from_child[1]);
@@ -1472,9 +1486,11 @@ mod imp {
             return Err(format!("fork pid1 failed: {err}"));
         }
         if pid1 == 0 {
+            // SAFETY: We are in the forked child; `run_pid1` never returns and the pipe descriptors are valid.
             unsafe { run_pid1(opt, pipe_from_child, pipe_to_child) }
         }
 
+        // SAFETY: The pipe descriptors are valid and owned by us; `read` writes into `ready`, a live one-byte local, with the length passed.
         unsafe {
             let _ = close(pipe_from_child[1]);
             let _ = close(pipe_to_child[0]);
@@ -1508,6 +1524,7 @@ mod imp {
         let mut status: c_int = 0;
         let mut ru = Rusage::default();
         loop {
+            // SAFETY: `wait4` writes into the live locals `status` and `ru`, which match the C layouts.
             let r = unsafe { wait4(pid1, &mut status, WNOHANG, &mut ru) };
             if r == pid1 {
                 break;
@@ -1525,12 +1542,14 @@ mod imp {
                 let graceful = got != SIGINT || opt.sigint_sends_sigterm;
                 if graceful {
                     if term_sent.is_none() {
+                        // SAFETY: `kill` takes plain integers and no pointers.
                         unsafe {
                             let _ = kill(pid1, SIGTERM);
                         }
                         term_sent = Some(Instant::now());
                     }
                 } else if !killed {
+                    // SAFETY: `kill` takes plain integers and no pointers.
                     unsafe {
                         let _ = kill(pid1, SIGKILL);
                     }
@@ -1541,6 +1560,7 @@ mod imp {
                 if wrapper_sig.is_none() && started.elapsed() >= t {
                     wrapper_sig = Some(SIGALRM);
                     if term_sent.is_none() {
+                        // SAFETY: `kill` takes plain integers and no pointers.
                         unsafe {
                             let _ = kill(pid1, SIGTERM);
                         }
@@ -1550,6 +1570,7 @@ mod imp {
             }
             if let Some(at) = term_sent {
                 if !killed && at.elapsed() >= kill_delay {
+                    // SAFETY: `kill` takes plain integers and no pointers.
                     unsafe {
                         let _ = kill(pid1, SIGKILL);
                     }
@@ -1627,6 +1648,7 @@ pub fn main_entry(argv: &[String]) -> ! {
     };
     if let Some(sig) = wrapper_sig {
         #[cfg(unix)]
+        // SAFETY: `sig` is a valid signal number and we exit right after.
         unsafe {
             crate::process_wrapper::reraise_signal_to_self(sig);
         }
@@ -1635,6 +1657,7 @@ pub fn main_entry(argv: &[String]) -> ! {
     match termination {
         Termination::Signaled(sig) => {
             #[cfg(unix)]
+            // SAFETY: `sig` is a valid signal number and we exit right after.
             unsafe {
                 crate::process_wrapper::reraise_signal_to_self(sig);
             }

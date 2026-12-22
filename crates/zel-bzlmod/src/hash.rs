@@ -46,6 +46,23 @@ pub enum Algorithm {
     Blake3,
 }
 
+impl std::str::FromStr for Algorithm {
+    type Err = zel_util::invalid_value::InvalidValue;
+
+    /// Case-insensitive algorithm name (`sha256` or `sha-256`, ...).
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.to_ascii_lowercase().as_str() {
+            "md5" => Ok(Algorithm::Md5),
+            "sha1" | "sha-1" => Ok(Algorithm::Sha1),
+            "sha256" | "sha-256" => Ok(Algorithm::Sha256),
+            "sha384" | "sha-384" => Ok(Algorithm::Sha384),
+            "sha512" | "sha-512" => Ok(Algorithm::Sha512),
+            "blake3" | "blake-3" => Ok(Algorithm::Blake3),
+            _ => Err(zel_util::invalid_value::InvalidValue),
+        }
+    }
+}
+
 impl Algorithm {
     pub fn name(self) -> &'static str {
         match self {
@@ -65,17 +82,6 @@ impl Algorithm {
             Algorithm::Sha384 => 48,
             Algorithm::Sha512 => 64,
             Algorithm::Blake3 => 32,
-        }
-    }
-    pub fn from_name(s: &str) -> Option<Algorithm> {
-        match s.to_ascii_lowercase().as_str() {
-            "md5" => Some(Algorithm::Md5),
-            "sha1" | "sha-1" => Some(Algorithm::Sha1),
-            "sha256" | "sha-256" => Some(Algorithm::Sha256),
-            "sha384" | "sha-384" => Some(Algorithm::Sha384),
-            "sha512" | "sha-512" => Some(Algorithm::Sha512),
-            "blake3" | "blake-3" => Some(Algorithm::Blake3),
-            _ => None,
         }
     }
     pub fn digest(self, data: &[u8]) -> Vec<u8> {

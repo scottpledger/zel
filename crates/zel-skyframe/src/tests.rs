@@ -2132,6 +2132,11 @@ fn watchfs_reconciles_preexisting_nodes_when_attached_late_and_upgrades_missing_
     let dir = tmpdir("watchfs_late_attach");
     std::fs::write(dir.join("a.txt"), "v1").unwrap();
     std::fs::write(dir.join("b.txt"), "b1").unwrap();
+    // Fixtures must not be racily clean: `is_dirty` treats a file observed within
+    // `RACY_WINDOW_MS` of its mtime as dirty, so a late FSEvents report for the pre-attach
+    // writes would otherwise leak `a.txt`/`b.txt` into the final diff.
+    backdate(&dir.join("a.txt"));
+    backdate(&dir.join("b.txt"));
 
     let ws = PathFragment::create(&dir.to_string_lossy());
     let fs: Arc<dyn FileSystem> = Arc::new(LocalFileSystem::default());
@@ -2147,6 +2152,8 @@ fn watchfs_reconciles_preexisting_nodes_when_attached_late_and_upgrades_missing_
 
     // Edit `a.txt` BEFORE attaching WatchFsDiffAwareness.
     std::fs::write(dir.join("a.txt"), "v2-edited-before-watch").unwrap();
+    // The size change still reveals the edit; the old mtime keeps it from looking racy later.
+    backdate(&dir.join("a.txt"));
 
     // Attach WatchFsDiffAwareness to the non-empty graph, then evaluate `b.txt` (which calls
     // `prepare_watch` on `ws` BEFORE `sync()` runs!).

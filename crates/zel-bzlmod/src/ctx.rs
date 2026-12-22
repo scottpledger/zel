@@ -424,7 +424,7 @@ fn get_urls(
     }
     let mut out = vec![];
     for u in list {
-        let parsed = crate::download::Url::parse(&u)
+        let parsed = str::parse::<crate::download::Url>(&u)
             .map_err(|_| StarlarkError(format!("java.io.IOException: Bad URL: {u}")))?;
         if !matches!(
             parsed.scheme.to_ascii_lowercase().as_str(),
@@ -1472,7 +1472,7 @@ pub(crate) fn facts_op(name: &str, pos: &[Value]) -> Result<Value, StarlarkError
     let Some(Value::Host(_, id)) = pos.first() else {
         return err("missing receiver");
     };
-    let j = crate::json::Json::parse(id).unwrap_or(crate::json::Json::Null);
+    let j = str::parse::<crate::json::Json>(id).unwrap_or(crate::json::Json::Null);
     let dict = crate::json::json_to_starlark_facts(&j);
     if name.starts_with("debugprint:") {
         return Ok(str_value(format!("Facts({})", dict.repr())));

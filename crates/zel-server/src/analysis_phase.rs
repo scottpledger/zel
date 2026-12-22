@@ -1097,7 +1097,11 @@ impl ServerRuntime {
                         .map(|l| format!("{l}: "))
                         .unwrap_or_default();
                     let l = r.label.canonical_form();
-                    if let Some((prefix, last)) = e.rsplit_once("\nERROR: ") {
+                    if e.starts_with("Misconfigured execution platforms: ") {
+                        // `RegisteredExecutionPlatformsCycleReporter` reports the cycle itself,
+                        // without a target location.
+                        writeln_bytes(stderr, &format!("ERROR: {e}"));
+                    } else if let Some((prefix, last)) = e.rsplit_once("\nERROR: ") {
                         writeln_bytes(stderr, prefix);
                         writeln_bytes(
                             stderr,

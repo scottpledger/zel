@@ -18,6 +18,15 @@ pub fn latin1_to_bytes(s: &str) -> Option<Vec<u8>> {
     s.chars().map(|c| u8::try_from(u32::from(c)).ok()).collect()
 }
 
+/// Renders a path with `/` separators for display, manifests and string matching.
+///
+/// Equivalent to `p.to_string_lossy().replace('\\', "/")`: every `\` becomes `/` (also on Unix,
+/// where it is a legal file-name character, which matches the pre-existing call sites) and
+/// non-UTF-8 bytes become U+FFFD. Use [`os_str_to_internal`] where byte-faithful names matter.
+pub fn slash_separated(p: &std::path::Path) -> String {
+    p.to_string_lossy().replace('\\', "/")
+}
+
 /// Converts an OS string to Bazel's internal representation without loss.
 ///
 /// Every byte of the name maps to one `char` (raw-byte string). On Unix those are the on-disk
@@ -52,6 +61,13 @@ pub fn internal_to_os_string(s: &str) -> Option<OsString> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn slash_separated_replaces_backslashes() {
+        use std::path::Path;
+        assert_eq!(super::slash_separated(Path::new("a\\b/c")), "a/b/c");
+        assert_eq!(super::slash_separated(Path::new("/x/y")), "/x/y");
+    }
+
     use super::*;
 
     #[test]

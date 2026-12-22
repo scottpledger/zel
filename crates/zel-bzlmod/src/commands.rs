@@ -685,7 +685,7 @@ mod tests {
         assert!(out.stderr.contains("ERROR: Error computing the main repository mapping: error reading '//:nonexist.MODULE.bazel' included at"), "{}", out.stderr);
         let empty = f.base.join("emptydir");
         std::fs::create_dir_all(&empty).unwrap();
-        let f = fixture("cmd_ovr_empty", &format!("module(name='root')\nbazel_dep(name='ma')\nlocal_path_override(module_name='ma', path='{}')\n", empty.to_string_lossy().replace('\\', "/")));
+        let f = fixture("cmd_ovr_empty", &format!("module(name='root')\nbazel_dep(name='ma')\nlocal_path_override(module_name='ma', path='{}')\n", zel_vfs::path_encoding::slash_separated(&empty)));
         let out = run(&f, "fetch", &["--all"]);
         assert_eq!(out.exit_code, 37, "{}", out.stderr);
         assert!(out.stderr.contains("fetching ma+: java.io.IOException: No MODULE.bazel, REPO.bazel, or WORKSPACE file found in"), "{}", out.stderr);
@@ -1190,7 +1190,7 @@ module(name = "root")
 bazel_dep(name = "dep_mod", version = "1.0")
 local_path_override(module_name = "dep_mod", path = "{}")
 "#,
-                ext.to_string_lossy().replace('\\', "/")
+                zel_vfs::path_encoding::slash_separated(&ext)
             ),
         );
         write(

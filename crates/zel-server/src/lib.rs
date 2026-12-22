@@ -1861,9 +1861,6 @@ impl ServerRuntime {
             &self.client_env(),
         )
         .ok()?;
-        if prep.runtime.as_ref().is_some_and(|rt| rt.remote.is_some()) {
-            return None;
-        }
         reporter.defer_action_events();
         let executor = skymeld::StreamingExecutor::start(
             prep.jobs,
@@ -3381,8 +3378,21 @@ impl ServerRuntime {
                 _ => None,
             };
             let out = match streamed {
-                Some((prep, prep_stderr, sched)) => {
+                Some((mut prep, prep_stderr, mut sched)) => {
                     stderr.extend_from_slice(&prep_stderr);
+                    // The streamed preparation ran before any target was analyzed, so the outputs
+                    // `--remote_download_toplevel` must keep are known only now.
+                    prep.requested_remote_outputs = exec_phase::requested_remote_outputs(
+                        prep.runtime.as_deref(),
+                        &configured_targets,
+                        &top_level_set,
+                    );
+                    zel_exec::materialize_requested_outputs(
+                        &mut sched,
+                        &execroot,
+                        &prep.opts,
+                        &prep.requested_remote_outputs,
+                    );
                     // An action lost an input: only the batch scheduler rewinds. The actions that
                     // already ran are cache hits, and their events are reported a second time.
                     let lost_inputs = sched.actions.iter().any(|a| {
@@ -6556,15 +6566,7 @@ fn redact_run_residue(argv: &[Vec<u8>], residue: &[String]) -> Vec<Vec<u8>> {
 /// `VAR=val` argv words cannot be interpreted as shell variable assignments), leading `~`, or
 /// characters outside `@%+:,./-_~` and ASCII alphanumerics.
 fn shell_escape_word(s: &str) -> String {
-    if !s.is_empty()
-        && !s.starts_with('~')
-        && s.chars()
-            .all(|c| c.is_ascii_alphanumeric() || "@%+:,./-_~".contains(c))
-    {
-        s.to_string()
-    } else {
-        format!("'{}'", s.replace('\'', "'\\''"))
-    }
+    zel_util::shell_escaper::escape_string(s)
 }
 
 #[cfg(test)]

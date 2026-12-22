@@ -3046,7 +3046,7 @@ mod tests {
     }
 
     fn file_url(p: &Path) -> String {
-        let s = p.to_string_lossy().replace('\\', "/");
+        let s = zel_vfs::path_encoding::slash_separated(p);
         if s.starts_with('/') {
             format!("file://{s}")
         } else {
@@ -3499,7 +3499,7 @@ my_ext = module_extension(implementation = _ext_impl, tag_classes = {"cfg": _cfg
         write(&ws, "localpkg/f.txt", "L");
         write(&ws, "localpkg/REPO.bazel", "");
         let tgz_url = {
-            let p = tgz.to_string_lossy().replace('\\', "/");
+            let p = zel_vfs::path_encoding::slash_separated(&tgz);
             if p.starts_with('/') {
                 format!("file://{p}")
             } else {
@@ -5401,7 +5401,7 @@ inspect_repo(name = "via_use_repo_rule")
             "modules/foo/1.0/source.json",
             &format!(
                 "{{\"type\": \"local_path\", \"path\": \"{}\"}}\n",
-                foo_src.to_string_lossy().replace('\\', "/")
+                zel_vfs::path_encoding::slash_separated(&foo_src)
             ),
         );
         let mut o = ResolveOptions::new(&ws);

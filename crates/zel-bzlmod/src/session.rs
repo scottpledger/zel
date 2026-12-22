@@ -2540,7 +2540,7 @@ mod repo_env_tests {
         assert!(
             inside_err
                 .replace('\\', "/")
-                .contains(&expected_inside.to_string_lossy().replace('\\', "/"))
+                .contains(&zel_vfs::path_encoding::slash_separated(&expected_inside))
                 && inside_err.contains("is inside the main repo"),
             "{inside_err}"
         );

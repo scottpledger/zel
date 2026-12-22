@@ -161,6 +161,7 @@ pub struct ActionFailure {
 
 /// Builder for execution configuration (`ExecutorBuilder.java`).
 #[derive(Debug, Clone, Default)]
+#[must_use]
 pub struct ExecutorBuilder {
     action_execution_salt: Option<String>,
 }
@@ -187,6 +188,7 @@ impl ExecutorBuilder {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[must_use]
 pub struct ActionExecutionOutcome {
     pub cache_hit: bool,
     pub exit_code: i32,
@@ -1265,14 +1267,7 @@ pub fn resolve_spawn_env(
 /// `ShellEscaper.escape`: safe characters are ASCII alphanumerics and `@%-_+:,./`; `~` is safe
 /// except as the first character. `=` is not safe.
 fn shell_quote(s: &str) -> String {
-    let safe = |c: char| c.is_ascii_alphanumeric() || "@%-_+:,./".contains(c);
-    if s.is_empty() {
-        return "''".to_string();
-    }
-    if s.chars().all(safe) || (!s.starts_with('~') && s.chars().all(|c| safe(c) || c == '~')) {
-        return s.to_string();
-    }
-    format!("'{}'", s.replace('\'', "'\\''"))
+    zel_util::shell_escaper::escape_string(s)
 }
 
 /// Locates `name = "<target>"` in the package's BUILD file and returns Bazel's
