@@ -3211,7 +3211,10 @@ impl BuildObserver {
             let now_ms = zel_events::now_millis();
             for (r, memory_kb) in &rows {
                 let mut wm = Msg::new("build_event_stream.BuildMetrics.WorkerMetrics");
-                wm.set_uint("worker_ids", r.worker_id);
+                // Repeated: one id per `WorkerProxy` of a multiplex process.
+                for id in &r.worker_ids {
+                    wm.set_uint("worker_ids", *id);
+                }
                 wm.set_uint("process_id", r.pid as u64);
                 wm.set_str("mnemonic", r.mnemonic.clone());
                 wm.set_bool("is_multiplex", r.multiplex);
