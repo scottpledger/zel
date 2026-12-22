@@ -545,7 +545,7 @@ fn java_exec_info(st: &Arc<CtxState>, toolchain: &Value, workers: bool, jdeps: O
             }
         }
     }
-    let inmemory = st.cfg.options.get("experimental_inmemory_jdeps_files").is_none_or(|v| v == "true" || v == "1");
+    let inmemory = st.cfg.bool_option("experimental_inmemory_jdeps_files", true);
     if let (true, Some(d)) = (inmemory, jdeps) {
         m.insert("internal-inline-outputs".to_string(), d.exec_path.path_string().to_string());
     }
