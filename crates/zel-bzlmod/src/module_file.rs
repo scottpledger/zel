@@ -2069,7 +2069,10 @@ fn add_override(
     module_name: String,
     o: ModuleOverride,
 ) -> Result<Value, StarlarkError> {
-    if !s.opts_key.is_root() {
+    // `ModuleThreadContext.addOverride`: with `--ignore_dev_dependency` the root module's
+    // overrides are dropped too (command-line overrides are added separately); other modules'
+    // overrides never apply.
+    if !s.opts_key.is_root() || s.ignore_dev_deps {
         return Ok(Value::None);
     }
     if s.overrides.iter().any(|(n, _)| *n == module_name) {
@@ -2258,17 +2261,26 @@ local_path_override(module_name = "devonly", path = "../x")
     }
 
     #[test]
-    fn overrides_depend_on_root_not_ignore_dev_deps() {
+    fn overrides_apply_only_to_the_root_unless_dev_deps_are_ignored() {
         let single = "module(name='foo')\nlocal_path_override(module_name='x', path='a')";
         let duplicate = format!("{single}\nlocal_path_override(module_name='x', path='b')");
 
         let mut root = opts(true);
-        root.ignore_dev_deps = true;
+        root.ignore_dev_deps = false;
         assert_eq!(eval_module_file(single, root).unwrap().overrides.len(), 1);
         let mut root = opts(true);
-        root.ignore_dev_deps = true;
+        root.ignore_dev_deps = false;
         let error = eval_module_file(&duplicate, root).unwrap_err();
         assert!(error.contains("multiple overrides for dep x"), "{error}");
+
+        // `--ignore_dev_dependency` drops the root module's overrides (and so skips the duplicate
+        // check), as `ModuleThreadContext.addOverride` does.
+        let mut root = opts(true);
+        root.ignore_dev_deps = true;
+        assert!(eval_module_file(&duplicate, root)
+            .unwrap()
+            .overrides
+            .is_empty());
 
         let mut non_root = opts(false);
         non_root.ignore_dev_deps = false;

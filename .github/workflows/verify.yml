@@ -37,7 +37,7 @@ jobs:
       - name: Miri zel-starlark value types
         env:
           MIRIFLAGS: -Zmiri-disable-isolation -Zmiri-ignore-leaks
-        run: cargo miri test -p zel-starlark --lib types::
+        run: cargo miri test -p zel-starlark --lib "types::"
       - name: Miri zel-vfs
         env:
           MIRIFLAGS: -Zmiri-disable-isolation -Zmiri-ignore-leaks
