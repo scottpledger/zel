@@ -17516,9 +17516,7 @@ Category rule: `src/test/` unit, integration, shell, Python, native, and test-su
 - Zel counterpart: `/workspace/zel-cursor/crates/zel-server/src/lib.rs`
 - Verdict: partial
 - Differences:
-  - [P2] Bazel writes `$OUTPUT_BASE/command.log` only when the command option `--write_command_log` is set (default false). The startup option is ignored, and each command deletes an existing `command.log` first, so `bazel --write_command_log info command_log` leaves that path absent. Zel writes the file unless a startup argument is exactly `--nowrite_command_log` or `--write_command_log=false`. The command option is not consulted, a preexisting file is not removed when writing is skipped, and `zel --write_command_log info command_log` creates `command.log`.
   - [P2] With the command option set, Bazel copies stdout and stderr into `command.log` in emission order, and the batch and client-server tests `diff` that file against the merged terminal capture after stripping client-only lines. Zel writes the stderr buffer followed by the stdout buffer in one shot at the end (`/workspace/zel-cursor/crates/zel-exec/src/layout.rs`). These `info` runs usually have empty server stderr, so that `diff` can still match. Any server stderr is placed before stdout instead of in the order the shell captured.
-  - [P2] `bazel --batch info --write_command_log --logging 6` requires the file named by `server_log:` to contain exactly one line ending in `Log level: FINEST` (`--logging 6` is `Level.FINEST`, logged once when the level changes). Zel parses `--logging` and does not apply it. Its `java.log` records lines such as `I Command: info exit_code=0`, appended after `info` has already printed `server_log`, and never `Log level: FINEST`.
 
 ### `src/test/shell/integration/bazel_java_test.sh`
 - Bazel lines: 435

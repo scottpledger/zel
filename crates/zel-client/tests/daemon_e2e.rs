@@ -897,12 +897,39 @@ fn default_jvm_out_is_truncated_on_server_restart() {
 }
 
 #[test]
-fn command_log_is_written_by_the_server_command() {
+fn command_log_is_opt_in_and_the_startup_option_is_ignored() {
     let e = Env::new("cmdlog");
-    let o = e.run(&[], &["version"]);
+    let o = e.run(&[], &["version", "--write_command_log"]);
     assert_eq!(o.status.code(), Some(0), "{}", s(&o.stderr));
     let log = fs::read_to_string(e.ob.join("command.log")).unwrap();
     assert!(log.contains("Build label:"), "{log}");
+
+    // Bazel 9: the command log is opt-in, and the next command removes the previous one.
+    let o = e.run(&[], &["version"]);
+    assert_eq!(o.status.code(), Some(0), "{}", s(&o.stderr));
+    assert!(!e.ob.join("command.log").exists());
+
+    // The deprecated startup option is accepted and ignored.
+    let o = e.run(&["--write_command_log"], &["version"]);
+    assert_eq!(o.status.code(), Some(0), "{}", s(&o.stderr));
+    assert!(!e.ob.join("command.log").exists());
+}
+
+#[test]
+fn changed_logging_level_is_announced_in_the_server_log() {
+    let e = Env::new("log-level");
+    let o = e.run(&[], &["version", "--logging=6"]);
+    assert_eq!(o.status.code(), Some(0), "{}", s(&o.stderr));
+    let log = fs::read_to_string(e.ob.join("java.log")).unwrap();
+    assert_eq!(log.matches("Log level: FINEST").count(), 1, "{log}");
+    // The same level again is not announced twice; a new level is.
+    let o = e.run(&[], &["version", "--logging=6"]);
+    assert_eq!(o.status.code(), Some(0), "{}", s(&o.stderr));
+    let o = e.run(&[], &["version", "--logging=2"]);
+    assert_eq!(o.status.code(), Some(0), "{}", s(&o.stderr));
+    let log = fs::read_to_string(e.ob.join("java.log")).unwrap();
+    assert_eq!(log.matches("Log level: FINEST").count(), 1, "{log}");
+    assert_eq!(log.matches("Log level: WARNING").count(), 1, "{log}");
 }
 
 #[test]

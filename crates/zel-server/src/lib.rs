@@ -339,15 +339,19 @@ pub struct ServerRuntime {
     pub(crate) thread_dumper: introspection::ThreadDumper,
     /// Most recent `UpdateTerminalSize` applied by the daemon.
     pub last_terminal_size: Mutex<Option<TerminalSizeUpdate>>,
+    /// `DebugLoggerConfigurator.currentVerbosityLevel`: the `--logging` level (0..=6) the server
+    /// log was last configured to, `None` until the first command.
+    pub log_verbosity: Mutex<Option<u8>>,
     /// Skyframe's in-memory action nodes: the configuration fingerprint of the last execution
     /// phase and the outputs of the actions that completed under it (such actions are not
     /// re-evaluated, so they do not count in the `INFO: N processes` summary).
     pub(crate) eval_memo: Mutex<(String, std::collections::HashSet<String>, bool)>,
 }
 
-/// `clean` does not write a command log (otherwise it could not delete the output base), and
-/// `--nowrite_command_log` disables it.
-fn command_log_enabled(startup: &[String], command: &str) -> bool {
+/// Whether the command does output base bookkeeping (the server log and `command.log`'s
+/// directory layout). `clean` does not (otherwise it could not delete the output base), and the
+/// client's `--nowrite_command_log` (sent with its own `shutdown`) disables it.
+fn output_base_bookkeeping_enabled(startup: &[String], command: &str) -> bool {
     !startup.iter().any(|o| {
         o == "--nowrite_command_log"
             || matches!(
@@ -355,6 +359,31 @@ fn command_log_enabled(startup: &[String], command: &str) -> bool {
                 Some("false" | "0" | "no" | "f" | "n")
             )
     }) && command != "clean"
+}
+
+/// `CommandLogModule.getOutputListener`: `command.log` is written only for the command option
+/// `--write_command_log` (default false in Bazel 9), never for `clean`. The deprecated startup
+/// option of the same name is accepted by the client and ignored by the server.
+fn command_log_enabled(parsed: Option<&ParsedCommandOptions>, command: &str) -> bool {
+    command != "clean"
+        && parsed
+            .and_then(|p| p.get_bool("write_command_log"))
+            .unwrap_or(false)
+}
+
+/// `Converters.LogLevelConverter.LEVELS`.
+const LOG_LEVELS: [&str; 7] = [
+    "OFF", "SEVERE", "WARNING", "INFO", "FINE", "FINER", "FINEST",
+];
+
+/// The `--logging` level of a command (default 3 = `INFO`).
+fn logging_level(parsed: Option<&ParsedCommandOptions>) -> u8 {
+    parsed
+        .and_then(|p| p.parsed_options.get("logging"))
+        .and_then(|d| d.raw_values.last())
+        .and_then(|v| v.parse::<u8>().ok())
+        .filter(|l| usize::from(*l) < LOG_LEVELS.len())
+        .unwrap_or(3)
 }
 
 thread_local! {
@@ -631,6 +660,7 @@ impl ServerRuntime {
             focus_state: Mutex::new(introspection::FocusState::default()),
             thread_dumper: introspection::ThreadDumper::new(),
             last_terminal_size: Mutex::new(None),
+            log_verbosity: Mutex::new(None),
             eval_memo: Mutex::new((String::new(), Default::default(), false)),
         }
     }
@@ -878,9 +908,39 @@ impl ServerRuntime {
             .invocation_policy
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = req.invocation_policy.clone();
-        if command_log_enabled(&startup, command) {
-            let ob = std::path::Path::new(self.dirs.output_base.path_string());
-            live::start_command_log(&ob.join("command.log"));
+        let parsed_for_logs =
+            ParsedCommandOptions::parse_for_command_best_effort(command, cmd_args);
+        let write_command_log = command_log_enabled(Some(&parsed_for_logs), command);
+        let ob_for_logs = std::path::Path::new(self.dirs.output_base.path_string());
+        if write_command_log {
+            live::start_command_log(&ob_for_logs.join("command.log"));
+        } else {
+            // `CommandLogModule` deletes the previous command's log before every command.
+            let _ = std::fs::remove_file(ob_for_logs.join("command.log"));
+        }
+        // `DebugLoggerConfigurator.setupLogging`: a changed `--logging` level is announced in
+        // the server log.
+        let level = logging_level(Some(&parsed_for_logs));
+        {
+            let mut current = self
+                .log_verbosity
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if *current != Some(level) {
+                *current = Some(level);
+                if output_base_bookkeeping_enabled(&startup, command) {
+                    let _ = zel_exec::layout::ensure_output_base_layout(
+                        ob_for_logs,
+                        Some(std::path::Path::new(self.dirs.install_base.path_string())),
+                    );
+                    let _ = zel_exec::layout::append_server_log(
+                        ob_for_logs,
+                        self.server_pid,
+                        zel_exec::layout::server_start_secs(),
+                        &format!("I Log level: {}", LOG_LEVELS[usize::from(level)]),
+                    );
+                }
+            }
         }
         match zel_exec::digest::digest_function_from_startup_options(&startup) {
             Ok(f) => {
@@ -1325,13 +1385,13 @@ impl ServerRuntime {
             stdout = merged;
         }
 
-        // Output base bookkeeping: `command.log` (output of the last command) and the server log
-        // analog of `java.log`.
-        // `clean` does not write a command log (otherwise it could not delete the output base),
-        // and `--nowrite_command_log` disables it.
-        let write_command_log = command_log_enabled(&startup, command);
-        if write_command_log {
-            let ob = std::path::Path::new(self.dirs.output_base.path_string());
+        // Output base bookkeeping: `command.log` (output of the last command, only with
+        // `--write_command_log`) and the server log analog of `java.log`.
+        // `clean` does neither (otherwise it could not delete the output base), and the
+        // client's `--nowrite_command_log` (its own `shutdown`) disables both.
+        let ob = std::path::Path::new(self.dirs.output_base.path_string());
+        let bookkeeping = output_base_bookkeeping_enabled(&startup, command);
+        if write_command_log && bookkeeping {
             let _ = zel_exec::layout::ensure_output_base_layout(
                 ob,
                 Some(std::path::Path::new(self.dirs.install_base.path_string())),
@@ -1344,6 +1404,12 @@ impl ServerRuntime {
                 log_err.extend_from_slice(&stderr);
                 let _ = zel_exec::layout::write_command_log(ob, &log_out, &log_err);
             }
+        }
+        if bookkeeping {
+            let _ = zel_exec::layout::ensure_output_base_layout(
+                ob,
+                Some(std::path::Path::new(self.dirs.install_base.path_string())),
+            );
             let _ = zel_exec::layout::append_server_log(
                 ob,
                 self.server_pid,
