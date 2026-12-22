@@ -130,8 +130,12 @@ chmod +x "${SRC}/io_bazel/src/bazel" "${SRC}/io_bazel/src/test/shell/bin/bazel"
 
 pass=0; xfail=0; failed=0
 SHARD_MAP="$(shard_map)"
-while IFS=$'\t' read -r expect path func; do
+# The table is read on fd 3 and every child gets /dev/null as stdin: a test (or zel) that reads
+# stdin would otherwise swallow the rest of cases.tsv and silently end the loop early.
+rows_seen=0
+while IFS=$'\t' read -r expect path func <&3; do
   [[ -z "${expect}" || "${expect}" == \#* ]] && continue
+  rows_seen=$((rows_seen + 1))
   id="${path##*/}: ${func}"
   # Shards own whole test files (see shard_map), decided before --filter so the split is the
   # same for every shard whatever the filter.
@@ -143,7 +147,7 @@ while IFS=$'\t' read -r expect path func; do
     RUNFILES_DIR="${SRC}" TEST_SRCDIR="${SRC}" TEST_TMPDIR="${tdir}/tmp" \
     TEST_UNDECLARED_OUTPUTS_DIR="${tdir}/undeclared" TEST_WORKSPACE=_main \
     TESTBRIDGE_TEST_ONLY="${func}" PRODUCT_NAME=bazel BASH_ENV="${SRC}/preload.bash" \
-    bash "${SRC}/io_bazel/${path}" 2>&1)"
+    bash "${SRC}/io_bazel/${path}" </dev/null 2>&1)"
   rc=$?
   if [[ "${expect}" == xfail ]]; then
     if [[ ${rc} -ne 0 ]]; then echo "XFAIL: ${id}"; xfail=$((xfail + 1))
@@ -159,8 +163,13 @@ while IFS=$'\t' read -r expect path func; do
   # Stop the server the test started (workspace and startup flags come from the test's bazelrc).
   if [[ -d "${tdir}/tmp/workspace" ]]; then
     (cd "${tdir}/tmp/workspace" && TEST_TMPDIR="${tdir}/tmp" "${ZEL}" --nohome_rc --nosystem_rc \
-      --bazelrc="${tdir}/tmp/bazelrc" shutdown >/dev/null 2>&1) || true
+      --bazelrc="${tdir}/tmp/bazelrc" shutdown </dev/null >/dev/null 2>&1) || true
   fi
-done < "${HERE}/cases.tsv"
+done 3< "${HERE}/cases.tsv"
+rows_total="$(grep -v '^#' "${HERE}/cases.tsv" | awk -F'\t' 'NF>=3' | wc -l | tr -d ' ')"
+if [[ "${rows_seen}" != "${rows_total}" ]]; then
+  echo "upstream shell parity: read ${rows_seen} of ${rows_total} table rows (the table was cut short)" >&2
+  exit 3
+fi
 echo "upstream shell parity: ${pass} passed, ${xfail} xfail, ${failed} failed"
 [[ ${failed} -eq 0 ]]
