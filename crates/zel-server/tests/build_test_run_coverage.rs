@@ -4116,3 +4116,71 @@ fn use_repo_rule_defined_in_its_own_repo_reports_circular_definition() {
         res.err
     );
 }
+
+#[test]
+fn starlark_flag_test_canary_marks_print_in_build_bzl_rule_and_aspect() {
+    let w = make_ws("flag-canary");
+    w.write("MODULE.bazel", "module(name = \"w\")\n");
+    w.write(
+        "p/BUILD",
+        "print(\"In BUILD: \")\nload(\":t.bzl\", \"macro\", \"some_rule\")\nmacro()\nsome_rule(name = \"r\")\n",
+    );
+    w.write(
+        "p/t.bzl",
+        r#"
+print("In bzl: ")
+def macro():
+    print("In macro: ")
+def _impl(ctx):
+    print("In rule: ")
+some_rule = rule(implementation = _impl)
+def _aspect_impl(target, ctx):
+    print("In aspect: ")
+    return []
+some_aspect = aspect(implementation = _aspect_impl)
+"#,
+    );
+    let plain = w.run(&["build", "//p:r", "--aspects", "p/t.bzl%some_aspect"]);
+    assert_eq!(plain.code, 0, "{}", plain.err);
+    for what in [
+        "In BUILD: ",
+        "In bzl: ",
+        "In macro: ",
+        "In rule: ",
+        "In aspect: ",
+    ] {
+        assert!(
+            plain.err.contains(&format!("{what}\n")),
+            "{what}: {}",
+            plain.err
+        );
+    }
+    assert!(
+        !plain.err.contains("<== Starlark flag test ==>"),
+        "{}",
+        plain.err
+    );
+    let marked = w.run(&[
+        "build",
+        "//p:r",
+        "--aspects",
+        "p/t.bzl%some_aspect",
+        "--internal_starlark_flag_test_canary",
+    ]);
+    assert_eq!(marked.code, 0, "{}", marked.err);
+    for what in [
+        "In BUILD: ",
+        "In bzl: ",
+        "In macro: ",
+        "In rule: ",
+        "In aspect: ",
+    ] {
+        assert!(
+            marked
+                .err
+                .contains(&format!("{what}<== Starlark flag test ==>")),
+            "{what}: {}",
+            marked.err
+        );
+    }
+}

@@ -712,12 +712,8 @@ xfail	src/test/shell/integration/dump_test.sh	test_memory_needle
 xfail	src/test/shell/integration/dump_test.sh	test_memory_transitive
 # Expected regexp 'ACTION_EXECUTION:.*actionLookupKey.*label=//a:g' not found in '<path> Copied '<path> to '<pat
 xfail	src/test/shell/integration/dump_test.sh	test_memory_after_build
-# Starlark flags are not propagating to BUILD file evaluation.
-xfail	src/test/shell/integration/starlark_flag_test.sh	test_build_file
-# Did not find .bzl print output.
-xfail	src/test/shell/integration/starlark_flag_test.sh	test_bzl_file_and_macro
-# Starlark flags are not propagating to rule implementation function evaluation.
-xfail	src/test/shell/integration/starlark_flag_test.sh	test_rule
-# ERROR: Failed to load aspect 'test_aspect/test.bzl%some_aspect': com.google.devtools.build.lib.packages.BuildF
-xfail	src/test/shell/integration/starlark_flag_test.sh	test_aspect
+pass	src/test/shell/integration/starlark_flag_test.sh	test_build_file
+pass	src/test/shell/integration/starlark_flag_test.sh	test_bzl_file_and_macro
+pass	src/test/shell/integration/starlark_flag_test.sh	test_rule
+pass	src/test/shell/integration/starlark_flag_test.sh	test_aspect
 pass	src/test/shell/integration/starlark_flag_test.sh	test_nested_set_depth

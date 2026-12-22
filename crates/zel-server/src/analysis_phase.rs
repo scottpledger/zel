@@ -367,6 +367,23 @@ impl ServerRuntime {
 
     /// Parses a label-valued option (`--platforms=//:p`, `--host_platform=@x//:y`) into canonical
     /// form using the main repository's mapping.
+    /// `BuildView`: "legacy" `--aspects` values (not starting with `//` or `@`) are
+    /// workspace-root-relative file paths, not labels relative to the working directory.
+    pub(crate) fn aspect_file_label(file: &str) -> String {
+        if file.starts_with("//") || file.starts_with('@') {
+            return file.to_string();
+        }
+        let path = file.strip_prefix('/').unwrap_or(file);
+        let mut label = match path.rsplit_once('/') {
+            Some((dir, base)) => format!("//{dir}:{base}"),
+            None => format!("//:{path}"),
+        };
+        if !label.ends_with(".bzl") {
+            label.push_str(".bzl");
+        }
+        label
+    }
+
     pub(crate) fn canonical_option_label(
         loader: &Arc<PackageLoader>,
         raw: &str,
@@ -414,9 +431,18 @@ impl ServerRuntime {
         }
         if let Ok(pkg) = loader.load_package(label.package_identifier()) {
             if let Err(msg) = pkg.get_target(label.name(), &*loader.config().lookup.fs) {
-                return Err(format!(
-                    "com.google.devtools.build.lib.packages.NoSuchTargetException: {msg}"
-                ));
+                // A `.bzl` file does not need to be an exported target to be loaded.
+                let is_file = pkg
+                    .build_file
+                    .parent_directory()
+                    .map(|dir| dir.get_relative_str(label.name()))
+                    .and_then(|path| loader.config().lookup.fs.stat(&path, true).ok())
+                    .is_some_and(|st| !st.is_directory);
+                if !is_file {
+                    return Err(format!(
+                        "com.google.devtools.build.lib.packages.NoSuchTargetException: {msg}"
+                    ));
+                }
             }
         }
         Ok(label)
@@ -1151,6 +1177,8 @@ impl ServerRuntime {
                         "Invalid aspect '{spec}': must be of the form //pkg:file.bzl%aspect_name"
                     )
                 })?;
+                let file = Self::aspect_file_label(file);
+                let file = file.as_str();
                 let label = Self::canonical_option_label(loader, file, &rel)?;
                 loader.load_bzl_export(&label, name)
             })();

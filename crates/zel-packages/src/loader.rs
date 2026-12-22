@@ -241,6 +241,11 @@ struct BzlModule {
     /// Warning events of this module and its transitive loads (e.g. invalid UTF-8), replayed to
     /// every importer, also when the module is served from the cache.
     warnings: Vec<PackageEvent>,
+    /// `print()` output of this module and its transitive loads. Bazel evaluates a `.bzl` file
+    /// once, so the output is reported by the first importer only (it then lives on in that
+    /// package's own events).
+    debug_events: Vec<PackageEvent>,
+    debug_emitted: std::sync::atomic::AtomicBool,
     /// Canonical labels of every module this module loads, directly or transitively.
     transitive_loads: Arc<std::collections::BTreeSet<String>>,
     /// Keeps the module's environment (globals, private functions such as an aspect's
@@ -1796,6 +1801,12 @@ impl PackageLoader {
                         }
                     }
                     sink.lock().unwrap().extend(m.warnings.iter().cloned());
+                    if !m
+                        .debug_emitted
+                        .swap(true, std::sync::atomic::Ordering::SeqCst)
+                    {
+                        sink.lock().unwrap().extend(m.debug_events.iter().cloned());
+                    }
                     {
                         let mut loaded = loaded_modules.lock().unwrap();
                         loaded.insert(label.canonical_form());
@@ -2101,6 +2112,8 @@ impl PackageLoader {
                             digest: [0u8; 32],
                             observed_files: Vec::new(),
                             warnings: Vec::new(),
+                            debug_events: Vec::new(),
+                            debug_emitted: Default::default(),
                             transitive_loads: Default::default(),
                             _module_env: None,
                         })
@@ -3053,6 +3066,12 @@ impl PackageLoader {
                     .filter(|e| e.kind == EventKind::Warning)
                     .cloned()
                     .collect(),
+                debug_events: events
+                    .iter()
+                    .filter(|e| e.kind == EventKind::Debug)
+                    .cloned()
+                    .collect(),
+                debug_emitted: Default::default(),
                 transitive_loads,
                 _module_env: Some(module_env),
             }),
