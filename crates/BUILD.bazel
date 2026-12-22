@@ -243,6 +243,7 @@ rust_library(
         ":zel_options",
         ":zel_starlark",
         ":zel_util",
+        ":zel_vfs",
     ],
 )
 

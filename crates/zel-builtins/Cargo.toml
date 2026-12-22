@@ -11,3 +11,4 @@ workspace = true
 zel-options = { workspace = true }
 zel-starlark = { workspace = true }
 zel-util = { workspace = true }
+zel-vfs = { workspace = true }

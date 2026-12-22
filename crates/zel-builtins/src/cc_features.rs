@@ -149,6 +149,9 @@ pub struct ActionConfig {
 pub enum Chunk {
     Literal(String),
     Var(String),
+    /// `%{path:<relative exec path>}` (`CcToolchainVariables.RelativePathChunk`): expands to the
+    /// normalized path, which Bazel additionally passes through the action's `PathMapper`.
+    RelativePath(String),
 }
 
 /// `CcToolchainFeatures`.
@@ -210,7 +213,24 @@ pub fn parse_chunks(s: &str) -> Res<Vec<Chunk>> {
                             "Invalid toolchain configuration: empty variable name in '{s}'"
                         ));
                     }
-                    out.push(Chunk::Var(name));
+                    if let Some(path) = name.strip_prefix("path:") {
+                        if path.is_empty() {
+                            return err(format!(
+                                "Invalid toolchain configuration: expected path after 'path:' in '{s}'"
+                            ));
+                        }
+                        // `PathFragment.createForOs(path, OS.LINUX)`: exec paths always use '/'.
+                        let frag =
+                            zel_vfs::PathFragment::create_for_os(path, zel_vfs::OsPathPolicy::Unix);
+                        if frag.is_absolute() {
+                            return err(format!(
+                                "Invalid toolchain configuration: expected relative Unix-style path after 'path:' in '{s}'"
+                            ));
+                        }
+                        out.push(Chunk::RelativePath(frag.to_string()));
+                    } else {
+                        out.push(Chunk::Var(name));
+                    }
                     i += 2 + end + 1;
                 }
                 _ => {
@@ -1085,6 +1105,7 @@ impl Scope<'_> {
             match c {
                 Chunk::Literal(l) => s.push_str(l),
                 Chunk::Var(v) => s.push_str(&string_value(v, &self.get(v, path_of)?)?),
+                Chunk::RelativePath(p) => s.push_str(p),
             }
         }
         Ok(s)
@@ -1526,6 +1547,42 @@ mod tests {
             fc.command_line("c-compile", &vars, &|_| None).unwrap(),
             vec!["-O2"]
         );
+    }
+
+    #[test]
+    fn path_prefixed_references_expand_to_the_normalized_exec_path() {
+        // `CcToolchainVariables.StringValueParser`: `%{path:X}` is a `RelativePathChunk`, not a
+        // variable named `path:X` (rules_cc emits it for directory format arguments).
+        let flag = mk_list(vec![Value::String(
+            "-resource-dir=%{path:external/llvm//lib/./clang/23}".into(),
+        )]);
+        let fg = mk_struct(vec![("flags", flag)]);
+        let fs = mk_struct(vec![
+            ("actions", mk_list(vec![Value::String("c-compile".into())])),
+            ("flag_groups", mk_list(vec![fg])),
+        ]);
+        let feat = mk_struct(vec![
+            ("name", Value::String("resource_dir".into())),
+            ("enabled", Value::Bool(true)),
+            ("flag_sets", mk_list(vec![fs])),
+        ]);
+        let tf = Arc::new(ToolchainFeatures::new(&[feat], &[], &[], "", &|_| None).unwrap());
+        let fc = tf
+            .configure(&["c-compile".into(), "resource_dir".into()])
+            .unwrap();
+        assert_eq!(
+            fc.command_line("c-compile", &Variables::default(), &|_| None)
+                .unwrap(),
+            vec!["-resource-dir=external/llvm/lib/clang/23"]
+        );
+        assert!(parse_chunks("%{path:}")
+            .unwrap_err()
+            .0
+            .contains("expected path after 'path:'"));
+        assert!(parse_chunks("%{path:/abs}")
+            .unwrap_err()
+            .0
+            .contains("expected relative Unix-style path"));
     }
 
     #[test]

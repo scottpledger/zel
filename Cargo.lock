@@ -1552,6 +1552,7 @@ dependencies = [
  "zel-options",
  "zel-starlark",
  "zel-util",
+ "zel-vfs",
 ]
 
 [[package]]
