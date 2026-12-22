@@ -114,7 +114,10 @@ pub fn call(rest: &str, pos: Vec<Value>, _kw: Kwargs) -> Result<Value, StarlarkE
     let kwv = |k: &str, i: usize| _kw.get(k).cloned().or_else(|| pos.get(i).cloned());
     let fc_of = |v: Option<Value>| -> Result<Arc<FeatureConfiguration>, StarlarkError> {
         v.and_then(|v| {
-            cc_features::lookup::<FeatureConfiguration>(&v, cc_features::KIND_FEATURE_CONFIGURATION)
+            cc_features::lookup::<FeatureConfiguration>(
+                &v,
+                cc_features::CcHostKind::FeatureConfiguration,
+            )
         })
         .ok_or_else(|| StarlarkError("feature_configuration must be a FeatureConfiguration".into()))
     };

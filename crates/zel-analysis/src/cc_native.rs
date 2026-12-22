@@ -665,7 +665,7 @@ fn cc_attach_grep_includes(
 
 fn cc_create_compile_action(st: &Arc<CtxState>, pos: &[Value], kw: &BTreeMap<String, Value>) -> HostResult {
     let fc = cc_kw(pos, kw, 5, "feature_configuration")
-        .and_then(|v| cc_features::lookup::<FeatureConfiguration>(v, cc_features::KIND_FEATURE_CONFIGURATION))
+        .and_then(|v| cc_features::lookup::<FeatureConfiguration>(v, cc_features::CcHostKind::FeatureConfiguration))
         .ok_or_else(|| StarlarkError("create_cc_compile_action: invalid feature_configuration".into()))?;
     let vars: Arc<Variables> = cc_kw(pos, kw, 100, "compile_build_variables")
         .and_then(cc_features::variables_of)
@@ -797,7 +797,7 @@ fn cc_create_compile_action(st: &Arc<CtxState>, pos: &[Value], kw: &BTreeMap<Str
 
 fn cc_create_compile_action_template(st: &Arc<CtxState>, pos: &[Value], kw: &BTreeMap<String, Value>) -> HostResult {
     let fc = cc_kw(pos, kw, 5, "feature_configuration")
-        .and_then(|v| cc_features::lookup::<FeatureConfiguration>(v, cc_features::KIND_FEATURE_CONFIGURATION))
+        .and_then(|v| cc_features::lookup::<FeatureConfiguration>(v, cc_features::CcHostKind::FeatureConfiguration))
         .ok_or_else(|| StarlarkError("create_cc_compile_action_template: invalid feature_configuration".into()))?;
     let vars: Arc<Variables> = cc_kw(pos, kw, 100, "compile_build_variables")
         .and_then(cc_features::variables_of)
@@ -924,7 +924,7 @@ fn cc_lto_backend_env(
 
 fn cc_create_lto_backend_action(st: &Arc<CtxState>, pos: &[Value], kw: &BTreeMap<String, Value>) -> HostResult {
     let fc = cc_kw(pos, kw, 1, "feature_configuration")
-        .and_then(|v| cc_features::lookup::<FeatureConfiguration>(v, cc_features::KIND_FEATURE_CONFIGURATION))
+        .and_then(|v| cc_features::lookup::<FeatureConfiguration>(v, cc_features::CcHostKind::FeatureConfiguration))
         .ok_or_else(|| StarlarkError("create_lto_backend_action: invalid feature_configuration".into()))?;
     let vars: Arc<Variables> = cc_kw(pos, kw, 2, "build_variables")
         .or_else(|| cc_kw(pos, kw, 3, "build_variables"))
@@ -1011,7 +1011,7 @@ fn cc_create_lto_backend_action(st: &Arc<CtxState>, pos: &[Value], kw: &BTreeMap
 
 fn cc_create_lto_backend_action_template(st: &Arc<CtxState>, pos: &[Value], kw: &BTreeMap<String, Value>) -> HostResult {
     let fc = cc_kw(pos, kw, 1, "feature_configuration")
-        .and_then(|v| cc_features::lookup::<FeatureConfiguration>(v, cc_features::KIND_FEATURE_CONFIGURATION))
+        .and_then(|v| cc_features::lookup::<FeatureConfiguration>(v, cc_features::CcHostKind::FeatureConfiguration))
         .ok_or_else(|| StarlarkError("create_lto_backend_action_template: invalid feature_configuration".into()))?;
     let vars: Arc<Variables> = cc_kw(pos, kw, 2, "build_variables")
         .or_else(|| cc_kw(pos, kw, 3, "build_variables"))
@@ -1097,7 +1097,7 @@ fn cc_get_link_args(pos: &[Value], kw: &BTreeMap<String, Value>) -> HostResult {
         _ => return err("get_link_args: action_name must be a string"),
     };
     let fc = cc_kw(pos, kw, 1, "feature_configuration")
-        .and_then(|v| cc_features::lookup::<FeatureConfiguration>(v, cc_features::KIND_FEATURE_CONFIGURATION))
+        .and_then(|v| cc_features::lookup::<FeatureConfiguration>(v, cc_features::CcHostKind::FeatureConfiguration))
         .ok_or_else(|| StarlarkError("get_link_args: invalid feature_configuration".into()))?;
     let vars: Arc<Variables> = cc_kw(pos, kw, 2, "build_variables")
         .and_then(cc_features::variables_of)
@@ -1712,7 +1712,7 @@ mod cc_native_tests {
         let fc = tf
             .configure(&tf.default_features_and_action_configs())
             .unwrap();
-        let fc_val = cc_features::register(cc_features::KIND_FEATURE_CONFIGURATION, fc);
+        let fc_val = cc_features::register(cc_features::CcHostKind::FeatureConfiguration, fc);
 
         // 1. Standard rules_cc link: `linker_param_file = "LINKER_PARAM_FILE_PLACEHOLDER"` + `GCC_QUOTED`.
         let vars_placeholder = cc_features::make_variables(
@@ -1766,7 +1766,7 @@ mod cc_native_tests {
         let no_pf_fc = no_pf_tf
             .configure(&no_pf_tf.default_features_and_action_configs())
             .unwrap();
-        let no_pf_fc_val = cc_features::register(cc_features::KIND_FEATURE_CONFIGURATION, no_pf_fc);
+        let no_pf_fc_val = cc_features::register(cc_features::CcHostKind::FeatureConfiguration, no_pf_fc);
         let res_no_pf = cc_get_link_args(
             &[],
             &BTreeMap::from([
@@ -1816,7 +1816,7 @@ mod cc_native_tests {
         let lit_fc = lit_tf
             .configure(&lit_tf.default_features_and_action_configs())
             .unwrap();
-        let lit_fc_val = cc_features::register(cc_features::KIND_FEATURE_CONFIGURATION, lit_fc);
+        let lit_fc_val = cc_features::register(cc_features::CcHostKind::FeatureConfiguration, lit_fc);
         let parent_vars = cc_features::variables_of(&vars_placeholder).unwrap();
         let cleared_vars = cc_features::make_variables(
             Some(parent_vars),
@@ -2004,11 +2004,11 @@ mod cc_native_tests {
         let mut with_pf = tf.default_features_and_action_configs();
         with_pf.push("compiler_param_file".into());
         let fc_pf = cc_features::register(
-            cc_features::KIND_FEATURE_CONFIGURATION,
+            cc_features::CcHostKind::FeatureConfiguration,
             tf.configure(&with_pf).unwrap(),
         );
         let fc_no_pf = cc_features::register(
-            cc_features::KIND_FEATURE_CONFIGURATION,
+            cc_features::CcHostKind::FeatureConfiguration,
             tf.configure(&tf.default_features_and_action_configs()).unwrap(),
         );
         let vars = cc_features::make_variables(None, BTreeMap::new());
@@ -2741,7 +2741,7 @@ mod cc_native_tests {
         ]);
         let tf = Arc::new(ToolchainFeatures::new(&[], &[compile_ac], &[], "", &|_| None).unwrap());
         let fc = cc_features::register(
-            cc_features::KIND_FEATURE_CONFIGURATION,
+            cc_features::CcHostKind::FeatureConfiguration,
             tf.configure(&tf.default_features_and_action_configs()).unwrap(),
         );
         let vars = cc_features::make_variables(None, BTreeMap::new());
@@ -2826,7 +2826,7 @@ mod cc_native_tests {
                 .unwrap(),
         );
         let fc = cc_features::register(
-            cc_features::KIND_FEATURE_CONFIGURATION,
+            cc_features::CcHostKind::FeatureConfiguration,
             tf.configure(&tf.default_features_and_action_configs()).unwrap(),
         );
         let vars = cc_features::make_variables(None, BTreeMap::new());
