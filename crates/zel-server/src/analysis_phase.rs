@@ -403,7 +403,7 @@ impl ServerRuntime {
         let Some((file, _)) = spec.rsplit_once('%') else {
             return false;
         };
-        Self::canonical_bzl_option_label(loader, file, relative_dir)
+        Self::canonical_bzl_option_label(loader, &Self::aspect_file_label(file), relative_dir)
             .map(|l| {
                 err.lines().last()
                     == Some(format!("cannot load '{}': no such file", l.canonical_form()).as_str())
@@ -1239,8 +1239,19 @@ impl ServerRuntime {
                     if e.contains("no such target")
                         || Self::is_missing_top_level_bzl(loader, &spec, &rel, &e) =>
                 {
-                    let file = spec.rsplit_once('%').map(|(f, _)| f).unwrap_or(&spec);
-                    let all = aspect_specs.join(", ");
+                    // Bazel reports the converted label of a legacy `--aspects` path.
+                    let file = spec
+                        .rsplit_once('%')
+                        .map(|(f, _)| Self::aspect_file_label(f))
+                        .unwrap_or_else(|| spec.clone());
+                    let all = aspect_specs
+                        .iter()
+                        .map(|s| match s.rsplit_once('%') {
+                            Some((f, name)) => format!("{}%{name}", Self::aspect_file_label(f)),
+                            None => s.clone(),
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ");
                     let on = roots
                         .first()
                         .map(|r| r.label().canonical_form())

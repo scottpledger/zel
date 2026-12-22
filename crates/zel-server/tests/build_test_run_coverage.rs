@@ -4216,3 +4216,20 @@ some_aspect = aspect(implementation = _aspect_impl)
         );
     }
 }
+
+#[test]
+fn legacy_aspect_path_to_missing_bzl_reports_missing_file() {
+    let w = make_ws("legacy-aspect-missing");
+    w.write(
+        "pkg/BUILD",
+        "genrule(name = \"g\", outs = [\"o\"], cmd = \"touch $@\")\n",
+    );
+    w.write("sub/dir/BUILD", "\n");
+    let r = w.run(&["build", "--aspects=sub/dir/x.bzl%y", "//pkg:g"]);
+    assert_eq!(r.code, 1, "{}", r.err);
+    assert!(
+        r.err.contains("ERROR: Analysis of aspects '[//sub/dir:x.bzl%y] with parameters {} on //pkg:g' failed; build aborted: cannot load '//sub/dir:x.bzl': no such file"),
+        "{}",
+        r.err
+    );
+}
