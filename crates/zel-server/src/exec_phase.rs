@@ -2617,6 +2617,41 @@ pub(crate) fn runfiles_entries(ct: &ConfiguredTarget, workspace: &str) -> BTreeM
 }
 
 /// Exec paths of unresolved symlink artifacts present in `ct`'s runfiles.
+/// Paths, as the execution log records them, of the runfiles-tree entries that are unresolved
+/// symlinks: `<exe>.runfiles/<runfiles path>` for every entry whose source is one, including the
+/// `<workspace>/external/<repo>/...` aliases of `--legacy_external_runfiles`.
+fn logged_unresolved_symlink_inputs(
+    exe_exec_path: &str,
+    workspace_name: &str,
+    legacy_external_runfiles: bool,
+    entries: &BTreeMap<String, String>,
+    unresolved: &BTreeSet<String>,
+) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    for (path, source) in entries {
+        if !unresolved.contains(source.as_str()) {
+            continue;
+        }
+        out.insert(format!("{exe_exec_path}.runfiles/{path}"));
+        // Same aliasing as `resolve_manifest_entries_with`.
+        if legacy_external_runfiles
+            && !workspace_name.is_empty()
+            && !path.starts_with(&format!("{workspace_name}/"))
+            && !path.starts_with('_')
+        {
+            if let Some((repo, rest)) = path.split_once('/') {
+                let alias = format!("{workspace_name}/external/{repo}/{rest}");
+                // An entry already mapped at the alias path wins (`or_insert`), so it stays a
+                // regular file.
+                if !entries.contains_key(&alias) {
+                    out.insert(format!("{exe_exec_path}.runfiles/{alias}"));
+                }
+            }
+        }
+    }
+    out
+}
+
 pub(crate) fn runfiles_unresolved_symlinks(ct: &ConfiguredTarget) -> BTreeSet<String> {
     if let Some(rs) = &ct.runfiles_support {
         return rs.runfiles.unresolved_symlink_exec_paths();
@@ -3109,7 +3144,7 @@ pub(crate) struct TestPhaseInput<'a> {
     pub parsed: &'a ParsedCommandOptions,
     pub execroot: &'a PathFragment,
     pub testlogs_dir: &'a PathFragment,
-    /// `PathPrettyPrinter` links (`BlazeRuntime::pretty_path_links`): empty when paths are printed as-is.
+    /// `PathPrettyPrinter` links (`ServerRuntime::pretty_path_links`): empty when paths are printed as-is.
     pub pretty_links: &'a [(String, String)],
     pub output_base: &'a PathFragment,
     pub workspace_dir: &'a PathFragment,
@@ -3704,7 +3739,7 @@ pub(crate) fn run_tests(
                     .as_ref()
                     .map(|r| r.repo_mapping.clone())
                     .unwrap_or_default(),
-                unresolved_symlink_paths: unresolved_symlinks,
+                unresolved_symlink_paths: unresolved_symlinks.clone(),
             };
             if let Err(e) = build_runfiles_tree(
                 &execroot,
@@ -3846,6 +3881,15 @@ pub(crate) fn run_tests(
             }),
             check_sharding_support: opt_bool(parsed, "incompatible_check_sharding_support", true),
             test_runner_fail_fast: opt_bool(parsed, "test_runner_fail_fast", false),
+            // Unresolved symlinks inside the runfiles tree are logged as links, under their
+            // runfiles path.
+            unresolved_symlink_inputs: logged_unresolved_symlink_inputs(
+                exe.exec_path.path_string(),
+                input.workspace_name,
+                opt_bool(parsed, "legacy_external_runfiles", false),
+                &entries_map,
+                &unresolved_symlinks,
+            ),
         };
         let mut fp = zel_util::Fingerprint::new();
         fp.add_str(&label);
@@ -5671,6 +5715,47 @@ fn reaggregate_runs_per_test_detects_flakes(spec: &TestSpec, r: &mut TestResult)
 #[cfg(test)]
 mod tests {
     #[test]
+    fn unresolved_symlink_runfiles_are_logged_under_the_tree() {
+        let entries: BTreeMap<String, String> = [
+            ("_main/pkg/link".to_string(), "pkg/link".to_string()),
+            ("_main/pkg/file".to_string(), "pkg/file".to_string()),
+        ]
+        .into();
+        let unresolved: BTreeSet<String> = ["pkg/link".to_string()].into();
+        let got =
+            super::logged_unresolved_symlink_inputs("bin/t", "_main", false, &entries, &unresolved);
+        assert_eq!(
+            got.into_iter().collect::<Vec<_>>(),
+            vec!["bin/t.runfiles/_main/pkg/link".to_string()]
+        );
+        // With legacy external runfiles an external entry is also listed at its alias.
+        let ext: BTreeMap<String, String> = [(
+            "repo/x/link".to_string(),
+            "external/repo/x/link".to_string(),
+        )]
+        .into();
+        let unresolved: BTreeSet<String> = ["external/repo/x/link".to_string()].into();
+        let got =
+            super::logged_unresolved_symlink_inputs("bin/t", "_main", true, &ext, &unresolved);
+        assert_eq!(
+            got.into_iter().collect::<Vec<_>>(),
+            vec![
+                "bin/t.runfiles/_main/external/repo/x/link".to_string(),
+                "bin/t.runfiles/repo/x/link".to_string()
+            ]
+        );
+        // ...unless a regular entry already occupies the alias.
+        let mut shadowed = ext;
+        shadowed.insert("_main/external/repo/x/link".into(), "other".into());
+        let got =
+            super::logged_unresolved_symlink_inputs("bin/t", "_main", true, &shadowed, &unresolved);
+        assert_eq!(
+            got.into_iter().collect::<Vec<_>>(),
+            vec!["bin/t.runfiles/repo/x/link".to_string()]
+        );
+    }
+
+    #[test]
     fn worker_memory_and_recency_segment() {
         let f = super::format_worker_memory_and_recency;
         assert_eq!(f(300 * 1024 + 5, 59_999, 0), "300MB, last action 59s ago, ");
@@ -5868,6 +5953,7 @@ mod tests {
             test_tmpdir: None,
             check_sharding_support: false,
             test_runner_fail_fast: false,
+            unresolved_symlink_inputs: Default::default(),
         };
         let att = |run, shard, exit_code| AttemptResult {
             shard,

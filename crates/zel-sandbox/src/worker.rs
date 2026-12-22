@@ -742,25 +742,7 @@ pub fn parse_json(s: &str) -> Result<Json, String> {
 const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
 pub fn base64_encode(data: &[u8]) -> String {
-    let mut o = String::new();
-    for ch in data.chunks(3) {
-        let n = ((ch[0] as u32) << 16)
-            | ((*ch.get(1).unwrap_or(&0) as u32) << 8)
-            | (*ch.get(2).unwrap_or(&0) as u32);
-        o.push(B64[(n >> 18) as usize & 63] as char);
-        o.push(B64[(n >> 12) as usize & 63] as char);
-        o.push(if ch.len() > 1 {
-            B64[(n >> 6) as usize & 63] as char
-        } else {
-            '='
-        });
-        o.push(if ch.len() > 2 {
-            B64[n as usize & 63] as char
-        } else {
-            '='
-        });
-    }
-    o
+    zel_util::base64_encode(data)
 }
 
 pub fn base64_decode(s: &str) -> Option<Vec<u8>> {

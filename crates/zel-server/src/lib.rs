@@ -284,7 +284,8 @@ pub struct TerminalSizeUpdate {
     pub ui_width: Option<usize>,
 }
 
-pub struct BlazeRuntime {
+/// The server runtime (Bazel `BlazeRuntime.java`).
+pub struct ServerRuntime {
     pub dirs: ServerDirectories,
     pub fs: Arc<dyn FileSystem>,
     /// Persistent incremental graph: package loading is memoized across commands and
@@ -319,6 +320,9 @@ pub struct BlazeRuntime {
     /// `label@config` -> (rule class, action count) of every analyzed configured target, for
     /// `dump --rules`. Cleared whenever the analysis cache is invalidated.
     pub(crate) rule_action_counts: Mutex<BTreeMap<String, (String, usize)>>,
+    /// `label@config%aspect` -> (aspect name, action count) of every aspect-decorated configured
+    /// target analyzed so far, for the ASPECT table of `dump --rules`.
+    pub(crate) aspect_action_counts: Mutex<BTreeMap<String, (String, usize)>>,
     /// Output directory name (`BuildConfigurationValue.getOutputDirectoryName`) of the most
     /// recently analyzed top-level configured target per label, for `mobile-install`.
     pub(crate) top_level_output_dirs: Mutex<BTreeMap<String, String>>,
@@ -358,7 +362,7 @@ thread_local! {
     static PROJECT_FLAGS_APPLIED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-impl BlazeRuntime {
+impl ServerRuntime {
     fn command_uses_external_repos(&self, command: &str, args: &[String]) -> bool {
         matches!(
             command,
@@ -500,7 +504,7 @@ fn emit_aspect_result_lines(
     }
 }
 
-impl BlazeRuntime {
+impl ServerRuntime {
     /// `PathPrettyPrinter` input: the convenience links in precedence order as
     /// `(link as seen from the client's working directory, target)`. Each link is prefixed with
     /// `../` per segment of `--client_cwd` below the workspace root. Empty when no links exist
@@ -560,7 +564,7 @@ impl BlazeRuntime {
     }
 }
 
-impl BlazeRuntime {
+impl ServerRuntime {
     pub fn new(dirs: ServerDirectories, fs: Arc<dyn FileSystem>, server_pid: u32) -> Self {
         crate::remote_analysis_cache::prime_binary_identity();
         // The `genquery` rule evaluates its query with the query engine.
@@ -616,6 +620,7 @@ impl BlazeRuntime {
             invocation_policy: Mutex::new(String::new()),
             last_resolver: Mutex::new(None),
             rule_action_counts: Mutex::new(BTreeMap::new()),
+            aspect_action_counts: Mutex::new(BTreeMap::new()),
             top_level_output_dirs: Mutex::new(BTreeMap::new()),
             state_generation: std::sync::atomic::AtomicU64::new(1),
             last_resolver_gen: std::sync::atomic::AtomicU64::new(0),
@@ -706,6 +711,10 @@ impl BlazeRuntime {
         self.bump_state_generation();
         *self.last_resolver.lock().unwrap() = None;
         self.rule_action_counts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+        self.aspect_action_counts
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clear();
@@ -1623,9 +1632,8 @@ impl BlazeRuntime {
         stderr: &mut Vec<u8>,
     ) -> (observability::BuildObserver, bool) {
         let parsed = ParsedCommandOptions::parse_for_command_best_effort(command, args);
-        let debug_all_events = parsed
-            .get_bool("experimental_ui_debug_all_events")
-            .unwrap_or(false);
+        let debug_all_events =
+            zel_options::typed::BuildInvocationOptions::from_parsed(&parsed).ui_debug_all_events;
         let env_inv_id = self
             .client_env()
             .get("BAZEL_INTERNAL_INVOCATION_ID")
@@ -1841,9 +1849,8 @@ impl BlazeRuntime {
         zel_exec::layout::plant_external_repo_links_with_layout(
             &std::path::PathBuf::from(execroot.path_string()),
             &std::path::PathBuf::from(self.dirs.output_base.path_string()),
-            parsed
-                .get_bool("experimental_sibling_repository_layout")
-                .unwrap_or(false),
+            zel_options::typed::BuildInvocationOptions::from_parsed(parsed)
+                .sibling_repository_layout,
         )
         .ok()?;
         let mut prep_stderr = Vec::new();
@@ -2164,7 +2171,7 @@ impl BlazeRuntime {
             writeln_bytes(stderr, "WARNING: Streamed test output requested. All tests will be run without sharding, one at a time");
         }
         // `--discard_analysis_cache`: drop analysis/execution nodes once this command is done.
-        struct DiscardAnalysisCache<'a>(&'a BlazeRuntime, bool);
+        struct DiscardAnalysisCache<'a>(&'a ServerRuntime, bool);
         impl Drop for DiscardAnalysisCache<'_> {
             fn drop(&mut self) {
                 if self.1 {
@@ -2314,9 +2321,15 @@ impl BlazeRuntime {
                 }
             }
         }
-        // `TargetPatternPhaseFunction.maybeReportDeprecation`.
+        // `TargetPatternPhaseFunction.maybeReportDeprecation` runs after the test determination,
+        // and `--build_tests_only` replaces the targets to build by their tests (a `test_suite`
+        // by the tests it represents), so only test rules are reported then.
+        let build_tests_only = crate::exec_phase::opt_bool(&parsed, "build_tests_only", false);
         for t in &resolved_targets {
             if let zel_packages::Target::Rule(r) = t {
+                if build_tests_only && (!r.is_test_rule() || r.rule_class == "test_suite") {
+                    continue;
+                }
                 // `Rule.isAttributeValueExplicitlySpecified`: a `package(default_deprecation=...)`
                 // value does not count.
                 if r.extra.pkg_default_attrs.iter().any(|a| a == "deprecation") {
@@ -3312,9 +3325,8 @@ impl BlazeRuntime {
             writeln_bytes(stderr, "ERROR: Build did NOT complete successfully");
             return ExitCode::BUILD_FAILURE;
         }
-        let debug_all_events = parsed
-            .get_bool("experimental_ui_debug_all_events")
-            .unwrap_or(false);
+        let debug_all_events =
+            zel_options::typed::BuildInvocationOptions::from_parsed(&parsed).ui_debug_all_events;
         let skip_early_pump = parsed.keep_going
             || debug_all_events
             || (parsed.subcommands
@@ -3340,9 +3352,8 @@ impl BlazeRuntime {
         if let Err(e) = zel_exec::layout::plant_external_repo_links_with_layout(
             &std::path::PathBuf::from(execroot.path_string()),
             &std::path::PathBuf::from(self.dirs.output_base.path_string()),
-            parsed
-                .get_bool("experimental_sibling_repository_layout")
-                .unwrap_or(false),
+            zel_options::typed::BuildInvocationOptions::from_parsed(&parsed)
+                .sibling_repository_layout,
         ) {
             writeln_bytes(
                 stderr,
@@ -5553,9 +5564,8 @@ impl BlazeRuntime {
         *stdout = build_stdout;
         // `RunCommand` posts the `ExecRequestEvent` unless `--script_path` is in effect.
         if let Some(req) = exec_request.as_ref().filter(|r| r.script_path.is_none()) {
-            let include_residue = parsed
-                .get_bool("experimental_run_bep_event_include_residue")
-                .unwrap_or(false);
+            let include_residue = zel_options::typed::BuildInvocationOptions::from_parsed(&parsed)
+                .run_bep_event_include_residue;
             let argv = if include_residue {
                 req.argv.clone()
             } else {
@@ -6322,7 +6332,7 @@ pub fn cleanup_server_status_files(fs: &dyn FileSystem, server_dir: &PathFragmen
 /// Runs the `CommandServer` listener loop on a bound `TcpListener`.
 pub fn serve_command_server(
     listener: TcpListener,
-    runtime: Arc<BlazeRuntime>,
+    runtime: Arc<ServerRuntime>,
     request_cookie: String,
     response_cookie: String,
 ) -> io::Result<()> {
@@ -6352,7 +6362,7 @@ pub fn serve_command_server(
 
 fn handle_client_stream(
     stream: TcpStream,
-    runtime: &BlazeRuntime,
+    runtime: &ServerRuntime,
     request_cookie: &str,
     response_cookie: &str,
 ) -> io::Result<()> {
@@ -6438,14 +6448,14 @@ pub fn create_default_runtime(
     output_base: PathFragment,
     install_base: PathFragment,
     output_user_root: PathFragment,
-) -> Arc<BlazeRuntime> {
+) -> Arc<ServerRuntime> {
     let dirs = ServerDirectories {
         workspace_dir,
         output_base,
         install_base,
         output_user_root,
     };
-    Arc::new(BlazeRuntime::new(
+    Arc::new(ServerRuntime::new(
         dirs,
         Arc::new(LocalFileSystem::default()),
         std::process::id(),
@@ -6632,7 +6642,7 @@ mod tests {
     use super::*;
     use zel_vfs::InMemoryFileSystem;
 
-    fn test_runtime() -> (Arc<InMemoryFileSystem>, BlazeRuntime) {
+    fn test_runtime() -> (Arc<InMemoryFileSystem>, ServerRuntime) {
         let fs = Arc::new(InMemoryFileSystem::default());
         let ws = PathFragment::create("/workspace");
         // The in-memory file system only backs the VFS; the profile writer and the source forest
@@ -6679,11 +6689,11 @@ genrule(
             install_base: ib,
             output_user_root: ur,
         };
-        let rt = BlazeRuntime::new(dirs, Arc::clone(&fs) as Arc<dyn FileSystem>, 9999);
+        let rt = ServerRuntime::new(dirs, Arc::clone(&fs) as Arc<dyn FileSystem>, 9999);
         (fs, rt)
     }
 
-    fn run(rt: &BlazeRuntime, args: &[&str]) -> (i32, String, String) {
+    fn run(rt: &ServerRuntime, args: &[&str]) -> (i32, String, String) {
         let req = RunRequest {
             cookie: "req".to_string(),
             arg: args.iter().map(|a| a.as_bytes().to_vec()).collect(),
@@ -6936,7 +6946,7 @@ genrule(
         )
         .unwrap();
         let real_fs = Arc::new(LocalFileSystem::new(zel_vfs::DigestHashFunction::Sha256));
-        let rt2 = BlazeRuntime::new(
+        let rt2 = ServerRuntime::new(
             ServerDirectories {
                 workspace_dir: PathFragment::create(ws.to_str().unwrap()),
                 output_base: PathFragment::create(tmp.join("ob").to_str().unwrap()),
@@ -7091,7 +7101,7 @@ genrule(
             install_base: PathFragment::create(root.join("ib").to_str().unwrap()),
             output_user_root: PathFragment::create(root.join("ur").to_str().unwrap()),
         };
-        let rt = BlazeRuntime::new(dirs, fs, 1);
+        let rt = ServerRuntime::new(dirs, fs, 1);
         let run = |args: &[&str]| {
             let req = RunRequest {
                 cookie: "c".into(),
