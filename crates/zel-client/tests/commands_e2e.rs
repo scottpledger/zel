@@ -338,6 +338,30 @@ fn dump_rules_lists_aspect_table_after_an_aspect_build() {
 }
 
 #[test]
+fn dump_rules_forgets_actions_of_deleted_targets() {
+    let e = Env::new("dump-rules-deleted");
+    let rule =
+        |n: &str| format!("genrule(name = \"{n}\", outs = [\"{n}.txt\"], cmd = \"echo > $@\")\n");
+    fs::write(e.ws.join("BUILD"), format!("{}{}", rule("a"), rule("b"))).unwrap();
+    let b = e.run(&[], &["build", "//:a", "//:b"]);
+    assert!(b.status.success(), "{}", s(&b.stderr));
+    let genrule_row = |out: &str| {
+        out.lines()
+            .find(|l| l.starts_with("genrule"))
+            .map(|l| l.split_whitespace().skip(1).collect::<Vec<_>>().join(" "))
+            .unwrap_or_default()
+    };
+    let before = s(&e.run(&[], &["dump", "--rules"]).stdout);
+    assert_eq!(genrule_row(&before), "2 2", "{before}");
+    fs::write(e.ws.join("BUILD"), rule("a")).unwrap();
+    let b = e.run(&[], &["build", "//:a"]);
+    assert!(b.status.success(), "{}", s(&b.stderr));
+    let after = s(&e.run(&[], &["dump", "--rules"]).stdout);
+    let _ = e.run(&[], &["shutdown"]);
+    assert_eq!(genrule_row(&after), "1 1", "{after}");
+}
+
+#[test]
 fn dump_packages_lists_rule_attributes_and_only_file_targets() {
     let e = Env::new("dump-packages");
     fs::create_dir_all(e.ws.join("foo/bar")).unwrap();
