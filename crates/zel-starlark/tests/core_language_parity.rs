@@ -420,3 +420,19 @@ fn string_elems_yield_utf8_bytes_so_ord_stays_below_256() {
         .collect();
     assert_eq!(got, ["Int(226)", "Int(128)", "Int(147)", "Int(97)"]);
 }
+
+#[test]
+fn string_elems_map_raw_byte_markers_to_the_original_byte() {
+    let ctx = eval_ok("b = [ord(c) for c in '\u{f7ff}a'.elems()]\n");
+    let Some(Value::List(l)) = ctx.globals.get("b") else {
+        panic!("b is not a list");
+    };
+    let got: Vec<String> = l
+        .lock()
+        .unwrap()
+        .elements
+        .iter()
+        .map(|v| format!("{v:?}"))
+        .collect();
+    assert_eq!(got, ["Int(255)", "Int(97)"]);
+}

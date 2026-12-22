@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+/// Start of the private-use block carrying raw non-UTF-8 file bytes (`rctx.read()`).
+pub const RAW_BYTE_BASE: u32 = 0xF700;
+
 use crate::eval::builtins::universal::{to_int32, value_to_sequence};
 use crate::eval::format::str_format;
 use crate::types::list::{StarlarkError, StarlarkList};
@@ -78,10 +81,22 @@ pub fn eval_string_method_in(
             // Bazel strings are raw byte sequences internally (Latin-1 chars carrying the UTF-8
             // bytes), so `elems()` yields one 1-byte string per UTF-8 byte; code such as
             // aspect_tools_telemetry's `sha1.bzl` relies on `ord(c) < 256` for every element.
-            let elems: Vec<Value> = s
-                .bytes()
-                .map(|b| Value::String(char::from(b).to_string()))
-                .collect();
+            // `U+F700 + byte` marks a raw non-UTF-8 byte (see `rctx.read()`); it maps back to
+            // that single byte instead of the marker's own UTF-8 encoding.
+            let mut elems: Vec<Value> = Vec::with_capacity(s.len());
+            let mut buf = [0u8; 4];
+            for ch in s.chars() {
+                let cp = ch as u32;
+                if (RAW_BYTE_BASE + 0x80..=RAW_BYTE_BASE + 0xFF).contains(&cp) {
+                    elems.push(Value::String(
+                        char::from((cp - RAW_BYTE_BASE) as u8).to_string(),
+                    ));
+                } else {
+                    for b in ch.encode_utf8(&mut buf).bytes() {
+                        elems.push(Value::String(char::from(b).to_string()));
+                    }
+                }
+            }
             let mut list = StarlarkList::new_in(elems, Arc::clone(mutability));
             list.freeze();
             Ok(Value::List(Arc::new(Mutex::new(list))))
