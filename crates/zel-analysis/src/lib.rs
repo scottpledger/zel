@@ -28,6 +28,7 @@ pub mod action;
 pub mod args;
 pub mod build_options;
 mod build_options_table;
+pub mod build_setting_type;
 pub mod command_helper;
 pub mod conflict_index;
 pub mod fragments;
@@ -47,7 +48,11 @@ pub use args::{expand_tree_artifact_args, DeferredArgs, TREE_MARKER};
 pub use runfiles::*;
 
 /// Original value, type, and exact list elements of a transitioned Starlark setting, if set.
-pub type StarlarkTransitionBaseline = Option<(String, String, Option<Vec<String>>)>;
+pub type StarlarkTransitionBaseline = Option<(
+    String,
+    build_setting_type::BuildSettingType,
+    Option<Vec<String>>,
+)>;
 
 /// Key identifying a `BuildConfigurationValue` in Skyframe.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -76,7 +81,7 @@ pub struct BuildConfigurationKey {
     /// Exact elements of list-valued Starlark settings in `flag_values`.
     pub flag_list_values: BTreeMap<String, Vec<String>>,
     /// `config.<type>` of each Starlark flag in `flag_values` (label -> `string`/`bool`/`int`/`string_list`/...).
-    pub flag_types: BTreeMap<String, String>,
+    pub flag_types: BTreeMap<String, build_setting_type::BuildSettingType>,
     /// Resolved scopes for explicitly set Starlark build settings.
     pub flag_scopes: BTreeMap<String, String>,
     /// Original encoded values and types of Starlark settings touched by transitions.
@@ -1057,7 +1062,7 @@ impl BuildConfigurationKey {
                 }
                 Some((value, ty, items)) => {
                     b.flag_values.insert(label.clone(), value.clone());
-                    b.flag_types.insert(label.clone(), ty.clone());
+                    b.flag_types.insert(label.clone(), *ty);
                     match items {
                         Some(i) => b.flag_list_values.insert(label.clone(), i.clone()),
                         None => b.flag_list_values.remove(label),
@@ -1524,7 +1529,7 @@ impl BuildConfigurationKey {
                 format!("[{}]", items.join(", "))
             } else {
                 match self.flag_types.get(k) {
-                    Some(ty) => starlark_rule::render_flag_value(ty, v),
+                    Some(ty) => starlark_rule::render_flag_value(*ty, v),
                     None => v.clone(),
                 }
             };
@@ -2912,6 +2917,9 @@ pub struct ConfiguredTarget {
     /// `VisibilityProvider.isCreatedInSymbolicMacro`: whether this target was created inside a
     /// symbolic macro.
     pub created_in_symbolic_macro: bool,
+    /// `ConfiguredTargetAndData.isForDependencyResolution`: the target is an instance of a
+    /// `rule(dependency_resolution_rule = True)` rule.
+    pub for_dependency_resolution: bool,
     /// Analysis-time rule warnings emitted while configuring this target.
     pub warnings: Vec<String>,
     /// `RequiredConfigFragmentsProvider.defines()`: user-defined Make variables (`--define`) this
@@ -3016,6 +3024,7 @@ impl ConfiguredTarget {
             actual_testonly: None,
             is_late_bound_alias: false,
             created_in_symbolic_macro: false,
+            for_dependency_resolution: false,
             warnings: Vec::new(),
             required_defines: Vec::new(),
             alias_targets: Vec::new(),

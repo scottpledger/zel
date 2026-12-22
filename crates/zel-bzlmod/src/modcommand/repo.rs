@@ -399,9 +399,12 @@ pub fn serialize_repo_definition_as_proto(
                         .filter(|v| !matches!(v, crate::model::AttrVal::None));
                     let value = explicit.cloned().or_else(|| a.default.clone());
                     emitted.push(&a.name);
-                    if let Some(attr_pb) =
-                        build_attr(&a.name, value.as_ref(), Some(&a.kind), explicit.is_some())
-                    {
+                    if let Some(attr_pb) = build_attr(
+                        &a.name,
+                        value.as_ref(),
+                        Some(a.kind.as_str()),
+                        explicit.is_some(),
+                    ) {
                         pb.set_msg("attribute", attr_pb);
                     }
                 }

@@ -30,7 +30,6 @@ mod sys {
     }
 
     extern "C" {
-        pub fn isatty(fd: c_int) -> c_int;
         pub fn ioctl(fd: c_int, request: c_ulong, ...) -> c_int;
     }
 
@@ -51,12 +50,19 @@ mod sys {
     }
 }
 
-/// Whether the given file descriptor (0 = stdin, 1 = stdout, 2 = stderr) is a terminal.
+/// Whether the given file descriptor (0 = stdin, 1 = stdout, 2 = stderr) is a terminal; any other descriptor reports false.
 pub fn isatty(fd: i32) -> bool {
     #[cfg(unix)]
     {
-        // SAFETY: isatty only inspects the descriptor.
-        unsafe { sys::isatty(fd) == 1 }
+        use std::io::IsTerminal as _;
+        // Only the standard streams are queried, through std's safe handles, so no raw
+        // descriptor is ever borrowed. Every caller asks about 0, 1 or 2.
+        match fd {
+            0 => std::io::stdin().is_terminal(),
+            1 => std::io::stdout().is_terminal(),
+            2 => std::io::stderr().is_terminal(),
+            _ => false,
+        }
     }
     #[cfg(not(unix))]
     {

@@ -592,7 +592,7 @@ pub fn validate_repo_rule_call(
         let Some((_, d)) = defs2.iter().find(|(n, _)| n == k) else {
             continue;
         };
-        if let Some(msg) = repo_attr_coercion_error(k, &d.kind, v) {
+        if let Some(msg) = repo_attr_coercion_error(k, d.kind.as_str(), v) {
             return err(format!(
                 "in call to '{rule}' repo rule with name '{rname}', {msg}"
             ));
@@ -637,7 +637,7 @@ pub fn validate_tag_call(
         let Some((_, d)) = defs.iter().find(|(n, _)| n == k) else {
             continue;
         };
-        if let Some(msg) = repo_attr_coercion_error(k, &d.kind, v) {
+        if let Some(msg) = repo_attr_coercion_error(k, d.kind.as_str(), v) {
             return err(format!("in '{tag_name}' tag, {msg}"));
         }
     }
@@ -1019,9 +1019,9 @@ fn check_type(rule: &str, n: &str, d: &AttrDef, v: &Value) -> Result<(), Starlar
                     return err(format!("attribute '{n}' in '{rule}' rule may not be empty"));
                 }
                 for (idx, e) in l.iter().enumerate() {
-                    if d.kind == "int_list" {
+                    if d.kind == crate::model::AttrKind::IntList {
                         if !matches!(e, AttrVal::Int(_) | AttrVal::BigInt(_)) {
-                            return bad(&d.kind);
+                            return bad(d.kind.as_str());
                         }
                         if !attr_val_is_i32(e) {
                             return err(format!(
@@ -1031,17 +1031,17 @@ fn check_type(rule: &str, n: &str, d: &AttrDef, v: &Value) -> Result<(), Starlar
                         }
                         continue;
                     }
-                    let ok = if d.kind == "string_list" {
+                    let ok = if d.kind == crate::model::AttrKind::StringList {
                         matches!(e, AttrVal::Str(_))
                     } else {
                         matches!(e, AttrVal::Str(_) | AttrVal::Label(_))
                     };
                     if !ok {
-                        return bad(&d.kind);
+                        return bad(d.kind.as_str());
                     }
                 }
             }
-            _ => return bad(&d.kind),
+            _ => return bad(d.kind.as_str()),
         },
         "string_dict"
         | "string_list_dict"
@@ -1049,7 +1049,7 @@ fn check_type(rule: &str, n: &str, d: &AttrDef, v: &Value) -> Result<(), Starlar
         | "string_keyed_label_dict"
         | "label_list_dict" => {
             if !matches!(a, AttrVal::Dict(_) | AttrVal::LabelDict(_)) {
-                return bad(&d.kind);
+                return bad(d.kind.as_str());
             }
         }
         "label" | "output" if !matches!(a, AttrVal::Str(_) | AttrVal::Label(_)) => {
@@ -1153,7 +1153,7 @@ pub fn build_attr_struct(
         seen.push(n);
         let v = match get(n) {
             Some(AttrVal::None) | None => match &d.default {
-                Some(def) => conv(&d.kind, def, true)?,
+                Some(def) => conv(d.kind.as_str(), def, true)?,
                 None => match d.kind.as_str() {
                     "string" => str_value(""),
                     "int" => int_value(0),
@@ -1167,7 +1167,7 @@ pub fn build_attr_struct(
                     _ => Value::None,
                 },
             },
-            Some(v) => conv(&d.kind, &v, false)?,
+            Some(v) => conv(d.kind.as_str(), &v, false)?,
         };
         out.push((n.clone(), v));
     }
@@ -3922,7 +3922,7 @@ mod tests {
         let defs = vec![(
             "items".to_string(),
             AttrDef {
-                kind: "string_list".into(),
+                kind: crate::model::AttrKind::StringList,
                 default: None,
                 mandatory: false,
                 values: vec![],
@@ -4290,7 +4290,7 @@ mod tests {
             (
                 "count".to_string(),
                 AttrDef {
-                    kind: "int".into(),
+                    kind: crate::model::AttrKind::Int,
                     default: Some(AttrVal::Int(0)),
                     mandatory: false,
                     values: vec![],
@@ -4300,7 +4300,7 @@ mod tests {
             (
                 "counts".to_string(),
                 AttrDef {
-                    kind: "int_list".into(),
+                    kind: crate::model::AttrKind::IntList,
                     default: Some(AttrVal::List(vec![])),
                     mandatory: false,
                     values: vec![],
