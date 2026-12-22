@@ -89,10 +89,17 @@ jobs:
       - name: Run parity harness
         run: ./parity/run.sh --zel="$PWD/target/debug/zel"
 
-  parity-shell:
-    name: Upstream shell parity
+  # The upstream shell suite is the long pole of every PR (60+ minutes in one job), so it is
+  # split into shards that run in parallel. `parity/shell/run.sh --shard=I/N` gives each shard
+  # whole upstream test files, so every file's cases keep their original order in one job.
+  parity-shell-shard:
+    name: Upstream shell parity shard (${{ matrix.shard }}/8)
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6, 7, 8]
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -111,8 +118,23 @@ jobs:
         env:
           CARGO_PROFILE_DEV_DEBUG: 0
 
-      - name: Run upstream shell parity tests
-        run: ./parity/shell/run.sh --zel="$PWD/target/debug/zel"
+      - name: Run upstream shell parity tests (shard ${{ matrix.shard }}/8)
+        run: ./parity/shell/run.sh --zel="$PWD/target/debug/zel" --shard=${{ matrix.shard }}/8
+
+  # Keeps the original `Upstream shell parity` check name for the sharded job above.
+  parity-shell:
+    name: Upstream shell parity
+    if: always()
+    needs: parity-shell-shard
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require every shell parity shard to pass
+        env:
+          SHARDS_RESULT: ${{ needs.parity-shell-shard.result }}
+        run: |
+          echo "shard result: $SHARDS_RESULT"
+          [ "$SHARDS_RESULT" = success ]
 
   # Which OSes run, and on which runner. macOS only runs on pushes, manual runs, non-draft
   # PRs, and PRs labeled `macos-compat`. Every OS runs the same independent phases in

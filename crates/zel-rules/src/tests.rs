@@ -2374,6 +2374,42 @@ consumer = rule(implementation = _consumer, attrs = {
 }
 
 #[test]
+fn aspect_private_attributes_may_have_any_type() {
+    // Bazel's `aspect()` only restricts the types of public (parameter) attributes; implicit
+    // underscore attributes may be any type that has a default (jax uses `_extensions = list(string)`).
+    let ws = Ws::new(&[
+        (
+            "defs.bzl",
+            r#"
+def _a(target, ctx):
+    got = ",".join(ctx.attr._extensions) + "|" + str(ctx.attr._level) + "|" + ctx.attr._tag
+    if got != ".cc,.h|3|t":
+        fail("unexpected private attribute values: " + got)
+    out = ctx.actions.declare_file(ctx.label.name + ".ext")
+    ctx.actions.write(out, got)
+    return [OutputGroupInfo(ext = depset([out]))]
+a = aspect(implementation = _a, attrs = {
+    "_extensions": attr.string_list(default = [".cc", ".h"]),
+    "_level": attr.int(default = 3),
+    "_tag": attr.string(default = "t"),
+})
+def _r(ctx):
+    return []
+r = rule(implementation = _r, attrs = {"dep": attr.label(aspects = [a])})
+def _p(ctx):
+    return []
+p = rule(implementation = _p)
+"#,
+        ),
+        (
+            "BUILD",
+            "load(':defs.bzl', 'p', 'r')\np(name = 'd')\nr(name = 'x', dep = ':d')\n",
+        ),
+    ]);
+    ws.analyze("//:x").unwrap();
+}
+
+#[test]
 fn validate_target_promotes_validation_outputs() {
     let ws = Ws::new(&[
         (
@@ -3937,6 +3973,44 @@ user_rule(name = "s", toolchains = select({"//conditions:default": [":tv"]}))
         .unwrap();
     let (_, argv, _, _) = spawn_of(&ct, 0);
     assert!(argv[2].starts_with("echo arm64 > "), "{argv:?}");
+}
+
+#[test]
+fn starlark_output_attributes_are_labels_in_ctx_attr() {
+    // `StarlarkAttributesCollection` keeps non-dependency attributes as `Label`s; the Files are
+    // in `ctx.outputs`.
+    let ws = Ws::new(&[
+        (
+            "defs.bzl",
+            r##"
+def _impl(ctx):
+    out = ctx.outputs.out
+    ctx.actions.run_shell(
+        outputs = [out] + ctx.outputs.outs,
+        command = "echo " + ctx.attr.out.name + " " + ctx.attr.outs[0].name + " > " + out.path + " && touch " + ctx.outputs.outs[0].path,
+    )
+    return [DefaultInfo(files = depset([out]))]
+r = rule(
+    implementation = _impl,
+    attrs = {"out": attr.output(), "outs": attr.output_list()},
+)
+"##,
+        ),
+        (
+            "BUILD",
+            r#"
+load(":defs.bzl", "r")
+r(name = "t", out = "a.txt", outs = ["sub/b.txt"])
+"#,
+        ),
+    ]);
+    let cfg = BuildConfigurationKey::target("k8", "fastbuild");
+    let (r, cfg) = ws.resolver_with(cfg, AnalysisConfig::new());
+    let ct = r
+        .analyze(&Label::parse_canonical("//:t").unwrap(), &cfg)
+        .unwrap();
+    let (_, argv, _, _) = spawn_of(&ct, 0);
+    assert!(argv[2].starts_with("echo a.txt sub/b.txt > "), "{argv:?}");
 }
 
 #[test]

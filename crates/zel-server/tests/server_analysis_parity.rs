@@ -889,6 +889,53 @@ alias(
 }
 
 #[test]
+fn select_prefers_a_config_setting_over_a_bare_constraint_value_key() {
+    // Bazel's `ConstraintValueInfo.configMatchingProvider` has no settings of its own, so any
+    // config_setting that matches too refines it (protobuf selects on both
+    // `@platforms//os:windows` and a compiler config_setting_group).
+    let w = Ws::new("select-constraint-value-refined");
+    w.write(
+        "BUILD",
+        r#"
+constraint_setting(name = "os")
+constraint_value(name = "windows", constraint_setting = ":os")
+platform(name = "windows_platform", constraint_values = [":windows"])
+config_setting(name = "flagged", values = {"define": "a=b"})
+genrule(
+    name = "g",
+    outs = ["which.txt"],
+    cmd = select({
+        ":windows": "echo constraint > $@",
+        ":flagged": "echo setting > $@",
+    }),
+)
+"#,
+    );
+    let shell = shell_flag();
+    let which = || {
+        std::fs::read_to_string(w.bin_dir().join("which.txt"))
+            .unwrap()
+            .trim()
+            .to_string()
+    };
+    let (code, _, err, _) = w.run(&["build", &shell, "--platforms=//:windows_platform", "//:g"]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(which(), "constraint");
+    let (code, _, err, _) = w.run(&[
+        "build",
+        &shell,
+        "--platforms=//:windows_platform",
+        "--define=a=b",
+        "//:g",
+    ]);
+    assert_eq!(
+        code, 0,
+        "both keys match, the config_setting is more specific: {err}"
+    );
+    assert_eq!(which(), "setting");
+}
+
+#[test]
 fn target_compatible_with_uses_transitioned_target_platform() {
     let w = Ws::new("tcw-transitioned-platform");
     w.write(

@@ -738,6 +738,9 @@ fn convert_rule_attrs(
             && name != "exec_group_compatible_with"
             && is_valid_starlark_ident(&skyname)
             && !attr_fields.contains_key(&skyname);
+        // Output attributes are `Label`s in `ctx.attr` (`StarlarkAttributesCollection` converts
+        // only dependency attributes); `ctx.outputs` has the Files.
+        let mut attr_override: Option<Value> = None;
         match attr.ty {
             AttrType::Label | AttrType::LabelList | AttrType::LabelKeyedStringDict | AttrType::StringKeyedLabelDict | AttrType::LabelListDict => {
                 let files = files_of_deps(&conv.deps);
@@ -802,6 +805,13 @@ fn convert_rule_attrs(
                 if expose_starlark {
                     outputs_fields.insert(skyname.clone(), conv.value.clone());
                 }
+                attr_override = match &av {
+                    AttrValue::Output(Some(l)) => Some(Value::Label(l.clone())),
+                    AttrValue::OutputList(ls) => {
+                        Some(mk_list(ls.iter().map(|l| Value::Label(l.clone())).collect()))
+                    }
+                    _ => None,
+                };
                 for v in sequence(&conv.value).unwrap_or_else(|| vec![conv.value.clone()]) {
                     if let Some(a) = artifact_of(&v) {
                         predeclared.push(a);
@@ -814,7 +824,7 @@ fn convert_rule_attrs(
             if let Some(sv) = &conv.split {
                 split_fields.insert(skyname.clone(), sv.clone());
             }
-            attr_fields.insert(skyname, conv.value);
+            attr_fields.insert(skyname, attr_override.unwrap_or(conv.value));
         }
     }
     Ok(AttrBundle { attr_fields, file_fields, files_fields, exe_fields, outputs_fields, deps_by_attr, predeclared, split_fields, attr_errors })
