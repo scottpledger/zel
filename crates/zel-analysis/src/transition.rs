@@ -310,6 +310,43 @@ pub fn set_setting(
         (Value::String(s), Some(_)) if s.is_empty() && !native_list => None,
         (b, _) => Some(render_java(b, native_list)?),
     };
+    // `FunctionTransitionUtil.applyAndValidate` converts `None` for a native option to Java
+    // `null`, which resets an option whose default is `null` (e.g. `fdo_optimize`).
+    if let (Some(name), Value::None) = (name, value) {
+        let null_default = crate::build_options::find_option(name)
+            .is_some_and(|(_, o)| o.default == "null" && !crate::build_options::is_list_option(o));
+        if !null_default {
+            return Err(format!(
+                "cannot use value of type '{}' as a build setting value",
+                value.type_name()
+            ));
+        }
+        if before_java.is_none() {
+            // Already unset: no change to record.
+            return Ok(());
+        }
+        cfg.options
+            .insert(name.to_string(), crate::NULL_VALUE.to_string());
+        if cfg.is_exec {
+            cfg.post_exec
+                .insert(name.to_string(), crate::NULL_VALUE.to_string());
+        }
+        if EXPLICIT_IN_OUTPUT_PATH.contains(&key) {
+            return Ok(());
+        }
+        let baseline = cfg
+            .transition_baseline
+            .entry(key.to_string())
+            .or_insert(before_java)
+            .clone();
+        if baseline.is_none() {
+            cfg.transition_changes.remove(key);
+        } else {
+            cfg.transition_changes
+                .insert(key.to_string(), crate::NULL_VALUE.to_string());
+        }
+        return Ok(());
+    }
     let s = stringify(value)?;
     let new_java = render_java(value, native_list)?;
     if let Some(name) = name {
@@ -1414,6 +1451,28 @@ mod tests {
         set_setting(&mut d, "//a:flag", &Value::Bool(true)).unwrap();
         assert_eq!(d.flag_values["//a:flag"], "true");
         assert!(d.mnemonic().contains("-ST-"));
+    }
+
+    #[test]
+    fn none_resets_null_default_native_option() {
+        let key = "//command_line_option:fdo_optimize";
+        // Unset already: None is a no-op.
+        let mut c = BuildConfigurationKey::target("k8", "fastbuild");
+        let before = c.mnemonic();
+        set_setting(&mut c, key, &Value::None).unwrap();
+        assert_eq!(c.mnemonic(), before);
+        // Set then reset: back to the baseline.
+        set_setting(&mut c, key, &Value::String("//a:profile".into())).unwrap();
+        assert_ne!(c.mnemonic(), before);
+        set_setting(&mut c, key, &Value::None).unwrap();
+        assert_eq!(c.mnemonic(), before);
+        // Non-null-default options still reject None.
+        let err = set_setting(
+            &mut c,
+            "//command_line_option:copt_nonexistent",
+            &Value::None,
+        );
+        assert!(err.is_err());
     }
 
     #[test]
