@@ -1585,7 +1585,10 @@ impl PackageLoader {
         matches.sort_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
         // `glob()` returns a fresh mutable list (`StarlarkList.copyOf(thread.mutability(), ..)`),
         // so macros may `append`/`extend` it (e.g. rules_python's `distribution_filegroup`).
-        Ok(mk_mutable_list(matches.into_iter().map(Value::String).collect()))
+        Ok(mk_mutable_list(
+            matches.into_iter().map(Value::String).collect(),
+            &ctx.mutability,
+        ))
     }
 
     fn run_glob(
@@ -1706,7 +1709,10 @@ impl PackageLoader {
         let mut m = self.run_glob(ctx, st, &include, &exclude, GlobOp::Subpackages, allow_empty)?;
         m.sort_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
         // Mutable like `glob()` (`StarlarkList.copyOf(thread.mutability(), ..)`).
-        Ok(mk_mutable_list(m.into_iter().map(Value::String).collect()))
+        Ok(mk_mutable_list(
+            m.into_iter().map(Value::String).collect(),
+            &ctx.mutability,
+        ))
     }
 
     fn native_package(
