@@ -355,7 +355,7 @@ impl ServerRuntime {
                 let (file, name) = spec
                     .rsplit_once('%')
                     .ok_or_else(|| format!("Aspect '{spec}' is unknown"))?;
-                let label = Self::canonical_option_label(loader, file, &rel)?;
+                let label = Self::canonical_bzl_option_label(loader, file, &rel)?;
                 let value = loader.load_bzl_export(&label, name)?;
                 if zel_packages::aspect::aspect_of(&value).is_none() {
                     return Err(format!("'{spec}' is not an aspect"));
@@ -388,6 +388,25 @@ impl ServerRuntime {
         loader: &Arc<PackageLoader>,
         raw: &str,
         relative_dir: &zel_vfs::PathFragment,
+    ) -> Result<Label, String> {
+        Self::canonical_option_label_impl(loader, raw, relative_dir, false)
+    }
+
+    /// Like [`Self::canonical_option_label`] for a label naming a `.bzl`/`.scl` file to load
+    /// (`--aspects`, `--exec_aspects`): the file does not have to be an exported target.
+    pub(crate) fn canonical_bzl_option_label(
+        loader: &Arc<PackageLoader>,
+        raw: &str,
+        relative_dir: &zel_vfs::PathFragment,
+    ) -> Result<Label, String> {
+        Self::canonical_option_label_impl(loader, raw, relative_dir, true)
+    }
+
+    fn canonical_option_label_impl(
+        loader: &Arc<PackageLoader>,
+        raw: &str,
+        relative_dir: &zel_vfs::PathFragment,
+        bzl_source_file_ok: bool,
     ) -> Result<Label, String> {
         let mapping = loader
             .config()
@@ -432,12 +451,14 @@ impl ServerRuntime {
         if let Ok(pkg) = loader.load_package(label.package_identifier()) {
             if let Err(msg) = pkg.get_target(label.name(), &*loader.config().lookup.fs) {
                 // A `.bzl` file does not need to be an exported target to be loaded.
-                let is_file = pkg
-                    .build_file
-                    .parent_directory()
-                    .map(|dir| dir.get_relative_str(label.name()))
-                    .and_then(|path| loader.config().lookup.fs.stat(&path, true).ok())
-                    .is_some_and(|st| !st.is_directory);
+                let is_file = bzl_source_file_ok
+                    && (label.name().ends_with(".bzl") || label.name().ends_with(".scl"))
+                    && pkg
+                        .build_file
+                        .parent_directory()
+                        .map(|dir| dir.get_relative_str(label.name()))
+                        .and_then(|path| loader.config().lookup.fs.stat(&path, true).ok())
+                        .is_some_and(|st| !st.is_directory);
                 if !is_file {
                     return Err(format!(
                         "com.google.devtools.build.lib.packages.NoSuchTargetException: {msg}"
@@ -1179,7 +1200,7 @@ impl ServerRuntime {
                 })?;
                 let file = Self::aspect_file_label(file);
                 let file = file.as_str();
-                let label = Self::canonical_option_label(loader, file, &rel)?;
+                let label = Self::canonical_bzl_option_label(loader, file, &rel)?;
                 loader.load_bzl_export(&label, name)
             })();
             match loaded {

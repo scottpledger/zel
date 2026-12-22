@@ -300,7 +300,8 @@ impl ServerRuntime {
                 }
                 if let Some((file, name)) = spec.rsplit_once('%') {
                     let file = Self::aspect_file_label(file);
-                    if let Ok(label) = Self::canonical_option_label(resolver.loader(), &file, &rel)
+                    if let Ok(label) =
+                        Self::canonical_bzl_option_label(resolver.loader(), &file, &rel)
                     {
                         if let Ok(v) = resolver.loader().load_bzl_export(&label, name) {
                             popts.top_aspects.push(v);
@@ -400,7 +401,7 @@ impl ServerRuntime {
                 ));
             };
             let aspect_file = Self::aspect_file_label(file);
-            let problem = match Self::canonical_option_label(loader, &aspect_file, &rel) {
+            let problem = match Self::canonical_bzl_option_label(loader, &aspect_file, &rel) {
                 Err(e) if e.contains("no such target") => {
                     Some(format!("cannot load '{file}': no such file"))
                 }
