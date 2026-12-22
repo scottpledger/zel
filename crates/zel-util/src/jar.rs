@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Pure-Rust port of Bazel's `JarHelper` and `JarCreator`
+//! Pure-Rust port of Bazel's `JarHelper` and `JarCreator` (`JarWriter` here)
 //! (`com.google.devtools.build.buildjar.jarhelper`).
 
 use crate::zip::{CompressionMethod, DosDateTime, ZipFileEntry, ZipReader, ZipWriter, FLAG_UTF8};
@@ -69,14 +69,14 @@ pub fn java_string_hash_code(s: &str) -> i32 {
 
 /// Low-level JAR writer enforcing Bazel's deterministic timestamps, compression rules, UTF-8
 /// entry names, and duplicate-entry suppression (`JarHelper.java`).
-pub struct JarHelper {
+pub struct JarWriter {
     writer: ZipWriter,
     names: HashSet<String>,
     storage_method: CompressionMethod,
     normalize: bool,
 }
 
-impl JarHelper {
+impl JarWriter {
     pub fn new() -> Self {
         Self {
             writer: ZipWriter::new(false),
@@ -176,7 +176,7 @@ impl JarHelper {
     }
 }
 
-impl Default for JarHelper {
+impl Default for JarWriter {
     fn default() -> Self {
         Self::new()
     }
@@ -459,7 +459,7 @@ impl JarCreator {
     /// Builds the JAR in memory and returns its bytes.
     pub fn build_bytes(&self) -> io::Result<Vec<u8>> {
         let manifest = self.manifest_content()?;
-        let mut helper = JarHelper::new();
+        let mut helper = JarWriter::new();
         helper.set_compression(self.compression);
         helper.set_normalize(self.normalize);
         helper.write_manifest_entry(&manifest)?;
@@ -742,7 +742,7 @@ mod tests {
 
     #[test]
     fn jar_helper_small_manifest_stored_then_restores_deflate_and_normalizes_timestamps() {
-        let mut h = JarHelper::new();
+        let mut h = JarWriter::new();
         let small_mf = b"Manifest-Version: 1.0\r\nCreated-By: bazel\r\n\r\n";
         assert!(small_mf.len() < 256);
         h.write_manifest_entry(small_mf).unwrap();
