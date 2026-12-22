@@ -2342,6 +2342,42 @@ consumer = rule(implementation = _consumer, attrs = {
 }
 
 #[test]
+fn aspect_private_attributes_may_have_any_type() {
+    // Bazel's `aspect()` only restricts the types of public (parameter) attributes; implicit
+    // underscore attributes may be any type that has a default (jax uses `_extensions = list(string)`).
+    let ws = Ws::new(&[
+        (
+            "defs.bzl",
+            r#"
+def _a(target, ctx):
+    got = ",".join(ctx.attr._extensions) + "|" + str(ctx.attr._level) + "|" + ctx.attr._tag
+    if got != ".cc,.h|3|t":
+        fail("unexpected private attribute values: " + got)
+    out = ctx.actions.declare_file(ctx.label.name + ".ext")
+    ctx.actions.write(out, got)
+    return [OutputGroupInfo(ext = depset([out]))]
+a = aspect(implementation = _a, attrs = {
+    "_extensions": attr.string_list(default = [".cc", ".h"]),
+    "_level": attr.int(default = 3),
+    "_tag": attr.string(default = "t"),
+})
+def _r(ctx):
+    return []
+r = rule(implementation = _r, attrs = {"dep": attr.label(aspects = [a])})
+def _p(ctx):
+    return []
+p = rule(implementation = _p)
+"#,
+        ),
+        (
+            "BUILD",
+            "load(':defs.bzl', 'p', 'r')\np(name = 'd')\nr(name = 'x', dep = ':d')\n",
+        ),
+    ]);
+    ws.analyze("//:x").unwrap();
+}
+
+#[test]
 fn validate_target_promotes_validation_outputs() {
     let ws = Ws::new(&[
         (
