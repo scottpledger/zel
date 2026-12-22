@@ -1,4 +1,4 @@
-//! Materializes `<binary>.runfiles` trees with `SymlinkTreeHelper` and `RunfilesTreeUpdater`
+//! Materializes `<binary>.runfiles` trees with `SymlinkTreeLayout` (Bazel's `SymlinkTreeHelper`) and `RunfilesTreeUpdater`
 //! semantics: symlinks for every manifest entry, empty files for empty-valued entries, stale
 //! entries removed (with chmod retry), directory-after-symlink pass, `MANIFEST` symlinked to
 //! `<binary>.runfiles_manifest`, ISO-8859-1 manifest escaping, and `_repo_mapping`.
@@ -39,14 +39,14 @@ impl Default for RunfilesTreeOptions {
 
 /// Port of `com.google.devtools.build.lib.exec.SymlinkTreeHelper`.
 #[derive(Debug, Clone)]
-pub struct SymlinkTreeHelper {
+pub struct SymlinkTreeLayout {
     pub input_manifest: PathBuf,
     pub output_manifest: PathBuf,
     pub symlink_tree_root: PathBuf,
     pub workspace_name: String,
 }
 
-impl SymlinkTreeHelper {
+impl SymlinkTreeLayout {
     pub fn new(
         input_manifest: PathBuf,
         output_manifest: PathBuf,
@@ -229,7 +229,7 @@ pub fn resolve_manifest_entries(
         |abs_path, force_unresolved| {
             // Unresolved symlinks (`ctx.actions.declare_symlink` + `target_path`) replicate their
             // raw `read_link` target directly into the runfiles tree and manifest (matching Bazel's
-            // `SymlinkTreeHelper` / `SourceManifestAction`), because relative targets like
+            // `SymlinkTreeLayout` / `SourceManifestAction`), because relative targets like
             // `rules_python`'s venv `bin/python3 -> ../../../../../...` only resolve inside
             // `.runfiles`. Also replicate dangling symlinks when `unresolved_symlink_paths` was
             // not populated.
@@ -286,7 +286,7 @@ pub fn build_runfiles_tree(
         std::fs::write(&input_manifest, &manifest_bytes)?;
     }
     let out_manifest = dir.join("MANIFEST");
-    let helper = SymlinkTreeHelper::new(input_manifest, out_manifest, dir.clone(), workspace_name);
+    let helper = SymlinkTreeLayout::new(input_manifest, out_manifest, dir.clone(), workspace_name);
     if !opts.enable_runfiles {
         // Minimal runfiles directory (`SymlinkTreeHelper.createMinimalRunfilesDirectory`):
         // keep the `.runfiles` root, delete trees below it, symlink `MANIFEST` -> input_manifest,
@@ -519,7 +519,7 @@ mod tests {
         let _ = delete_tree(&root);
         let rf = root.join("rf");
         std::fs::create_dir_all(&rf).unwrap();
-        let helper = SymlinkTreeHelper::new(
+        let helper = SymlinkTreeLayout::new(
             root.join("rf_manifest"),
             rf.join("MANIFEST"),
             rf.clone(),
