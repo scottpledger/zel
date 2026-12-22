@@ -1189,6 +1189,26 @@ fn aquery_genrule_reports_tool_runfiles_tree_not_its_manifests() {
     assert!(inputs.contains("pkg/t.runfiles"), "{inputs}");
     assert!(!inputs.contains("runfiles_manifest"), "{inputs}");
     assert!(!inputs.contains("repo_mapping"), "{inputs}");
+
+    // The proto output and the `inputs()` filter see the same inputs.
+    let proto = ws.post("//pkg:g", |_, _, popts| {
+        popts.aquery = true;
+        popts.output = "textproto".into();
+    });
+    assert_eq!(proto.exit_code, 0, "{:?}", proto.stderr);
+    let proto = String::from_utf8_lossy(&proto.stdout);
+    assert!(proto.contains("label: \"t.runfiles\""), "{proto}");
+    assert!(!proto.contains("t.runfiles_manifest"), "{proto}");
+    assert!(!proto.contains("t.repo_mapping"), "{proto}");
+    let hidden = ws.post("inputs('runfiles_manifest',//pkg:g)", |_, _, popts| {
+        popts.aquery = true;
+        popts.output = "text".into();
+    });
+    assert!(
+        !String::from_utf8_lossy(&hidden.stdout).contains("Genrule"),
+        "{:?}",
+        String::from_utf8_lossy(&hidden.stdout)
+    );
 }
 
 #[test]

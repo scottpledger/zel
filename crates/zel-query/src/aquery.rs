@@ -699,9 +699,7 @@ fn collect(
                         }
                     }
                 }
-                if !matches_filters(&action, &filters) {
-                    continue;
-                }
+                // Filters see the inputs aquery reports.
                 if asp_opt.is_none() && action.mnemonic == "Genrule" {
                     // `GenRule`: the runfiles (middleman) of every executable `tools` entry are inputs.
                     let (extra, hidden) = tool_runfiles_inputs(env, &n.label, &cfg);
@@ -710,11 +708,17 @@ fn collect(
                     action
                         .inputs
                         .retain(|i| !hidden.contains(i.exec_path.path_string()));
+                    action
+                        .tools
+                        .retain(|t| !hidden.contains(t.exec_path.path_string()));
                     for art in extra {
                         if !action.inputs.iter().any(|i| i.exec_path == art.exec_path) {
                             action.inputs.push(art);
                         }
                     }
+                }
+                if !matches_filters(&action, &filters) {
+                    continue;
                 }
                 local.push(Entry {
                     action,
