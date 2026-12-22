@@ -75,10 +75,29 @@ pub fn eval_string_method_in(
             }
         }
         "elems" => {
-            let elems: Vec<Value> = s
-                .encode_utf16()
-                .map(|u| Value::String(String::from_utf16_lossy(&[u])))
-                .collect();
+            // Bazel strings hold raw bytes (one Latin-1 char per UTF-8 byte), so `elems()` of a
+            // non-ASCII string yields its bytes as U+0080..U+00FF chars. Code such as
+            // `aspect_tools_telemetry`'s sha1 looks them up in a 256-entry char table.
+            let elems: Vec<Value> = if s.is_ascii() {
+                s.encode_utf16()
+                    .map(|u| Value::String(String::from_utf16_lossy(&[u])))
+                    .collect()
+            } else {
+                let mut out = Vec::with_capacity(s.len());
+                let mut buf = [0u8; 4];
+                for ch in s.chars() {
+                    let cp = ch as u32;
+                    // `rctx.read()` carries bytes that are not valid UTF-8 as U+F700 + byte.
+                    if (0xF780..=0xF7FF).contains(&cp) {
+                        out.push(Value::String(char::from((cp - 0xF700) as u8).to_string()));
+                    } else {
+                        for &b in ch.encode_utf8(&mut buf).as_bytes() {
+                            out.push(Value::String(char::from(b).to_string()));
+                        }
+                    }
+                }
+                out
+            };
             let mut list = StarlarkList::new_in(elems, Arc::clone(mutability));
             list.freeze();
             Ok(Value::List(Arc::new(Mutex::new(list))))

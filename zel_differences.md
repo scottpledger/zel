@@ -89,6 +89,7 @@ Rows link to the tracking issue; closed issues are removed from this list when t
 | Commands | shell completion, `help`/`info` metadata (`info-keys`, `defaults-package`, `--info_output_type`, `worker_metrics`) | [#133](https://github.com/scottpledger/zel/issues/133) |
 | Options | unhonored flags and `docs/bazel-code-differences/` re-audit | [#66](https://github.com/scottpledger/zel/issues/66) |
 | Starlark build API | non-callable providers, builtin type names, `ctx` freezing, `exec_groups["default"]`, flag guards | [#129](https://github.com/scottpledger/zel/issues/129) |
+| Starlark strings | strings are Unicode, Bazel strings are raw bytes (`len`, indexing, `rctx.read`); only `elems()` yields bytes so far | [#784](https://github.com/scottpledger/zel/issues/784) |
 | Rules | C++/Java/Python rule-helper parity (`cc_native`, `java_native`, `py_native`) | [#132](https://github.com/scottpledger/zel/issues/132) |
 | Rules | C++ and SWIG include scanning | [#160](https://github.com/scottpledger/zel/issues/160) |
 | Rules | Java header compilation (Turbine) and persistent JavaBuilder | [#72](https://github.com/scottpledger/zel/issues/72) |

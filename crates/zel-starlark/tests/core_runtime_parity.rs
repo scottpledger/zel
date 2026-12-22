@@ -3,7 +3,7 @@
 //! Core runtime parity with Bazel: float/int overflow, json.decode, str.format,
 //! recursion detection, fail()/print()/set flags, ASCII string rules, parser edges.
 
-use zel_starlark::{EvalContext, StarlarkSemantics};
+use zel_starlark::{EvalContext, StarlarkSemantics, Value};
 
 fn ctx() -> EvalContext {
     let mut c = EvalContext::default();
@@ -152,6 +152,18 @@ fn string_ascii_rules_and_frozen_elems() {
     let e = err("x = 'ab'.elems()\nx.append('c')\n");
     assert!(e.contains("frozen"), "{e}");
     ok("nb = chr(160)\nassert_ = (nb + 'x' + nb).strip() == nb + 'x' + nb\nassert2 = (chr(28) + 'x').strip() == 'x'\n");
+}
+
+#[test]
+fn elems_of_non_ascii_string_yields_utf8_bytes_as_latin1_chars() {
+    let mut c = ctx();
+    c.eval_str("a = [c for c in 'a–'.elems()]\nn = len(a)\nlast = a[3]\n")
+        .unwrap();
+    assert_eq!(
+        c.globals.get("n"),
+        Some(&Value::Int(zel_starlark::BigInt::from_i64(4)))
+    );
+    assert_eq!(c.globals.get("last"), Some(&Value::String("\u{93}".into())));
 }
 
 #[test]
