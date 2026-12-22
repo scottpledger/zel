@@ -759,7 +759,7 @@ impl BuildOptions {
         let mut fragments = BTreeMap::new();
         for (cls, opts) in CONFIG_OPTION_CLASSES {
             let mut m = BTreeMap::new();
-            for o in opts.iter() {
+            for o in *opts {
                 m.insert(o.name, initial_value(o, host_cpu));
             }
             fragments.insert(*cls, m);

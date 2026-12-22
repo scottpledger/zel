@@ -2321,7 +2321,7 @@ mod tests {
 
     #[test]
     fn gcc_quoted_windows_flag_per_line_and_spilled_index_numbering() {
-        let gcc = render_param_file(&["".into(), "a b'c".into()], ParamFileFormat::GccQuoted);
+        let gcc = render_param_file(&[String::new(), "a b'c".into()], ParamFileFormat::GccQuoted);
         assert_eq!(gcc, "''\na\\ b\\'c\n");
         let win = render_param_file(
             &["plain".into(), "a \"b\"\\".into()],

@@ -1709,11 +1709,14 @@ fn param_file_formats_flag_per_line_groups_and_tree_inputs() {
     assert_eq!(windows_param_escape("foo bar"), "\"foo bar\"");
     assert_eq!(windows_param_escape("a\\\"b"), "a\\\\\\\"b");
     assert_eq!(
-        render_param_file(&["foo bar".into(), "".into()], ParamFileFormat::GccQuoted),
+        render_param_file(
+            &["foo bar".into(), String::new()],
+            ParamFileFormat::GccQuoted
+        ),
         "foo\\ bar\n''\n"
     );
     assert_eq!(
-        render_param_file(&["foo bar".into(), "".into()], ParamFileFormat::Windows),
+        render_param_file(&["foo bar".into(), String::new()], ParamFileFormat::Windows),
         "\"foo bar\"\n\"\"\n"
     );
 

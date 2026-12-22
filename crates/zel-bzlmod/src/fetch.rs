@@ -285,7 +285,9 @@ impl Rt {
             .add_string(&attrs_json)
             .add_string(os)
             .add_string(arch);
-        if self.opts.require_repo_extension_metadata != "false" {
+        if self.opts.require_repo_extension_metadata
+            != crate::rt::RepoExtensionMetadataRequirement::None
+        {
             fp.add_string(&format!(
                 "REQUIRE_METADATA:{}",
                 self.opts.require_repo_extension_metadata
@@ -3046,7 +3048,7 @@ mod tests {
     }
 
     fn file_url(p: &Path) -> String {
-        let s = p.to_string_lossy().replace('\\', "/");
+        let s = zel_vfs::path_encoding::slash_separated(p);
         if s.starts_with('/') {
             format!("file://{s}")
         } else {
@@ -3249,7 +3251,8 @@ x = module_extension(implementation = _x)
         e.rt.fetch_repo("+r+plain").unwrap();
         let with_flag = |mode: &str| {
             let mut opts = e.rt.opts.clone();
-            opts.require_repo_extension_metadata = mode.to_string();
+            opts.require_repo_extension_metadata =
+                crate::rt::RepoExtensionMetadataRequirement::from_flag(mode);
             Rt::new(opts, e.rt.resolution.clone())
         };
         for mode in ["all", "root"] {
@@ -3499,7 +3502,7 @@ my_ext = module_extension(implementation = _ext_impl, tag_classes = {"cfg": _cfg
         write(&ws, "localpkg/f.txt", "L");
         write(&ws, "localpkg/REPO.bazel", "");
         let tgz_url = {
-            let p = tgz.to_string_lossy().replace('\\', "/");
+            let p = zel_vfs::path_encoding::slash_separated(&tgz);
             if p.starts_with('/') {
                 format!("file://{p}")
             } else {
@@ -5401,7 +5404,7 @@ inspect_repo(name = "via_use_repo_rule")
             "modules/foo/1.0/source.json",
             &format!(
                 "{{\"type\": \"local_path\", \"path\": \"{}\"}}\n",
-                foo_src.to_string_lossy().replace('\\', "/")
+                zel_vfs::path_encoding::slash_separated(&foo_src)
             ),
         );
         let mut o = ResolveOptions::new(&ws);

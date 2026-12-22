@@ -95,7 +95,7 @@ fn variables_from_dict(
 ) -> Result<Value, StarlarkError> {
     let mut map = BTreeMap::new();
     if let Value::Dict(d) = v {
-        for (k, val) in d.lock().unwrap().entries.iter() {
+        for (k, val) in &d.lock().unwrap().entries {
             let Value::String(k) = k else {
                 return err("cc_toolchain_variables: keys must be strings");
             };
@@ -329,7 +329,7 @@ pub fn call(name: &str, pos: Vec<Value>, kw: Kwargs) -> Result<Value, StarlarkEr
             Ok(match &v {
                 Value::Dict(d) => {
                     let mut nd = StarlarkDict::new();
-                    for (k, val) in d.lock().unwrap().entries.iter() {
+                    for (k, val) in &d.lock().unwrap().entries {
                         nd.insert(k.clone(), val.clone())?;
                     }
                     nd.freeze();

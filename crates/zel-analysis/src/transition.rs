@@ -457,7 +457,7 @@ pub fn transition_setting_names(t: &Value) -> Vec<String> {
     };
     let mut out = Vec::new();
     if let Some(Value::List(chain)) = s.fields.get("_composed_transitions") {
-        for step in chain.lock().unwrap().elements.iter() {
+        for step in &chain.lock().unwrap().elements {
             out.extend(transition_setting_names(step));
         }
     }
@@ -1528,7 +1528,7 @@ mod tests {
                 }),
                 setting_ctx: None,
             };
-            let value = to_list_value(vec!["a,b".into(), "".into()]);
+            let value = to_list_value(vec!["a,b".into(), String::new()]);
             let mut cfg = BuildConfigurationKey::default();
             set_setting_with_spec(&mut cfg, "//p:flag", &value, Some(&spec), None).unwrap();
             assert_eq!(cfg.flag_list_values["//p:flag"], vec!["a,b", ""]);
@@ -1539,7 +1539,7 @@ mod tests {
             };
             assert_eq!(
                 items,
-                vec![Value::String("a,b".into()), Value::String("".into())]
+                vec![Value::String("a,b".into()), Value::String(String::new())]
             );
         }
     }
@@ -1568,7 +1568,7 @@ mod tests {
         set_setting_with_spec(
             &mut singleton,
             "//p:flag",
-            &to_list_value(vec!["".into()]),
+            &to_list_value(vec![String::new()]),
             Some(&spec),
             None,
         )

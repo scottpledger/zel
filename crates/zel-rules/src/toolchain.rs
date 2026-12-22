@@ -1100,7 +1100,7 @@ fn resolve_toolchains_lazy_impl(
     let target = target_platform(cfg, resolver, acfg)?.expect("platform");
     let plat_core_cfg = BuildConfigurationKey::target(&cfg.cpu, "fastbuild").to_core_only();
     let mut exec_platforms: Vec<Arc<ConfiguredTarget>> = Vec::new();
-    for l in extra_exec_platforms.iter() {
+    for l in extra_exec_platforms {
         let ep = resolver.configured_target(l, &plat_core_cfg)?;
         if !ep.providers.contains_key("PlatformInfo") {
             return Err(format!(
@@ -1172,7 +1172,7 @@ fn resolve_toolchains_lazy_impl(
     // dependency registering `@go_toolchains//:all` whose BUILD file fails) therefore fails
     // resolution for every target that needs a toolchain, as in Bazel. Expansions are memoized.
     let has_exclusions = acfg.toolchain_patterns.iter().any(|p| p.starts_with('-'));
-    for pat in acfg.toolchain_patterns.iter() {
+    for pat in &acfg.toolchain_patterns {
         if !pat.starts_with('-') {
             acfg.expand_toolchain_pattern(pat)?;
         }
@@ -1406,7 +1406,7 @@ pub fn resolve_toolchains(
     let target = target_platform(cfg, resolver, acfg)?.expect("platform");
     let plat_core_cfg = BuildConfigurationKey::target(&cfg.cpu, "fastbuild").to_core_only();
     let mut exec_platforms: Vec<Arc<ConfiguredTarget>> = Vec::new();
-    for l in extra_exec_platforms.iter() {
+    for l in extra_exec_platforms {
         let ep = resolver.configured_target(l, &plat_core_cfg)?;
         if !ep.providers.contains_key("PlatformInfo") {
             return Err(format!(

@@ -59,7 +59,8 @@ fn analyze_cc_binary() {
         incompatible_enable_proto_toolchain_resolution: true,
         incompatible_no_implicit_watch_label: true,
         incompatible_use_cc_configure_from_rules_cc: false,
-        incompatible_require_repo_extension_metadata: "false".to_string(),
+        incompatible_require_repo_extension_metadata:
+            zel_bzlmod::rt::RepoExtensionMetadataRequirement::None,
         isolated_extension_usages: false,
         single_package_toolchain_binding: false,
         credential_helpers: vec![],

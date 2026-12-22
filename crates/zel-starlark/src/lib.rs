@@ -5588,7 +5588,7 @@ fn construct_native_provider(
                         p.type_name()
                     )));
                 };
-                for (k, v) in d.lock().unwrap().entries.iter() {
+                for (k, v) in &d.lock().unwrap().entries {
                     let Value::String(ks) = k else {
                         return Err(StarlarkError(format!(
                             "ToolchainInfo() dict keys must be strings, got {}",
