@@ -429,12 +429,6 @@ pass	src/test/shell/integration/action_env_test.sh	test_client_env_using_tools
 pass	src/test/shell/integration/action_env_test.sh	test_redo_host_env_using_tools
 pass	src/test/shell/integration/action_env_test.sh	test_latest_wins_arg_using_tools
 pass	src/test/shell/integration/action_env_test.sh	test_latest_wins_env_using_tools
-pass	src/test/shell/integration/action_env_test.sh	test_host_env_using_tools_simple
-pass	src/test/shell/integration/action_env_test.sh	test_host_env_using_tools_latest_wins
-pass	src/test/shell/integration/action_env_test.sh	test_client_env_using_tools
-pass	src/test/shell/integration/action_env_test.sh	test_redo_host_env_using_tools
-pass	src/test/shell/integration/action_env_test.sh	test_latest_wins_arg_using_tools
-pass	src/test/shell/integration/action_env_test.sh	test_latest_wins_env_using_tools
 pass	src/test/shell/integration/action_env_test.sh	test_host_env_using_successive_tools_simple
 pass	src/test/shell/integration/stamping_test.sh	test_source_date_epoch
 pass	src/test/shell/integration/sandboxing_test.sh	test_sandbox_base_keeps_dirs_with_sandbox_debug
