@@ -232,6 +232,41 @@ impl BuildInvocationOptions {
     }
 }
 
+/// Starlark debugger flags (`--experimental_skylark_debug*`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StarlarkDebugOptions {
+    /// `--experimental_skylark_debug`.
+    pub enabled: bool,
+    /// `--experimental_skylark_debug_server_port` (default 7300); validated by the caller.
+    pub server_port: i32,
+    /// `--experimental_skylark_debug_verbose_logging`.
+    pub verbose_logging: bool,
+    /// `--experimental_skylark_debug_reset_analysis`.
+    pub reset_analysis: bool,
+}
+
+impl StarlarkDebugOptions {
+    /// Flag names read by [`StarlarkDebugOptions::from_parsed`], for schema checks.
+    pub const FLAGS: &'static [&'static str] = &[
+        "experimental_skylark_debug",
+        "experimental_skylark_debug_server_port",
+        "experimental_skylark_debug_verbose_logging",
+        "experimental_skylark_debug_reset_analysis",
+    ];
+
+    pub fn from_parsed(p: &ParsedCommandOptions) -> Self {
+        let flag = |name: &str| p.get_bool(name).unwrap_or(false);
+        Self {
+            enabled: flag("experimental_skylark_debug"),
+            server_port: p
+                .get_int("experimental_skylark_debug_server_port")
+                .unwrap_or(7300),
+            verbose_logging: flag("experimental_skylark_debug_verbose_logging"),
+            reset_analysis: flag("experimental_skylark_debug_reset_analysis"),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -257,6 +292,7 @@ mod tests {
         assert_flags_exist("help", HelpVerbosity::FLAGS);
         assert_flags_exist("info", InfoOptions::FLAGS);
         assert_flags_exist("build", BuildInvocationOptions::FLAGS);
+        assert_flags_exist("build", StarlarkDebugOptions::FLAGS);
     }
 
     #[test]
@@ -269,6 +305,14 @@ mod tests {
         let o = CleanOptions::from_parsed(&p);
         assert!(!o.expunge && !o.r#async);
         assert_eq!(o.symlink_prefix, None);
+    }
+
+    #[test]
+    fn starlark_debug_defaults() {
+        let p = ParsedCommandOptions::parse_for_command("build", &[]).unwrap();
+        let o = StarlarkDebugOptions::from_parsed(&p);
+        assert!(!o.enabled && !o.verbose_logging && !o.reset_analysis);
+        assert_eq!(o.server_port, 7300);
     }
 
     #[test]
