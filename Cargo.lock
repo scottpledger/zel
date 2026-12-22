@@ -1609,16 +1609,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "zel-ffi-bridge"
-version = "0.0.1"
-dependencies = [
- "zel-cmdline",
- "zel-skyframe",
- "zel-util",
- "zel-vfs",
-]
-
-[[package]]
 name = "zel-options"
 version = "0.0.1"
 dependencies = [
@@ -1713,7 +1703,6 @@ dependencies = [
  "zel-cmdline",
  "zel-events",
  "zel-exec",
- "zel-ffi-bridge",
  "zel-options",
  "zel-packages",
  "zel-proto",
@@ -1723,6 +1712,7 @@ dependencies = [
  "zel-sandbox",
  "zel-skyframe",
  "zel-starlark",
+ "zel-sys",
  "zel-util",
  "zel-vfs",
 ]
@@ -1746,6 +1736,16 @@ version = "0.0.1"
 dependencies = [
  "criterion",
  "zel-cmdline",
+ "zel-util",
+ "zel-vfs",
+]
+
+[[package]]
+name = "zel-sys"
+version = "0.0.1"
+dependencies = [
+ "zel-cmdline",
+ "zel-skyframe",
  "zel-util",
  "zel-vfs",
 ]

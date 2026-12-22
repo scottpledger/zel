@@ -17,7 +17,7 @@ zel-analysis = { workspace = true }
 zel-bazel-tools = { workspace = true }
 zel-bzlmod = { workspace = true }
 zel-cmdline = { workspace = true }
-zel-ffi-bridge = { workspace = true }
+zel-sys = { workspace = true }
 zel-events = { workspace = true }
 zel-exec = { workspace = true }
 zel-options = { workspace = true }

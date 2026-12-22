@@ -460,7 +460,7 @@ fn filter_prevent_sleep_flag(
 }
 
 #[cfg(target_os = "macos")]
-type SleepPreventionGuard = zel_ffi_bridge::native::system::SleepPreventionGuard;
+type SleepPreventionGuard = zel_sys::native::system::SleepPreventionGuard;
 #[cfg(not(target_os = "macos"))]
 #[allow(dead_code)]
 struct SleepPreventionGuard;
@@ -471,7 +471,7 @@ fn acquire_sleep_prevention(enabled: bool) -> Result<Option<SleepPreventionGuard
     }
     #[cfg(target_os = "macos")]
     {
-        zel_ffi_bridge::native::system::prevent_sleep()
+        zel_sys::native::system::prevent_sleep()
             .map(Some)
             .map_err(|error| format!("Cannot prevent host sleep: {error}"))
     }
