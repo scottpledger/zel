@@ -32,7 +32,7 @@ mod tests;
 
 use engine::{Engine, QueryEnv};
 use format::FormatOpts;
-use target_env::{QueryOpts, TargetEnv};
+use target_env::{GraphlessQuery, QueryOpts, TargetEnv};
 use zel_packages::PatternResolver;
 
 /// Exit codes used by the query commands.
@@ -79,7 +79,7 @@ pub fn run_query(
         && (fmt.order == format::OrderOutput::No || format::lexicographically_sort(fmt));
     opts.sky = streamed && (!opts.universe_scope.is_empty() || opts.infer_universe_scope);
     // `QueryEnvironmentBasedCommand`: YES requires a streaming formatter and ordering.
-    if opts.graphless_query == Some(true) && !streamed {
+    if opts.graphless_query == GraphlessQuery::Yes && !streamed {
         outcome.stderr.push(format!(
             "ERROR: --experimental_graphless_query requires --order_output=no or --order_output=auto and an --output option that supports streaming; valid values are: {}",
             format::FORMATTERS.iter().filter(|f| format::is_streamed(f)).copied().collect::<Vec<_>>().join(", ")
@@ -87,7 +87,7 @@ pub fn run_query(
         outcome.exit_code = exit::COMMAND_LINE_ERROR;
         return outcome;
     }
-    let graphless = streamed && !opts.sky && opts.graphless_query != Some(false);
+    let graphless = streamed && !opts.sky && opts.graphless_query != GraphlessQuery::No;
     let opts = &opts;
     let mut env = TargetEnv::new(resolver, opts.clone());
     env.graphless = graphless;
