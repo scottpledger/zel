@@ -158,6 +158,7 @@ rust_library(
         ":zel_proto",
         ":zel_util",
         ":zel_vfs",
+        "@crates//:base64",
     ],
 )
 
