@@ -699,6 +699,23 @@ impl LoaderExpander {
                     msg.push_str("\n`-- RegisteredToolchains");
                     return Err(msg);
                 }
+                _ if explicit
+                    && rule_class == "platform"
+                    && misconfigured_toolchain_types(&t).is_some() =>
+                {
+                    // `RegisteredExecutionPlatformsCycleReporter`: a registered platform target
+                    // that itself requires toolchain resolution.
+                    let types = misconfigured_toolchain_types(&t).unwrap_or_default();
+                    let joined = types
+                        .iter()
+                        .map(Label::canonical_form)
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let label = t.label().canonical_form();
+                    return Err(format!(
+                        "Misconfigured execution platforms: {label} is declared as a platform but has inappropriate dependencies. Execution platforms should not have dependencies that themselves require toolchain resolution.\n.-> toolchain types {joined}\n|   RegisteredExecutionPlatforms\n|   {label}\n`-- toolchain types {joined}"
+                    ));
+                }
                 _ if explicit => {
                     return Err(format!(
                         "invalid registered {} '{}': target '{}' is not a {}",

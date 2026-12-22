@@ -4070,3 +4070,32 @@ test_suite(name = "old_suite", tests = [":old_test"], deprecation = "old suite")
         res.err
     );
 }
+
+#[test]
+fn registered_execution_platform_that_requires_toolchains_reports_misconfigured_platforms() {
+    let w = make_ws("misconfigured-platform");
+    w.write(
+        "MODULE.bazel",
+        "module(name = \"w\")\nregister_execution_platforms(\"//:plat\")\n",
+    );
+    w.write(
+        "r.bzl",
+        r#"
+def _impl(ctx):
+    return []
+needy = rule(implementation = _impl, toolchains = ["//:tt"])
+user = rule(implementation = _impl, toolchains = ["//:tt"])
+"#,
+    );
+    w.write(
+        "BUILD",
+        "load(\":r.bzl\", \"needy\", \"user\")\ntoolchain_type(name = \"tt\")\nneedy(name = \"plat\")\nuser(name = \"u\")\n",
+    );
+    let res = w.run(&["build", "//:u"]);
+    assert_eq!(res.code, 1, "{}", res.err);
+    assert!(
+        res.err.contains("ERROR: Misconfigured execution platforms: //:plat is declared as a platform but has inappropriate dependencies. Execution platforms should not have dependencies that themselves require toolchain resolution.\n.-> toolchain types //:tt\n|   RegisteredExecutionPlatforms\n|   //:plat\n`-- toolchain types //:tt"),
+        "{}",
+        res.err
+    );
+}
