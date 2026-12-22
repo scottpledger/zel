@@ -286,7 +286,7 @@ fn native_http_get_once(
     max_time: u64,
     ctx: &RegistryAuthCtx,
 ) -> Result<Option<Vec<u8>>, (bool, String)> {
-    let mut current = crate::download::Url::parse(start_url).map_err(|e| (false, e))?;
+    let mut current = str::parse::<crate::download::Url>(start_url).map_err(|e| (false, e))?;
     let mut current_url_str = start_url.to_string();
     let mut visited = vec![current.to_url_string()];
     let scale = ctx.tuning.timeout_scaling();
@@ -813,7 +813,8 @@ impl Registry {
         let txt = self.grab_text(&url, true, hashes)?;
         let parsed = match txt {
             Some(t) if !t.trim().is_empty() => Some(
-                Json::parse(&t).map_err(|e| format!("Unable to parse json at url {url}: {e}"))?,
+                str::parse::<Json>(&t)
+                    .map_err(|e| format!("Unable to parse json at url {url}: {e}"))?,
             ),
             _ => None,
         };
@@ -860,7 +861,7 @@ impl Registry {
                 self.url
             )
         })?;
-        let sj = Json::parse(&txt)
+        let sj = str::parse::<Json>(&txt)
             .map_err(|e| format!("Unable to parse json at url {json_url}: {e}"))?;
         let ty = sj.get("type").and_then(|t| t.as_str()).unwrap_or("archive");
         let s = |k: &str| sj.get(k).and_then(|v| v.as_str()).map(String::from);
@@ -1135,7 +1136,7 @@ impl Registry {
         if txt.trim().is_empty() {
             return Ok(None);
         }
-        let j = match Json::parse(&txt) {
+        let j = match str::parse::<Json>(&txt) {
             Ok(j) => j,
             Err(e) => {
                 // `IndexRegistry.getYankedVersions`: a malformed metadata file is a warning, the module is

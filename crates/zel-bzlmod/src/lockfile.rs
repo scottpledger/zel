@@ -297,8 +297,51 @@ impl Lockfile {
         s
     }
 
-    pub fn parse(text: &str) -> Result<Lockfile, String> {
-        let j = Json::parse(text)?;
+    /// `BazelLockFileFunction.getLockfileValue`.
+    pub fn read(path: &Path, mode: LockfileMode) -> Result<Lockfile, String> {
+        let text = match std::fs::read_to_string(path) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Lockfile::default()),
+            Err(e) => {
+                return Err(format!(
+                    "Failed to read and parse the MODULE.bazel.lock file with error: {e}. Try deleting it and rerun the build."
+                ))
+            }
+        };
+        let version = text
+            .split("\"lockFileVersion\"")
+            .nth(1)
+            .and_then(|r| r.trim_start().strip_prefix(':'))
+            .and_then(|r| {
+                r.trim_start()
+                    .split(|c: char| !c.is_ascii_digit() && c != '-')
+                    .next()
+                    .map(std::string::ToString::to_string)
+            })
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or(-1);
+        if version != LOCK_FILE_VERSION {
+            if mode == LockfileMode::Error {
+                return Err("The version of MODULE.bazel.lock is not supported by this version of Bazel. Please run `bazel mod deps --lockfile_mode=update` to update your lockfile.".into());
+            }
+            return Ok(Lockfile::default());
+        }
+        str::parse::<Lockfile>(&text).map_err(|e| {
+            let hint = if text.contains("<<<<<<<") || text.contains(">>>>>>>") {
+                " This looks like a merge conflict. See https://bazel.build/external/lockfile#merge-conflicts for advice."
+            } else {
+                " Try deleting it and rerun the build."
+            };
+            format!("Failed to read and parse the MODULE.bazel.lock file with error: {e}.{hint}")
+        })
+    }
+}
+
+impl std::str::FromStr for Lockfile {
+    type Err = String;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        let j = str::parse::<Json>(text)?;
         let version = j
             .get("lockFileVersion")
             .and_then(super::json::Json::as_i64)
@@ -354,45 +397,6 @@ impl Lockfile {
             }
         }
         Ok(lf)
-    }
-
-    /// `BazelLockFileFunction.getLockfileValue`.
-    pub fn read(path: &Path, mode: LockfileMode) -> Result<Lockfile, String> {
-        let text = match std::fs::read_to_string(path) {
-            Ok(t) => t,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Lockfile::default()),
-            Err(e) => {
-                return Err(format!(
-                    "Failed to read and parse the MODULE.bazel.lock file with error: {e}. Try deleting it and rerun the build."
-                ))
-            }
-        };
-        let version = text
-            .split("\"lockFileVersion\"")
-            .nth(1)
-            .and_then(|r| r.trim_start().strip_prefix(':'))
-            .and_then(|r| {
-                r.trim_start()
-                    .split(|c: char| !c.is_ascii_digit() && c != '-')
-                    .next()
-                    .map(std::string::ToString::to_string)
-            })
-            .and_then(|s| s.parse::<i64>().ok())
-            .unwrap_or(-1);
-        if version != LOCK_FILE_VERSION {
-            if mode == LockfileMode::Error {
-                return Err("The version of MODULE.bazel.lock is not supported by this version of Bazel. Please run `bazel mod deps --lockfile_mode=update` to update your lockfile.".into());
-            }
-            return Ok(Lockfile::default());
-        }
-        Lockfile::parse(&text).map_err(|e| {
-            let hint = if text.contains("<<<<<<<") || text.contains(">>>>>>>") {
-                " This looks like a merge conflict. See https://bazel.build/external/lockfile#merge-conflicts for advice."
-            } else {
-                " Try deleting it and rerun the build."
-            };
-            format!("Failed to read and parse the MODULE.bazel.lock file with error: {e}.{hint}")
-        })
     }
 }
 
@@ -842,7 +846,7 @@ mod tests {
         ));
         // `name` is reserved (`RepoRule.RESERVED_ATTRIBUTES`) and never serialized; it is re-added on read.
         assert!(!text.contains("\"name\""), "{text}");
-        let back = Lockfile::parse(&text).unwrap();
+        let back = str::parse::<Lockfile>(&text).unwrap();
         assert_eq!(back, lf);
     }
 
