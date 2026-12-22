@@ -92,9 +92,13 @@ impl ServerRuntime {
                 .get("experimental_graphless_query")
                 .map(|d| &d.value)
             {
-                Some(zel_options::OptionValue::TriState(zel_options::TriState::Yes)) => Some(true),
-                Some(zel_options::OptionValue::TriState(zel_options::TriState::No)) => Some(false),
-                _ => None,
+                Some(zel_options::OptionValue::TriState(zel_options::TriState::Yes)) => {
+                    zel_query::target_env::GraphlessQuery::Yes
+                }
+                Some(zel_options::OptionValue::TriState(zel_options::TriState::No)) => {
+                    zel_query::target_env::GraphlessQuery::No
+                }
+                _ => zel_query::target_env::GraphlessQuery::Auto,
             },
         }
     }
