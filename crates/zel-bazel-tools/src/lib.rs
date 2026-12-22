@@ -326,6 +326,8 @@ mod tests {
         );
         let result = std::process::Command::new(launcher)
             .env("RUNFILES_DIR", &runfiles)
+            .env_remove("RUNFILES_MANIFEST_FILE")
+            .env_remove("RUNFILES_MANIFEST_ONLY")
             .args(["arg with spaces", "quote\"value", "back\\slash"])
             .output()
             .unwrap();
@@ -355,6 +357,8 @@ mod tests {
         );
         let result = std::process::Command::new(launcher)
             .env("RUNFILES_DIR", &runfiles)
+            .env_remove("RUNFILES_MANIFEST_FILE")
+            .env_remove("RUNFILES_MANIFEST_ONLY")
             .args(["arg with spaces", "second"])
             .output()
             .unwrap();
@@ -400,6 +404,8 @@ mod tests {
         );
         let result = std::process::Command::new(launcher)
             .env("RUNFILES_DIR", &runfiles)
+            .env_remove("RUNFILES_MANIFEST_FILE")
+            .env_remove("RUNFILES_MANIFEST_ONLY")
             .args(["arg with spaces", "second"])
             .output()
             .unwrap();

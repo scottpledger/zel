@@ -281,6 +281,24 @@ fn gen_default(d: &D, ty: AttrType) -> Option<AttrValue> {
     })
 }
 
+/// The rule classes Bazel restricts a label attribute to (`Attribute.Builder.allowedRuleClasses`),
+/// for the native attributes that restrict them; every other label attribute accepts any rule.
+fn native_allowed_rule_classes(rule: &str, attr: &str) -> Option<Vec<String>> {
+    let classes: &[&str] = match (rule, attr) {
+        // `BaseRuleClasses`: `compatible_with` / `restricted_to` of every rule.
+        (_, "compatible_with" | "restricted_to") => &["environment"],
+        ("environment", "fulfills") => &["environment"],
+        ("constraint_setting", "default_constraint_value") => &["constraint_value"],
+        ("constraint_value", "constraint_setting") => &["constraint_setting"],
+        ("platform", "required_settings") => &["config_setting"],
+        ("toolchain", "target_settings") => &["config_setting"],
+        ("toolchain", "toolchain_type") => &["toolchain_type"],
+        ("action_listener", "extra_actions") => &["extra_action"],
+        _ => return None,
+    };
+    Some(classes.iter().map(ToString::to_string).collect())
+}
+
 /// Makes `rc`'s attribute schema match Bazel's: attributes follow the generated declaration order
 /// (`attr_order`), attributes Bazel does not define are dropped (unless the class is `open`), and
 /// the generated type/nodep/configurability/tool/default information is applied. `user` attributes
@@ -368,6 +386,9 @@ fn apply_gen(rc: &mut RuleClass, defs: &[GenAttr], user: Vec<Attribute>) {
                     a.default = Some(d);
                 }
             }
+        }
+        if !user_defined && a.allowed_rule_classes.is_none() {
+            a.allowed_rule_classes = native_allowed_rule_classes(&rc.name, g.name);
         }
         order.push(g.name.to_string());
         if g.name.starts_with('$') || g.name.starts_with(':') {

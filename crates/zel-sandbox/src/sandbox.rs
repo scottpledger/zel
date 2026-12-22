@@ -78,6 +78,14 @@ pub struct SandboxOptions {
     /// (`WindowsSandboxUtil`). When unset, the Windows runner isolates through its sandbox
     /// directory and the Job Object of the in-process wrapper only.
     pub windows_sandbox_path: Option<String>,
+    /// Path to the `docker` client (`SandboxModule.getPathToDockerClient`).
+    pub docker_client: Option<String>,
+    /// `--experimental_docker_image`: image used when the platform names none.
+    pub docker_image: String,
+    /// `--experimental_docker_privileged`.
+    pub docker_privileged: bool,
+    /// `--experimental_docker_use_customized_images` (default true).
+    pub docker_use_customized_images: bool,
 }
 
 impl Default for SandboxOptions {
@@ -105,6 +113,10 @@ impl Default for SandboxOptions {
             process_wrapper_path: None,
             linux_sandbox_path: None,
             windows_sandbox_path: None,
+            docker_client: None,
+            docker_image: String::new(),
+            docker_privileged: false,
+            docker_use_customized_images: true,
         }
     }
 }
@@ -158,6 +170,8 @@ pub enum SandboxKind {
     Linux,
     /// `WindowsSandboxedSpawnRunner` (`--experimental_use_windows_sandbox`).
     Windows,
+    /// `DockerSandboxedSpawnRunner` (`--experimental_enable_docker_sandbox`).
+    Docker,
 }
 
 impl std::fmt::Display for SandboxKind {
@@ -173,6 +187,7 @@ impl SandboxKind {
             SandboxKind::Darwin => "darwin-sandbox",
             SandboxKind::Linux => "linux-sandbox",
             SandboxKind::Windows => "windows-sandbox",
+            SandboxKind::Docker => "docker",
         }
     }
 }
@@ -185,6 +200,8 @@ static DISPATCH_TMP_ID: AtomicU64 = AtomicU64::new(1);
 #[cfg(unix)]
 extern "C" {
     fn geteuid() -> u32;
+    fn getuid() -> u32;
+    fn getgid() -> u32;
     fn atexit(cb: extern "C" fn()) -> i32;
 }
 
@@ -1906,6 +1923,31 @@ pub fn resolve_additional_mounts(
         .collect())
 }
 
+/// Replaces every symlink below `dir` that resolves outside `root` by a copy of its target.
+/// Links that stay inside `root` and dangling links are left alone.
+fn copy_external_symlinks(dir: &Path, root: &Path) -> io::Result<()> {
+    let root_canon = std::fs::canonicalize(root)?;
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        let ft = entry.file_type()?;
+        if ft.is_symlink() {
+            let Ok(target) = std::fs::canonicalize(&path) else {
+                continue;
+            };
+            if target.starts_with(&root_canon) {
+                continue;
+            }
+            // Windows directory symlinks are removed with `remove_dir`.
+            std::fs::remove_file(&path).or_else(|_| std::fs::remove_dir(&path))?;
+            materialize_hardlinked_input(&target, &path, true)?;
+        } else if ft.is_dir() {
+            copy_external_symlinks(&path, root)?;
+        }
+    }
+    Ok(())
+}
+
 /// `HardlinkedSandboxedSpawn.copyFile`: resolves symlinks, hardlinks regular files (falling back
 /// to a full file copy when hardlinking fails or `force_copy_for_debug` is true), and recursively
 /// walks directories hardlinking each child.
@@ -1914,6 +1956,18 @@ fn materialize_hardlinked_input(
     dest: &Path,
     force_copy_for_debug: bool,
 ) -> io::Result<()> {
+    materialize_hardlinked_input_in(src, dest, force_copy_for_debug, &mut Vec::new())
+}
+
+/// `ancestors` holds the (resolved source, destination) directories being copied. A link back to
+/// one of them (a cycle) is recreated as a relative symlink to that destination instead of
+/// recursing forever.
+fn materialize_hardlinked_input_in(
+    src: &Path,
+    dest: &Path,
+    force_copy_for_debug: bool,
+    ancestors: &mut Vec<(PathBuf, PathBuf)>,
+) -> io::Result<()> {
     let resolved = io_context(std::fs::canonicalize(src), "resolving sandbox input", src)?;
     let md = io_context(
         std::fs::metadata(&resolved),
@@ -1921,13 +1975,45 @@ fn materialize_hardlinked_input(
         &resolved,
     )?;
     if md.is_dir() {
+        if let Some((_, ancestor_dest)) = ancestors.iter().find(|(r, _)| *r == resolved) {
+            #[cfg(unix)]
+            {
+                let from = dest.parent().unwrap_or(dest);
+                let mut rel = PathBuf::new();
+                let common = from
+                    .components()
+                    .zip(ancestor_dest.components())
+                    .take_while(|(a, b)| a == b)
+                    .count();
+                for _ in from.components().skip(common) {
+                    rel.push("..");
+                }
+                for c in ancestor_dest.components().skip(common) {
+                    rel.push(c);
+                }
+                if rel.as_os_str().is_empty() {
+                    rel.push(".");
+                }
+                std::os::unix::fs::symlink(rel, dest)?;
+            }
+            #[cfg(not(unix))]
+            let _ = ancestor_dest;
+            return Ok(());
+        }
         std::fs::create_dir_all(dest)?;
+        ancestors.push((resolved.clone(), dest.to_path_buf()));
         for entry in std::fs::read_dir(&resolved)? {
             let entry = entry?;
             let child_src = entry.path();
             let child_dst = dest.join(entry.file_name());
-            materialize_hardlinked_input(&child_src, &child_dst, force_copy_for_debug)?;
+            materialize_hardlinked_input_in(
+                &child_src,
+                &child_dst,
+                force_copy_for_debug,
+                ancestors,
+            )?;
         }
+        ancestors.pop();
         Ok(())
     } else if md.is_file() {
         if force_copy_for_debug || std::fs::hard_link(&resolved, dest).is_err() {
@@ -2175,6 +2261,61 @@ impl SandboxRunner {
         self.kind.name()
     }
 
+    /// `DockerSandboxedSpawnRunner.getOrCreateCustomizedImage`: builds (once per base image) an
+    /// image with a user matching the host uid/gid.
+    fn customized_docker_image(
+        &self,
+        docker: &str,
+        image: &str,
+        base_name: &str,
+        uid: u64,
+        gid: u64,
+    ) -> Result<String, String> {
+        use std::io::Write;
+        type ImageSlot = Arc<Mutex<Option<String>>>;
+        static IMAGES: OnceLock<Mutex<HashMap<String, ImageSlot>>> = OnceLock::new();
+        let slot = IMAGES
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(image.to_string())
+            .or_default()
+            .clone();
+        // Only builds of the same base image wait for each other.
+        let mut built_slot = slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(built) = built_slot.as_ref() {
+            return Ok(built.clone());
+        }
+        let cmd = crate::docker::customized_image_build_command(docker, image, base_name, uid, gid);
+        let mut child = std::process::Command::new(&cmd[0])
+            .args(&cmd[1..])
+            .envs(&self.client_env)
+            .current_dir(&self.exec_root)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("Running command {} failed: {e}", cmd.join(" ")))?;
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(crate::docker::customized_image_dockerfile().as_bytes());
+        }
+        let out = child
+            .wait_with_output()
+            .map_err(|e| format!("Running command {} failed: {e}", cmd.join(" ")))?;
+        if !out.status.success() {
+            return Err(format!(
+                "Running command {} failed: {}",
+                cmd.join(" "),
+                String::from_utf8_lossy(&out.stderr)
+            ));
+        }
+        let built = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        *built_slot = Some(built.clone());
+        Ok(built)
+    }
+
     /// `AbstractSandboxSpawnRunner.getWritableDirs`.
     fn writable_dirs(
         &self,
@@ -2384,7 +2525,10 @@ impl SandboxRunner {
             if let Some(file_dest) = inputs.files.get(fragment) {
                 match file_dest {
                     Some(src) => {
-                        if use_hardlinks {
+                        if self.kind == SandboxKind::Docker {
+                            // `CopyingSandboxedSpawn`: the container cannot follow host symlinks.
+                            materialize_hardlinked_input(src, &dest, true)?;
+                        } else if use_hardlinks {
                             if !inputs.virtual_inputs.contains_key(fragment) {
                                 if let Ok(canon) = std::fs::canonicalize(src) {
                                     if let Ok(md) = std::fs::metadata(&canon) {
@@ -2511,6 +2655,15 @@ impl SandboxRunner {
                     let _ = std::fs::copy(&mf_src, &mf_dest);
                 }
             }
+        }
+        if self.kind == SandboxKind::Docker {
+            // The container only mounts the sandbox exec root, so links to host paths (symlink
+            // inputs, tool runfiles, manifests) would dangle; replace them by copies.
+            io_context(
+                copy_external_symlinks(&sandbox_exec_root, &sandbox_exec_root),
+                "copying symlinked sandbox inputs",
+                &sandbox_exec_root,
+            )?;
         }
         Ok((
             SandboxLayout {
@@ -2921,6 +3074,127 @@ impl SandboxRunner {
                 windows_sandbox_used = true;
             }
         }
+        let mut docker_container: Option<String> = None;
+        if self.kind == SandboxKind::Docker {
+            let fail = |msg: String| {
+                let mut r = mk(
+                    SpawnStatus::ExecutionFailed,
+                    1,
+                    Vec::new(),
+                    format!("{msg}\n").into_bytes(),
+                );
+                r.failure_message = Some(msg);
+                r
+            };
+            let cleanup = |this: &Self| {
+                if !this.options.debug {
+                    let _ = this.delete_sandbox_tree(&layout.sandbox_path);
+                }
+            };
+            let Some(docker) = self.options.docker_client.clone() else {
+                cleanup(self);
+                return Ok(fail("docker client not found".to_string()));
+            };
+            let props: Vec<(String, String)> = spawn
+                .execution_info
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            let label = spawn.execution_platform.clone().unwrap_or_default();
+            let image = match crate::docker::container_image_from_properties(&props, &label) {
+                Ok(Some(image)) => image,
+                Ok(None) => self.options.docker_image.clone(),
+                Err(msg) => {
+                    cleanup(self);
+                    return Ok(fail(msg));
+                }
+            };
+            if image.is_empty() {
+                cleanup(self);
+                return Ok(fail(format!(
+                    "Cannot execute {} mnemonic with Docker, because no image could be found in the exec_properties of the platform and no default image was set via --experimental_docker_image",
+                    spawn.mnemonic
+                )));
+            }
+            #[cfg(unix)]
+            let (uid, gid) = unsafe { (u64::from(getuid()), u64::from(getgid())) };
+            #[cfg(not(unix))]
+            let (uid, gid) = (0u64, 0u64);
+            let base_name = self
+                .exec_root
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let image = if self.options.docker_use_customized_images
+                && cfg!(target_os = "linux")
+                && (uid != 0 || gid != 0)
+            {
+                match self.customized_docker_image(&docker, &image, &base_name, uid, gid) {
+                    Ok(i) => i,
+                    Err(msg) => {
+                        cleanup(self);
+                        return Ok(fail(msg));
+                    }
+                }
+            } else {
+                image
+            };
+            let name = format!(
+                "zel-{}-{}-{}",
+                std::process::id(),
+                id,
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0)
+            );
+            let mut container_env = env.clone();
+            container_env.insert("TMPDIR".to_string(), "/tmp".to_string());
+            let b = crate::docker::DockerCommandLineBuilder {
+                process_wrapper: pw_bin.clone().unwrap_or_default(),
+                docker_client: docker,
+                image_name: image,
+                command_arguments: argv.clone(),
+                sandbox_exec_root: layout.sandbox_exec_root.to_string_lossy().into_owned(),
+                environment_variables: container_env,
+                timeout: timeout_dur,
+                create_network_namespace: !self.allow_network(spawn),
+                uuid: Some(name.clone()),
+                // Docker on Linux maps the host uid/gid; elsewhere (and for root) none is set.
+                uid: if cfg!(target_os = "linux") { uid } else { 0 },
+                gid: if cfg!(target_os = "linux") { gid } else { 0 },
+                command_id: String::new(),
+                privileged: self.options.docker_privileged,
+                additional_mounts: self
+                    .options
+                    .mount_pairs
+                    .iter()
+                    .map(|(source, target)| {
+                        let source = if Path::new(source).is_absolute() {
+                            source.clone()
+                        } else {
+                            layout
+                                .sandbox_exec_root
+                                .join(source)
+                                .to_string_lossy()
+                                .into_owned()
+                        };
+                        let target = if target.starts_with('/') {
+                            target.clone()
+                        } else {
+                            format!(
+                                "{}/{target}",
+                                crate::docker::exec_root_inside_docker(&base_name)
+                            )
+                        };
+                        (source, target)
+                    })
+                    .collect(),
+            };
+            argv = b.build();
+            external_pw_used = pw_bin.is_some();
+            docker_container = Some(name);
+        }
         let use_external_timeout = linux_sandbox_used || external_pw_used || windows_sandbox_used;
         let opt = ProcessWrapperOptions {
             graceful_sigterm: graceful,
@@ -2946,7 +3220,24 @@ impl SandboxRunner {
             ..Default::default()
         };
         let cwd = layout.sandbox_exec_root.to_string_lossy().into_owned();
-        let outcome = process_wrapper::run(&opt, Some(&env), Some(&cwd));
+        let run_env = if self.kind == SandboxKind::Docker {
+            // The docker client needs the client environment ($HOME, $PATH, ...) to authenticate.
+            &self.client_env
+        } else {
+            &env
+        };
+        let outcome = process_wrapper::run(&opt, Some(run_env), Some(&cwd));
+        if let (Some(name), Some(docker)) = (&docker_container, &self.options.docker_client) {
+            // `--rm` only covers the start phase; a killed `docker run` can leave a created container.
+            if let Some(cmd) = crate::docker::cleanup_command(docker, std::slice::from_ref(name)) {
+                let _ = std::process::Command::new(&cmd[0])
+                    .args(&cmd[1..])
+                    .envs(&self.client_env)
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status();
+            }
+        }
         // `verifyPostCondition`: remove the spawn's cgroup right away (Linux caps the number of
         // memory controllers at 65535).
         if let Some(f) = &self.cgroup_factory {
@@ -3507,6 +3798,128 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(er.join("pkg/in.txt")).unwrap(),
             "data"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn docker_runner_copies_inputs_and_runs_through_the_docker_client() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tmp("docker");
+        let er = root.join("execroot/ws");
+        std::fs::create_dir_all(er.join("pkg")).unwrap();
+        std::fs::write(er.join("pkg/in.txt"), "data").unwrap();
+        let fake = root.join("docker");
+        std::fs::write(
+            &fake,
+            "#!/bin/sh\necho \"$@\" >> \"$DOCKER_LOG\"\n[ \"$1\" = rm ] && exit 0\nshift\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in\n    -v) [ -z \"$HOST\" ] && HOST=${2%%:*}; shift 2;;\n    -e|-w|-u|-l) shift 2;;\n    --name) shift 2; shift; break;;\n    *) shift;;\n  esac\ndone\ncd \"$HOST\" && exec \"$@\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let log = root.join("docker.log");
+        let r = SandboxRunner::new(
+            SandboxKind::Docker,
+            &er,
+            &root.join("sandbox"),
+            SandboxOptions {
+                docker_client: Some(fake.to_string_lossy().into_owned()),
+                docker_image: "img:1".into(),
+                docker_use_customized_images: false,
+                default_allow_network: false,
+                ..Default::default()
+            },
+            BTreeMap::from([("DOCKER_LOG".to_string(), log.to_string_lossy().into_owned())]),
+            None,
+        );
+        let s = spawn(
+            "cat pkg/in.txt > out/o.txt",
+            &["pkg/in.txt"],
+            &["out/o.txt"],
+        );
+        let res = r.exec(&s).unwrap();
+        assert_eq!(
+            res.status,
+            SpawnStatus::Success,
+            "{:?}",
+            String::from_utf8_lossy(&res.stderr)
+        );
+        assert_eq!(res.runner_name, "docker");
+        assert_eq!(
+            std::fs::read_to_string(er.join("out/o.txt")).unwrap(),
+            "data"
+        );
+        let logged = std::fs::read_to_string(&log).unwrap();
+        let run = logged.lines().next().unwrap();
+        assert!(run.starts_with("run --rm --network=none "), "{run}");
+        assert!(run.contains(":/execroot/ws -w /execroot/ws "), "{run}");
+        assert!(run.contains(" img:1 "), "{run}");
+        // The container is removed afterwards in case `docker run` was killed mid-create.
+        assert!(
+            logged.lines().any(|l| l.starts_with("rm -fv zel-")),
+            "{logged}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn external_symlinks_are_copied_and_internal_ones_kept() {
+        let root = tmp("extlinks");
+        let sb = root.join("sb");
+        std::fs::create_dir_all(sb.join("d")).unwrap();
+        let host = root.join("host.txt");
+        std::fs::write(&host, "x").unwrap();
+        std::fs::write(sb.join("inner.txt"), "i").unwrap();
+        std::os::unix::fs::symlink(&host, sb.join("d/ext")).unwrap();
+        std::os::unix::fs::symlink(sb.join("inner.txt"), sb.join("int")).unwrap();
+        std::os::unix::fs::symlink("/no/such/target", sb.join("dangling")).unwrap();
+        let ext_dir = root.join("extdir");
+        std::fs::create_dir_all(&ext_dir).unwrap();
+        std::fs::write(ext_dir.join("f"), "f").unwrap();
+        // A link back to the directory itself must not recurse forever.
+        std::os::unix::fs::symlink(&ext_dir, ext_dir.join("loop")).unwrap();
+        std::os::unix::fs::symlink(&ext_dir, sb.join("dirlink")).unwrap();
+        copy_external_symlinks(&sb, &sb).unwrap();
+        assert_eq!(std::fs::read_to_string(sb.join("dirlink/f")).unwrap(), "f");
+        // The cyclic name is kept as a link back into the copy.
+        assert_eq!(
+            std::fs::read_to_string(sb.join("dirlink/loop/f")).unwrap(),
+            "f"
+        );
+        assert!(!std::fs::symlink_metadata(sb.join("d/ext"))
+            .unwrap()
+            .is_symlink());
+        assert_eq!(std::fs::read_to_string(sb.join("d/ext")).unwrap(), "x");
+        assert!(std::fs::symlink_metadata(sb.join("int"))
+            .unwrap()
+            .is_symlink());
+        assert!(std::fs::symlink_metadata(sb.join("dangling"))
+            .unwrap()
+            .is_symlink());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn docker_runner_requires_an_image() {
+        let root = tmp("docker-noimage");
+        let er = root.join("execroot/ws");
+        std::fs::create_dir_all(&er).unwrap();
+        let r = SandboxRunner::new(
+            SandboxKind::Docker,
+            &er,
+            &root.join("sandbox"),
+            SandboxOptions {
+                docker_client: Some("/bin/false".into()),
+                ..Default::default()
+            },
+            BTreeMap::new(),
+            None,
+        );
+        let res = r.exec(&spawn("true", &[], &[])).unwrap();
+        assert_eq!(res.status, SpawnStatus::ExecutionFailed);
+        assert!(
+            String::from_utf8_lossy(&res.stderr).contains("no image could be found"),
+            "{:?}",
+            String::from_utf8_lossy(&res.stderr)
         );
     }
 

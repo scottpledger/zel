@@ -1,0 +1,7 @@
+# expect<TAB>command<TAB>target<TAB>stdout-substring (optional)
+pass	run	//examples/starlark:greet	Greetings, Bazel
+pass	build	//examples/starlark:shout
+pass	build	//examples/starlark:from_genrule
+pass	build	//examples/starlark:hello_toolchain
+fail	build	//examples/starlark:does_not_exist
+pass	run	//examples/starlark:visited	leaf

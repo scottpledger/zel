@@ -4,7 +4,7 @@ use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::sync::Arc;
 use zel_proto::command_server::{ExecRequest, RunRequest};
-use zel_server::{BlazeDirectories, BlazeRuntime};
+use zel_server::{BlazeRuntime, ServerDirectories};
 use zel_vfs::{FileSystem, LocalFileSystem, PathFragment};
 
 /// A hermetic local registry built once per test process from the vendored closure under
@@ -61,7 +61,7 @@ fn make_ws(name: &str) -> Ws {
     let fs: Arc<dyn FileSystem> = Arc::new(LocalFileSystem::default());
     let p = |s: &str| PathFragment::create(root.join(s).to_str().unwrap());
     let ob = root.join("ob");
-    let dirs = BlazeDirectories {
+    let dirs = ServerDirectories {
         workspace_dir: PathFragment::create(ws_dir.to_str().unwrap()),
         output_base: p("ob"),
         install_base: p("ib"),
@@ -3145,7 +3145,7 @@ fn make_ws_no_root_build(name: &str, module_bazel: &str) -> (PathBuf, Ws) {
     let fs: Arc<dyn FileSystem> = Arc::new(LocalFileSystem::default());
     let p = |s: &str| PathFragment::create(root.join(s).to_str().unwrap());
     let ob = root.join("ob");
-    let dirs = BlazeDirectories {
+    let dirs = ServerDirectories {
         workspace_dir: PathFragment::create(ws_dir.to_str().unwrap()),
         output_base: p("ob"),
         install_base: p("ib"),

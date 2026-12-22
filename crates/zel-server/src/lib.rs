@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Bazel Server runtime, `CommandDispatcher`, `BlazeDirectories`, and `CommandServer` RPC daemon.
+//! Bazel Server runtime, `CommandDispatcher`, `ServerDirectories`, and `CommandServer` RPC daemon.
 //! Mirrors `src/main/java/com/google/devtools/build/lib/server` and `build/lib/runtime`.
 
 mod analysis_phase;
@@ -113,14 +113,14 @@ pub fn version_product_prefix() -> &'static str {
 
 /// Directory layout for a Bazel server instance, matching `BlazeDirectories.java`.
 #[derive(Debug, Clone)]
-pub struct BlazeDirectories {
+pub struct ServerDirectories {
     pub workspace_dir: PathFragment,
     pub output_base: PathFragment,
     pub install_base: PathFragment,
     pub output_user_root: PathFragment,
 }
 
-impl BlazeDirectories {
+impl ServerDirectories {
     pub fn workspace_name(&self) -> &str {
         let base = self.workspace_dir.base_name();
         if base.is_empty() {
@@ -285,7 +285,7 @@ pub struct TerminalSizeUpdate {
 }
 
 pub struct BlazeRuntime {
-    pub dirs: BlazeDirectories,
+    pub dirs: ServerDirectories,
     pub fs: Arc<dyn FileSystem>,
     /// Persistent incremental graph: package loading is memoized across commands and
     /// invalidated by per-command file-system diffs (see `loading.rs`).
@@ -561,7 +561,7 @@ impl BlazeRuntime {
 }
 
 impl BlazeRuntime {
-    pub fn new(dirs: BlazeDirectories, fs: Arc<dyn FileSystem>, server_pid: u32) -> Self {
+    pub fn new(dirs: ServerDirectories, fs: Arc<dyn FileSystem>, server_pid: u32) -> Self {
         crate::remote_analysis_cache::prime_binary_identity();
         // The `genquery` rule evaluates its query with the query engine.
         zel_rules::set_genquery_hook(Box::new(|loader, expr, scope, strict, opts| {
@@ -1099,6 +1099,9 @@ impl BlazeRuntime {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::clone(&client_env);
         }
+
+        // `SkyframeExecutor.sync` resets the loaded-package counter at the start of each command.
+        let _ = self.skyframe.take_successful_package_loads();
 
         // Bazel computes the main repository mapping (resolving the module graph) before any
         // loading/analysis: a failure there aborts the command with its own exit code.
@@ -2990,10 +2993,7 @@ impl BlazeRuntime {
         let analyzed_info_line;
         {
             // `UiStateTracker.analysisComplete`: "Analyzed N targets (X packages loaded, Y targets configured)."
-            let packages: std::collections::HashSet<String> = topo_targets
-                .iter()
-                .map(|t| t.label().package_name().to_string())
-                .collect();
+            let packages_loaded = self.skyframe.take_successful_package_loads();
             // With --keep_going and failed roots the loading-phase label count is reported
             // (failed roots included) and the line lands before the per-root WARNINGs; after a
             // dependency cycle bazel never completes the analysis phase, so there is no line.
@@ -3015,7 +3015,7 @@ impl BlazeRuntime {
             };
             let line = format!(
                 "INFO: Analyzed {what} ({} packages loaded, {} {} configured).",
-                zel_events::ui::format_count(packages.len() as u64),
+                zel_events::ui::format_count(packages_loaded as u64),
                 zel_events::ui::format_count(analysis.configured.len() as u64),
                 if analysis.configured.len() == 1 {
                     "target"
@@ -6432,7 +6432,7 @@ pub fn create_default_runtime(
     install_base: PathFragment,
     output_user_root: PathFragment,
 ) -> Arc<BlazeRuntime> {
-    let dirs = BlazeDirectories {
+    let dirs = ServerDirectories {
         workspace_dir,
         output_base,
         install_base,
@@ -6666,7 +6666,7 @@ genrule(
         )
         .unwrap();
 
-        let dirs = BlazeDirectories {
+        let dirs = ServerDirectories {
             workspace_dir: ws,
             output_base: ob,
             install_base: ib,
@@ -6930,7 +6930,7 @@ genrule(
         .unwrap();
         let real_fs = Arc::new(LocalFileSystem::new(zel_vfs::DigestHashFunction::Sha256));
         let rt2 = BlazeRuntime::new(
-            BlazeDirectories {
+            ServerDirectories {
                 workspace_dir: PathFragment::create(ws.to_str().unwrap()),
                 output_base: PathFragment::create(tmp.join("ob").to_str().unwrap()),
                 install_base: PathFragment::create(&tmp.join("ib").to_string_lossy()),
@@ -7078,7 +7078,7 @@ genrule(
         )
         .unwrap();
         let fs: Arc<dyn FileSystem> = Arc::new(LocalFileSystem::default());
-        let dirs = BlazeDirectories {
+        let dirs = ServerDirectories {
             workspace_dir: PathFragment::create(ws.to_str().unwrap()),
             output_base: PathFragment::create(root.join("ob").to_str().unwrap()),
             install_base: PathFragment::create(root.join("ib").to_str().unwrap()),
