@@ -2620,6 +2620,109 @@ child_rule = rule(
         Some(AttrValue::Str("hi!".to_string()))
     );
 
+    // 2b. An initializer may set private (`_x`) attributes (rules_cc's `_alwayslink_explicitly_set`
+    // in `objc_library`), which user-supplied keyword arguments may not.
+    let ws_priv = Ws::new(&[
+        (
+            "BUILD",
+            "load(':r.bzl', 'r')\nr(name = 'with', alwayslink = True)\nr(name = 'without')",
+        ),
+        (
+            "r.bzl",
+            r#"
+def _init(**kwargs):
+    if "alwayslink" in kwargs:
+        kwargs["_alwayslink_explicitly_set"] = True
+    return kwargs
+
+r = rule(
+    implementation = lambda ctx: [],
+    attrs = {
+        "alwayslink": attr.bool(default = False),
+        "_alwayslink_explicitly_set": attr.bool(default = False),
+    },
+    initializer = _init,
+)
+"#,
+        ),
+    ]);
+    let p_priv = ws_priv.load("");
+    assert!(!p_priv.contains_errors, "{:?}", errors(&p_priv));
+    assert_eq!(
+        rule(&p_priv, "with").attr_or_default("_alwayslink_explicitly_set"),
+        Some(AttrValue::Bool(true))
+    );
+    assert_eq!(
+        rule(&p_priv, "without").attr_or_default("_alwayslink_explicitly_set"),
+        Some(AttrValue::Bool(false))
+    );
+
+    // The `dynamic_deps_initializer` shape from rules_cc's cc_shared_library: `kwargs | {...}`
+    // introducing a private label_list attribute (llvm-project's `cc_binary`).
+    let ws_priv_dyn = Ws::new(&[
+        (
+            "BUILD",
+            "load(':r.bzl', 'r')\nfilegroup(name = 'd')\nr(name = 'b', deps = [':d'], dyn = [':d'])",
+        ),
+        (
+            "r.bzl",
+            r#"
+def _init(**kwargs):
+    if "dyn" in kwargs:
+        return kwargs | {"_analyzed": kwargs.get("deps", [])}
+    return kwargs
+
+r = rule(
+    implementation = lambda ctx: [],
+    attrs = {
+        "deps": attr.label_list(),
+        "dyn": attr.label_list(),
+        "_analyzed": attr.label_list(),
+    },
+    initializer = _init,
+)
+"#,
+        ),
+    ]);
+    let p_priv_dyn = ws_priv_dyn.load("");
+    assert!(!p_priv_dyn.contains_errors, "{:?}", errors(&p_priv_dyn));
+    assert!(
+        matches!(
+            rule(&p_priv_dyn, "b").attr_or_default("_analyzed"),
+            Some(AttrValue::LabelList(l)) if l.len() == 1 && l[0].name() == "d"
+        ),
+        "the initializer's private `_analyzed` list should hold `:d`"
+    );
+
+    // A caller-supplied private attribute stays rejected even when the initializer echoes it.
+    let ws_priv_user = Ws::new(&[
+        (
+            "BUILD",
+            "load(':r.bzl', 'r')\nr(name = 'a', _alwayslink_explicitly_set = True)",
+        ),
+        (
+            "r.bzl",
+            r#"
+def _init(**kwargs):
+    return kwargs
+
+r = rule(
+    implementation = lambda ctx: [],
+    attrs = {"_alwayslink_explicitly_set": attr.bool(default = False)},
+    initializer = _init,
+)
+"#,
+        ),
+    ]);
+    let p_priv_user = ws_priv_user.load("");
+    assert!(
+        errors(&p_priv_user)
+            .join("\n")
+            .contains("no such attribute '_alwayslink_explicitly_set' in 'r' rule"),
+        "{:?}",
+        errors(&p_priv_user)
+    );
+
     // 3. Synchronous symbolic macros, `finalizer = True`, `existing_rules()`, recursion,
     // `inherit_attrs`, and macro-scoped default visibility.
     let ws_fin = Ws::new(&[

@@ -17,11 +17,7 @@ impl Fingerprint {
     }
 
     pub fn to_hex(&self) -> String {
-        use std::fmt::Write as _;
-        self.0.iter().fold(String::with_capacity(64), |mut out, b| {
-            let _ = write!(out, "{b:02x}");
-            out
-        })
+        zel_util::to_hex(&self.0)
     }
 }
 
@@ -248,6 +244,24 @@ impl FingerprintValueStore for DiskFingerprintValueStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fingerprint_hex_is_lowercase_zero_padded() {
+        let mut bytes = [0u8; 32];
+        bytes[0] = 0x0a;
+        bytes[1] = 0xff;
+        bytes[31] = 0x01;
+        let hex = Fingerprint(bytes).to_hex();
+        assert_eq!(hex.len(), 64);
+        assert!(hex.starts_with("0aff"));
+        assert!(hex.ends_with("01"));
+        // Same as the old `{:02x}` formatting for every byte value.
+        for b in 0..=255u8 {
+            let mut f = [0u8; 32];
+            f[0] = b;
+            assert_eq!(&Fingerprint(f).to_hex()[..2], format!("{b:02x}"));
+        }
+    }
 
     fn exercise(store: &dyn FingerprintValueStore) {
         let key = Fingerprint::of(b"key");
