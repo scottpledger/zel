@@ -14,6 +14,113 @@
 
 //! Pure-Rust Zstandard (RFC 8878) compressor and decompressor with xxHash-64 content checksums.
 
+/// Errors from decoding a zstd stream. `Display` text is stable and shown to users.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ZstdError {
+    #[error("Zstd bitstream end mark missing")]
+    BitstreamEndMarkMissing,
+    #[error("Zstd FSE table is corrupt")]
+    FSETableIsCorrupt,
+    #[error("Zstd FSE accuracy log too large")]
+    FSEAccuracyLogTooLarge,
+    #[error("Zstd FSE table truncated")]
+    FSETableTruncated,
+    #[error("Zstd Huffman weights invalid")]
+    HuffmanWeightsInvalid,
+    #[error("Zstd Huffman weight too large")]
+    HuffmanWeightTooLarge,
+    #[error("Zstd Huffman max bits too large")]
+    HuffmanMaxBitsTooLarge,
+    #[error("Zstd Huffman weights do not sum to a power of two")]
+    HuffmanWeightsDoNotSumToAPowerOfTwo,
+    #[error("Zstd Huffman table is corrupt")]
+    HuffmanTableIsCorrupt,
+    #[error("Zstd Huffman stream is corrupt")]
+    HuffmanStreamIsCorrupt,
+    #[error("Zstd Huffman header truncated")]
+    HuffmanHeaderTruncated,
+    #[error("Zstd Huffman header invalid")]
+    HuffmanHeaderInvalid,
+    #[error("Zstd Huffman weights overflow")]
+    HuffmanWeightsOverflow,
+    #[error("Zstd literals section truncated")]
+    LiteralsSectionTruncated,
+    #[error("Zstd literals header truncated")]
+    LiteralsHeaderTruncated,
+    #[error("Zstd literals too large")]
+    LiteralsTooLarge,
+    #[error("Zstd raw literals truncated")]
+    RawLiteralsTruncated,
+    #[error("Zstd RLE literals truncated")]
+    RLELiteralsTruncated,
+    #[error("Zstd compressed literals truncated")]
+    CompressedLiteralsTruncated,
+    #[error("Zstd literal jump table truncated")]
+    LiteralJumpTableTruncated,
+    #[error("Zstd literal stream sizes invalid")]
+    LiteralStreamSizesInvalid,
+    #[error("Zstd RLE sequence symbol out of range")]
+    RLESequenceSymbolOutOfRange,
+    #[error("Zstd sequences section truncated")]
+    SequencesSectionTruncated,
+    #[error("Zstd sequences header truncated")]
+    SequencesHeaderTruncated,
+    #[error("Zstd block has trailing data")]
+    BlockHasTrailingData,
+    #[error("Zstd reserved sequence mode bits set")]
+    ReservedSequenceModeBitsSet,
+    #[error("Zstd sequence symbol out of range")]
+    SequenceSymbolOutOfRange,
+    #[error("Zstd sequence bitstream overrun")]
+    SequenceBitstreamOverrun,
+    #[error("Zstd invalid repeat offset")]
+    InvalidRepeatOffset,
+    #[error("Zstd sequence literal length exceeds literals")]
+    SequenceLiteralLengthExceedsLiterals,
+    #[error("Zstd block output exceeds block size limit")]
+    BlockOutputExceedsBlockSizeLimit,
+    #[error("Zstd sequence bitstream not fully consumed")]
+    SequenceBitstreamNotFullyConsumed,
+    #[error("Zstd skippable frame truncated")]
+    SkippableFrameTruncated,
+    #[error("Zstd frame header has reserved bit set")]
+    FrameHeaderHasReservedBitSet,
+    #[error("Zstd frame header truncated")]
+    FrameHeaderTruncated,
+    #[error("Truncated block data")]
+    TruncatedBlockData,
+    #[error("Zstd reserved block type")]
+    ReservedBlockType,
+    #[error("Zstd frame content size mismatch")]
+    FrameContentSizeMismatch,
+    #[error("Zstd content checksum truncated")]
+    ContentChecksumTruncated,
+    #[error("Zstd content checksum mismatch")]
+    ContentChecksumMismatch,
+    #[error("Zstd bitstream is empty")]
+    BitstreamIsEmpty,
+    #[error("Zstd treeless literals without previous Huffman table")]
+    TreelessLiteralsWithoutPreviousHuffmanTable,
+    #[error("Zstd sequence table truncated")]
+    SequenceTableTruncated,
+    #[error("Zstd repeat sequence table without previous table")]
+    RepeatSequenceTableWithoutPreviousTable,
+    #[error("Not a zstd archive (bad magic number)")]
+    NotAZstdArchiveBadMagicNumber,
+    #[error("Zstd: unknown frame magic")]
+    UnknownFrameMagic,
+    #[error("Invalid zstd match offset: {offset} (out len is {out_len})")]
+    InvalidMatchOffset { offset: u64, out_len: u64 },
+    #[error("Zstd frame requires dictionary {dict_id}, which is not supported")]
+    DictionaryRequired { dict_id: u32 },
+}
+
+impl From<ZstdError> for String {
+    fn from(e: ZstdError) -> Self {
+        e.to_string()
+    }
+}
+
 const MAGIC: u32 = 0xFD2F_B528;
 const BLOCK_MAX: usize = 128 * 1024;
 
@@ -34,10 +141,10 @@ struct Rev<'a> {
 }
 
 impl<'a> Rev<'a> {
-    fn new(d: &'a [u8]) -> Result<Self, String> {
-        let last = *d.last().ok_or("Zstd bitstream is empty")?;
+    fn new(d: &'a [u8]) -> Result<Self, ZstdError> {
+        let last = *d.last().ok_or(ZstdError::BitstreamIsEmpty)?;
         if last == 0 {
-            return Err("Zstd bitstream end mark missing".into());
+            return Err(ZstdError::BitstreamEndMarkMissing);
         }
         let h = 7 - last.leading_zeros() as i64;
         Ok(Self {
@@ -139,7 +246,7 @@ impl Fse {
         }
     }
 
-    fn build(norm: &[i16], al: u32) -> Result<Self, String> {
+    fn build(norm: &[i16], al: u32) -> Result<Self, ZstdError> {
         let size = 1usize << al;
         let mut sym = vec![0u8; size];
         let mut next = vec![0u32; norm.len()];
@@ -166,7 +273,7 @@ impl Fse {
             }
         }
         if pos != 0 {
-            return Err("Zstd FSE table is corrupt".into());
+            return Err(ZstdError::FSETableIsCorrupt);
         }
         let mut nb = vec![0u8; size];
         let mut base = vec![0u16; size];
@@ -206,7 +313,7 @@ impl Fse {
 }
 
 /// Reads an FSE table description. Returns (table, bytes consumed).
-fn fse_read_table(data: &[u8], max_sv: usize, max_al: u32) -> Result<(Fse, usize), String> {
+fn fse_read_table(data: &[u8], max_sv: usize, max_al: u32) -> Result<(Fse, usize), ZstdError> {
     let mut bitpos = 0usize;
     let get = |bitpos: usize, n: u32| -> u32 {
         let idx = bitpos >> 3;
@@ -220,7 +327,7 @@ fn fse_read_table(data: &[u8], max_sv: usize, max_al: u32) -> Result<(Fse, usize
     let al = get(bitpos, 4) + 5;
     bitpos += 4;
     if al > max_al {
-        return Err("Zstd FSE accuracy log too large".into());
+        return Err(ZstdError::FSEAccuracyLogTooLarge);
     }
     let mut remaining: i32 = (1 << al) + 1;
     let mut threshold: i32 = 1 << al;
@@ -238,11 +345,11 @@ fn fse_read_table(data: &[u8], max_sv: usize, max_al: u32) -> Result<(Fse, usize
                     break;
                 }
                 if n0 > max_sv + 1 {
-                    return Err("Zstd FSE table is corrupt".into());
+                    return Err(ZstdError::FSETableIsCorrupt);
                 }
             }
             if n0 > max_sv + 1 {
-                return Err("Zstd FSE table is corrupt".into());
+                return Err(ZstdError::FSETableIsCorrupt);
             }
             while norm.len() < n0 {
                 norm.push(0);
@@ -274,11 +381,11 @@ fn fse_read_table(data: &[u8], max_sv: usize, max_al: u32) -> Result<(Fse, usize
         }
     }
     if remaining != 1 {
-        return Err("Zstd FSE table is corrupt".into());
+        return Err(ZstdError::FSETableIsCorrupt);
     }
     let used = bitpos.div_ceil(8);
     if used > data.len() {
-        return Err("Zstd FSE table truncated".into());
+        return Err(ZstdError::FSETableTruncated);
     }
     Ok((Fse::build(&norm, al)?, used))
 }
@@ -334,29 +441,29 @@ struct Huf {
 }
 
 impl Huf {
-    fn from_weights(weights: &[u8]) -> Result<Self, String> {
+    fn from_weights(weights: &[u8]) -> Result<Self, ZstdError> {
         if weights.is_empty() || weights.len() > 255 {
-            return Err("Zstd Huffman weights invalid".into());
+            return Err(ZstdError::HuffmanWeightsInvalid);
         }
         let mut total: u32 = 0;
         for &w in weights {
             if w > 11 {
-                return Err("Zstd Huffman weight too large".into());
+                return Err(ZstdError::HuffmanWeightTooLarge);
             }
             if w > 0 {
                 total += 1 << (w - 1);
             }
         }
         if total == 0 {
-            return Err("Zstd Huffman weights invalid".into());
+            return Err(ZstdError::HuffmanWeightsInvalid);
         }
         let max_bits = 32 - total.leading_zeros();
         if max_bits > 11 {
-            return Err("Zstd Huffman max bits too large".into());
+            return Err(ZstdError::HuffmanMaxBitsTooLarge);
         }
         let rest = (1u32 << max_bits) - total;
         if !rest.is_power_of_two() {
-            return Err("Zstd Huffman weights do not sum to a power of two".into());
+            return Err(ZstdError::HuffmanWeightsDoNotSumToAPowerOfTwo);
         }
         let last = (rest.trailing_zeros() + 1) as u8;
         let mut w: Vec<u8> = weights.to_vec();
@@ -378,12 +485,12 @@ impl Huf {
             }
         }
         if pos != size {
-            return Err("Zstd Huffman table is corrupt".into());
+            return Err(ZstdError::HuffmanTableIsCorrupt);
         }
         Ok(Huf { max_bits, table })
     }
 
-    fn decode_stream(&self, data: &[u8], count: usize, out: &mut Vec<u8>) -> Result<(), String> {
+    fn decode_stream(&self, data: &[u8], count: usize, out: &mut Vec<u8>) -> Result<(), ZstdError> {
         let mut r = Rev::new(data)?;
         out.reserve(count);
         for _ in 0..count {
@@ -392,22 +499,22 @@ impl Huf {
             out.push(e as u8);
         }
         if r.pos != 0 {
-            return Err("Zstd Huffman stream is corrupt".into());
+            return Err(ZstdError::HuffmanStreamIsCorrupt);
         }
         Ok(())
     }
 }
 
 /// Reads a Huffman tree description. Returns (table, bytes consumed).
-fn read_huf_tree(data: &[u8]) -> Result<(Huf, usize), String> {
-    let hb = *data.first().ok_or("Zstd Huffman header truncated")? as usize;
+fn read_huf_tree(data: &[u8]) -> Result<(Huf, usize), ZstdError> {
+    let hb = *data.first().ok_or(ZstdError::HuffmanHeaderTruncated)? as usize;
     let mut weights: Vec<u8> = Vec::new();
 
     let used = if hb >= 128 {
         let n = hb - 127;
         let nbytes = n.div_ceil(2);
         if data.len() < 1 + nbytes {
-            return Err("Zstd Huffman header truncated".into());
+            return Err(ZstdError::HuffmanHeaderTruncated);
         }
         for i in 0..n {
             let b = data[1 + i / 2];
@@ -416,7 +523,7 @@ fn read_huf_tree(data: &[u8]) -> Result<(Huf, usize), String> {
         1 + nbytes
     } else {
         if hb == 0 || data.len() < 1 + hb {
-            return Err("Zstd Huffman header invalid".into());
+            return Err(ZstdError::HuffmanHeaderInvalid);
         }
         let comp = &data[1..1 + hb];
         let (fse, tlen) = fse_read_table(comp, 255, 6)?;
@@ -425,7 +532,7 @@ fn read_huf_tree(data: &[u8]) -> Result<(Huf, usize), String> {
         let mut s2 = r.read(fse.al) as usize;
         loop {
             if weights.len() > 255 {
-                return Err("Zstd Huffman weights overflow".into());
+                return Err(ZstdError::HuffmanWeightsOverflow);
             }
             weights.push(fse.sym[s1]);
             s1 = fse.base[s1] as usize + r.read(fse.nb[s1] as u32) as usize;
@@ -441,7 +548,7 @@ fn read_huf_tree(data: &[u8]) -> Result<(Huf, usize), String> {
             }
         }
         if weights.len() > 255 {
-            return Err("Zstd Huffman weights overflow".into());
+            return Err(ZstdError::HuffmanWeightsOverflow);
         }
         1 + hb
     };
@@ -460,10 +567,14 @@ struct FrameState {
     reps: [usize; 3],
 }
 
-fn decode_literals(blk: &[u8], st: &mut FrameState, lits: &mut Vec<u8>) -> Result<usize, String> {
+fn decode_literals(
+    blk: &[u8],
+    st: &mut FrameState,
+    lits: &mut Vec<u8>,
+) -> Result<usize, ZstdError> {
     lits.clear();
     if blk.is_empty() {
-        return Err("Zstd literals section truncated".into());
+        return Err(ZstdError::LiteralsSectionTruncated);
     }
     let b0 = blk[0];
     let ltype = b0 & 3;
@@ -474,13 +585,13 @@ fn decode_literals(blk: &[u8], st: &mut FrameState, lits: &mut Vec<u8>) -> Resul
                 0 | 2 => ((b0 >> 3) as usize, 1),
                 1 => {
                     if blk.len() < 2 {
-                        return Err("Zstd literals header truncated".into());
+                        return Err(ZstdError::LiteralsHeaderTruncated);
                     }
                     (((b0 >> 4) as usize) | ((blk[1] as usize) << 4), 2)
                 }
                 _ => {
                     if blk.len() < 3 {
-                        return Err("Zstd literals header truncated".into());
+                        return Err(ZstdError::LiteralsHeaderTruncated);
                     }
                     (
                         ((b0 >> 4) as usize) | ((blk[1] as usize) << 4) | ((blk[2] as usize) << 12),
@@ -489,17 +600,17 @@ fn decode_literals(blk: &[u8], st: &mut FrameState, lits: &mut Vec<u8>) -> Resul
                 }
             };
             if size > BLOCK_MAX {
-                return Err("Zstd literals too large".into());
+                return Err(ZstdError::LiteralsTooLarge);
             }
             if ltype == 0 {
                 if blk.len() < hdr + size {
-                    return Err("Zstd raw literals truncated".into());
+                    return Err(ZstdError::RawLiteralsTruncated);
                 }
                 lits.extend_from_slice(&blk[hdr..hdr + size]);
                 Ok(hdr + size)
             } else {
                 if blk.len() < hdr + 1 {
-                    return Err("Zstd RLE literals truncated".into());
+                    return Err(ZstdError::RLELiteralsTruncated);
                 }
                 lits.resize(size, blk[hdr]);
                 Ok(hdr + 1)
@@ -513,7 +624,7 @@ fn decode_literals(blk: &[u8], st: &mut FrameState, lits: &mut Vec<u8>) -> Resul
                 _ => (5, 4, 18),
             };
             if blk.len() < hdr {
-                return Err("Zstd literals header truncated".into());
+                return Err(ZstdError::LiteralsHeaderTruncated);
             }
             let mut v = 0u64;
             for (i, &b) in blk.iter().enumerate().take(hdr) {
@@ -523,10 +634,10 @@ fn decode_literals(blk: &[u8], st: &mut FrameState, lits: &mut Vec<u8>) -> Resul
             let regen = (v & mask(bits)) as usize;
             let comp = ((v >> bits) & mask(bits)) as usize;
             if regen > BLOCK_MAX {
-                return Err("Zstd literals too large".into());
+                return Err(ZstdError::LiteralsTooLarge);
             }
             if blk.len() < hdr + comp {
-                return Err("Zstd compressed literals truncated".into());
+                return Err(ZstdError::CompressedLiteralsTruncated);
             }
             let body = &blk[hdr..hdr + comp];
             let mut off = 0usize;
@@ -538,24 +649,24 @@ fn decode_literals(blk: &[u8], st: &mut FrameState, lits: &mut Vec<u8>) -> Resul
             let huf = st
                 .huf
                 .as_ref()
-                .ok_or("Zstd treeless literals without previous Huffman table")?;
+                .ok_or(ZstdError::TreelessLiteralsWithoutPreviousHuffmanTable)?;
             let data = &body[off..];
             if streams == 1 {
                 huf.decode_stream(data, regen, lits)?;
             } else {
                 if data.len() < 6 {
-                    return Err("Zstd literal jump table truncated".into());
+                    return Err(ZstdError::LiteralJumpTableTruncated);
                 }
                 let s1 = u16::from_le_bytes([data[0], data[1]]) as usize;
                 let s2 = u16::from_le_bytes([data[2], data[3]]) as usize;
                 let s3 = u16::from_le_bytes([data[4], data[5]]) as usize;
                 let rest = &data[6..];
                 if s1 + s2 + s3 > rest.len() {
-                    return Err("Zstd literal stream sizes invalid".into());
+                    return Err(ZstdError::LiteralStreamSizesInvalid);
                 }
                 let seg = regen.div_ceil(4);
                 if seg * 3 > regen {
-                    return Err("Zstd literal stream sizes invalid".into());
+                    return Err(ZstdError::LiteralStreamSizesInvalid);
                 }
                 huf.decode_stream(&rest[..s1], seg, lits)?;
                 huf.decode_stream(&rest[s1..s1 + s2], seg, lits)?;
@@ -575,14 +686,14 @@ fn read_seq_table(
     predefined: fn() -> Fse,
     max_sv: usize,
     max_al: u32,
-) -> Result<Fse, String> {
+) -> Result<Fse, ZstdError> {
     match mode {
         0 => Ok(predefined()),
         1 => {
-            let b = *blk.get(*pos).ok_or("Zstd sequence table truncated")?;
+            let b = *blk.get(*pos).ok_or(ZstdError::SequenceTableTruncated)?;
             *pos += 1;
             if b as usize > max_sv {
-                return Err("Zstd RLE sequence symbol out of range".into());
+                return Err(ZstdError::RLESequenceSymbolOutOfRange);
             }
             Ok(Fse::rle(b))
         }
@@ -593,7 +704,7 @@ fn read_seq_table(
         }
         _ => prev
             .clone()
-            .ok_or_else(|| "Zstd repeat sequence table without previous table".to_string()),
+            .ok_or(ZstdError::RepeatSequenceTableWithoutPreviousTable),
     }
 }
 
@@ -604,11 +715,11 @@ fn decode_block(
     out: &mut Vec<u8>,
     frame_start: usize,
     window: u64,
-) -> Result<(), String> {
+) -> Result<(), ZstdError> {
     let block_out_start = out.len();
     let mut pos = decode_literals(blk, st, lits)?;
     if pos >= blk.len() {
-        return Err("Zstd sequences section truncated".into());
+        return Err(ZstdError::SequencesSectionTruncated);
     }
     let b0 = blk[pos] as usize;
     pos += 1;
@@ -618,14 +729,14 @@ fn decode_block(
         b0
     } else if b0 < 255 {
         if pos >= blk.len() {
-            return Err("Zstd sequences header truncated".into());
+            return Err(ZstdError::SequencesHeaderTruncated);
         }
         let v = ((b0 - 128) << 8) + blk[pos] as usize;
         pos += 1;
         v
     } else {
         if pos + 2 > blk.len() {
-            return Err("Zstd sequences header truncated".into());
+            return Err(ZstdError::SequencesHeaderTruncated);
         }
         let v = blk[pos] as usize + ((blk[pos + 1] as usize) << 8) + 0x7F00;
         pos += 2;
@@ -633,18 +744,18 @@ fn decode_block(
     };
     if nseq == 0 {
         if pos != blk.len() {
-            return Err("Zstd block has trailing data".into());
+            return Err(ZstdError::BlockHasTrailingData);
         }
         out.extend_from_slice(lits);
         return Ok(());
     }
     if pos >= blk.len() {
-        return Err("Zstd sequences header truncated".into());
+        return Err(ZstdError::SequencesHeaderTruncated);
     }
     let modes = blk[pos];
     pos += 1;
     if modes & 3 != 0 {
-        return Err("Zstd reserved sequence mode bits set".into());
+        return Err(ZstdError::ReservedSequenceModeBitsSet);
     }
     let ll = read_seq_table(modes >> 6, blk, &mut pos, &st.ll, predefined_ll, 35, 9)?;
     let of = read_seq_table(
@@ -669,7 +780,7 @@ fn decode_block(
         || ml.sym.iter().any(|&s| s as usize >= ML_BASE.len())
         || of.sym.iter().any(|&s| s > 31)
     {
-        return Err("Zstd sequence symbol out of range".into());
+        return Err(ZstdError::SequenceSymbolOutOfRange);
     }
     let mut r = Rev::new(&blk[pos..])?;
     let mut s_ll = r.read(ll.al) as usize;
@@ -694,7 +805,7 @@ fn decode_block(
             s_of = of.base[s_of] as usize + r.read(of.nb[s_of] as u32) as usize;
         }
         if r.pos < 0 {
-            return Err("Zstd sequence bitstream overrun".into());
+            return Err(ZstdError::SequenceBitstreamOverrun);
         }
 
         let offset: u64;
@@ -716,7 +827,7 @@ fn decode_block(
                 _ => {
                     let o = reps[0] as i64 - 1;
                     if o <= 0 {
-                        return Err("Zstd invalid repeat offset".into());
+                        return Err(ZstdError::InvalidRepeatOffset);
                     }
                     offset = o as u64;
                     reps = [offset as usize, reps[0], reps[1]];
@@ -725,20 +836,19 @@ fn decode_block(
         }
 
         if llen > lits.len() - lit_pos {
-            return Err("Zstd sequence literal length exceeds literals".into());
+            return Err(ZstdError::SequenceLiteralLengthExceedsLiterals);
         }
         if out.len() + llen + mlen > out_limit {
-            return Err("Zstd block output exceeds block size limit".into());
+            return Err(ZstdError::BlockOutputExceedsBlockSizeLimit);
         }
         out.extend_from_slice(&lits[lit_pos..lit_pos + llen]);
         lit_pos += llen;
 
         if offset == 0 || offset > avail_total(out) || offset > window {
-            return Err(format!(
-                "Invalid zstd match offset: {} (out len is {})",
+            return Err(ZstdError::InvalidMatchOffset {
                 offset,
-                avail_total(out)
-            ));
+                out_len: avail_total(out),
+            });
         }
         let offset = offset as usize;
         let cur = out.len();
@@ -753,10 +863,10 @@ fn decode_block(
         }
     }
     if r.pos != 0 {
-        return Err("Zstd sequence bitstream not fully consumed".into());
+        return Err(ZstdError::SequenceBitstreamNotFullyConsumed);
     }
     if out.len() + (lits.len() - lit_pos) > out_limit {
-        return Err("Zstd block output exceeds block size limit".into());
+        return Err(ZstdError::BlockOutputExceedsBlockSizeLimit);
     }
     out.extend_from_slice(&lits[lit_pos..]);
     st.reps = reps;
@@ -767,14 +877,14 @@ fn decode_block(
 }
 
 /// Decompresses one or more concatenated RFC 8878 Zstandard frames.
-pub fn decompress(input: &[u8]) -> Result<Vec<u8>, String> {
+pub fn decompress(input: &[u8]) -> Result<Vec<u8>, ZstdError> {
     let mut out = Vec::new();
     decompress_into(input, &mut out)?;
     Ok(out)
 }
 
 /// Decompresses into `out`, leaving any decoded prefix intact if a later block fails.
-pub fn decompress_into(input: &[u8], out: &mut Vec<u8>) -> Result<(), String> {
+pub fn decompress_into(input: &[u8], out: &mut Vec<u8>) -> Result<(), ZstdError> {
     let mut pos = 0usize;
     let mut lits: Vec<u8> = Vec::new();
     let mut frames = 0usize;
@@ -782,19 +892,19 @@ pub fn decompress_into(input: &[u8], out: &mut Vec<u8>) -> Result<(), String> {
     while pos < input.len() {
         if input.len() - pos < 4 {
             return Err(if frames > 0 {
-                "Not a zstd archive (bad magic number)".into()
+                ZstdError::NotAZstdArchiveBadMagicNumber
             } else {
-                "Zstd frame header truncated".into()
+                ZstdError::FrameHeaderTruncated
             });
         }
         let magic = u32::from_le_bytes(input[pos..pos + 4].try_into().unwrap());
         if magic & 0xFFFF_FFF0 == 0x184D_2A50 {
             if input.len() - pos < 8 {
-                return Err("Zstd skippable frame truncated".into());
+                return Err(ZstdError::SkippableFrameTruncated);
             }
             let n = u32::from_le_bytes(input[pos + 4..pos + 8].try_into().unwrap()) as usize;
             if input.len() - pos - 8 < n {
-                return Err("Zstd skippable frame truncated".into());
+                return Err(ZstdError::SkippableFrameTruncated);
             }
             pos += 8 + n;
             frames += 1;
@@ -802,24 +912,24 @@ pub fn decompress_into(input: &[u8], out: &mut Vec<u8>) -> Result<(), String> {
         }
         if magic != MAGIC {
             return Err(if frames == 0 {
-                "Not a zstd archive (bad magic number)".into()
+                ZstdError::NotAZstdArchiveBadMagicNumber
             } else {
-                "Zstd: unknown frame magic".to_string()
+                ZstdError::UnknownFrameMagic
             });
         }
         pos += 4;
-        let fd = *input.get(pos).ok_or("Zstd frame header truncated")?;
+        let fd = *input.get(pos).ok_or(ZstdError::FrameHeaderTruncated)?;
         pos += 1;
         let fcs_flag = fd >> 6;
         let single = fd & 0x20 != 0;
         if fd & 0x08 != 0 {
-            return Err("Zstd frame header has reserved bit set".into());
+            return Err(ZstdError::FrameHeaderHasReservedBitSet);
         }
         let has_checksum = fd & 0x04 != 0;
         let dict_flag = fd & 3;
         let mut window: u64 = 0;
         if !single {
-            let wd = *input.get(pos).ok_or("Zstd frame header truncated")?;
+            let wd = *input.get(pos).ok_or(ZstdError::FrameHeaderTruncated)?;
             pos += 1;
             let exp = (wd >> 3) as u32;
             let mant = (wd & 7) as u64;
@@ -833,7 +943,7 @@ pub fn decompress_into(input: &[u8], out: &mut Vec<u8>) -> Result<(), String> {
             _ => 4,
         };
         if input.len() - pos < dict_len {
-            return Err("Zstd frame header truncated".into());
+            return Err(ZstdError::FrameHeaderTruncated);
         }
         let mut dict_id = 0u32;
         for i in 0..dict_len {
@@ -841,9 +951,7 @@ pub fn decompress_into(input: &[u8], out: &mut Vec<u8>) -> Result<(), String> {
         }
         pos += dict_len;
         if dict_id != 0 {
-            return Err(format!(
-                "Zstd frame requires dictionary {dict_id}, which is not supported"
-            ));
+            return Err(ZstdError::DictionaryRequired { dict_id });
         }
         let fcs_len = match fcs_flag {
             0 => {
@@ -858,7 +966,7 @@ pub fn decompress_into(input: &[u8], out: &mut Vec<u8>) -> Result<(), String> {
             _ => 8,
         };
         if input.len() - pos < fcs_len {
-            return Err("Zstd frame header truncated".into());
+            return Err(ZstdError::FrameHeaderTruncated);
         }
         let mut fcs: Option<u64> = None;
         if fcs_len > 0 {
@@ -890,7 +998,7 @@ pub fn decompress_into(input: &[u8], out: &mut Vec<u8>) -> Result<(), String> {
 
         loop {
             if input.len() - pos < 3 {
-                return Err("Truncated block data".into());
+                return Err(ZstdError::TruncatedBlockData);
             }
             let h = input[pos] as u32
                 | ((input[pos + 1] as u32) << 8)
@@ -902,14 +1010,14 @@ pub fn decompress_into(input: &[u8], out: &mut Vec<u8>) -> Result<(), String> {
             match btype {
                 0 => {
                     if bsize > BLOCK_MAX || input.len() - pos < bsize {
-                        return Err("Truncated block data".into());
+                        return Err(ZstdError::TruncatedBlockData);
                     }
                     out.extend_from_slice(&input[pos..pos + bsize]);
                     pos += bsize;
                 }
                 1 => {
                     if bsize > BLOCK_MAX || input.len() - pos < 1 {
-                        return Err("Truncated block data".into());
+                        return Err(ZstdError::TruncatedBlockData);
                     }
                     let b = input[pos];
                     pos += 1;
@@ -918,7 +1026,7 @@ pub fn decompress_into(input: &[u8], out: &mut Vec<u8>) -> Result<(), String> {
                 }
                 2 => {
                     if bsize > BLOCK_MAX || input.len() - pos < bsize {
-                        return Err("Truncated block data".into());
+                        return Err(ZstdError::TruncatedBlockData);
                     }
                     decode_block(
                         &input[pos..pos + bsize],
@@ -930,7 +1038,7 @@ pub fn decompress_into(input: &[u8], out: &mut Vec<u8>) -> Result<(), String> {
                     )?;
                     pos += bsize;
                 }
-                _ => return Err("Zstd reserved block type".into()),
+                _ => return Err(ZstdError::ReservedBlockType),
             }
             if last {
                 break;
@@ -938,17 +1046,17 @@ pub fn decompress_into(input: &[u8], out: &mut Vec<u8>) -> Result<(), String> {
         }
         if let Some(n) = fcs {
             if (out.len() - frame_start) as u64 != n {
-                return Err("Zstd frame content size mismatch".into());
+                return Err(ZstdError::FrameContentSizeMismatch);
             }
         }
         if has_checksum {
             if input.len() - pos < 4 {
-                return Err("Zstd content checksum truncated".into());
+                return Err(ZstdError::ContentChecksumTruncated);
             }
             let expect = u32::from_le_bytes(input[pos..pos + 4].try_into().unwrap());
             pos += 4;
             if (xxh64(&out[frame_start..], 0) & 0xFFFF_FFFF) as u32 != expect {
-                return Err("Zstd content checksum mismatch".into());
+                return Err(ZstdError::ContentChecksumMismatch);
             }
         }
         frames += 1;
@@ -1304,5 +1412,37 @@ mod tests {
         let last = comp.len() - 1;
         comp[last] ^= 0xff;
         assert!(decompress(&comp).is_err());
+    }
+}
+
+#[cfg(test)]
+mod error_message_tests {
+    use super::*;
+
+    #[test]
+    fn error_messages_are_unchanged() {
+        assert_eq!(
+            decompress(b"abc").unwrap_err().to_string(),
+            "Zstd frame header truncated"
+        );
+        assert_eq!(
+            decompress(&[0u8; 8]).unwrap_err().to_string(),
+            "Not a zstd archive (bad magic number)"
+        );
+        let mut z = compress(b"hello hello hello");
+        z.truncate(z.len() - 6);
+        assert!(decompress(&z).is_err());
+        assert_eq!(
+            ZstdError::InvalidMatchOffset {
+                offset: 9,
+                out_len: 3
+            }
+            .to_string(),
+            "Invalid zstd match offset: 9 (out len is 3)"
+        );
+        assert_eq!(
+            ZstdError::DictionaryRequired { dict_id: 7 }.to_string(),
+            "Zstd frame requires dictionary 7, which is not supported"
+        );
     }
 }
