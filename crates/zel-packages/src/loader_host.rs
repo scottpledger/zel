@@ -3396,21 +3396,14 @@ impl PackageLoader {
                 };
                 let converted = convert_value(d, &a, &cctx)
                     .map_err(|e| format!("for attribute '{name}': {e}"))?;
-                if a.mandatory {
-                    // Bazel's `attr.*` Starlark signatures declare `default` with the type's
-                    // empty/zero value (`[]`, `{}`, `""`, `0`, `False`, `None`), so passing it
-                    // explicitly alongside `mandatory = True` is indistinguishable from omitting
-                    // `default` and leaves the attribute mandatory with no default.
-                    let is_empty_default =
-                        !matches!(d, Value::SelectorList(_)) && converted == a.default_value();
-                    if !is_empty_default {
-                        return Err(format!(
-                            "attribute '{name}' has mandatory=True and a default value"
-                        ));
-                    }
-                } else {
+                // `StarlarkAttrModule.createAttribute` accepts `mandatory = True` together with
+                // any `default` (the default is still type-checked above). The attribute stays
+                // mandatory: a target that omits it fails with "missing value for mandatory
+                // attribute", so the default is never applied.
+                if !a.mandatory {
                     a.default = Some(converted);
                 }
+
             }
         } else if !a.mandatory && ty == AttrType::String {
             a.default = Some(AttrValue::Str(String::new()));

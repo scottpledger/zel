@@ -3510,7 +3510,7 @@ r(
 }
 
 #[test]
-fn attr_mandatory_with_non_empty_default_rejected() {
+fn attr_mandatory_with_non_empty_default_is_accepted_but_stays_mandatory() {
     let cases = [
         (
             "sl",
@@ -3547,21 +3547,24 @@ fn attr_mandatory_with_non_empty_default_rejected() {
         ("l", r#"attr.label(default = "//a:b", mandatory = True)"#),
     ];
 
+    // Bazel's `StarlarkAttrModule.createAttribute` accepts `mandatory = True` with any default
+    // (e.g. rules_ml_toolchain's `attr.int(mandatory = True, default = 1)`). The attribute stays
+    // mandatory, so a target that omits it still fails.
     for (attr_name, attr_expr) in cases {
         let bzl = format!(
             "def _impl(ctx): pass\nr = rule(implementation = _impl, attrs = {{'{attr_name}': {attr_expr}}})\n"
         );
-        let ws = Ws::new(&[("defs.bzl", &bzl), ("BUILD", "load('//:defs.bzl', 'r')\n")]);
-        let err = ws.try_load("").expect_err(&format!(
-            "expected error for mandatory attribute '{attr_name}' with non-empty default ({attr_expr})"
-        ));
-        let errs = err
-            .events
-            .iter()
-            .map(super::lookup::PackageEvent::render)
-            .collect::<Vec<_>>()
-            .join("\n");
-        let expected = format!("attribute '{attr_name}' has mandatory=True and a default value");
+        let ws = Ws::new(&[
+            ("defs.bzl", &bzl),
+            ("BUILD", "load('//:defs.bzl', 'r')\nr(name = 't')\n"),
+        ]);
+        let pkg = ws.load("");
+        let errs = errors(&pkg).join("\n");
+        assert!(
+            !errs.contains("has mandatory=True and a default value"),
+            "for '{attr_name}' ({attr_expr}), definition must be accepted, got: {errs}"
+        );
+        let expected = format!("missing value for mandatory attribute '{attr_name}' in 'r' rule");
         assert!(
             errs.contains(&expected),
             "for '{attr_name}' ({attr_expr}), expected '{expected}', got: {errs}"
