@@ -355,7 +355,7 @@ fn run_credential_helper(
             helper.display()
         ));
     }
-    let json = crate::json::Json::parse(trimmed).map_err(|e| {
+    let json = str::parse::<crate::json::Json>(trimmed).map_err(|e| {
         format!(
             "Invalid JSON from credential helper {}: {e}",
             helper.display()
