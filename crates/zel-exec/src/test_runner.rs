@@ -132,6 +132,9 @@ pub struct TestSpec {
     pub check_sharding_support: bool,
     /// `--[no]test_runner_fail_fast`: exports `TESTBRIDGE_TEST_RUNNER_FAIL_FAST=1`.
     pub test_runner_fail_fast: bool,
+    /// Exec-root relative paths (below the runfiles tree) of the inputs that are unresolved
+    /// symlinks; the execution log records them as links instead of following them.
+    pub unresolved_symlink_inputs: std::collections::BTreeSet<String>,
 }
 
 /// The configuration-level environment layers of a test (`TestPolicy.computeTestEnvironment`).
@@ -1407,7 +1410,7 @@ fn run_attempt(
                     tool_inputs: Default::default(),
                     symlink: None,
                     runfiles_trees: Vec::new(),
-                    unresolved_symlinks: Default::default(),
+                    unresolved_symlinks: spec.unresolved_symlink_inputs.clone(),
                 };
                 let res_info = zel_events::ActionResultInfo {
                     cache_hit: false,
@@ -2521,6 +2524,7 @@ mod tests {
             test_tmpdir: None,
             check_sharding_support: false,
             test_runner_fail_fast: false,
+            unresolved_symlink_inputs: Default::default(),
         }
     }
 
