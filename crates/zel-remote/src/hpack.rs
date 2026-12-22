@@ -56,7 +56,7 @@ fn huff_table() -> &'static HuffTable {
     static T: OnceLock<HuffTable> = OnceLock::new();
     T.get_or_init(|| {
         let mut count = [0u32; 31];
-        for &l in HUFF_LENS.iter() {
+        for &l in &HUFF_LENS {
             count[l as usize] += 1;
         }
         let mut first_code = [0u32; 31];

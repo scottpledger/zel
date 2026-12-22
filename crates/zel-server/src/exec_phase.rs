@@ -5264,7 +5264,7 @@ pub(crate) fn run_tests(
     // FAILED TO BUILD (NO STATUS without `--keep_going`) in the console summary only; the BEP
     // events keep the real status.
     let bep_results = results.clone();
-    for (label, status, result) in results.iter_mut() {
+    for (label, status, result) in &mut results {
         if input.validation_failed.contains(label) && *status != TestStatus::NoStatus {
             *status = if !parsed.keep_going {
                 TestStatus::NoStatus

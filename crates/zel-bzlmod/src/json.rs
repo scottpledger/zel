@@ -109,7 +109,7 @@ pub fn validate_and_encode_facts(v: &Value) -> Result<Json, zel_starlark::Starla
                     return err("Facts nesting depth exceeds maximum of 7".to_string());
                 }
                 let mut arr = Vec::with_capacity(t.len());
-                for x in t.iter() {
+                for x in t {
                     arr.push(walk(x, depth + 1)?);
                 }
                 Ok(Json::Arr(arr))

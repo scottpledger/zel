@@ -1123,7 +1123,10 @@ mod tests {
         .unwrap_err();
         assert!(e.contains("'remote' was requested"));
         let parsed = StrategyOptions::from_raw(&[], &[], &["noequals".into()], &[]).unwrap();
-        assert_eq!(parsed.strategy, vec![("".into(), vec!["noequals".into()])]);
+        assert_eq!(
+            parsed.strategy,
+            vec![(String::new(), vec!["noequals".into()])]
+        );
     }
 
     #[test]
@@ -1217,7 +1220,7 @@ mod tests {
         a.remote = true;
         let r = SpawnStrategyRegistry::build(
             &StrategyOptions {
-                dynamic_local: vec![("".into(), vec!["worker".into(), "local".into()])],
+                dynamic_local: vec![(String::new(), vec!["worker".into(), "local".into()])],
                 policy: StrategyPolicy {
                     dynamic_local_policy: mp(&["local"], &[]),
                     ..Default::default()

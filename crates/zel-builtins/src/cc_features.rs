@@ -1598,7 +1598,7 @@ mod tests {
 
         let bad_ext = mk_struct(vec![
             ("category_name", Value::String("object_file".into())),
-            ("prefix", Value::String("".into())),
+            ("prefix", Value::String(String::new())),
             ("extension", Value::String(".bad".into())),
         ]);
         let e = ToolchainFeatures::new_with_os(&[], &[], &[bad_ext], "", Some("LINUX"), &|_| None)

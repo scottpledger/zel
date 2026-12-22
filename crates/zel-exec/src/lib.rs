@@ -3167,7 +3167,7 @@ fn execute_action_with_rewind(
                             outputs.iter().map(|o| o.exec_path.path_string()),
                         );
                         let mut changed = false;
-                        for (p, o) in e.remote_outputs.iter_mut() {
+                        for (p, o) in &mut e.remote_outputs {
                             if let Some(f) = fresh.get(p) {
                                 if f.hash == o.hash && f.expires_at_ms > o.expires_at_ms {
                                     o.expires_at_ms = f.expires_at_ms;

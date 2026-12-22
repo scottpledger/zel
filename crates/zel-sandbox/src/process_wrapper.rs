@@ -312,33 +312,35 @@ impl Drop for SigtermGuard {
 /// Intended to be called in a forked child process prior to `exec`.
 #[cfg(unix)]
 pub unsafe fn reset_child_signals_and_mask() {
-    #[cfg(target_os = "macos")]
-    const MAX_SIG: i32 = 31;
-    #[cfg(not(target_os = "macos"))]
-    const MAX_SIG: i32 = 64;
-    #[cfg(target_os = "macos")]
-    const SIGSTOP_NUM: i32 = 17;
-    #[cfg(not(target_os = "macos"))]
-    const SIGSTOP_NUM: i32 = 19;
-    #[cfg(target_os = "macos")]
-    const SIG_SETMASK: i32 = 3;
-    #[cfg(not(target_os = "macos"))]
-    const SIG_SETMASK: i32 = 2;
+    unsafe {
+        #[cfg(target_os = "macos")]
+        const MAX_SIG: i32 = 31;
+        #[cfg(not(target_os = "macos"))]
+        const MAX_SIG: i32 = 64;
+        #[cfg(target_os = "macos")]
+        const SIGSTOP_NUM: i32 = 17;
+        #[cfg(not(target_os = "macos"))]
+        const SIGSTOP_NUM: i32 = 19;
+        #[cfg(target_os = "macos")]
+        const SIG_SETMASK: i32 = 3;
+        #[cfg(not(target_os = "macos"))]
+        const SIG_SETMASK: i32 = 2;
 
-    for sig in 1..=MAX_SIG {
-        if sig == SIGKILL || sig == SIGSTOP_NUM {
-            continue;
+        for sig in 1..=MAX_SIG {
+            if sig == SIGKILL || sig == SIGSTOP_NUM {
+                continue;
+            }
+            #[cfg(target_os = "linux")]
+            if sig == 32 || sig == 33 {
+                // NPTL internal signals on glibc/musl.
+                continue;
+            }
+            let _ = signal(sig, 0);
         }
-        #[cfg(target_os = "linux")]
-        if sig == 32 || sig == 33 {
-            // NPTL internal signals on glibc/musl.
-            continue;
-        }
-        let _ = signal(sig, 0);
+        let mut empty: SigSet = std::mem::zeroed();
+        let _ = sigemptyset(&mut empty);
+        let _ = sigprocmask(SIG_SETMASK, &empty, std::ptr::null_mut());
     }
-    let mut empty: SigSet = std::mem::zeroed();
-    let _ = sigemptyset(&mut empty);
-    let _ = sigprocmask(SIG_SETMASK, &empty, std::ptr::null_mut());
 }
 
 /// Restores `SIG_DFL`, unblocks `sig`, and sends `sig` to the current process (`KillMyself`).
@@ -347,17 +349,19 @@ pub unsafe fn reset_child_signals_and_mask() {
 /// Must be called with a valid POSIX signal number right before terminating the current process.
 #[cfg(unix)]
 pub unsafe fn reraise_signal_to_self(sig: i32) {
-    #[cfg(target_os = "macos")]
-    const SIG_UNBLOCK: i32 = 2;
-    #[cfg(not(target_os = "macos"))]
-    const SIG_UNBLOCK: i32 = 1;
+    unsafe {
+        #[cfg(target_os = "macos")]
+        const SIG_UNBLOCK: i32 = 2;
+        #[cfg(not(target_os = "macos"))]
+        const SIG_UNBLOCK: i32 = 1;
 
-    let _ = signal(sig, 0);
-    let mut set: SigSet = std::mem::zeroed();
-    let _ = sigemptyset(&mut set);
-    let _ = sigaddset(&mut set, sig);
-    let _ = sigprocmask(SIG_UNBLOCK, &set, std::ptr::null_mut());
-    let _ = kill(getpid(), sig);
+        let _ = signal(sig, 0);
+        let mut set: SigSet = std::mem::zeroed();
+        let _ = sigemptyset(&mut set);
+        let _ = sigaddset(&mut set, sig);
+        let _ = sigprocmask(SIG_UNBLOCK, &set, std::ptr::null_mut());
+        let _ = kill(getpid(), sig);
+    }
 }
 
 #[cfg(any(windows, test))]

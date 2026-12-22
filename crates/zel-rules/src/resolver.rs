@@ -3688,7 +3688,7 @@ mod reuse_tests {
         ]);
         let target = BTreeMap::from([
             ("shared".into(), "target".into()),
-            ("remove".into(), "".into()),
+            ("remove".into(), String::new()),
             ("worker.shared".into(), "target-group".into()),
         ]);
         assert_eq!(

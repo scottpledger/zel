@@ -1711,7 +1711,7 @@ pub fn resolve(opts: &ResolveOptions) -> Result<Resolution, ResolveError> {
         .get(&ModuleKey::root())
         .map(|rm| module_repo_mapping_bazel_deps_only(rm, &key_to_canonical))
         .unwrap_or_default();
-    for (k, m) in dep_graph.map.iter_mut() {
+    for (k, m) in &mut dep_graph.map {
         if let Some((_, ModuleOverride::SingleVersion { patches, .. })) =
             overrides.iter().find(|(n, _)| *n == k.name)
         {

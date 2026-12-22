@@ -219,8 +219,10 @@ pub fn ignore_signal(sig: i32) {
 /// Async-signal-safe; intended for `CommandExt::pre_exec` in a forked child before `exec`.
 #[cfg(unix)]
 pub unsafe fn setsid_and_ignore_sighup() {
-    let _ = setsid();
-    let _ = signal(SIGHUP, 1);
+    unsafe {
+        let _ = setsid();
+        let _ = signal(SIGHUP, 1);
+    }
 }
 
 /// Ensures file descriptors 0, 1, and 2 are open by binding closed ones to `/dev/null` (`SetupStdStreams`).

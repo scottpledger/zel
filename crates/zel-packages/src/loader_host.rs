@@ -5451,7 +5451,7 @@ impl PackageLoader {
         // Collect in-package label references from non-symbolic-macro rules and top-level macro
         // explicit attributes (`Package.java` / `TargetRecorder.java`).
         let mut refs: Vec<(Label, String)> = Vec::new();
-        for (target_name, t) in s.targets.iter() {
+        for (target_name, t) in &s.targets {
             if let Target::Rule(r) = t {
                 if s.lazy_target
                     .as_deref()
