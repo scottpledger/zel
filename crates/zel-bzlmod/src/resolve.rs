@@ -199,7 +199,7 @@ pub fn expand_registry_url(raw: &str, workspace: &Path) -> String {
     if !raw.contains("%workspace%") {
         return raw.to_string();
     }
-    let ws = workspace.to_string_lossy().replace('\\', "/");
+    let ws = zel_vfs::path_encoding::slash_separated(workspace);
     raw.replace("%workspace%", &ws)
 }
 
