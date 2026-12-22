@@ -4604,6 +4604,9 @@ impl PackageLoader {
             ));
         }
         let mut initializer_private: BTreeSet<String> = BTreeSet::new();
+        // Private keys the caller supplied itself stay rejected even if an initializer echoes them.
+        let caller_private: BTreeSet<String> =
+            kw.keys().filter(|k| k.starts_with('_')).cloned().collect();
         if !initializers.is_empty() && pos.is_empty() {
             let attr_zero_default = |attr: &Attribute| -> Value {
                 if let Some(d) = &attr.default {
@@ -4657,7 +4660,7 @@ impl PackageLoader {
                             let Value::String(rk) = rk else {
                                 return Err(herr(ctx, "initializer return dict keys must be strings"));
                             };
-                            if rk.starts_with('_') {
+                            if rk.starts_with('_') && !caller_private.contains(&rk) {
                                 initializer_private.insert(rk.clone());
                             }
                             if matches!(rv, Value::None) {

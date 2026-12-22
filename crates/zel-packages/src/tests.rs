@@ -2657,6 +2657,35 @@ r = rule(
         Some(AttrValue::Bool(false))
     );
 
+    // A caller-supplied private attribute stays rejected even when the initializer echoes it.
+    let ws_priv_user = Ws::new(&[
+        (
+            "BUILD",
+            "load(':r.bzl', 'r')\nr(name = 'a', _alwayslink_explicitly_set = True)",
+        ),
+        (
+            "r.bzl",
+            r#"
+def _init(**kwargs):
+    return kwargs
+
+r = rule(
+    implementation = lambda ctx: [],
+    attrs = {"_alwayslink_explicitly_set": attr.bool(default = False)},
+    initializer = _init,
+)
+"#,
+        ),
+    ]);
+    let p_priv_user = ws_priv_user.load("");
+    assert!(
+        errors(&p_priv_user)
+            .join("\n")
+            .contains("no such attribute '_alwayslink_explicitly_set' in 'r' rule"),
+        "{:?}",
+        errors(&p_priv_user)
+    );
+
     // 3. Synchronous symbolic macros, `finalizer = True`, `existing_rules()`, recursion,
     // `inherit_attrs`, and macro-scoped default visibility.
     let ws_fin = Ws::new(&[
