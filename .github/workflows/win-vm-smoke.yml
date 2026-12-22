@@ -1,0 +1,31 @@
+# TEMPORARY: smoke test for the VM-only Windows runners (removed before merge).
+name: win-vm-smoke
+on:
+  pull_request:
+    paths:
+      - .github/workflows/win-vm-smoke.yml
+jobs:
+  smoke:
+    runs-on: [self-hosted, Windows, zel-windows-vm]
+    timeout-minutes: 30
+    steps:
+      - name: Host facts
+        shell: pwsh
+        run: |
+          hostname; whoami; $PSVersionTable.PSVersion.ToString(); git --version
+          Get-Date -Format o
+          & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -products '*' -property displayName
+          Get-PSDrive C | Select-Object Used, Free | Format-Table
+          [Environment]::ProcessorCount
+          Test-Path C:\bo; Test-Path C:\bzl
+      - uses: actions/checkout@v4
+      - name: Install pinned tools via mise
+        uses: ./.github/actions/setup-deps
+        with:
+          tools: java python go bazelisk
+      - name: Tool versions
+        shell: pwsh
+        run: |
+          bazel --version
+          java -version
+          python --version
