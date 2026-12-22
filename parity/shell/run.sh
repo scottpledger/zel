@@ -7,7 +7,10 @@
 # commit in UPSTREAM_COMMIT, verified against upstream.lock, and cached.
 # A shim runfiles tree maps `io_bazel/src/bazel` to zel.
 #
-# Usage: parity/shell/run.sh [--zel=PATH] [--filter=REGEX] [--list]
+# Usage: parity/shell/run.sh [--zel=PATH] [--filter=REGEX] [--shard=I/N] [--list]
+#
+# --shard=I/N runs only every N-th case (1-based I), so N CI jobs together cover the
+# whole table exactly once.
 set -uo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -15,10 +18,20 @@ ROOT="$(cd "${HERE}/../.." && pwd)"
 ZEL="${ZEL_BIN:-${ROOT}/target/debug/zel}"
 FILTER=""
 LIST=0
+SHARD_INDEX=1
+SHARD_COUNT=1
 for arg in "$@"; do
   case "${arg}" in
     --zel=*) ZEL="${arg#--zel=}" ;;
     --filter=*) FILTER="${arg#--filter=}" ;;
+    --shard=*)
+      spec="${arg#--shard=}"
+      SHARD_INDEX="${spec%%/*}"
+      SHARD_COUNT="${spec##*/}"
+      if ! [[ "${SHARD_INDEX}" =~ ^[0-9]+$ && "${SHARD_COUNT}" =~ ^[0-9]+$ ]] \
+        || (( SHARD_COUNT < 1 || SHARD_INDEX < 1 || SHARD_INDEX > SHARD_COUNT )); then
+        echo "invalid --shard (want I/N with 1 <= I <= N): ${spec}" >&2; exit 2
+      fi ;;
     --list) LIST=1 ;;
     *) echo "unknown argument: ${arg}" >&2; exit 2 ;;
   esac
@@ -46,7 +59,8 @@ fetch_upstream() {
 }
 
 if [[ "${LIST}" == 1 ]]; then
-  grep -v '^#' "${HERE}/cases.tsv" | awk -F'\t' 'NF>=3{print $2" "$3" (expect "$1")"}'
+  grep -v '^#' "${HERE}/cases.tsv" | awk -F'\t' -v n="${SHARD_COUNT}" -v i="${SHARD_INDEX}" \
+    'NF>=3{ if ((c++ % n) + 1 == i) print $2" "$3" (expect "$1")" }'
   exit 0
 fi
 # The wrapper runs from temp directories, so the binary path must be absolute.
@@ -88,10 +102,14 @@ source "${SRC}/bazel_tools/tools/bash/runfiles/runfiles.bash"
 EOS
 chmod +x "${SRC}/io_bazel/src/bazel" "${SRC}/io_bazel/src/test/shell/bin/bazel"
 
-pass=0; xfail=0; failed=0
+pass=0; xfail=0; failed=0; case_no=0
 while IFS=$'\t' read -r expect path func; do
   [[ -z "${expect}" || "${expect}" == \#* ]] && continue
   id="${path##*/}: ${func}"
+  # Shards split the table round-robin by case number, before --filter, so the split is
+  # the same for every shard whatever the filter.
+  case_no=$((case_no + 1))
+  if (( (case_no - 1) % SHARD_COUNT + 1 != SHARD_INDEX )); then continue; fi
   if [[ -n "${FILTER}" && ! "${id}" =~ ${FILTER} ]]; then continue; fi
   tdir="${WORK}/run-${pass}-${xfail}-${failed}"
   mkdir -p "${tdir}/tmp" "${tdir}/undeclared"
