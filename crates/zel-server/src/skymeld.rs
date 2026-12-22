@@ -243,7 +243,6 @@ pub(crate) fn can_overlap(
         || set("workspace_status_command")
         || set("experimental_remote_analysis_cache_mode")
         || set("experimental_remote_analysis_cache")
-        || set("run_under")
         || opt_bool(parsed, "check_up_to_date", false)
         || opt_bool(parsed, "check_tests_up_to_date", false)
         || opt_bool(parsed, "compile_one_dependency", false)
@@ -663,6 +662,8 @@ mod tests {
         ));
         assert!(overlap("build", &["--aspects=//a:x.bzl%y", "//a:b"], true));
         assert!(overlap("build", &["--output_groups=+foo", "//a:b"], true));
+        assert!(overlap("run", &["--run_under=//a:wrap", "//a:b"], true));
+        assert!(overlap("test", &["--run_under=valgrind", "//a:b"], true));
         assert!(!overlap(
             "build",
             &["--remote_cache=grpc://x", "//a:b"],
