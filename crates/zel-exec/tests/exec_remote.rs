@@ -694,6 +694,7 @@ fn coverage_artifacts_are_materialized_in_minimal_download_mode() {
         test_tmpdir: None,
         check_sharding_support: false,
         test_runner_fail_fast: false,
+        unresolved_symlink_inputs: Default::default(),
     };
     let reporter = Reporter::new();
     let test_exec = zel_exec::test_runner::TestExec {
