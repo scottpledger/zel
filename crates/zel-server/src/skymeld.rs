@@ -232,6 +232,12 @@ pub(crate) fn can_overlap(
         return false;
     }
     let set = |name: &str| opt_last(parsed, name).is_some_and(|v| !v.is_empty());
+    // A label `--run_under` of `test` and `coverage` must be an executable target, which is only
+    // checked once analysis finished: nothing may have run before that error is reported.
+    let label_run_under = matches!(command, "test" | "coverage")
+        && opt_last(parsed, "run_under")
+            .and_then(|v| v.split_whitespace().next().map(str::to_string))
+            .is_some_and(|first| first.starts_with("//") || first.starts_with('@'));
     let any_list = |name: &str| !opt_list(parsed, name).is_empty();
     !(parsed.subcommands
         || any_list("experimental_action_listener")
@@ -243,6 +249,7 @@ pub(crate) fn can_overlap(
         || set("workspace_status_command")
         || set("experimental_remote_analysis_cache_mode")
         || set("experimental_remote_analysis_cache")
+        || label_run_under
         || opt_bool(parsed, "check_up_to_date", false)
         || opt_bool(parsed, "check_tests_up_to_date", false)
         || opt_bool(parsed, "compile_one_dependency", false)
@@ -664,6 +671,12 @@ mod tests {
         assert!(overlap("build", &["--output_groups=+foo", "//a:b"], true));
         assert!(overlap("run", &["--run_under=//a:wrap", "//a:b"], true));
         assert!(overlap("test", &["--run_under=valgrind", "//a:b"], true));
+        assert!(!overlap("test", &["--run_under=//a:wrap", "//a:b"], true));
+        assert!(!overlap(
+            "coverage",
+            &["--run_under=@r//a:wrap", "//a:b"],
+            true
+        ));
         assert!(!overlap(
             "build",
             &["--remote_cache=grpc://x", "//a:b"],
