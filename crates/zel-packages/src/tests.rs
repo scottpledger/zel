@@ -2620,6 +2620,43 @@ child_rule = rule(
         Some(AttrValue::Str("hi!".to_string()))
     );
 
+    // 2b. An initializer may set private (`_x`) attributes (rules_cc's `_alwayslink_explicitly_set`
+    // in `objc_library`), which user-supplied keyword arguments may not.
+    let ws_priv = Ws::new(&[
+        (
+            "BUILD",
+            "load(':r.bzl', 'r')\nr(name = 'with', alwayslink = True)\nr(name = 'without')",
+        ),
+        (
+            "r.bzl",
+            r#"
+def _init(**kwargs):
+    if "alwayslink" in kwargs:
+        kwargs["_alwayslink_explicitly_set"] = True
+    return kwargs
+
+r = rule(
+    implementation = lambda ctx: [],
+    attrs = {
+        "alwayslink": attr.bool(default = False),
+        "_alwayslink_explicitly_set": attr.bool(default = False),
+    },
+    initializer = _init,
+)
+"#,
+        ),
+    ]);
+    let p_priv = ws_priv.load("");
+    assert!(!p_priv.contains_errors, "{:?}", errors(&p_priv));
+    assert_eq!(
+        rule(&p_priv, "with").attr_or_default("_alwayslink_explicitly_set"),
+        Some(AttrValue::Bool(true))
+    );
+    assert_eq!(
+        rule(&p_priv, "without").attr_or_default("_alwayslink_explicitly_set"),
+        Some(AttrValue::Bool(false))
+    );
+
     // 3. Synchronous symbolic macros, `finalizer = True`, `existing_rules()`, recursion,
     // `inherit_attrs`, and macro-scoped default visibility.
     let ws_fin = Ws::new(&[
