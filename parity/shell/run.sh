@@ -30,8 +30,14 @@ for arg in "$@"; do
       spec="${arg#--shard=}"
       SHARD_INDEX="${spec%%/*}"
       SHARD_COUNT="${spec##*/}"
-      if ! [[ "${SHARD_INDEX}" =~ ^[0-9]+$ && "${SHARD_COUNT}" =~ ^[0-9]+$ ]] \
-        || (( SHARD_COUNT < 1 || SHARD_INDEX < 1 || SHARD_INDEX > SHARD_COUNT )); then
+      if ! [[ "${SHARD_INDEX}" =~ ^[0-9]+$ && "${SHARD_COUNT}" =~ ^[0-9]+$ ]]; then
+        echo "invalid --shard (want I/N with 1 <= I <= N): ${spec}" >&2; exit 2
+      fi
+      # Force base 10 so a padded value such as 07 is not read as octal, and keep the
+      # canonical form for the string comparisons below.
+      SHARD_INDEX=$((10#${SHARD_INDEX}))
+      SHARD_COUNT=$((10#${SHARD_COUNT}))
+      if (( SHARD_COUNT < 1 || SHARD_INDEX < 1 || SHARD_INDEX > SHARD_COUNT )); then
         echo "invalid --shard (want I/N with 1 <= I <= N): ${spec}" >&2; exit 2
       fi ;;
     --list) LIST=1 ;;
