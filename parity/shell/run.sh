@@ -151,6 +151,11 @@ source "${SRC}/bazel_tools/tools/bash/runfiles/runfiles.bash"
 EOS
 chmod +x "${SRC}/io_bazel/src/bazel" "${SRC}/io_bazel/src/test/shell/bin/bazel"
 
+# testenv.sh `copy_examples` resolves io_bazel/examples/cpp/BUILD and copies its grandparent. When
+# the runfile is missing it expands to `cp -RL / .`, which copies the whole filesystem. Provide an
+# empty examples tree so those tests fail quickly instead.
+mkdir -p "${SRC}/io_bazel/examples/cpp" && : > "${SRC}/io_bazel/examples/cpp/BUILD"
+
 # A test that hangs (rc=124 after PARITY_TEST_TIMEOUT seconds) counts as failed, so it can be an xfail
 # instead of stalling the whole run. Skipped where `timeout` is missing (stock macOS).
 TIMEOUT_CMD=()
