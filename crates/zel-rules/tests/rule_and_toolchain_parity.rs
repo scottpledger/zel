@@ -873,6 +873,56 @@ feat_rule(name = "r", features = ["b", "-c", "d", "layering_check"])
 }
 
 #[test]
+fn ctx_fragments_dir_lists_declared_fragments() {
+    // `FragmentCollection.getFieldNames`: apple_support's `read_possibly_native_flag` reads the
+    // native `--macos_minimum_os` only when `"apple" in dir(ctx.fragments)` (#811).
+    let fs = Arc::new(InMemoryFileSystem::default());
+    let root = PathFragment::create("/ws");
+    write(
+        &fs,
+        &root,
+        "defs.bzl",
+        r#"
+Info = provider(fields = ["names", "min_os"])
+def _impl(ctx):
+    return [Info(names = dir(ctx.fragments), min_os = str(ctx.fragments.apple.macos_minimum_os_flag))]
+frag_rule = rule(implementation = _impl, fragments = ["cpp", "apple"])
+none_rule = rule(implementation = lambda ctx: [Info(names = dir(ctx.fragments), min_os = "")])
+"#,
+    );
+    write(
+        &fs,
+        &root,
+        "BUILD",
+        r#"
+load(":defs.bzl", "frag_rule", "none_rule")
+frag_rule(name = "r")
+none_rule(name = "n")
+"#,
+    );
+
+    let r = resolver_for(fs, root);
+    let mut cfg = BuildConfigurationKey::target("k8", "fastbuild");
+    cfg.options.insert("macos_minimum_os".into(), "13.0".into());
+    let info = |label: &str| {
+        let ct = r
+            .analyze(&Label::parse_canonical(label).unwrap(), &cfg)
+            .unwrap();
+        let Value::ProviderInstance { fields, .. } = &ct.providers["//:defs.bzl%Info"] else {
+            panic!("expected Info");
+        };
+        (
+            fields["names"].to_string_list(),
+            fields["min_os"].to_string(),
+        )
+    };
+    let (names, min_os) = info("//:r");
+    assert_eq!(names, vec!["apple".to_string(), "cpp".to_string()]);
+    assert!(min_os.contains("13.0"), "{min_os}");
+    assert!(info("//:n").0.is_empty());
+}
+
+#[test]
 fn ctx_version_file_placeholders_and_package_relative_label() {
     let fs = Arc::new(InMemoryFileSystem::default());
     let root = PathFragment::create("/ws");
