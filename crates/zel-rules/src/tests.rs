@@ -3741,6 +3741,100 @@ c_top(name = "ct", deps = [":cr"])
 }
 
 #[test]
+fn required_aspect_with_provides_and_required_providers_is_visible_to_the_requiring_aspect() {
+    // protobuf's upb C aspect `requires` the minitable aspect, lists its provider in
+    // `required_aspect_providers` and reads `target[MinitableInfo]` and `dep[MinitableInfo]`;
+    // both aspects declare `provides` and `required_providers`.
+    let ws = Ws::new(&[
+        (
+            "defs.bzl",
+            r#"
+PInfo = provider(fields = ["n"])
+MiniInfo = provider(fields = ["n"])
+WrapInfo = provider(fields = ["vals"])
+
+def _mini_impl(target, ctx):
+    n = 1
+    for d in ctx.rule.attr.deps:
+        n += d[MiniInfo].n
+    return [MiniInfo(n = n)]
+
+mini_asp = aspect(
+    implementation = _mini_impl,
+    provides = [MiniInfo],
+    attr_aspects = ["deps"],
+    required_providers = [PInfo],
+)
+
+def _wrap_impl(target, ctx):
+    vals = [target[MiniInfo].n]
+    for d in ctx.rule.attr.deps:
+        vals.append(d[MiniInfo].n)
+        vals.extend(d[WrapInfo].vals)
+    return [WrapInfo(vals = vals)]
+
+wrap_asp = aspect(
+    implementation = _wrap_impl,
+    requires = [mini_asp],
+    required_aspect_providers = [MiniInfo],
+    provides = [WrapInfo],
+    attr_aspects = ["deps"],
+    required_providers = [PInfo],
+)
+
+def _proto(ctx):
+    return [DefaultInfo(), PInfo(n = 0)]
+proto = rule(implementation = _proto, attrs = {"deps": attr.label_list(providers = [PInfo])}, provides = [PInfo])
+
+def _top(ctx):
+    out = ctx.actions.declare_file("out.txt")
+    vals = []
+    for d in ctx.attr.deps:
+        vals.extend(d[WrapInfo].vals)
+    ctx.actions.write(out, ",".join([str(v) for v in vals]))
+    return [DefaultInfo(files = depset([out]))]
+top = rule(
+    implementation = _top,
+    attrs = {"deps": attr.label_list(aspects = [wrap_asp], allow_rules = ["proto"], providers = [PInfo])},
+)
+
+def _both(ctx):
+    return [DefaultInfo()]
+both = rule(
+    implementation = _both,
+    attrs = {
+        "mini": attr.label_list(aspects = [mini_asp], providers = [PInfo]),
+        "wrap": attr.label_list(aspects = [wrap_asp], providers = [PInfo]),
+        "a_wrap": attr.label_list(aspects = [wrap_asp], providers = [PInfo]),
+        "z_mini": attr.label_list(aspects = [mini_asp], providers = [PInfo]),
+        "z_both": attr.label_list(aspects = [mini_asp, wrap_asp], providers = [PInfo]),
+    },
+)
+"#,
+        ),
+        (
+            "BUILD",
+            r#"
+load(":defs.bzl", "both", "proto", "top")
+proto(name = "a")
+proto(name = "b", deps = [":a"])
+top(name = "t", deps = [":b", ":a"])
+both(name = "both", mini = [":b"], wrap = [":b"], a_wrap = [":b", ":a"], z_mini = [":a"], z_both = [":b"])
+"#,
+        ),
+    ]);
+    let ct = ws.analyze("//:t").unwrap();
+    let ActionKind::FileWrite { content, .. } = &ct.typed_actions[0].kind else {
+        panic!()
+    };
+    assert_eq!(String::from_utf8(content.render()).unwrap(), "2,1,1,1");
+    // `aspects = [mini_asp, wrap_asp]` on one attribute applies the required aspect first, so
+    // the requiring aspect must still propagate it to the dependencies; and the same targets are
+    // reached through each aspect alone and through both.
+    ws.analyze("//:both").unwrap();
+}
+
+#[test]
 fn output_file_executable_and_platform_exec_properties() {
     let ws = Ws::new(&[
         (
