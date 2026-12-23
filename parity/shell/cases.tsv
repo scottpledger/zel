@@ -595,12 +595,10 @@ xfail	src/test/shell/integration/discard_analysis_cache_test.sh	test_skymeld_ext
 # harness: the test needs a javabase argument ($1) and jmap, which run.sh does not pass
 xfail	src/test/shell/integration/discard_analysis_cache_test.sh	test_skymeld_top_level_alias_notrack_incremental_state
 pass	src/test/shell/integration/bazel_command_log_test.sh	test_batch_mode
-# #740: Expected '1', was '0'.
-xfail	src/test/shell/integration/bazel_command_log_test.sh	test_batch_mode_with_logging_flag
+pass	src/test/shell/integration/bazel_command_log_test.sh	test_batch_mode_with_logging_flag
 pass	src/test/shell/integration/bazel_command_log_test.sh	test_client_server_mode
 pass	src/test/shell/integration/bazel_command_log_test.sh	test_client_server_mode_with_logging_flag
-# #740: Expected command log path to be empty.
-xfail	src/test/shell/integration/bazel_command_log_test.sh	test_write_command_log_startup_options_ignored
+pass	src/test/shell/integration/bazel_command_log_test.sh	test_write_command_log_startup_options_ignored
 pass	src/test/shell/integration/exec_group_test.sh	test_target_exec_properties_starlark
 # #735: Did not find the platform key.
 xfail	src/test/shell/integration/exec_group_test.sh	test_target_exec_properties_starlark_test
