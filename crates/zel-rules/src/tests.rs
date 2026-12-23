@@ -1068,6 +1068,16 @@ fn visibility_and_testonly_enforced() {
 }
 
 #[test]
+fn label_flag_may_depend_on_testonly_target() {
+    // `LabelBuildSettings` rules `canHaveAnyProvider()`, so the testonly check is skipped for them.
+    let ws = Ws::new(&[(
+        "a/BUILD",
+        "filegroup(name = \"to\", srcs = [], testonly = True, visibility = [\"//visibility:public\"])\nlabel_flag(name = \"flag\", build_setting_default = \":to\")\n",
+    )]);
+    ws.analyze("//a:flag").unwrap();
+}
+
+#[test]
 fn package_group_visibility_uses_parsed_specs_and_transitive_includes() {
     let ws = Ws::new(&[
         (
