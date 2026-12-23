@@ -435,6 +435,8 @@ fn apply_aspect_path(
                 )?;
             } else if key == "InstrumentedFilesInfo" {
                 merge_instrumented_files(&mut out, value)?;
+            } else if key == "DefaultInfo" {
+                merge_default_info(&mut out, &added_default_info(&inner, &decorated))?;
             } else {
                 out.providers.insert(key.clone(), value.clone());
             }
@@ -509,6 +511,8 @@ fn apply_aspect_path(
                         })?;
                     } else if key == "InstrumentedFilesInfo" {
                         merge_instrumented_files(&mut out, value)?;
+                    } else if key == "DefaultInfo" {
+                        merge_default_info(&mut out, &added_default_info(&gen, &decorated))?;
                     } else if out.providers.insert(key.clone(), value.clone()).is_some() {
                         return Err(format!("Provider '{key}' provided by the aspect is already provided by the output file"));
                     }
@@ -1135,6 +1139,10 @@ fn apply_aspect_path(
                 merge_instrumented_files(&mut out, &v).map_err(wrap)?;
                 continue;
             }
+            if k == "DefaultInfo" {
+                merge_default_info(&mut out, &v).map_err(wrap)?;
+                continue;
+            }
             if out.providers.contains_key(&k) {
                 return Err(wrap(format!(
                     "Provider '{}' provided by the aspect is already provided by the target {}",
@@ -1188,6 +1196,48 @@ fn record_aspect_step(inputs: &AnalysisInputs, prev: &ConfiguredTarget, next: &C
 }
 
 /// Merges an aspect's `OutputGroupInfo` into `ct` (union of files per group).
+/// A `DefaultInfo` carrying the files an aspect added to `original`'s files-to-build.
+fn added_default_info(original: &ConfiguredTarget, decorated: &ConfiguredTarget) -> Value {
+    let added: Vec<Artifact> = decorated
+        .default_info
+        .files
+        .iter()
+        .filter(|f| !original.default_info.files.contains(f))
+        .cloned()
+        .collect();
+    provider_instance("DefaultInfo", vec![("files", files_depset(&added))])
+}
+
+/// `ConfiguredAspect`: the files of an aspect's `DefaultInfo` are unioned into the target's
+/// files-to-build; the aspect may set nothing but `files`.
+fn merge_default_info(ct: &mut ConfiguredTarget, v: &Value) -> Result<(), String> {
+    let Value::ProviderInstance { fields, .. } = v else { return Ok(()) };
+    for k in ["runfiles", "data_runfiles", "default_runfiles", "executable", "files_to_run"] {
+        if fields.get(k).is_some_and(|f| !matches!(f, Value::None)) {
+            return Err("DefaultInfo provided by an aspect must only have the 'files' field set".to_string());
+        }
+    }
+    let added = match fields.get("files") {
+        Some(f @ Value::Depset(_)) => files_in(f, "files").map_err(|e| e.0)?,
+        Some(Value::None) | None => return Ok(()),
+        Some(other) => {
+            return Err(format!(
+                "in call to DefaultInfo(), parameter 'files' got value of type '{}', want 'depset or NoneType'",
+                type_name(other)
+            ))
+        }
+    };
+    let merged = dedup(ct.default_info.files.iter().cloned().chain(added.iter().cloned()).collect());
+    ct.default_info.files = merged.clone();
+    let default_group = ct.output_groups.groups.entry("default".to_string()).or_default();
+    *default_group = dedup(default_group.iter().cloned().chain(added).collect());
+    ct.output_groups.nested.remove("default");
+    if let Some(Value::ProviderInstance { fields, .. }) = ct.providers.get_mut("DefaultInfo") {
+        fields.insert("files".to_string(), files_depset(&merged));
+    }
+    Ok(())
+}
+
 fn merge_output_groups(ct: &mut ConfiguredTarget, v: &Value) -> Result<(), String> {
     let Value::ProviderInstance { fields, .. } = v else { return Ok(()) };
     let mut explicit_groups: BTreeSet<String> = match ct.providers.get("OutputGroupInfo") {

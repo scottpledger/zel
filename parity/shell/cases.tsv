@@ -670,8 +670,7 @@ pass	src/test/shell/integration/aspect_test.sh	test_aspect_reruns_on_target_with
 xfail	src/test/shell/integration/aspect_test.sh	test_merge_of_aspects_and_rule_conflicting_attributes
 # #737: ERROR: <path> in //test:defs.bzl%toolchain_aspect aspect on r2 rule //test:t2: 
 xfail	src/test/shell/integration/aspect_test.sh	test_aspect_propagation_to_target_toolchain_deps
-# #737: ERROR: <path> in //test:defs.bzl%my_aspect aspect on my_rule rule //test:t2: Provider 'DefaultInfo' provided b
-xfail	src/test/shell/integration/aspect_test.sh	test_aspect_default_info_files_generated
+pass	src/test/shell/integration/aspect_test.sh	test_aspect_default_info_files_generated
 pass	src/test/shell/integration/aspect_test.sh	test_aspect_in_non_existent_overridden_repo
 pass	src/test/shell/integration/aspect_test.sh	test_exec_aspect
 # #737: ERROR: <path> in //test:defs.bzl%my_aspect aspect on dep_rule rule //test:bad_dep: 
