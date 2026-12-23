@@ -120,7 +120,7 @@ pub fn dir_attrs(x: &Value) -> Vec<String> {
             attrs.extend(LABEL_FIELDS.iter().map(|s| (*s).to_string()));
             attrs.extend(LABEL_METHODS.iter().map(|s| (*s).to_string()));
         }
-        Value::Host(kind, _) => match kind.as_str() {
+        Value::Host(kind, id) => match kind.as_str() {
             "target" => attrs.extend(
                 [
                     "actions",
@@ -151,6 +151,10 @@ pub fn dir_attrs(x: &Value) -> Vec<String> {
                 .iter()
                 .map(|s| (*s).to_string()),
             ),
+            // `FragmentCollection.getFieldNames`: the id carries the comma-joined fragment names.
+            "fragments" => {
+                attrs.extend(id.split(',').filter(|n| !n.is_empty()).map(str::to_string));
+            }
             "dotted_version" => attrs.extend(
                 ["compare_to", "to_string", "version"]
                     .iter()

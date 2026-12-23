@@ -1551,7 +1551,18 @@ fn ctx_attr(st: &Arc<CtxState>, attr: &str) -> HostResult {
             }
             var
         }
-        "fragments" => Value::Host("fragments".into(), "0".into()),
+        // `FragmentCollection.getFieldNames`: the declared fragments that the configuration
+        // actually has, so `"apple" in dir(ctx.fragments)` works (apple_support's
+        // `read_possibly_native_flag` branches on it). Carried in the host value's id.
+        "fragments" => {
+            let mut names: Vec<String> = declared_fragments(st)
+                .into_iter()
+                .filter(|n| matches!(crate::fragments::fragment(n, &st.cfg), Ok(Some(_))))
+                .collect();
+            names.sort();
+            names.dedup();
+            Value::Host("fragments".into(), names.join(","))
+        }
         // `StarlarkRuleContext.getFeatures` returns a Java `ImmutableList`, which
         // `Starlark.fromJava` copies into a list owned by the calling thread's `Mutability`: the
         // result is mutable (rules_cc `cc_binary` does `ctx.features.append(...)`), so it must
