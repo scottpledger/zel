@@ -1442,6 +1442,19 @@ pub(crate) struct PreparedExecution {
     pub(crate) requested_remote_outputs: Vec<String>,
 }
 
+/// The runfiles artifacts that building `ct` as a top-level target requires: those of executable
+/// roots only (see `analysis_phase::top_level_builds_runfiles`).
+fn top_level_runfile_artifacts(
+    ct: &ConfiguredTarget,
+) -> impl Iterator<Item = &zel_analysis::Artifact> {
+    let built = crate::analysis_phase::top_level_builds_runfiles(ct);
+    ct.default_info
+        .default_runfiles
+        .iter()
+        .chain(ct.default_info.data_runfiles.iter())
+        .filter(move |_| built)
+}
+
 /// The outputs `--remote_download_toplevel` must materialize: the files, executables and
 /// runfiles of every top-level target, plus its output groups.
 pub(crate) fn requested_remote_outputs(
@@ -2033,8 +2046,7 @@ pub(crate) fn finish_execution(
                 .default_info
                 .files
                 .iter()
-                .chain(ct.default_info.default_runfiles.iter())
-                .chain(ct.default_info.data_runfiles.iter())
+                .chain(top_level_runfile_artifacts(ct))
                 .all(|o| sched.output_ok(o.exec_path.path_string()).unwrap_or(true));
         if ok {
             let mut missing_sources = Vec::new();
@@ -2042,8 +2054,7 @@ pub(crate) fn finish_execution(
                 .default_info
                 .files
                 .iter()
-                .chain(ct.default_info.default_runfiles.iter())
-                .chain(ct.default_info.data_runfiles.iter())
+                .chain(top_level_runfile_artifacts(ct))
                 .chain(
                     ct.runfiles_support
                         .iter()
