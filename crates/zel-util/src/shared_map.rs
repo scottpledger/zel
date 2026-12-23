@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-/// A `BTreeMap` behind an `Arc`, so cloning a [`Package`] (done by the package cache on every
+/// A `BTreeMap` behind an `Arc`, so cloning a `Package` (done by the package cache on every
 /// lookup) shares the target table instead of deep-copying every target and attribute.
 ///
 /// Reads go through `Deref`; mutation (`DerefMut`) is copy-on-write via `Arc::make_mut`, so it
