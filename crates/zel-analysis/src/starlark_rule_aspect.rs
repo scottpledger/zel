@@ -389,6 +389,52 @@ fn apply_aspect_path(
     if path.is_empty() || base_ct.providers.contains_key("AnalysisFailureInfo") {
         return Ok(base_ct);
     }
+    // `AspectFunction.createAliasAspect`: an aspect applied to an alias is computed on the aliased
+    // target (so `ctx.label`, the generated files and the actions belong to the real target) and
+    // its providers are then forwarded to the alias (`ConfiguredAspect.forAlias`; the aspect's
+    // actions stay with the real target).
+    if let Some(actual) = base_ct.get_actual_no_follow().filter(|_| base_ct.is_alias()) {
+        let mut inner = (**actual).clone();
+        inner.aspect_path = base_ct.aspect_path.clone();
+        for (key, value) in &base_ct.providers {
+            inner.providers.entry(key.clone()).or_insert_with(|| value.clone());
+        }
+        let inner = Arc::new(inner);
+        let decorated = apply_aspect_path(inputs, inner.clone(), path, params)?;
+        let mut out = (*base_ct).clone();
+        out.aspect_path = decorated.aspect_path.clone();
+        out.aspect_name = decorated.aspect_name.clone();
+        for (key, value) in &decorated.providers {
+            if inner.providers.get(key) == Some(value) {
+                continue;
+            }
+            if key == "OutputGroupInfo" {
+                let fields = decorated
+                    .output_groups
+                    .groups
+                    .iter()
+                    .filter_map(|(name, files)| {
+                        let original = inner.output_groups.groups.get(name);
+                        let added: Vec<_> = files
+                            .iter()
+                            .filter(|file| !original.is_some_and(|existing| existing.contains(file)))
+                            .cloned()
+                            .collect();
+                        (!added.is_empty()).then(|| (name.clone(), files_depset(&added)))
+                    })
+                    .collect();
+                merge_output_groups(
+                    &mut out,
+                    &Value::ProviderInstance { provider_name: "OutputGroupInfo".into(), fields },
+                )?;
+            } else if key == "InstrumentedFilesInfo" {
+                merge_instrumented_files(&mut out, value)?;
+            } else {
+                out.providers.insert(key.clone(), value.clone());
+            }
+        }
+        return Ok(Arc::new(out));
+    }
     let mut seen = base_ct.aspect_path.clone();
     let mut unique = Vec::new();
     for (value, def) in path {

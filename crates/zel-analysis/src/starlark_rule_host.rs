@@ -1055,6 +1055,24 @@ fn is_alias_override_provider(ct: &ConfiguredTarget, pk: &str) -> bool {
     (ct.is_alias() || ct.is_late_bound_alias) && ALIAS_CLASS_OVERRIDES.contains(&pk)
 }
 
+/// `ConfiguredTarget.getProvider` of a (possibly aspect-merged) alias: the aliased target's
+/// providers, plus those an aspect added to the alias itself (`MergedConfiguredTarget` over an
+/// `AliasConfiguredTarget`; the aspect result is forwarded to the alias by
+/// `ConfiguredAspect.forAlias`).
+fn provider_of<'a>(ct: &'a ConfiguredTarget, pk: &str) -> Option<&'a Value> {
+    if is_alias_override_provider(ct, pk) {
+        return None;
+    }
+    let actual = ct.get_actual();
+    actual.providers.get(pk).or_else(|| {
+        if ct.is_alias() {
+            ct.providers.get(pk)
+        } else {
+            None
+        }
+    })
+}
+
 fn action_attr(act: &Arc<Action>, attr: &str) -> HostResult {
     match attr {
         "mnemonic" => Ok(Value::String(act.mnemonic.clone())),
@@ -1199,11 +1217,7 @@ pub(crate) fn target_provider_lookup(recv: &Value, key: &Value) -> HostResult {
         ))
     })?;
     let actual = ct.get_actual();
-    let found = if is_alias_override_provider(&ct, &pk) {
-        None
-    } else {
-        actual.providers.get(&pk).cloned()
-    };
+    let found = provider_of(&ct, &pk).cloned();
     found.ok_or_else(|| {
         StarlarkError(format!(
             "<target {}> (rule '{}') doesn't contain declared provider '{}'",
@@ -1375,8 +1389,7 @@ fn host_contains(
             let ct = target_of(recv).ok_or_else(|| StarlarkError("invalid Target".into()))?;
             let pk = zel_packages::provider::provider_key_of(key)
                 .ok_or_else(|| StarlarkError("'in <target>' requires a provider as left operand".into()))?;
-            let has = !is_alias_override_provider(&ct, &pk)
-                && ct.get_actual().providers.contains_key(&pk);
+            let has = provider_of(&ct, &pk).is_some();
             Ok(Value::Bool(has))
         }
         "constraint_collection" => {
