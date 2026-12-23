@@ -1329,16 +1329,29 @@ pub fn apply_aspect_cli(
     // `--aspects_parameters` apply to the aspect and to every aspect it requires.
     let mut path = Vec::new();
     collect_aspect_path(aspect_v, &mut Vec::new(), &mut Vec::new(), &mut path)?;
+    // The value is shared by name: the first aspect (the named one, then what it requires) whose
+    // attribute accepts the raw string provides it; the error is the first aspect's if none does.
     let mut params = BTreeMap::new();
+    let mut first_error: BTreeMap<String, String> = BTreeMap::new();
     for (_, d) in path.iter().rev() {
         for a in &d.attrs {
             if a.name.starts_with('_') || params.contains_key(&a.name) {
                 continue;
             }
             if let Some(raw) = raw_params.get(&a.name) {
-                params.insert(a.name.clone(), aspect_param_value(&d.display_id(), a, raw)?);
+                match aspect_param_value(&d.display_id(), a, raw) {
+                    Ok(v) => {
+                        params.insert(a.name.clone(), v);
+                    }
+                    Err(e) => {
+                        first_error.entry(a.name.clone()).or_insert(e);
+                    }
+                }
             }
         }
+    }
+    if let Some((_, e)) = first_error.into_iter().find(|(name, _)| !params.contains_key(name)) {
+        return Err(e);
     }
     let _ = def;
     apply_aspect_with_params(inputs, ct, aspect_v, &params)
