@@ -909,20 +909,27 @@ impl ServerRuntime {
             .invocation_policy
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = req.invocation_policy.clone();
-        let parsed_for_logs =
-            ParsedCommandOptions::parse_for_command_best_effort(command, cmd_args);
-        let write_command_log = command_log_enabled(Some(&parsed_for_logs), command);
+        // Bazel sets up logging and the command log only once the command's options (and the
+        // invocation policy) have parsed: a command that fails option parsing neither deletes the
+        // previous `command.log` nor changes the log level.
+        let parsed_for_logs = ParsedCommandOptions::parse_for_command(command, cmd_args)
+            .ok()
+            .filter(|_| {
+                req.invocation_policy.is_empty()
+                    || zel_options::InvocationPolicy::parse(&req.invocation_policy).is_ok()
+            });
+        let write_command_log = command_log_enabled(parsed_for_logs.as_ref(), command);
         let ob_for_logs = std::path::Path::new(self.dirs.output_base.path_string());
         if write_command_log {
             live::start_command_log(&ob_for_logs.join("command.log"));
-        } else {
+        } else if parsed_for_logs.is_some() {
             // `CommandLogModule` deletes the previous command's log before every command.
             let _ = std::fs::remove_file(ob_for_logs.join("command.log"));
         }
         // `DebugLoggerConfigurator.setupLogging`: a changed `--logging` level is announced in
         // the server log.
-        let level = logging_level(Some(&parsed_for_logs));
-        {
+        if let Some(parsed) = parsed_for_logs.as_ref() {
+            let level = logging_level(Some(parsed));
             let mut current = self
                 .log_verbosity
                 .lock()
