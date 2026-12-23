@@ -195,7 +195,7 @@ pass	src/test/shell/integration/aquery_test.sh	test_aquery_include_template_subs
 pass	src/test/shell/integration/aquery_test.sh	test_aquery_multiple_expand_templates
 pass	src/test/shell/integration/aquery_test.sh	test_starlark_action_with_reqs_has_deterministic_action_key
 # #742: aquery text output omits the ExecutionInfo line for exec_properties
-xfail	src/test/shell/integration/aquery_test.sh	test_execution_info
+pass	src/test/shell/integration/aquery_test.sh	test_execution_info
 pass	src/test/shell/integration/aquery_test.sh	test_unicode_text
 pass	src/test/shell/integration/aquery_test.sh	test_file_write
 pass	src/test/shell/integration/aquery_test.sh	test_file_write_is_executable
@@ -440,8 +440,7 @@ pass	src/test/shell/integration/sandboxing_test.sh	test_sandbox_local_used_with_
 xfail	src/test/shell/integration/sandboxing_test.sh	test_sandbox_base_top_is_removed
 pass	src/test/shell/integration/sandboxing_test.sh	test_sandbox_old_contents_not_reused_in_consecutive_builds
 pass	src/test/shell/integration/sandboxing_test.sh	test_sandbox_hardening_with_cgroups_v1
-# #743: linux-sandbox is not registered on the CI runner
-xfail	src/test/shell/integration/sandboxing_test.sh	test_sandbox_hardening_with_cgroups_v2
+pass	src/test/shell/integration/sandboxing_test.sh	test_sandbox_hardening_with_cgroups_v2
 pass	src/test/shell/integration/sandboxing_test.sh	test_sandboxed_genrule
 pass	src/test/shell/integration/sandboxing_test.sh	test_sandboxed_genrule_with_tools
 pass	src/test/shell/integration/sandboxing_test.sh	test_sandbox_relative_symlink_in_inputs
@@ -454,16 +453,14 @@ pass	src/test/shell/integration/sandboxing_test.sh	test_sandbox_undeclared_deps_
 xfail	src/test/shell/integration/sandboxing_test.sh	test_sandbox_undeclared_deps_starlark
 pass	src/test/shell/integration/sandboxing_test.sh	test_sandbox_undeclared_deps_starlark_with_local_tag
 pass	src/test/shell/integration/sandboxing_test.sh	test_sandbox_cyclic_symlink_in_inputs
-# #743: linux-sandbox is not registered on the CI runner
-xfail	src/test/shell/integration/sandboxing_test.sh	test_requires_root
+pass	src/test/shell/integration/sandboxing_test.sh	test_requires_root
 pass	src/test/shell/integration/sandboxing_test.sh	test_sandbox_proc_self
 # build should have failed.
 xfail	src/test/shell/integration/sandboxing_test.sh	test_succeeding_action_with_ioexception_while_copying_outputs_throws_correct_exception
 # ERROR: <path> Executing genrule //:test failed: (Exit 1): bash failed: error executing Genrule command (from g
 xfail	src/test/shell/integration/sandboxing_test.sh	test_failing_action_with_ioexception_while_copying_outputs_throws_correct_exception
 pass	src/test/shell/integration/sandboxing_test.sh	test_read_non_hermetic_tmp
-# #743: linux-sandbox is not registered on the CI runner (hermetic /tmp)
-xfail	src/test/shell/integration/sandboxing_test.sh	test_read_hermetic_tmp
+pass	src/test/shell/integration/sandboxing_test.sh	test_read_hermetic_tmp
 pass	src/test/shell/integration/sandboxing_test.sh	test_read_hermetic_tmp_user_override
 pass	src/test/shell/integration/sandboxing_test.sh	test_write_non_hermetic_tmp
 pass	src/test/shell/integration/sandboxing_test.sh	test_write_hermetic_tmp
@@ -517,13 +514,13 @@ xfail	src/test/shell/integration/build_event_stream_test.sh	test_action_ids
 xfail	src/test/shell/integration/build_event_stream_test.sh	test_bep_output_groups
 pass	src/test/shell/integration/build_event_stream_test.sh	test_action_timing_details
 # bazel build failed.
-xfail	src/test/shell/integration/build_event_stream_test.sh	test_aspect_artifacts
+pass	src/test/shell/integration/build_event_stream_test.sh	test_aspect_artifacts
 # bazel build failed.
-xfail	src/test/shell/integration/build_event_stream_test.sh	test_aspect_target_summary
+pass	src/test/shell/integration/build_event_stream_test.sh	test_aspect_target_summary
 # Unexpected regexp 'aborted' found.
-xfail	src/test/shell/integration/build_event_stream_test.sh	test_aspect_with_failing_target_summary
+pass	src/test/shell/integration/build_event_stream_test.sh	test_aspect_with_failing_target_summary
 # Unexpected regexp 'aborted' found.
-xfail	src/test/shell/integration/build_event_stream_test.sh	test_aspect_with_requires_failing_target_summary
+pass	src/test/shell/integration/build_event_stream_test.sh	test_aspect_with_requires_failing_target_summary
 pass	src/test/shell/integration/build_event_stream_test.sh	test_failing_aspect
 # Expected regexp '^completed ' not found exactly once (found 0 times instead).
 xfail	src/test/shell/integration/build_event_stream_test.sh	test_aspect_analysis_failure_no_target_summary
@@ -660,13 +657,13 @@ pass	src/test/shell/integration/aspect_test.sh	test_aspect_requires_aspect_no_pr
 # #737: Expected regexp 'aspect_b run on target t4' not found.
 xfail	src/test/shell/integration/aspect_test.sh	test_aspect_requires_aspect_no_providers_duplicates_2
 # #736: ERROR: <path> Aspect parameter attribute 'p1' has a bad default value: has to be one of 'p1_v1', 'p1_v2' inste
-xfail	src/test/shell/integration/aspect_test.sh	test_top_level_aspects_parameters
+pass	src/test/shell/integration/aspect_test.sh	test_top_level_aspects_parameters
 # #736: ERROR: <path> Aspect parameter attribute 'p' has a bad default value: has to be one of 'p_v1', 'p_v2' instead 
-xfail	src/test/shell/integration/aspect_test.sh	test_top_level_aspects_parameters_with_same_aspect_propagated_from_rule
+pass	src/test/shell/integration/aspect_test.sh	test_top_level_aspects_parameters_with_same_aspect_propagated_from_rule
 # #736: ERROR: <path> Aspect parameter attribute 'p' has a bad default value: has to be one of 'p_v1', 'p_v2' instead 
-xfail	src/test/shell/integration/aspect_test.sh	test_top_level_aspects_parameters_invalid_multiple_param_values
+pass	src/test/shell/integration/aspect_test.sh	test_top_level_aspects_parameters_invalid_multiple_param_values
 # #736: ERROR: invalid value 'val' for aspect parameter 'p' (type int)
-xfail	src/test/shell/integration/aspect_test.sh	test_int_top_level_aspects_parameters_invalid_value
+pass	src/test/shell/integration/aspect_test.sh	test_int_top_level_aspects_parameters_invalid_value
 # #737: ERROR: <path> in //test:defs.bzl%aspect_b aspect on r1 rule //test:t3: aspect parameter 'p' is mandatory but h
 xfail	src/test/shell/integration/aspect_test.sh	test_aspect_runs_once_with_diff_order_in_base_aspects
 pass	src/test/shell/integration/aspect_test.sh	test_aspect_on_target_with_exec_gp
@@ -688,13 +685,13 @@ pass	src/test/shell/integration/aspect_test.sh	test_exec_aspect
 # #737: ERROR: <path> in //test:defs.bzl%my_aspect aspect on dep_rule rule //test:bad_dep: 
 xfail	src/test/shell/integration/aspect_test.sh	test_failing_exec_aspect_plus_allow_list
 # #738: Expected regexp 'objects,.*bytes retained' not found.
-xfail	src/test/shell/integration/dump_test.sh	test_memory_summary
+pass	src/test/shell/integration/dump_test.sh	test_memory_summary
 # #738: Expected regexp '"net.starlark.java.eval.Module": 1' not found.
 xfail	src/test/shell/integration/dump_test.sh	test_memory_shallow
 # #738: Expected regexp '"PACKAGE:a":' not found.
-xfail	src/test/shell/integration/dump_test.sh	test_memory_full
+pass	src/test/shell/integration/dump_test.sh	test_memory_full
 # #738: Expected regexp 'Needle reached by path:' not found.
-xfail	src/test/shell/integration/dump_test.sh	test_memory_needle
+pass	src/test/shell/integration/dump_test.sh	test_memory_needle
 # #738: Expected regexp '^.*InputFileConfiguredTarget\": 2' not found.
 xfail	src/test/shell/integration/dump_test.sh	test_memory_transitive
 # #738: Expected regexp 'ACTION_EXECUTION:.*actionLookupKey.*label=//a:g' not found in '<path> Copied '<path> to '<pat
