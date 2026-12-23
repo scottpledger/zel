@@ -1992,7 +1992,7 @@ fn derived_input_digest_is_computed_once_per_build() {
         "Gen",
         "echo two > bazel-out/k8-fastbuild/bin/pkg/mid",
         vec![],
-        vec![mid.clone()],
+        vec![mid],
         &[("local", "1")],
     );
     assert!(!run(&producer_again, &w, &cache, &opts).cache_hit);

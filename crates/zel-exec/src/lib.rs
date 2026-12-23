@@ -2768,7 +2768,7 @@ pub fn execute_action_with(
     // action never trusts a value recorded before its output was lost.
     if let Some(store) = store {
         let paths: Vec<_> = output_paths().collect();
-        store.invalidate(paths.iter().map(|p| p.path_string()));
+        store.invalidate(paths.iter().map(zel_vfs::PathFragment::path_string));
     }
     let result = execute_action_with_rewind(
         action,
@@ -2785,7 +2785,7 @@ pub fn execute_action_with(
     if let Some(store) = store {
         if !matches!(&result, Ok(o) if o.cache_hit) {
             let paths: Vec<_> = output_paths().collect();
-            store.invalidate(paths.iter().map(|p| p.path_string()));
+            store.invalidate(paths.iter().map(zel_vfs::PathFragment::path_string));
         }
     }
     result
