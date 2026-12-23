@@ -349,52 +349,37 @@ pub struct ServerRuntime {
     pub(crate) eval_memo: Mutex<(String, std::collections::HashSet<String>, bool)>,
 }
 
-/// `CommandLogModule`: the command log is written only when the `--write_command_log` command
-/// option (default false, the last occurrence wins) is set, and never for `clean` (otherwise it
-/// could not delete the output base). The deprecated startup option of the same name is ignored.
-fn command_log_enabled(cmd_args: &[String], command: &str) -> bool {
-    if command == "clean" {
-        return false;
-    }
-    let mut enabled = false;
-    for a in cmd_args {
-        if a == "--" {
-            break;
-        }
-        if a == "--write_command_log" {
-            enabled = true;
-        } else if a == "--nowrite_command_log" {
-            enabled = false;
-        } else if let Some(v) = a.strip_prefix("--write_command_log=") {
-            if let Ok(b) = zel_options::convert_boolean(v) {
-                enabled = b;
-            }
-        }
-    }
-    enabled
+/// The logging-related common command options of one command, read from its parsed options so
+/// flag aliases, rc-file `--config`s and the invocation policy apply.
+#[derive(Clone, Copy)]
+struct CommandLoggingOptions {
+    /// `--write_command_log` (`CommonCommandOptions`, default false). The deprecated startup
+    /// option of the same name is ignored.
+    write_command_log: bool,
+    /// `--logging` (`Converters.LogLevelConverter`: 0 = OFF .. 6 = FINEST, default 3 = INFO).
+    level: u8,
 }
 
-/// `Converters.LogLevelConverter`: `--logging=<0..6>` (default 3, `Level.INFO`), the last valid
-/// occurrence wins. Returns the level's `java.util.logging.Level` name.
-fn logging_level(cmd_args: &[String]) -> u8 {
-    let mut level = 3u8;
-    let mut args = cmd_args.iter();
-    while let Some(a) = args.next() {
-        if a == "--" {
-            break;
-        }
-        let value = if a == "--logging" {
-            args.next().map(String::as_str)
-        } else {
-            a.strip_prefix("--logging=")
+impl CommandLoggingOptions {
+    /// `None` when the command's options do not parse: the dispatcher then fails the command
+    /// before the command log or the log level are configured.
+    fn parse(command: &str, cmd_args: &[String]) -> Option<Self> {
+        let parsed = ParsedCommandOptions::parse_for_command(command, cmd_args).ok()?;
+        let level = match parsed.get_int("logging") {
+            Some(n @ 0..=6) => u8::try_from(n).ok()?,
+            Some(_) => return None,
+            None => 3,
         };
-        if let Some(v) = value {
-            if let Ok(n @ 0..=6) = v.parse::<u8>() {
-                level = n;
-            }
-        }
+        Some(Self {
+            write_command_log: parsed.get_bool("write_command_log").unwrap_or(false),
+            level,
+        })
     }
-    level
+
+    /// `clean` never writes a command log (otherwise it could not delete the output base).
+    fn writes_command_log(options: Option<Self>, command: &str) -> bool {
+        command != "clean" && options.is_some_and(|o| o.write_command_log)
+    }
 }
 
 fn logging_level_name(level: u8) -> &'static str {
@@ -925,12 +910,13 @@ impl ServerRuntime {
             .invocation_policy
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = req.invocation_policy.clone();
+        let logging_options = CommandLoggingOptions::parse(command, cmd_args);
         {
             // `CommandLogModule.getOutputListener`: the previous command's log is deleted, then a
             // new one is teed only when the command asked for it.
             let ob = std::path::Path::new(self.dirs.output_base.path_string());
             let _ = std::fs::remove_file(ob.join("command.log"));
-            if command_log_enabled(cmd_args, command) {
+            if CommandLoggingOptions::writes_command_log(logging_options, command) {
                 live::start_command_log(&ob.join("command.log"));
             }
         }
@@ -1381,7 +1367,7 @@ impl ServerRuntime {
         // analog of `java.log`.
         // `clean` neither writes a command log nor a server log (otherwise it could not delete
         // the output base); the command log is only written when `--write_command_log` is set.
-        let write_command_log = command_log_enabled(cmd_args, command);
+        let write_command_log = CommandLoggingOptions::writes_command_log(logging_options, command);
         if command != "clean" {
             let ob = std::path::Path::new(self.dirs.output_base.path_string());
             let _ = zel_exec::layout::ensure_output_base_layout(
@@ -1400,20 +1386,22 @@ impl ServerRuntime {
             }
             // `DebugLoggerConfigurator.setupLogging`: the server log records the level whenever
             // it differs from the one it was last configured with (always for the first command).
-            let level = logging_level(cmd_args);
-            let level_changed = self
-                .log_verbosity
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .replace(level)
-                != Some(level);
-            if level_changed {
-                let _ = zel_exec::layout::append_server_log(
-                    ob,
-                    self.server_pid,
-                    zel_exec::layout::server_start_secs(),
-                    &format!("I Log level: {}", logging_level_name(level)),
-                );
+            // A command whose options fail to parse never reaches `setupLogging`.
+            if let Some(level) = logging_options.map(|o| o.level) {
+                let level_changed = self
+                    .log_verbosity
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .replace(level)
+                    != Some(level);
+                if level_changed {
+                    let _ = zel_exec::layout::append_server_log(
+                        ob,
+                        self.server_pid,
+                        zel_exec::layout::server_start_secs(),
+                        &format!("I Log level: {}", logging_level_name(level)),
+                    );
+                }
             }
             let _ = zel_exec::layout::append_server_log(
                 ob,
