@@ -1820,7 +1820,7 @@ impl PackageLoader {
         let loc = fmt_loc(&ctx.last_call_loc);
         for f in files {
             if let Err(e) = zel_cmdline::validator::validate_target_name(&f) {
-                return Err(herr(ctx, e));
+                return Err(herr(ctx, e.to_string()));
             }
             match s.targets.get(&f) {
                 Some(Target::InputFile { .. }) => {

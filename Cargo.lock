@@ -1595,6 +1595,7 @@ dependencies = [
 name = "zel-cmdline"
 version = "0.0.1"
 dependencies = [
+ "thiserror",
  "zel-util",
  "zel-vfs",
 ]

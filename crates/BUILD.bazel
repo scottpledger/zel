@@ -146,6 +146,7 @@ rust_library(
     deps = [
         ":zel_util",
         ":zel_vfs",
+        "@crates//:thiserror",
     ],
 )
 
