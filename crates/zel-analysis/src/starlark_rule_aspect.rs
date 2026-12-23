@@ -438,6 +438,8 @@ fn apply_aspect_path(
         return Ok(Arc::new(out));
     }
     let mut seen = base_ct.aspect_path.clone();
+    // Entries that were on the target before this call; the rest are this call's own path.
+    let inherited_aspects = seen.len();
     let mut unique = Vec::new();
     for (value, def) in path {
         let descriptor_params: BTreeMap<_, _> = def.attrs.iter()
@@ -564,6 +566,18 @@ fn apply_aspect_path(
 
         let applied_so_far = &kept[..=idx];
         let aspect_id = def.display_id();
+        // An aspect's result must not depend on the aspects that merely come later in the path:
+        // `a` (requiring `b`, requiring `c`) reaches a dependency once with `[c]`, once with
+        // `[c, b]` and once with `[c, b, a]`, and `c` on that dependency is the same
+        // `AspectKey` each time.
+        let sig_aspect_path: Vec<_> = current_ct
+            .aspect_path
+            .iter()
+            .enumerate()
+            .filter(|(i, (id, _))| *i < inherited_aspects || applied_so_far.iter().any(|(_, d)| d.id == *id))
+            .map(|(_, entry)| entry.clone())
+            .collect();
+        let sig_path_for_handle = sig_aspect_path.clone();
         let sig = format!(
             "{}|{}#{}|{}|{}|{}|{}|{:?}",
             current_ct.label.canonical_form(),
@@ -573,9 +587,14 @@ fn apply_aspect_path(
             current_ct.providers.keys().cloned().collect::<Vec<_>>().join(","),
             current_ct.typed_actions.len(),
             params.iter().map(|(k, v)| format!("{k}={}", v.to_value().repr())).collect::<Vec<_>>().join(";"),
-            current_ct.aspect_path
+            sig_aspect_path
         );
-        if let Some(hit) = resolver.aspect_cache_get(&sig) {
+        if let Some(mut hit) = resolver.aspect_cache_get(&sig) {
+            if hit.aspect_path != current_ct.aspect_path {
+                let mut with_path = (*hit).clone();
+                with_path.aspect_path = current_ct.aspect_path.clone();
+                hit = Arc::new(with_path);
+            }
             record_aspect_step(inputs, &current_ct, &hit, &aspect_id);
             current_ct = hit;
             continue;
@@ -1001,7 +1020,16 @@ fn apply_aspect_path(
         let st2 = st.clone();
         ectx.host = Some(Arc::new(move |c, n, p, k| dispatch(&st2, c, n, p, k)));
         crate::debug_lines::install_print_handler(&mut ectx);
-        let target_v = target_value(current_ct.clone());
+        // The handle given to the implementation (and kept by providers that store `target`) must
+        // not depend on the later aspects of this path either, like the cache key above.
+        let handle_ct = if current_ct.aspect_path == sig_path_for_handle {
+            current_ct.clone()
+        } else {
+            let mut so_far = (*current_ct).clone();
+            so_far.aspect_path = sig_path_for_handle;
+            Arc::new(so_far)
+        };
+        let target_v = target_value(handle_ct);
         let ret = ectx
             .call_value(
                 def.implementation.clone(),
