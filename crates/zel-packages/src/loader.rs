@@ -344,6 +344,22 @@ struct MacroCall {
 pub struct PackageLoader {
     cfg: LoaderConfig,
     rule_classes: BTreeMap<String, Arc<RuleClass>>,
+    /// Evaluation caches. Shared across loaders (see [`LoaderCaches`]) so `.bzl` work survives
+    /// between commands.
+    caches: Arc<LoaderCaches>,
+    /// Parsed `--incompatible_autoload_externally` configuration (or validation error).
+    autoload_symbols: Result<crate::autoload::AutoloadSymbols, crate::autoload::AutoloadError>,
+}
+
+/// The loader state that is valid across loaders built from the same configuration: the rule /
+/// macro registry that exported host ids index into, evaluated `.bzl` modules, memoized file
+/// digests, and the builtins / autoload toplevels. Bazel keeps the equivalent `BzlLoadValue`s in
+/// the Skyframe graph between commands. A holder must only share one instance between loaders
+/// whose [`LoaderConfig`] (semantics, options, repository layout) is equivalent.
+/// Cached modules are re-validated against their observed file digests on first use in each new
+/// validation epoch (every loader built over shared caches starts one).
+#[derive(Default)]
+pub struct LoaderCaches {
     registry: Mutex<Registry>,
     bzl_cache: Mutex<HashMap<String, BzlResult>>,
     /// SHA-256 of files already hashed by `bzl_entry_fresh`, keyed by path and validated by stat.
@@ -355,8 +371,6 @@ pub struct PackageLoader {
     bzl_validated: Mutex<HashMap<String, u64>>,
     /// `exported_toplevels` of `@_builtins//:exports.bzl` (computed on first use).
     builtin_toplevels: Mutex<BuiltinToplevels>,
-    /// Parsed `--incompatible_autoload_externally` configuration (or validation error).
-    autoload_symbols: Result<crate::autoload::AutoloadSymbols, crate::autoload::AutoloadError>,
     /// Lazily loaded autoloaded symbol values from external ruleset repositories.
     autoload_values: Mutex<AutoloadValues>,
     /// Notifies concurrent threads waiting on an in-flight `autoload_values` load.
@@ -717,7 +731,13 @@ fn check_positional_args(
 }
 
 impl PackageLoader {
-    pub fn new(mut cfg: LoaderConfig) -> Arc<Self> {
+    pub fn new(cfg: LoaderConfig) -> Arc<Self> {
+        Self::with_caches(cfg, Arc::new(LoaderCaches::default()))
+    }
+
+    /// Like [`Self::new`], reusing the evaluation caches of an earlier loader with an equivalent
+    /// configuration (see [`LoaderCaches`]).
+    pub fn with_caches(mut cfg: LoaderConfig, caches: Arc<LoaderCaches>) -> Arc<Self> {
         let autoload_symbols = crate::autoload::AutoloadSymbols::parse(
             &cfg.incompatible_autoload_externally,
             &cfg.repositories_without_autoloads,
@@ -735,19 +755,16 @@ impl PackageLoader {
                 root,
             });
         }
+        // Modules cached by an earlier loader are re-checked against their observed files on first
+        // use in this loader's epoch.
+        caches
+            .bzl_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Arc::new(Self {
-            builtin_toplevels: Mutex::new(BuiltinToplevels::Unloaded),
             autoload_symbols,
-            autoload_values: Mutex::new(AutoloadValues::Unloaded),
-            autoload_values_cv: std::sync::Condvar::new(),
-            autoload_modules: Mutex::new(Default::default()),
             cfg,
             rule_classes: native_rule_classes(),
-            registry: Mutex::new(Registry::default()),
-            bzl_cache: Mutex::new(HashMap::new()),
-            observed_digest_memo: Mutex::new(HashMap::new()),
-            bzl_epoch: std::sync::atomic::AtomicU64::new(0),
-            bzl_validated: Mutex::new(HashMap::new()),
+            caches,
         })
     }
 
@@ -812,8 +829,8 @@ impl PackageLoader {
     }
 
     pub fn invalidate_bzl_cache(&self) {
-        self.bzl_cache.lock().unwrap().clear();
-        self.bzl_validated.lock().unwrap().clear();
+        self.caches.bzl_cache.lock().unwrap().clear();
+        self.caches.bzl_validated.lock().unwrap().clear();
     }
 
     /// Starts a new validation epoch: cached `.bzl` modules are re-checked against the file
@@ -821,13 +838,14 @@ impl PackageLoader {
     /// (Bazel assumes files do not change during a command). Call between commands, or after
     /// mutating files under a long-lived loader.
     pub fn begin_validation_epoch(&self) {
-        self.bzl_epoch
+        self.caches
+            .bzl_epoch
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Files observed while loading a cached Starlark module and its transitive loads.
     pub fn bzl_observed_files(&self, label: &Label) -> Result<Vec<PathFragment>, String> {
-        let cache = self.bzl_cache.lock().unwrap();
+        let cache = self.caches.bzl_cache.lock().unwrap();
         let module = cache
             .get(&label.canonical_form())
             .and_then(|result| result.as_ref().ok())
@@ -842,7 +860,7 @@ impl PackageLoader {
     /// Canonical repository names of all `.bzl` modules loaded so far (excluding `@_builtins`).
     pub fn loaded_bzl_repos(&self) -> Vec<String> {
         let mut repos = std::collections::BTreeSet::new();
-        for k in self.bzl_cache.lock().unwrap().keys() {
+        for k in self.caches.bzl_cache.lock().unwrap().keys() {
             if let Ok(lbl) = Label::parse_canonical(k) {
                 let r = lbl.package_identifier().repository().name().to_string();
                 if r != "_builtins" {
@@ -1262,7 +1280,8 @@ impl PackageLoader {
             .is_ok_and(|a| a.is_enabled() && !a.disabled_in_build_for_repo(id.repository()))
         {
             loaded_modules.lock().unwrap().extend(
-                self.autoload_modules
+                self.caches
+                    .autoload_modules
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .iter()
@@ -1998,7 +2017,7 @@ impl PackageLoader {
     fn observed_file_digest(&self, p: &PathFragment) -> Option<[u8; 32]> {
         let st = self.fs().stat(p, true).ok().filter(|st| st.is_file);
         if let Some(st) = &st {
-            if let Some(m) = self.observed_digest_memo.lock().unwrap().get(p) {
+            if let Some(m) = self.caches.observed_digest_memo.lock().unwrap().get(p) {
                 if m.size == st.size
                     && m.mtime_ms == st.last_modified_time_ms
                     && m.ctime_ms == st.last_change_time_ms
@@ -2014,7 +2033,7 @@ impl PackageLoader {
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |d| d.as_millis() as u64);
             let newest = st.last_modified_time_ms.max(st.last_change_time_ms);
-            let mut memo = self.observed_digest_memo.lock().unwrap();
+            let mut memo = self.caches.observed_digest_memo.lock().unwrap();
             // A zero timestamp means the filesystem keeps no real times (e.g. in-memory).
             if st.last_modified_time_ms > 0
                 && newest.saturating_add(OBSERVED_DIGEST_RACY_WINDOW_MS) <= now_ms
@@ -2060,10 +2079,13 @@ impl PackageLoader {
                 observed_files: Vec::new(),
             });
         }
-        let epoch = self.bzl_epoch.load(std::sync::atomic::Ordering::SeqCst);
-        let cached = self.bzl_cache.lock().unwrap().get(&key).cloned();
+        let epoch = self
+            .caches
+            .bzl_epoch
+            .load(std::sync::atomic::Ordering::SeqCst);
+        let cached = self.caches.bzl_cache.lock().unwrap().get(&key).cloned();
         if let Some(r) = cached {
-            let validated = self.bzl_validated.lock().unwrap().get(&key) == Some(&epoch);
+            let validated = self.caches.bzl_validated.lock().unwrap().get(&key) == Some(&epoch);
             if validated {
                 // Skip the content check but still touch each observed file: a recording file
                 // system turns these stats into dependencies of whatever is being loaded now.
@@ -2077,7 +2099,7 @@ impl PackageLoader {
                 return r;
             }
             if self.bzl_entry_fresh(&r) {
-                self.bzl_validated.lock().unwrap().insert(key, epoch);
+                self.caches.bzl_validated.lock().unwrap().insert(key, epoch);
                 return r;
             }
         }
@@ -2090,15 +2112,16 @@ impl PackageLoader {
             .is_some_and(|e| e.message.contains(BZL_LOAD_CYCLE_HEADER))
         {
             // Drop any earlier entry so a stale success is not left cached after a failed reload.
-            self.bzl_cache.lock().unwrap().remove(&key);
-            self.bzl_validated.lock().unwrap().remove(&key);
+            self.caches.bzl_cache.lock().unwrap().remove(&key);
+            self.caches.bzl_validated.lock().unwrap().remove(&key);
             return result;
         }
-        self.bzl_cache
+        self.caches
+            .bzl_cache
             .lock()
             .unwrap()
             .insert(key.clone(), result.clone());
-        self.bzl_validated.lock().unwrap().insert(key, epoch);
+        self.caches.bzl_validated.lock().unwrap().insert(key, epoch);
         result
     }
 
@@ -2223,23 +2246,17 @@ impl PackageLoader {
                 inner: cfg.lookup.resolver.clone(),
                 root,
             });
+            let caches = Arc::new(LoaderCaches::default());
+            *caches.builtin_toplevels.lock().unwrap() = BuiltinToplevels::Loading;
             let template = Arc::new(Self {
-                builtin_toplevels: Mutex::new(BuiltinToplevels::Loading),
                 autoload_symbols: Ok(crate::autoload::AutoloadSymbols::empty()),
-                autoload_values: Mutex::new(AutoloadValues::Unloaded),
-                autoload_values_cv: std::sync::Condvar::new(),
-                autoload_modules: Mutex::new(Default::default()),
                 cfg,
                 rule_classes: native_rule_classes(),
-                registry: Mutex::new(Registry::default()),
-                bzl_cache: Mutex::new(HashMap::new()),
-                observed_digest_memo: Mutex::new(HashMap::new()),
-                bzl_epoch: std::sync::atomic::AtomicU64::new(0),
-                bzl_validated: Mutex::new(HashMap::new()),
+                caches,
             });
             let toplevels = template.eval_builtin_toplevels_uncached()?;
-            let reg = template.registry.lock().unwrap();
-            let bzl_cache = template.bzl_cache.lock().unwrap().clone();
+            let reg = template.caches.registry.lock().unwrap();
+            let bzl_cache = template.caches.bzl_cache.lock().unwrap().clone();
             Ok(CachedBuiltins {
                 toplevels,
                 bzl_cache,
@@ -2257,7 +2274,7 @@ impl PackageLoader {
             return;
         }
         {
-            let mut st = self.builtin_toplevels.lock().unwrap();
+            let mut st = self.caches.builtin_toplevels.lock().unwrap();
             match &*st {
                 BuiltinToplevels::Ready(m) => {
                     self.apply_builtin_map(ctx, m, is_build);
@@ -2285,21 +2302,21 @@ impl PackageLoader {
                 });
         let result = if can_use_cached {
             let reg_empty = {
-                let reg = self.registry.lock().unwrap();
+                let reg = self.caches.registry.lock().unwrap();
                 reg.rules.is_empty() && reg.macros.is_empty()
             };
             if reg_empty {
                 match Self::cached_embedded_builtins() {
                     Ok(cached) => {
                         {
-                            let mut reg = self.registry.lock().unwrap();
+                            let mut reg = self.caches.registry.lock().unwrap();
                             if reg.rules.is_empty() && reg.macros.is_empty() {
                                 reg.rules = cached.rules.clone();
                                 reg.macros = cached.macros.clone();
                             }
                         }
                         {
-                            let mut bc = self.bzl_cache.lock().unwrap();
+                            let mut bc = self.caches.bzl_cache.lock().unwrap();
                             for (k, v) in &cached.bzl_cache {
                                 bc.entry(k.clone()).or_insert_with(|| v.clone());
                             }
@@ -2314,7 +2331,7 @@ impl PackageLoader {
         } else {
             self.eval_builtin_toplevels_uncached()
         };
-        let mut st = self.builtin_toplevels.lock().unwrap();
+        let mut st = self.caches.builtin_toplevels.lock().unwrap();
         match result {
             Ok(m) => {
                 self.apply_builtin_map(ctx, &m, is_build);
@@ -2409,7 +2426,7 @@ impl PackageLoader {
     pub fn builtins_error(self: &Arc<Self>) -> Option<String> {
         let mut c = EvalContext::default();
         self.inject_builtin_toplevels(&mut c, false);
-        match &*self.builtin_toplevels.lock().unwrap() {
+        match &*self.caches.builtin_toplevels.lock().unwrap() {
             BuiltinToplevels::Failed(e) => Some(e.clone()),
             _ => None,
         }
@@ -2432,7 +2449,7 @@ impl PackageLoader {
         for rc in self.rule_classes.keys() {
             names.insert(rc.clone());
         }
-        if let BuiltinToplevels::Ready(m) = &*self.builtin_toplevels.lock().unwrap() {
+        if let BuiltinToplevels::Ready(m) = &*self.caches.builtin_toplevels.lock().unwrap() {
             for (k, v) in m {
                 if k == EXPORTED_RULES_KEY {
                     if let Value::Dict(d) = v {
@@ -2473,6 +2490,7 @@ impl PackageLoader {
         let me = std::thread::current().id();
         {
             let mut st = self
+                .caches
                 .autoload_values
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -2483,6 +2501,7 @@ impl PackageLoader {
                     AutoloadValues::Loading(owner) if *owner == me => return Ok(BTreeMap::new()),
                     AutoloadValues::Loading(_) => {
                         st = self
+                            .caches
                             .autoload_values_cv
                             .wait(st)
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -2514,8 +2533,8 @@ impl PackageLoader {
             }
         }
         let mut guard = LoadingGuard {
-            state: &self.autoload_values,
-            cv: &self.autoload_values_cv,
+            state: &self.caches.autoload_values,
+            cv: &self.caches.autoload_values_cv,
             armed: true,
         };
         let mut loaded: BTreeMap<String, Value> = BTreeMap::new();
@@ -2573,6 +2592,7 @@ impl PackageLoader {
             }
         }
         let mut st = self
+            .caches
             .autoload_values
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -2583,6 +2603,7 @@ impl PackageLoader {
             }
             None => {
                 *self
+                    .caches
                     .autoload_modules
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner) = autoload_modules;
@@ -2591,7 +2612,7 @@ impl PackageLoader {
             }
         };
         guard.armed = false;
-        self.autoload_values_cv.notify_all();
+        self.caches.autoload_values_cv.notify_all();
         res
     }
 
@@ -3085,7 +3106,7 @@ impl PackageLoader {
         let idx: usize = id.parse().unwrap_or(usize::MAX);
         match kind.as_str() {
             "rule" => {
-                let mut reg = self.registry.lock().unwrap();
+                let mut reg = self.caches.registry.lock().unwrap();
                 if let Some(r) = reg.rules.get_mut(idx) {
                     if r.name.is_none() {
                         let eff_name = r.explicit_name.clone().unwrap_or_else(|| k.to_string());
@@ -3266,7 +3287,7 @@ impl PackageLoader {
                 }
             }
             "macro" => {
-                let mut reg = self.registry.lock().unwrap();
+                let mut reg = self.caches.registry.lock().unwrap();
                 if let Some(m) = reg.macros.get_mut(idx) {
                     if m.name.is_none() {
                         m.name = Some(k.to_string());

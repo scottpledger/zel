@@ -424,7 +424,32 @@ impl ServerRuntime {
         );
         self.configure_watchfs(parsed);
         self.sync_skyframe(&sig_parts);
-        PackageLoader::new(cfg)
+        let caches = self.loader_caches_for_current_signature();
+        PackageLoader::with_caches(cfg, caches)
+    }
+
+    /// The `.bzl` evaluation caches shared by every loader built under the loading signature
+    /// last synced into the graph (loading options plus `MODULE.bazel`/lockfile/`WORKSPACE`
+    /// contents). They outlive the command, like Bazel's `BzlLoadValue` nodes; a signature
+    /// change starts over. Modules are re-validated against their observed file digests when a
+    /// new loader first uses them.
+    fn loader_caches_for_current_signature(&self) -> Arc<zel_packages::LoaderCaches> {
+        let sig = self
+            .synced_command
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|(_, sig)| sig.clone())
+            .unwrap_or_default();
+        let mut slot = self.loader_caches.lock().unwrap();
+        match &*slot {
+            Some((key, caches)) if *key == sig => caches.clone(),
+            _ => {
+                let caches = Arc::new(zel_packages::LoaderCaches::default());
+                *slot = Some((sig, caches.clone()));
+                caches
+            }
+        }
     }
 
     /// Once per command: invalidate whatever changed on disk since the previous command and
