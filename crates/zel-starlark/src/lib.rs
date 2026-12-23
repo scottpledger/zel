@@ -5370,7 +5370,7 @@ same = (l1 == l2)
 /// Prefixes `e` with `loc` unless it already starts with a location.
 fn int_to_f64(i: &BigInt, loc: &Location) -> Result<f64, StarlarkError> {
     i.to_f64_checked()
-        .map_err(|e| with_loc(StarlarkError(e), loc))
+        .map_err(|e| with_loc(StarlarkError::from(e), loc))
 }
 
 fn with_loc(e: StarlarkError, loc: &Location) -> StarlarkError {

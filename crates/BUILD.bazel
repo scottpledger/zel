@@ -184,6 +184,7 @@ rust_library(
         ":zel_events",
         ":zel_util",
         ":zel_vfs",
+        "@crates//:thiserror",
     ],
 )
 
