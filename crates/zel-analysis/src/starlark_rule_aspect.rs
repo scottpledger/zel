@@ -417,6 +417,10 @@ fn apply_aspect_path(
     let mut with_path = (*base_ct).clone();
     with_path.aspect_path = seen;
     let base_ct = Arc::new(with_path);
+    // The aspects already applied to this target (e.g. by the rule's own attribute aspects) are
+    // dropped from `unique`, but they still have to travel with the aspects that require them
+    // when those propagate to the dependencies.
+    let full_path = path;
     let path = unique.as_slice();
     if path.is_empty() {
         return Ok(base_ct);
@@ -598,7 +602,10 @@ fn apply_aspect_path(
             }
         }
         let dyn_for_retain = dynamic_attrs_map.clone();
-        let path_for_hook: Vec<(Value, Arc<zel_packages::aspect::AspectDef>)> = applied_so_far.to_vec();
+        let path_for_hook: Vec<(Value, Arc<zel_packages::aspect::AspectDef>)> = {
+            let end = full_path.iter().position(|(_, d)| d.id == def.id).map_or(full_path.len(), |p| p + 1);
+            full_path[..end].to_vec()
+        };
         let hook = move |attr_name: &str, dep: Arc<ConfiguredTarget>, _c: &BuildConfigurationKey| {
             let prop = collect_propagating_aspects(&path_for_hook, attr_name, &dyn_for_retain);
             if prop.is_empty() {
