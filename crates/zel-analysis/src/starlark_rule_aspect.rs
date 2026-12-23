@@ -521,6 +521,22 @@ fn apply_aspect_path(
         }
 
         let applied_so_far = &kept[..=idx];
+        // What propagates to the dependencies: the aspects applied here, plus the ones that were
+        // already applied to this target (so dropped from `unique`) but are required by them.
+        // Aspects removed by `required_providers` stay behind.
+        let path_for_hook: Vec<(Value, Arc<zel_packages::aspect::AspectDef>)> = {
+            let end = full_path.iter().position(|(_, d)| d.id == def.id).map_or(full_path.len(), |p| p + 1);
+            let mut selected: Vec<(Value, Arc<zel_packages::aspect::AspectDef>)> = Vec::new();
+            for (v, d) in full_path[..end].iter().rev() {
+                let applied_here = applied_so_far.iter().any(|(_, a)| a.id == d.id);
+                let already_applied = !unique.iter().any(|(_, u)| u.id == d.id);
+                if applied_here || (already_applied && is_aspect_required_by_any(d.id, &selected)) {
+                    selected.push((v.clone(), d.clone()));
+                }
+            }
+            selected.reverse();
+            selected
+        };
         let aspect_id = def.display_id();
         // An aspect's result must not depend on the aspects that merely come later in the path:
         // `a` (requiring `b`, requiring `c`) reaches a dependency once with `[c]`, once with
@@ -535,7 +551,7 @@ fn apply_aspect_path(
             .collect();
         let sig_path_for_handle = sig_aspect_path.clone();
         let sig = format!(
-            "{}|{}#{}|{}|{}|{}|{}|{:?}",
+            "{}|{}#{}|{}|{}|{}|{}|{:?}|{:?}",
             current_ct.label.canonical_form(),
             current_ct.configuration.mnemonic(),
             current_ct.configuration.short_hash(),
@@ -543,7 +559,8 @@ fn apply_aspect_path(
             current_ct.providers.keys().cloned().collect::<Vec<_>>().join(","),
             current_ct.typed_actions.len(),
             params.iter().map(|(k, v)| format!("{k}={}", v.to_value().repr())).collect::<Vec<_>>().join(";"),
-            sig_aspect_path
+            sig_aspect_path,
+            path_for_hook.iter().map(|(_, d)| d.id).collect::<Vec<_>>()
         );
         if let Some(mut hit) = resolver.aspect_cache_get(&sig) {
             if hit.aspect_path != current_ct.aspect_path {
@@ -602,10 +619,6 @@ fn apply_aspect_path(
             }
         }
         let dyn_for_retain = dynamic_attrs_map.clone();
-        let path_for_hook: Vec<(Value, Arc<zel_packages::aspect::AspectDef>)> = {
-            let end = full_path.iter().position(|(_, d)| d.id == def.id).map_or(full_path.len(), |p| p + 1);
-            full_path[..end].to_vec()
-        };
         let hook = move |attr_name: &str, dep: Arc<ConfiguredTarget>, _c: &BuildConfigurationKey| {
             let prop = collect_propagating_aspects(&path_for_hook, attr_name, &dyn_for_retain);
             if prop.is_empty() {
