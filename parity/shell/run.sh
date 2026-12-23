@@ -158,8 +158,11 @@ mkdir -p "${SRC}/io_bazel/examples/cpp" && : > "${SRC}/io_bazel/examples/cpp/BUI
 
 # A test that hangs (rc=124 after PARITY_TEST_TIMEOUT seconds) counts as failed, so it can be an xfail
 # instead of stalling the whole run. Skipped where `timeout` is missing (stock macOS).
-TIMEOUT_CMD=()
-if command -v timeout >/dev/null; then TIMEOUT_CMD=(timeout -k 10 "${PARITY_TEST_TIMEOUT:-900}"); fi
+TIMEOUT_CMD=(); SHUTDOWN_TIMEOUT_CMD=()
+if command -v timeout >/dev/null; then
+  TIMEOUT_CMD=(timeout -k 10 "${PARITY_TEST_TIMEOUT:-900}")
+  SHUTDOWN_TIMEOUT_CMD=(timeout -k 5 120)
+fi
 
 pass=0; xfail=0; failed=0
 SHARD_MAP="$(shard_map)"
@@ -195,7 +198,7 @@ while IFS=$'\t' read -r expect path func <&3; do
   fi
   # Stop the server the test started (workspace and startup flags come from the test's bazelrc).
   if [[ -d "${tdir}/tmp/workspace" ]]; then
-    (cd "${tdir}/tmp/workspace" && TEST_TMPDIR="${tdir}/tmp" "${ZEL}" --nohome_rc --nosystem_rc \
+    (cd "${tdir}/tmp/workspace" && TEST_TMPDIR="${tdir}/tmp" ${SHUTDOWN_TIMEOUT_CMD[@]+"${SHUTDOWN_TIMEOUT_CMD[@]}"} "${ZEL}" --nohome_rc --nosystem_rc \
       --bazelrc="${tdir}/tmp/bazelrc" shutdown </dev/null >/dev/null 2>&1) || true
   fi
 done 3< "${HERE}/cases.tsv"
