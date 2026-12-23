@@ -47,9 +47,51 @@ impl GlobOp {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GlobEvalError {
     /// Syntax error in an include or exclude pattern (`BadGlobException` -> Starlark `EvalException`).
-    BadPattern(String),
+    BadPattern(GlobPatternError),
     /// Filesystem or symlink-cycle/infinite-expansion error (`IOException` -> package error + `[]`).
-    IoError(String),
+    IoError(GlobIoError),
+}
+
+/// A glob pattern that `UnixGlob` rejects; `Display` matches Bazel's `BadGlobException` text.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum GlobPatternError {
+    #[error("invalid glob pattern '{0}': wildcard ? forbidden")]
+    QuestionMark(String),
+    #[error("{reason} (in glob pattern '{pattern}')")]
+    Invalid { reason: String, pattern: String },
+}
+
+/// A filesystem, package-lookup or symlink failure while walking a glob.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum GlobIoError {
+    #[error("{0}")]
+    Symlink(SymlinkError),
+    /// A package lookup of a candidate subpackage failed.
+    #[error("{0}")]
+    Lookup(String),
+    /// A `stat` / `readdir` failure (the OS error text).
+    #[error("{0}")]
+    Fs(String),
+    #[error("readdir and stat disagree about whether {0} is a symlink.")]
+    SymlinkDisagreement(String),
+}
+
+impl From<SymlinkError> for GlobIoError {
+    fn from(e: SymlinkError) -> Self {
+        Self::Symlink(e)
+    }
+}
+
+impl From<GlobPatternError> for String {
+    fn from(e: GlobPatternError) -> String {
+        e.to_string()
+    }
+}
+
+impl From<GlobIoError> for String {
+    fn from(e: GlobIoError) -> String {
+        e.to_string()
+    }
 }
 
 /// `UnixGlob.checkPatternForError`.
@@ -267,7 +309,10 @@ fn is_wildcard_free(pattern: &str) -> bool {
 /// - Wildcard-free excludes are literal set removals without pattern validation.
 /// - `**/*` excludes with wildcard-free head and tail use prefix/suffix removal without validation.
 /// - All other excludes validate via `check_pattern_for_error` and match segments.
-pub fn remove_excludes(paths: &mut BTreeSet<String>, excludes: &[String]) -> Result<(), String> {
+pub fn remove_excludes(
+    paths: &mut BTreeSet<String>,
+    excludes: &[String],
+) -> Result<(), GlobPatternError> {
     let mut head_tail: Vec<(&str, &str)> = Vec::new();
     let mut complex: Vec<Vec<&str>> = Vec::new();
     for ex in excludes {
@@ -284,7 +329,10 @@ pub fn remove_excludes(paths: &mut BTreeSet<String>, excludes: &[String]) -> Res
             }
         }
         if let Some(e) = check_pattern_for_error(ex) {
-            return Err(format!("{e} (in glob pattern '{ex}')"));
+            return Err(GlobPatternError::Invalid {
+                reason: e,
+                pattern: ex.clone(),
+            });
         }
         complex.push(ex.split('/').collect());
     }
@@ -356,7 +404,7 @@ impl<'a, 'b> Walker<'a, 'b> {
 
     /// Checks whether `rel` is a valid subpackage (honor `.bazelignore`, `REPO.bazel`,
     /// `--deleted_packages`, and package-name validity when `lookup` is present).
-    fn check_subpackage(&self, rel: &str) -> Result<bool, String> {
+    fn check_subpackage(&self, rel: &str) -> Result<bool, GlobIoError> {
         if let Some((cfg, pkg_id)) = self.ctx.lookup {
             let frag = pkg_id.package_fragment().get_relative_str(rel);
             let Ok(sub_id) = PackageIdentifier::create(pkg_id.repository().clone(), frag) else {
@@ -365,7 +413,7 @@ impl<'a, 'b> Walker<'a, 'b> {
             };
             return match cfg.lookup(&sub_id) {
                 PackageLookup::Found { .. } => Ok(true),
-                PackageLookup::IoError(e) => Err(e),
+                PackageLookup::IoError(e) => Err(GlobIoError::Lookup(e)),
                 _ => Ok(false),
             };
         }
@@ -387,7 +435,7 @@ impl<'a, 'b> Walker<'a, 'b> {
         frag_idx: usize,
         rel: String,
         visited: &mut Option<HashSet<(String, usize)>>,
-    ) -> Result<(), String> {
+    ) -> Result<(), GlobIoError> {
         if self.is_ignored_dir(&rel) {
             return Ok(());
         }
@@ -430,7 +478,7 @@ impl<'a, 'b> Walker<'a, 'b> {
         frag_idx: usize,
         rel_dir: &str,
         visited: &mut Option<HashSet<(String, usize)>>,
-    ) -> Result<(), String> {
+    ) -> Result<(), GlobIoError> {
         if frag_idx >= segs.len() {
             return Ok(());
         }
@@ -479,7 +527,7 @@ impl<'a, 'b> Walker<'a, 'b> {
                                     path_to_chain: Vec::new(),
                                     chain,
                                 }
-                                .to_string());
+                                .into());
                             }
                         }
                         self.handle_directory(segs, frag_idx, rel, visited)?;
@@ -488,12 +536,16 @@ impl<'a, 'b> Walker<'a, 'b> {
                     }
                     Ok(())
                 }
-                Err(e) => Err(e.to_string()),
+                Err(e) => Err(e.into()),
             }
         } else {
             // `PatternWithWildcardProducer`
             let dir_abs = self.abs_of(rel_dir);
-            let entries = self.ctx.fs.readdir(&dir_abs).map_err(|e| e.to_string())?;
+            let entries = self
+                .ctx
+                .fs
+                .readdir(&dir_abs)
+                .map_err(|e| GlobIoError::Fs(e.to_string()))?;
             if let Some(c) = self.ctx.cost {
                 c.readdir(&dir_abs, entries.len());
             }
@@ -521,17 +573,15 @@ impl<'a, 'b> Walker<'a, 'b> {
                     match self.ctx.fs.stat(&child_abs, false) {
                         Ok(lst) => {
                             if !lst.is_symlink {
-                                return Err(format!(
-                                    "readdir and stat disagree about whether {} is a symlink.",
-                                    child_abs
+                                return Err(GlobIoError::SymlinkDisagreement(
+                                    child_abs.to_string(),
                                 ));
                             }
                         }
                         Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
-                        Err(err) => return Err(err.to_string()),
+                        Err(err) => return Err(GlobIoError::Fs(err.to_string())),
                     }
-                    let res = resolve_symlink_chain(self.ctx.fs, &child_abs)
-                        .map_err(|err| err.to_string())?;
+                    let res = resolve_symlink_chain(self.ctx.fs, &child_abs)?;
                     let Some(st) = res.status else {
                         // Dangling symlink is tolerated and omitted.
                         continue;
@@ -542,7 +592,7 @@ impl<'a, 'b> Walker<'a, 'b> {
                                 path_to_chain: Vec::new(),
                                 chain,
                             }
-                            .to_string());
+                            .into());
                         }
                         self.handle_directory(segs, frag_idx, rel, visited)?;
                     } else {
@@ -580,14 +630,15 @@ pub fn evaluate_checked(
 ) -> Result<GlobResult, GlobEvalError> {
     for pat in includes {
         if pat.contains('?') {
-            return Err(GlobEvalError::BadPattern(format!(
-                "invalid glob pattern '{pat}': wildcard ? forbidden"
+            return Err(GlobEvalError::BadPattern(GlobPatternError::QuestionMark(
+                pat.clone(),
             )));
         }
         if let Some(e) = check_pattern_for_error(pat) {
-            return Err(GlobEvalError::BadPattern(format!(
-                "{e} (in glob pattern '{pat}')"
-            )));
+            return Err(GlobEvalError::BadPattern(GlobPatternError::Invalid {
+                reason: e,
+                pattern: pat.clone(),
+            }));
         }
     }
     // `UnixGlob.globAsync` first stats the package directory.
@@ -867,5 +918,33 @@ mod tests {
         .unwrap();
         assert_eq!(r.empty_includes, vec!["*.zz"]);
         assert!(r.all_excluded);
+    }
+
+    #[test]
+    fn glob_error_messages_are_unchanged() {
+        assert_eq!(
+            GlobPatternError::QuestionMark("?.txt".into()).to_string(),
+            "invalid glob pattern '?.txt': wildcard ? forbidden"
+        );
+        assert_eq!(
+            GlobPatternError::Invalid {
+                reason: "pattern cannot be empty".into(),
+                pattern: "".into()
+            }
+            .to_string(),
+            "pattern cannot be empty (in glob pattern '')"
+        );
+        assert_eq!(
+            GlobIoError::SymlinkDisagreement("/x/y".into()).to_string(),
+            "readdir and stat disagree about whether /x/y is a symlink."
+        );
+        assert_eq!(GlobIoError::Fs("boom".into()).to_string(), "boom");
+        let mut paths = BTreeSet::new();
+        assert_eq!(
+            remove_excludes(&mut paths, &["/abs/*".to_string()])
+                .unwrap_err()
+                .to_string(),
+            "pattern cannot be absolute (in glob pattern '/abs/*')"
+        );
     }
 }
