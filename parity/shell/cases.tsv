@@ -992,8 +992,7 @@ pass	src/test/shell/bazel/cc_integration_test.sh	test_compiler_flag_clang
 pass	src/test/shell/bazel/cc_integration_test.sh	test_bazel_cxxopts
 pass	src/test/shell/bazel/cc_integration_test.sh	test_bazel_conlyopts
 pass	src/test/shell/bazel/cc_integration_test.sh	test_cc_test_no_target_coverage_dep
-# test hangs or exceeds the harness timeout
-xfail	src/test/shell/bazel/cc_integration_test.sh	test_cc_test_no_coverage_tools_dep_without_coverage
+pass	src/test/shell/bazel/cc_integration_test.sh	test_cc_test_no_coverage_tools_dep_without_coverage
 pass	src/test/shell/bazel/cc_integration_test.sh	test_cc_toolchain_asan_feature
 pass	src/test/shell/bazel/cc_integration_test.sh	test_cc_toolchain_tsan_feature
 pass	src/test/shell/bazel/cc_integration_test.sh	test_cc_toolchain_ubsan_feature
