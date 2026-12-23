@@ -83,6 +83,30 @@ fn is_executable_embedded_tool(rel: &str, bytes: &[u8]) -> bool {
         || rel.ends_with(".exe")
 }
 
+/// Failure to write an embedded file or directory; `Display` is `"<path>: <io error>"`.
+#[derive(Debug, thiserror::Error)]
+#[error("{}: {source}", path.display())]
+pub struct EmbedError {
+    pub path: std::path::PathBuf,
+    #[source]
+    pub source: std::io::Error,
+}
+
+impl EmbedError {
+    fn new(path: &Path, source: std::io::Error) -> Self {
+        Self {
+            path: path.to_path_buf(),
+            source,
+        }
+    }
+}
+
+impl From<EmbedError> for String {
+    fn from(e: EmbedError) -> String {
+        e.to_string()
+    }
+}
+
 /// Fixed past timestamp (2000-01-01 UTC) so materialized embedded trees are never treated as racy.
 fn non_racy_mtime() -> std::time::SystemTime {
     std::time::UNIX_EPOCH + std::time::Duration::from_secs(946_684_800)
@@ -94,15 +118,15 @@ fn write_one_embedded(
     bytes: &[u8],
     executable: bool,
     mtime: std::time::SystemTime,
-) -> Result<(), String> {
+) -> Result<(), EmbedError> {
     use std::io::Write;
     let dest = dir.join(rel);
     if let Some(parent) = dest.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+        std::fs::create_dir_all(parent).map_err(|source| EmbedError::new(parent, source))?;
     }
-    let mut f = std::fs::File::create(&dest).map_err(|e| format!("{}: {e}", dest.display()))?;
+    let mut f = std::fs::File::create(&dest).map_err(|source| EmbedError::new(&dest, source))?;
     f.write_all(bytes)
-        .map_err(|e| format!("{}: {e}", dest.display()))?;
+        .map_err(|source| EmbedError::new(&dest, source))?;
     let _ = f.set_modified(mtime);
     #[cfg(unix)]
     {
@@ -115,7 +139,7 @@ fn write_one_embedded(
     Ok(())
 }
 
-fn write_embedded(dir: &Path, entries: &[(&str, &[u8])]) -> Result<(), String> {
+fn write_embedded(dir: &Path, entries: &[(&str, &[u8])]) -> Result<(), EmbedError> {
     let mtime = non_racy_mtime();
     for (rel, bytes) in entries {
         write_one_embedded(
@@ -130,7 +154,7 @@ fn write_embedded(dir: &Path, entries: &[(&str, &[u8])]) -> Result<(), String> {
 }
 
 /// Writes the `@_builtins` tree to `dir`.
-pub fn materialize_builtins(dir: &Path) -> Result<(), String> {
+pub fn materialize_builtins(dir: &Path) -> Result<(), EmbedError> {
     write_embedded(dir, BUILTINS)
 }
 
@@ -155,7 +179,7 @@ pub fn read(path: &str) -> Option<&'static [u8]> {
 }
 
 /// Writes the repository to `dir`.
-pub fn materialize(dir: &Path) -> Result<(), String> {
+pub fn materialize(dir: &Path) -> Result<(), EmbedError> {
     let mtime = non_racy_mtime();
     write_embedded(dir, FILES)?;
     if !dir.join("WORKSPACE").exists() {
@@ -931,5 +955,26 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod embed_error_tests {
+    use super::*;
+
+    #[test]
+    fn embed_error_message_is_unchanged() {
+        let tmp = std::env::temp_dir().join(format!("zel-embed-err-{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        // A file where a directory is needed makes `create_dir_all` fail.
+        std::fs::write(tmp.join("blocker"), b"x").unwrap();
+        let err = write_one_embedded(&tmp.join("blocker"), "a/b", b"", false, non_racy_mtime())
+            .unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.starts_with(&format!("{}: ", tmp.join("blocker").join("a").display())),
+            "{msg}"
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
