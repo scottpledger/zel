@@ -440,6 +440,7 @@ mod tests {
         let label = |s: &str| Ok(s.to_string());
         let mapping =
             PlatformMapping::parse("flags:\n--cpu=two\n//:b\n", &label, &parse_flags).unwrap();
+        let debug_before = format!("{mapping:?}");
         let mut cfg = BuildConfigurationKey::target("k8", "fastbuild");
         cfg.cpu = "two".into();
         let first = mapping.map(&cfg).unwrap();
@@ -453,6 +454,6 @@ mod tests {
         assert_eq!(mapping.memo_stats(), (3, 2));
         // The memo is not part of the mapping's identity or its `Debug` output (fingerprint).
         assert_eq!(mapping, mapping.clone());
-        assert_eq!(format!("{mapping:?}"), format!("{:?}", mapping.clone()));
+        assert_eq!(format!("{mapping:?}"), debug_before);
     }
 }
