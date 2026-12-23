@@ -586,6 +586,42 @@ r = rule(implementation = _i, attrs = {"srcs": attr.label_list(allow_files = Tru
     );
 }
 
+/// `LocationExpander.buildLocationMap`: `ctx.expand_location` resolves the rule's own declared
+/// outputs and its `srcs`/`tools` attributes even when `targets` is omitted (`run_binary` relies
+/// on this for `$(location libfoo.a)`).
+#[test]
+fn expand_location_resolves_own_outputs_and_srcs_without_targets() {
+    let ws = Ws::new(&[
+        (
+            "p/defs.bzl",
+            r#"
+def _i(ctx):
+    out = ctx.outputs.outs[0]
+    cmd = ctx.expand_location("$(location o.txt) $(location :src)")
+    ctx.actions.write(out, cmd)
+    return [DefaultInfo(files = depset([out]))]
+r = rule(implementation = _i, attrs = {
+    "srcs": attr.label_list(allow_files = True),
+    "outs": attr.output_list(),
+})
+"#,
+        ),
+        (
+            "p/BUILD",
+            "load(\":defs.bzl\", \"r\")\nr(name = \"r\", srcs = [\":src\"], outs = [\"o.txt\"])\nfilegroup(name = \"src\", srcs = [\"s.txt\"])\n",
+        ),
+        ("p/s.txt", "s"),
+    ]);
+    let ct = ws.analyze("//p:r").unwrap();
+    let ActionKind::FileWrite { content, .. } = &ct.typed_actions[0].kind else {
+        panic!()
+    };
+    assert_eq!(
+        String::from_utf8(content.render()).unwrap(),
+        "bazel-out/k8-fastbuild/bin/p/o.txt p/s.txt"
+    );
+}
+
 #[test]
 fn select_resolution_with_config_setting_and_error_text() {
     let ws = Ws::new(&[

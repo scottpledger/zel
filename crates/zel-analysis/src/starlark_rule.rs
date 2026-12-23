@@ -483,6 +483,9 @@ struct CtxState {
     outputs_struct: Value,
     /// Artifacts predeclared by the rule class (`outputs`, `attr.output`).
     predeclared: Vec<Artifact>,
+    /// Names of the rule's `attr.label_list` attributes (`ctx.expand_location` only mixes in
+    /// `srcs`/`deps`/`implementation_deps`/`tools` when they are label lists).
+    label_list_attrs: BTreeSet<String>,
     default_executable: Option<Artifact>,
     default_executable_accessed: Mutex<bool>,
     actions: Mutex<Vec<Action>>,
