@@ -3014,6 +3014,10 @@ impl DepResolver for TargetResolver {
         Some(seen.len())
     }
 
+    fn root_module_repo_name(&self) -> Option<String> {
+        self.loader.config().lookup.resolver.root_module_repo_name()
+    }
+
     fn repo_mapping_entries(&self, repo: &str) -> Vec<(String, String)> {
         let owner = if repo.is_empty() {
             zel_cmdline::RepositoryName::main()
