@@ -1230,9 +1230,9 @@ pub fn analyze_starlark_rule(
         Some(Artifact::derived_in_root_with_layout(
             &cfg.mnemonic(),
             out_root,
-            // `createOutputArtifactScript`: a script executable gets a `.bat` suffix on Windows.
+            // `createOutputArtifactScriptForAnalysisTest`: `.cmd` on a Windows execution platform.
             pkg_dir.get_relative_str(&if is_analysis_test && cfg!(windows) {
-                format!("{}.bat", label.name())
+                format!("{}.cmd", label.name())
             } else {
                 label.name().to_string()
             }),
@@ -1588,7 +1588,7 @@ fn finish_target(
             }
         };
         let exe = st.default_executable.clone().ok_or("analysis test rules must be executable")?;
-        // A `.bat` script for a Windows execution platform (run through `tw.exe`), `sh` elsewhere.
+        // A `.cmd` script for a Windows execution platform (run through `tw.exe`), `sh` elsewhere.
         let script = analysis_test_script(&message, success, cfg!(windows));
         let mut a = Action::new(
             label.clone(),
