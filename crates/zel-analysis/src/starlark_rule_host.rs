@@ -22,13 +22,11 @@ fn dispatch(
     if name == "builtins.get_flag" {
         return zel_builtins::natives::get_flag(&pos, &kw, &|f| st.cfg.option_str(f));
     }
+    // `BazelCcModule.checkExperimentalCcSharedLibrary`: returns the semantic flag's value; it
+    // never fails (`cc_shared_library` only forbids its no-op `static_deps` when it is false).
     if name == "builtins.cc_common.check_experimental_cc_shared_library" {
         let enabled = crate::fragments::Opts::new(&st.cfg).b("experimental_cc_shared_library", false);
-        return if enabled {
-            Ok(Value::None)
-        } else {
-            err("Target/Rule requires --experimental_cc_shared_library to be enabled")
-        };
+        return Ok(Value::Bool(enabled));
     }
     // `_builtins.internal.*` semantic-flag natives read the active configuration (Bazel 9 defaults).
     if let Some((key, default)) = match name {
