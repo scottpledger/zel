@@ -1571,7 +1571,20 @@ builtin_cc_common_dll = rule(
         ws_dir.join("BUILD"),
         r#"
 load("@rules_cc//cc:cc_binary.bzl", "cc_binary")
+load("@rules_cc//cc:cc_library.bzl", "cc_library")
+load("@rules_cc//cc:cc_shared_library.bzl", "cc_shared_library")
 load(":windows_dll_library.bzl", "builtin_cc_common_dll", "windows_dll_library")
+
+cc_library(
+    name = "plain",
+    srcs = ["hellolib.cc"],
+    hdrs = ["hellolib.h"],
+)
+
+cc_shared_library(
+    name = "shared",
+    deps = [":plain"],
+)
 
 windows_dll_library(
     name = "hellolib",
@@ -1674,6 +1687,12 @@ builtin_cc_common_dll(
             .any(|p| p.ends_with("hellolib.dll.if.lib")),
         "expected hellolib.dll.if.lib in //:hello CppLink inputs: {hello_inputs:?}"
     );
+
+    // `cc_shared_library` needs no `--experimental_cc_shared_library` in Bazel 9
+    // (`BazelCcModule.checkExperimentalCcSharedLibrary` only reports the flag).
+    resolver
+        .analyze(&Label::parse_canonical("//:shared").unwrap(), &cfg)
+        .unwrap();
 
     // 3. Analyze //:raw_builtin exercising predeclared builtin cc_common.link & create_library_to_link
     //    directly with @rules_cc's Windows CcToolchainInfo.
