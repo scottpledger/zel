@@ -919,6 +919,33 @@ impl ServerRuntime {
             if CommandLoggingOptions::writes_command_log(logging_options, command) {
                 live::start_command_log(&ob.join("command.log"));
             }
+            // Logged before the command runs (as `setupLogging` does) so that `info`'s
+            // `server_log` already names this server process's file.
+            if command != "clean" {
+                let _ = zel_exec::layout::ensure_output_base_layout(
+                    ob,
+                    Some(std::path::Path::new(self.dirs.install_base.path_string())),
+                );
+                // `DebugLoggerConfigurator.setupLogging`: the server log records the level whenever
+                // it differs from the one it was last configured with (always for the first command).
+                // A command whose options fail to parse never reaches `setupLogging`.
+                if let Some(level) = logging_options.map(|o| o.level) {
+                    let level_changed = self
+                        .log_verbosity
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .replace(level)
+                        != Some(level);
+                    if level_changed {
+                        let _ = zel_exec::layout::append_server_log(
+                            ob,
+                            self.server_pid,
+                            zel_exec::layout::server_start_secs(),
+                            &format!("I Log level: {}", logging_level_name(level)),
+                        );
+                    }
+                }
+            }
         }
         match zel_exec::digest::digest_function_from_startup_options(&startup) {
             Ok(f) => {
@@ -1382,25 +1409,6 @@ impl ServerRuntime {
                     log_out.extend_from_slice(&stdout);
                     log_err.extend_from_slice(&stderr);
                     let _ = zel_exec::layout::write_command_log(ob, &log_out, &log_err);
-                }
-            }
-            // `DebugLoggerConfigurator.setupLogging`: the server log records the level whenever
-            // it differs from the one it was last configured with (always for the first command).
-            // A command whose options fail to parse never reaches `setupLogging`.
-            if let Some(level) = logging_options.map(|o| o.level) {
-                let level_changed = self
-                    .log_verbosity
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .replace(level)
-                    != Some(level);
-                if level_changed {
-                    let _ = zel_exec::layout::append_server_log(
-                        ob,
-                        self.server_pid,
-                        zel_exec::layout::server_start_secs(),
-                        &format!("I Log level: {}", logging_level_name(level)),
-                    );
                 }
             }
             let _ = zel_exec::layout::append_server_log(
