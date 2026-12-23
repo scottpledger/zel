@@ -68,6 +68,16 @@ pub(crate) fn opt_last(p: &ParsedCommandOptions, name: &str) -> Option<String> {
     opt_all(p, name).pop()
 }
 
+/// `--cache_computed_file_digests`: maximum number of cached file digests (default 50,000;
+/// zero or negative disables the cache).
+fn computed_digest_cache_size(p: &ParsedCommandOptions) -> usize {
+    opt_last(p, "cache_computed_file_digests")
+        .and_then(|v| v.parse::<i64>().ok())
+        .map_or(zel_exec::DEFAULT_COMPUTED_DIGEST_CACHE_CAPACITY, |n| {
+            n.max(0) as usize
+        })
+}
+
 /// `--experimental_cpu_load_scheduling_window_size` (default 5s).
 fn cpu_load_window_size(p: &ParsedCommandOptions) -> std::time::Duration {
     opt_last(p, "experimental_cpu_load_scheduling_window_size")
@@ -1691,9 +1701,11 @@ pub(crate) fn prepare_execution(
         .and_then(|v| v.parse().ok())
         .unwrap_or(20),
         experimental_precise_rewinding: opt_bool(parsed, "experimental_precise_rewinding", false),
-        cache_computed_file_digests: opt_last(parsed, "cache_computed_file_digests")
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(50000),
+        cache_computed_file_digests: {
+            let n = computed_digest_cache_size(parsed);
+            zel_exec::set_computed_digest_cache_capacity(n);
+            n
+        },
         experimental_cpu_load_scheduling: opt_bool(
             parsed,
             "experimental_cpu_load_scheduling",
@@ -1742,11 +1754,7 @@ pub(crate) fn prepare_execution(
                 Arc::new(zel_vfs::LocalFileSystem::default()),
                 server_digest_function(),
             )
-            .with_computed_digest_cache(
-                opt_last(parsed, "cache_computed_file_digests")
-                    .and_then(|v| v.parse().ok())
-                    .unwrap_or(50000),
-            ),
+            .with_computed_digest_cache(computed_digest_cache_size(parsed)),
         )),
     };
     register_execution_targets(&opts, parsed, targets);
