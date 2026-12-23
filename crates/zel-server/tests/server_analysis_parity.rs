@@ -3471,6 +3471,7 @@ fn aspects_applied_through_an_alias_run_on_the_aliased_target() {
         r#"
 PInfo = provider(fields = ["v"])
 CInfo = provider(fields = ["v"])
+DInfo = provider(fields = ["v"])
 
 def _prov_impl(ctx):
     return [PInfo(v = ctx.label.name)]
@@ -3480,14 +3481,18 @@ def _asp_impl(target, ctx):
     return [CInfo(v = [ctx.label.package + ":" + ctx.label.name])]
 asp = aspect(implementation = _asp_impl, attr_aspects = ["deps"], required_providers = [PInfo], provides = [CInfo])
 
+def _asp2_impl(target, ctx):
+    return [DInfo(v = target[CInfo].v + ["second"])]
+asp2 = aspect(implementation = _asp2_impl, attr_aspects = ["deps"], requires = [asp], required_aspect_providers = [[CInfo]], provides = [DInfo])
+
 def _lib_impl(ctx):
     out = []
     for d in ctx.attr.deps:
-        out += d[CInfo].v if CInfo in d else ["MISSING:" + str(d.label)]
+        out += d[DInfo].v if DInfo in d else ["MISSING:" + str(d.label)]
     f = ctx.actions.declare_file(ctx.label.name + ".txt")
     ctx.actions.write(f, "\n".join(out))
     return [DefaultInfo(files = depset([f]))]
-lib = rule(implementation = _lib_impl, attrs = {"deps": attr.label_list(aspects = [asp])})
+lib = rule(implementation = _lib_impl, attrs = {"deps": attr.label_list(aspects = [asp, asp2])})
 "#,
     );
     w.write(
@@ -3506,6 +3511,6 @@ lib(name = "c", deps = [":al"])
     assert_eq!(code, 0, "{err}");
     assert_eq!(
         std::fs::read_to_string(w.bin_dir().join("c.txt")).unwrap(),
-        "real:real"
+        "real:real\nsecond"
     );
 }

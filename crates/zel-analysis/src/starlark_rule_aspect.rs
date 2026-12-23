@@ -394,14 +394,16 @@ fn apply_aspect_path(
     // its providers are then forwarded to the alias (`ConfiguredAspect.forAlias`; the aspect's
     // actions stay with the real target).
     if let Some(actual) = base_ct.get_actual_no_follow().filter(|_| base_ct.is_alias()) {
+        // `actual` already carries the aspects applied before (the alias keeps the decorated
+        // target), so aspects chain on top of each other.
         let mut inner = (**actual).clone();
         inner.aspect_path = base_ct.aspect_path.clone();
-        for (key, value) in &base_ct.providers {
-            inner.providers.entry(key.clone()).or_insert_with(|| value.clone());
-        }
         let inner = Arc::new(inner);
         let decorated = apply_aspect_path(inputs, inner.clone(), path, params)?;
         let mut out = (*base_ct).clone();
+        // Lookups through the alias (`target[Provider]`) read the aliased target, which now has the
+        // aspect's providers merged in.
+        out.actual = Some(decorated.clone());
         out.aspect_path = decorated.aspect_path.clone();
         out.aspect_name = decorated.aspect_name.clone();
         for (key, value) in &decorated.providers {

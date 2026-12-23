@@ -1055,22 +1055,13 @@ fn is_alias_override_provider(ct: &ConfiguredTarget, pk: &str) -> bool {
     (ct.is_alias() || ct.is_late_bound_alias) && ALIAS_CLASS_OVERRIDES.contains(&pk)
 }
 
-/// `ConfiguredTarget.getProvider` of a (possibly aspect-merged) alias: the aliased target's
-/// providers, plus those an aspect added to the alias itself (`MergedConfiguredTarget` over an
-/// `AliasConfiguredTarget`; the aspect result is forwarded to the alias by
-/// `ConfiguredAspect.forAlias`).
+/// `ConfiguredTarget.getProvider` of an alias: the aliased target's providers (aspects applied to
+/// the alias are merged into the aliased target, see `apply_aspect_path`).
 fn provider_of<'a>(ct: &'a ConfiguredTarget, pk: &str) -> Option<&'a Value> {
     if is_alias_override_provider(ct, pk) {
         return None;
     }
-    let actual = ct.get_actual();
-    actual.providers.get(pk).or_else(|| {
-        if ct.is_alias() {
-            ct.providers.get(pk)
-        } else {
-            None
-        }
-    })
+    ct.get_actual().providers.get(pk)
 }
 
 fn action_attr(act: &Arc<Action>, attr: &str) -> HostResult {
