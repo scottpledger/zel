@@ -1410,6 +1410,42 @@ r = rule(implementation = _i, cfg = opt_t)
 }
 
 #[test]
+fn transition_none_resets_a_native_option_to_its_default() {
+    // `FunctionTransitionUtil.applyTransition`: `None` for a native option means its default;
+    // list-typed options reject it.
+    let ws = Ws::new(&[
+        (
+            "defs.bzl",
+            r#"
+def _t(settings, attr):
+    return {"//command_line_option:compilation_mode": None}
+none_t = transition(implementation = _t, inputs = [], outputs = ["//command_line_option:compilation_mode"])
+def _i(ctx):
+    out = ctx.actions.declare_file("o")
+    ctx.actions.write(out, ctx.var["COMPILATION_MODE"])
+    return [DefaultInfo(files = depset([out]))]
+r = rule(implementation = _i, cfg = none_t)
+def _l(settings, attr):
+    return {"//command_line_option:copt": None}
+list_t = transition(implementation = _l, inputs = [], outputs = ["//command_line_option:copt"])
+l = rule(implementation = _i, cfg = list_t)
+"#,
+        ),
+        ("BUILD", "load(\":defs.bzl\", \"l\", \"r\")\nr(name = \"r\")\nl(name = \"l\")\n"),
+    ]);
+    let ct = ws.analyze("//:r").unwrap();
+    let ActionKind::FileWrite { content, .. } = &ct.typed_actions[0].kind else {
+        panic!()
+    };
+    assert_eq!(content.render(), b"fastbuild");
+    let e = ws.analyze("//:l").unwrap_err();
+    assert!(
+        e.contains("'None' value not allowed for List-type option 'copt'. Please use '[]'"),
+        "{e}"
+    );
+}
+
+#[test]
 fn transition_on_other_option_gets_real_st_hash() {
     let ws = Ws::new(&[
         (

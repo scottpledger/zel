@@ -305,6 +305,30 @@ pub fn set_setting(
     }
     let before = setting_value(cfg, key);
     let native_list = name.map(is_list_option).unwrap_or(false);
+    // `FunctionTransitionUtil.applyTransition`: `None` for a native option means its default
+    // (`optionValue == null && defaultValue != null`), except for list-typed options, which must
+    // be set to `[]` instead.
+    let reset;
+    let value = match (name, value) {
+        (Some(option), Value::None) => {
+            if native_list {
+                return Err(format!(
+                    "'None' value not allowed for List-type option '{option}'. Please use '[]' instead if trying to set option to empty value."
+                ));
+            }
+            match option {
+                "compilation_mode" => cfg.compilation_mode = "fastbuild".to_string(),
+                "cpu" => {}
+                other => {
+                    cfg.options.remove(other);
+                    cfg.post_exec.remove(other);
+                }
+            }
+            reset = setting_value(cfg, key);
+            &reset
+        }
+        _ => value,
+    };
     let before_java = match (&before, name) {
         (Value::None, _) => None,
         (Value::String(s), Some(_)) if s.is_empty() && !native_list => None,
