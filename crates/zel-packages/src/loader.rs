@@ -279,6 +279,9 @@ struct RuleDef {
     build_setting_flag: bool,
     extendable: bool,
     initializers: Vec<Value>,
+    /// Registry index of the rule that declared each entry of `initializers` (inherited ones
+    /// point at the parent), for the private-attribute allowlist check.
+    initializer_owners: Vec<usize>,
     class: Option<Arc<RuleClass>>,
     implementation: Value,
     /// Implementations of the `parent` chain, nearest parent first (`ctx.super()`).
