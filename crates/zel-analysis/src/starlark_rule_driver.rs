@@ -1230,7 +1230,12 @@ pub fn analyze_starlark_rule(
         Some(Artifact::derived_in_root_with_layout(
             &cfg.mnemonic(),
             out_root,
-            pkg_dir.get_relative_str(label.name()),
+            // `createOutputArtifactScript`: a script executable gets a `.bat` suffix on Windows.
+            pkg_dir.get_relative_str(&if is_analysis_test && cfg!(windows) {
+                format!("{}.bat", label.name())
+            } else {
+                label.name().to_string()
+            }),
             label.clone(),
             inputs.sibling_repository_layout,
         ))
@@ -1583,10 +1588,8 @@ fn finish_target(
             }
         };
         let exe = st.default_executable.clone().ok_or("analysis test rules must be executable")?;
-        // Bazel writes a `.bat` script for a Windows execution platform and runs it through its
-        // native test wrapper. Zel runs every test through `test-setup.sh` under bash and does
-        // not suffix the executable, so the `sh` form is the one that runs on all hosts.
-        let script = analysis_test_script(&message, success, false);
+        // A `.bat` script for a Windows execution platform (run through `tw.exe`), `sh` elsewhere.
+        let script = analysis_test_script(&message, success, cfg!(windows));
         let mut a = Action::new(
             label.clone(),
             "FileWrite",

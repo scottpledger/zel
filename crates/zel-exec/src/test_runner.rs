@@ -902,6 +902,26 @@ pub struct TestExec<'a> {
     pub streamed_out: Option<zel_sandbox::StreamOutHook>,
 }
 
+/// How `--subcommands` and the execution log name the wrapper script/binary of the embedded
+/// `@bazel_tools` repository (`tools/test/test-setup.sh` or the Windows `tw.exe`), whatever the
+/// host's separators in the installed path.
+fn bazel_tools_test_tool_path(installed: &str) -> Option<String> {
+    let normalized = installed.replace('\\', "/");
+    ["test-setup.sh", "tw.exe"]
+        .into_iter()
+        .find(|tool| normalized.ends_with(&format!("tools/test/{tool}")))
+        .map(|tool| format!("external/bazel_tools/tools/test/{tool}"))
+}
+
+/// File name of the XML generator (`generate-xml.sh`, or `xml.exe` on Windows).
+fn xml_tool_name(e: &TestExec) -> String {
+    e.xml_generator
+        .as_ref()
+        .and_then(|p| p.file_name())
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "generate-xml.sh".to_string())
+}
+
 /// Runs the XML generator as a real spawn (`StandaloneTestStrategy.createXmlGeneratingSpawn`):
 /// `generate-xml.sh <test.log> <test.xml> <duration seconds> <exit code>` with the test's
 /// environment plus `TEST_NAME`. Returns whether the spawn succeeded; the caller falls back to
@@ -1181,10 +1201,8 @@ fn run_attempt(
             }
             let mut sub_argv = sp.argv.clone();
             if let Some(a0) = sub_argv.first_mut() {
-                for tool in ["test-setup.sh", "tw.exe"] {
-                    if a0.ends_with(&format!("tools/test/{tool}")) {
-                        *a0 = format!("external/bazel_tools/tools/test/{tool}");
-                    }
+                if let Some(shown) = bazel_tools_test_tool_path(a0) {
+                    *a0 = shown;
                 }
             }
             e.reporter.handle(zel_events::Event::subcommand(format!(
@@ -1207,14 +1225,8 @@ fn run_attempt(
                 .unwrap_or_default()
                 .replace("/test.xml", "/test.log");
             let xml_rel = xml_env.get("XML_OUTPUT_FILE").cloned().unwrap_or_default();
-            let xml_tool = e
-                .xml_generator
-                .as_ref()
-                .and_then(|p| p.file_name())
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| "generate-xml.sh".to_string());
             let xml_argv = vec![
-                format!("external/bazel_tools/tools/test/{xml_tool}"),
+                format!("external/bazel_tools/tools/test/{}", xml_tool_name(e)),
                 log_rel,
                 xml_rel,
                 "0".to_string(),
@@ -1429,8 +1441,8 @@ fn run_attempt(
                 .collect();
                 let mut logged_argv = sp.argv.clone();
                 if let Some(a0) = logged_argv.first_mut() {
-                    if a0.ends_with("tools/test/test-setup.sh") {
-                        *a0 = "external/bazel_tools/tools/test/test-setup.sh".to_string();
+                    if let Some(shown) = bazel_tools_test_tool_path(a0) {
+                        *a0 = shown;
                     }
                 }
                 let info = zel_events::ActionInfo {
@@ -1476,7 +1488,7 @@ fn run_attempt(
                         mnemonic: "TestRunner".into(),
                         progress_message: format!("Testing {}", spec.label),
                         argv: vec![
-                            "external/bazel_tools/tools/test/generate-xml.sh".into(),
+                            format!("external/bazel_tools/tools/test/{}", xml_tool_name(e)),
                             cwd_rel(&log_dir.join("test.log")),
                             cwd_rel(&log_dir.join("test.xml")),
                             (dur / 1000).to_string(),
@@ -1493,7 +1505,7 @@ fn run_attempt(
                         inputs: vec![
                             (cwd_rel(&log_dir.join("test.log")), false),
                             (
-                                "external/bazel_tools/tools/test/generate-xml.sh".to_string(),
+                                format!("external/bazel_tools/tools/test/{}", xml_tool_name(e)),
                                 false,
                             ),
                         ],
@@ -2908,6 +2920,23 @@ mod tests {
         );
         assert_eq!(env2["TEST_TOTAL_SHARDS"], "2");
         assert_eq!(env2["TEST_SHARD_INDEX"], "1");
+    }
+
+    #[test]
+    fn test_tool_paths_are_shown_under_external_bazel_tools() {
+        for (installed, shown) in [
+            (
+                "/ob/install/embedded_tools/tools/test/test-setup.sh",
+                "test-setup.sh",
+            ),
+            (r"C:\ob\install\embedded_tools\tools\test\tw.exe", "tw.exe"),
+        ] {
+            assert_eq!(
+                bazel_tools_test_tool_path(installed),
+                Some(format!("external/bazel_tools/tools/test/{shown}"))
+            );
+        }
+        assert_eq!(bazel_tools_test_tool_path("/usr/bin/true"), None);
     }
 
     #[test]
