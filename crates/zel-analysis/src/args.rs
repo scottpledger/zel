@@ -363,12 +363,30 @@ impl ArgsBuilder {
             Some(d) => (d.args.clone(), d.groups.clone(), d.operations.clone()),
             None => (ca.args.clone(), Vec::new(), Vec::new()),
         };
+        // The directories whose expansion is deferred are inputs of any action that reuses the
+        // arguments (`ctx.actions.write`).
+        let mut directory_artifacts = Vec::new();
+        for op in &deferred {
+            if matches!(op.kw.get("expand_directories"), Some(Value::Bool(false))) {
+                continue;
+            }
+            if let Ok(items) = op.pos.last().map(|v| flatten(v, &op.method)).transpose() {
+                directory_artifacts.extend(
+                    items
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|item| artifact_of(&item))
+                        .filter(|a| a.is_tree_artifact),
+                );
+            }
+        }
         ArgsBuilder {
             args,
             groups,
             param_file: ca.param_file.clone(),
             format: ca.param_file.as_ref().map(|p| p.format),
             deferred,
+            directory_artifacts,
             ..Default::default()
         }
     }
