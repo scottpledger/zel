@@ -1179,8 +1179,13 @@ impl ServerRuntime {
         // `--aspects=//pkg:file.bzl%name,...` (top-level aspects) with `--aspects_parameters`.
         let rel = self.command_relative_dir(parsed);
         let mut aspects = Vec::new();
+        let mut deferred_aspect_error: Option<String> = None;
         let aspect_specs = top_level_aspect_specs(parsed);
         for spec in aspect_specs.iter().cloned() {
+            if deferred_aspect_error.is_some() {
+                // The first load failure is the one reported.
+                break;
+            }
             if spec == "ValidateTarget" {
                 aspects.push(zel_starlark::Value::Host("native_aspect".into(), spec));
                 continue;
@@ -1273,12 +1278,11 @@ impl ServerRuntime {
                     return Err(ExitCode::BUILD_FAILURE);
                 }
                 Err(e) => {
-                    writeln_bytes(
-                        stderr,
-                        &format!("ERROR: Failed to load aspect '{spec}': {e}"),
-                    );
-                    writeln_bytes(stderr, "ERROR: Build did NOT complete successfully");
-                    return Err(ExitCode::BUILD_FAILURE);
+                    // Aspects are only evaluated on top of an analyzed target, so a problem with
+                    // the target (a cycle, a broken rule) is reported first; the load failure is
+                    // reported once the targets analyzed.
+                    deferred_aspect_error
+                        .get_or_insert(format!("ERROR: Failed to load aspect '{spec}': {e}"));
                 }
             }
         }
@@ -1474,6 +1478,10 @@ impl ServerRuntime {
                     }
                 }
             }
+        }
+        if deferred_aspect_error.is_some() {
+            // The build cannot succeed: never stream roots into execution.
+            hook = None;
         }
         if let Some(h) = hook.as_deref_mut() {
             let labels: Vec<String> = root_labels
@@ -2238,6 +2246,11 @@ impl ServerRuntime {
             for ct in out_roots.iter().flatten() {
                 dirs.insert(ct.label.to_string(), ct.configuration.mnemonic());
             }
+        }
+        if let Some(message) = deferred_aspect_error {
+            writeln_bytes(stderr, &message);
+            writeln_bytes(stderr, "ERROR: Build did NOT complete successfully");
+            return Err(ExitCode::BUILD_FAILURE);
         }
         Ok(AnalysisOutcome {
             resolver,
