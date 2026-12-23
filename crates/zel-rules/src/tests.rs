@@ -3082,7 +3082,11 @@ use = rule(implementation = _use, attrs = {"tool": attr.label(cfg = config.exec(
     // (`AnalysisTestActionBuilder`).
     assert_eq!(
         String::from_utf8(content.render()).unwrap(),
-        "#!/bin/sh\necho \\b\\a\\d\\ \\p\\a\\t\\h\\:\\ \\b\\a\\z\\e\\l\\-\\o\\u\\t\\/\\k\\8\\-\\o\\p\\t\\/\\b\\i\\n\\/\\l\\.\\t\\x\\t\nexit 0"
+        if cfg!(windows) {
+            "@echo off\necho bad path: bazel-out/k8-opt/bin/l.txt\nexit /b 0"
+        } else {
+            "#!/bin/sh\necho \\b\\a\\d\\ \\p\\a\\t\\h\\:\\ \\b\\a\\z\\e\\l\\-\\o\\u\\t\\/\\k\\8\\-\\o\\p\\t\\/\\b\\i\\n\\/\\l\\.\\t\\x\\t\nexit 0"
+        }
     );
     // Late-bound default from the configuration option.
     let mut cfg = BuildConfigurationKey::target("k8", "fastbuild");
@@ -6741,7 +6745,10 @@ failure_test(name = "check_failure", target_under_test = ":wrap")
         panic!("expected analysis test script");
     };
     let script = String::from_utf8(content.render()).unwrap();
-    assert!(script.contains("exit 0"), "{script}");
+    assert!(
+        script.contains(if cfg!(windows) { "exit /b 0" } else { "exit 0" }),
+        "{script}"
+    );
 }
 
 #[test]
@@ -9762,7 +9769,10 @@ failure_test(name = "test_transitive_fail", target_under_test = ":depends_on_fai
             panic!("expected FileWrite script for {test_target}");
         };
         let script = String::from_utf8(content.render()).unwrap();
-        assert!(script.contains("exit 0"), "{test_target}:\n{script}");
+        assert!(
+            script.contains(if cfg!(windows) { "exit /b 0" } else { "exit 0" }),
+            "{test_target}:\n{script}"
+        );
     }
 
     // Without allow_analysis_failures, mandatory provider validation still rejects missing providers.

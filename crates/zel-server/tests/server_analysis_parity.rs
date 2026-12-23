@@ -2431,10 +2431,14 @@ inspector_test(name = "inspect_wrapped", target_under_test = ":wrapped")
         build_code, 0,
         "expected --allow_analysis_failures build to succeed: {build_err}"
     );
-    let test_script = std::fs::read_to_string(w.bin_dir().join("inspect_wrapped"))
-        .expect("inspect_wrapped analysis_test script");
+    let test_script = std::fs::read_to_string(w.bin_dir().join(if cfg!(windows) {
+        "inspect_wrapped.cmd"
+    } else {
+        "inspect_wrapped"
+    }))
+    .expect("inspect_wrapped analysis_test script");
     assert!(
-        test_script.contains("exit 0"),
+        test_script.contains(if cfg!(windows) { "exit /b 0" } else { "exit 0" }),
         "expected AnalysisTestResultInfo(success = True) script, got: {test_script}"
     );
 
