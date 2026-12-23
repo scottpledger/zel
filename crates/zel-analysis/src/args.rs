@@ -356,6 +356,23 @@ impl ArgsBuilder {
         Ok(true)
     }
 
+    /// Rebuilds the builder of an already registered argument list (`Action.args`), keeping
+    /// its deferred vector operations such as directory expansion.
+    pub(crate) fn from_command_line(ca: &CommandLineArgs) -> Self {
+        let (args, groups, deferred) = match &ca.deferred {
+            Some(d) => (d.args.clone(), d.groups.clone(), d.operations.clone()),
+            None => (ca.args.clone(), Vec::new(), Vec::new()),
+        };
+        ArgsBuilder {
+            args,
+            groups,
+            param_file: ca.param_file.clone(),
+            format: ca.param_file.as_ref().map(|p| p.format),
+            deferred,
+            ..Default::default()
+        }
+    }
+
     pub fn finish(&self) -> CommandLineArgs {
         let mut p = self.param_file.clone();
         if let Some(ref mut p) = p {

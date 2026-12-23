@@ -1095,13 +1095,7 @@ fn action_attr(act: &Arc<Action>, attr: &str) -> HostResult {
             ActionKind::Spawn { arguments, .. } => {
                 let mut list = Vec::with_capacity(arguments.len());
                 for ca in arguments {
-                    let b = ArgsBuilder {
-                        args: ca.args.clone(),
-                        param_file: ca.param_file.clone(),
-                        format: ca.param_file.as_ref().map(|p| p.format),
-                        ..Default::default()
-                    };
-                    list.push(args_value(b));
+                    list.push(args_value(ArgsBuilder::from_command_line(ca)));
                 }
                 Ok(mk_list(list))
             }

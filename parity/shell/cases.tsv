@@ -623,8 +623,7 @@ xfail	src/test/shell/integration/exec_group_test.sh	test_override_exec_group_of_
 pass	src/test/shell/integration/cpp_test.sh	test_no_rebuild_on_irrelevant_header_change
 pass	src/test/shell/integration/cpp_test.sh	test_new_header_is_required
 pass	src/test/shell/integration/cpp_test.sh	test_no_recompile_on_shutdown
-# #737: see CI log
-xfail	src/test/shell/integration/action_aspect_test.sh	test_directory_args_inspection
+pass	src/test/shell/integration/action_aspect_test.sh	test_directory_args_inspection
 # #737: see CI log
 xfail	src/test/shell/integration/action_aspect_test.sh	test_directory_args_inspection_param_file
 pass	src/test/shell/integration/action_aspect_test.sh	test_starlark_action_with_shadowed_action_not_rerun_after_shutdown
