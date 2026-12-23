@@ -3069,7 +3069,14 @@ use = rule(implementation = _use, attrs = {"tool": attr.label(cfg = config.exec(
         .executable
         .clone()
         .expect("analysis test executable");
-    assert_eq!(exe.exec_path.to_string(), "bazel-out/k8-fastbuild/bin/t");
+    assert_eq!(
+        exe.exec_path.to_string(),
+        if cfg!(windows) {
+            "bazel-out/k8-fastbuild/bin/t.cmd"
+        } else {
+            "bazel-out/k8-fastbuild/bin/t"
+        }
+    );
     let ActionKind::FileWrite {
         content,
         is_executable,
