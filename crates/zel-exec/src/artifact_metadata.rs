@@ -1,0 +1,112 @@
+// Copyright 2026 The Bazel Authors. All rights reserved.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//    http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Per-build store of generated-artifact digests, modeled on Bazel's
+//! `ActionOutputMetadataStore` / `ActionExecutionFunction` artifact values: once an output has
+//! been digested in a build (file contents, or the sorted listing digest of a tree artifact), every
+//! later consumer in the same build reuses that value instead of re-statting, re-walking and
+//! re-digesting it. An entry is dropped whenever the producing action runs (or may have run), so a
+//! consumer never sees a value older than its producer's execution.
+//!
+//! The store is created fresh for each build, so changes made between builds are always observed.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
+
+/// Memoized digests of generated artifacts keyed by exec-root-relative path.
+#[derive(Debug, Default)]
+pub struct ArtifactMetadataStore {
+    digests: Mutex<HashMap<String, String>>,
+    hits: AtomicU64,
+    computes: AtomicU64,
+}
+
+impl ArtifactMetadataStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns the memoized digest of `rel`, or computes and records it. A `None` result (missing
+    /// artifact) is never recorded.
+    pub fn get_or_compute(
+        &self,
+        rel: &str,
+        compute: impl FnOnce() -> Option<String>,
+    ) -> Option<String> {
+        if let Ok(m) = self.digests.lock() {
+            if let Some(d) = m.get(rel) {
+                self.hits.fetch_add(1, Ordering::Relaxed);
+                return Some(d.clone());
+            }
+        }
+        self.computes.fetch_add(1, Ordering::Relaxed);
+        let d = compute()?;
+        if let Ok(mut m) = self.digests.lock() {
+            m.insert(rel.to_string(), d.clone());
+        }
+        Some(d)
+    }
+
+    /// Forgets the recorded digest of each path (the producing action ran or may have run).
+    pub fn invalidate<'a>(&self, paths: impl IntoIterator<Item = &'a str>) {
+        if let Ok(mut m) = self.digests.lock() {
+            for p in paths {
+                m.remove(p);
+            }
+        }
+    }
+
+    /// Number of lookups answered from the store.
+    pub fn hits(&self) -> u64 {
+        self.hits.load(Ordering::Relaxed)
+    }
+
+    /// Number of lookups that had to stat/digest the artifact.
+    pub fn computes(&self) -> u64 {
+        self.computes.load(Ordering::Relaxed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn computes_once_until_invalidated() {
+        let s = ArtifactMetadataStore::new();
+        let mut n = 0;
+        for _ in 0..3 {
+            let d = s.get_or_compute("bazel-out/a", || {
+                n += 1;
+                Some("d1".into())
+            });
+            assert_eq!(d.as_deref(), Some("d1"));
+        }
+        assert_eq!((n, s.hits(), s.computes()), (1, 2, 1));
+        s.invalidate(["bazel-out/a"]);
+        let d = s.get_or_compute("bazel-out/a", || Some("d2".into()));
+        assert_eq!(d.as_deref(), Some("d2"));
+    }
+
+    #[test]
+    fn missing_is_not_recorded() {
+        let s = ArtifactMetadataStore::new();
+        assert!(s.get_or_compute("x", || None).is_none());
+        assert_eq!(
+            s.get_or_compute("x", || Some("d".into())).as_deref(),
+            Some("d")
+        );
+    }
+}

@@ -23,6 +23,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
 pub mod action_cache;
+pub mod artifact_metadata;
 pub mod bin_tools;
 pub mod buildjar;
 pub mod digest;
@@ -1120,6 +1121,9 @@ pub struct ExecOptions {
     pub action_execution_salt: String,
     /// Per-build source / non-derived input metadata cache (`SingleBuildFileCache`).
     pub file_cache: Option<Arc<file_cache::SingleBuildFileCache<'static>>>,
+    /// Per-build digests of generated artifacts (`ActionOutputMetadataStore`); `None` disables
+    /// memoization.
+    pub output_metadata: Option<Arc<artifact_metadata::ArtifactMetadataStore>>,
 }
 
 /// Shared compiled `--output_filter` cache (`OutputFilter.RegexOutputFilter`).
@@ -2108,10 +2112,14 @@ fn hybrid_path_digest(
     rel: &str,
     remote: Option<&zel_remote::spawn_runner::RemoteSpawnRunner>,
     check_ttl: bool,
+    store: Option<&artifact_metadata::ArtifactMetadataStore>,
 ) -> Option<String> {
     let abs_path = execroot.get_relative_str(rel);
     let Some(r) = remote else {
-        return path_digest(digest, fs, &abs_path);
+        return match store {
+            Some(st) => st.get_or_compute(rel, || path_digest(digest, fs, &abs_path)),
+            None => path_digest(digest, fs, &abs_path),
+        };
     };
 
     let (canon_rel, canon_abs) = match canonicalize_in_execroot(fs, execroot, &abs_path) {
@@ -2754,7 +2762,15 @@ pub fn execute_action_with(
     reporter: &Reporter,
     opts: &ExecOptions,
 ) -> io::Result<ActionExecutionOutcome> {
-    execute_action_with_rewind(
+    let store = opts.output_metadata.as_deref();
+    let output_paths = || action.outputs().into_iter().map(|o| o.exec_path);
+    // Drop stale per-build digests of this action's outputs before the cache check, so a rewound
+    // action never trusts a value recorded before its output was lost.
+    if let Some(store) = store {
+        let paths: Vec<_> = output_paths().collect();
+        store.invalidate(paths.iter().map(|p| p.path_string()));
+    }
+    let result = execute_action_with_rewind(
         action,
         execroot,
         fs,
@@ -2763,7 +2779,16 @@ pub fn execute_action_with(
         opts,
         false,
         None,
-    )
+    );
+    // An action that ran (or failed) may have rewritten its outputs; an up-to-date one did not,
+    // so its freshly recorded digests stay for later consumers.
+    if let Some(store) = store {
+        if !matches!(&result, Ok(o) if o.cache_hit) {
+            let paths: Vec<_> = output_paths().collect();
+            store.invalidate(paths.iter().map(|p| p.path_string()));
+        }
+    }
+    result
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2998,8 +3023,17 @@ fn execute_action_with_rewind(
         missing
     };
     let input_digest_with = |p: &str, check_ttl: bool| -> Option<String> {
-        let lookup_hybrid =
-            || hybrid_path_digest(digest, fs, execroot, p, remote_runner, check_ttl);
+        let lookup_hybrid = || {
+            hybrid_path_digest(
+                digest,
+                fs,
+                execroot,
+                p,
+                remote_runner,
+                check_ttl,
+                opts.output_metadata.as_deref(),
+            )
+        };
         if constant_metadata_paths.contains(p) || p == "bazel-out/volatile-status.txt" {
             let target = execroot.get_relative_str(p);
             fs.exists(&target, true)
@@ -3111,7 +3145,15 @@ fn execute_action_with_rewind(
                 .ok()
                 .map(|t| digest.hex_unresolved_symlink(&t))
         } else {
-            hybrid_path_digest(digest, fs, execroot, rel, remote_runner, check_ttl)
+            hybrid_path_digest(
+                digest,
+                fs,
+                execroot,
+                rel,
+                remote_runner,
+                check_ttl,
+                opts.output_metadata.as_deref(),
+            )
         }
     };
     let out_digest = |o: &Artifact| -> Option<String> { out_digest_with(o, true) };
