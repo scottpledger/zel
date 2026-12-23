@@ -929,7 +929,7 @@ mod tests {
         assert_eq!(
             GlobPatternError::Invalid {
                 reason: "pattern cannot be empty".into(),
-                pattern: "".into()
+                pattern: String::new()
             }
             .to_string(),
             "pattern cannot be empty (in glob pattern '')"
