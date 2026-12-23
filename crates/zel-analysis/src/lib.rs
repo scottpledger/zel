@@ -99,22 +99,23 @@ pub struct BuildConfigurationKey {
     pub keep_test_exec: bool,
     /// Options a transition sets *after* the exec transition (`name` without dashes -> value);
     /// they also contribute to the `ST-<hash>` suffix through `transition_changes`.
-    pub post_exec: BTreeMap<String, String>,
+    pub post_exec: zel_util::shared_map::SharedMap<String, String>,
     /// `--define=k=v` values.
-    pub user_defines: BTreeMap<String, String>,
+    pub user_defines: zel_util::shared_map::SharedMap<String, String>,
     /// Starlark build-setting values (`--//pkg:flag=v`), keyed by canonical label string.
-    pub flag_values: BTreeMap<String, String>,
+    pub flag_values: zel_util::shared_map::SharedMap<String, String>,
     /// Exact elements of list-valued Starlark settings in `flag_values`.
-    pub flag_list_values: BTreeMap<String, Vec<String>>,
+    pub flag_list_values: zel_util::shared_map::SharedMap<String, Vec<String>>,
     /// `config.<type>` of each Starlark flag in `flag_values` (label -> `string`/`bool`/`int`/`string_list`/...).
-    pub flag_types: BTreeMap<String, build_setting_type::BuildSettingType>,
+    pub flag_types: zel_util::shared_map::SharedMap<String, build_setting_type::BuildSettingType>,
     /// Resolved scopes for explicitly set Starlark build settings.
-    pub flag_scopes: BTreeMap<String, String>,
+    pub flag_scopes: zel_util::shared_map::SharedMap<String, String>,
     /// Original encoded values and types of Starlark settings touched by transitions.
-    pub flag_transition_baseline: BTreeMap<String, StarlarkTransitionBaseline>,
+    pub flag_transition_baseline:
+        zel_util::shared_map::SharedMap<String, StarlarkTransitionBaseline>,
     /// Other native options by name without dashes (`copt`, `cxxopt`, `platforms`, ...);
     /// comma-separated options are `,`-joined and repeatable unsplit options are `\x1f`-joined.
-    pub options: BTreeMap<String, String>,
+    pub options: zel_util::shared_map::SharedMap<String, String>,
     /// `--platforms` (target platform labels).
     pub platforms: Vec<String>,
     /// `affected by Starlark transition` (`CoreOptions.affectedByStarlarkTransition`): the sorted
@@ -131,11 +132,11 @@ pub struct BuildConfigurationKey {
     /// Java's `toString` (`[a, b]` for lists). Drives the `ST-<hash>` suffix of the output
     /// directory name; `cpu`, `compilation_mode` and `platform_suffix` never appear here (they
     /// are explicit in the directory name).
-    pub transition_changes: BTreeMap<String, String>,
+    pub transition_changes: zel_util::shared_map::SharedMap<String, String>,
     /// Baseline rendering (`None` = unset) of every option touched by a transition, so that a
     /// later transition restoring the baseline value removes the change again
     /// (`OptionsDiff` against the baseline options).
-    pub transition_baseline: BTreeMap<String, Option<String>>,
+    pub transition_baseline: zel_util::shared_map::SharedMap<String, Option<String>>,
     /// Environment-related options (`--action_env`, `--host_action_env`, `--test_env`,
     /// `--incompatible_strict_action_env`, `--enable_runfiles`) in command-line order.
     pub env: zel_util::action_env::EnvConfig,
@@ -357,20 +358,20 @@ impl BuildConfigurationKey {
             keep_test: false,
             test_options_trimmed: false,
             keep_test_exec: false,
-            post_exec: BTreeMap::new(),
-            user_defines: BTreeMap::new(),
-            flag_values: BTreeMap::new(),
-            flag_list_values: BTreeMap::new(),
-            flag_types: BTreeMap::new(),
-            flag_scopes: BTreeMap::new(),
-            flag_transition_baseline: BTreeMap::new(),
-            options: BTreeMap::new(),
+            post_exec: Default::default(),
+            user_defines: Default::default(),
+            flag_values: Default::default(),
+            flag_list_values: Default::default(),
+            flag_types: Default::default(),
+            flag_scopes: Default::default(),
+            flag_transition_baseline: Default::default(),
+            options: Default::default(),
             platforms: Vec::new(),
             exec_platform_suffix: None,
             affected_by_starlark_transition: std::collections::BTreeSet::new(),
             exec_baseline: None,
-            transition_changes: BTreeMap::new(),
-            transition_baseline: BTreeMap::new(),
+            transition_changes: Default::default(),
+            transition_baseline: Default::default(),
             env: zel_util::action_env::EnvConfig::default(),
             native: BTreeMap::new(),
         }
@@ -1454,7 +1455,7 @@ impl BuildConfigurationKey {
                     }
                 }
                 let as_map: BTreeMap<String, String> = m.iter().cloned().collect();
-                if as_map == self.user_defines {
+                if as_map == *self.user_defines {
                     m.into_iter().map(|(k, v)| format!("{k}={v}")).collect()
                 } else {
                     self.user_defines
