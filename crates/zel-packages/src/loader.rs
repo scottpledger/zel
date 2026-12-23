@@ -351,6 +351,15 @@ pub struct PackageLoader {
     autoload_symbols: Result<crate::autoload::AutoloadSymbols, crate::autoload::AutoloadError>,
 }
 
+impl LoaderCaches {
+    /// How many cached `.bzl` modules were found stale and re-evaluated. Each leaves its old
+    /// rule/macro definitions in the registry, so holders may drop the caches past a threshold.
+    pub fn stale_reloads(&self) -> u64 {
+        self.stale_reloads
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
 /// The loader state that is valid across loaders built from the same configuration: the rule /
 /// macro registry that exported host ids index into, evaluated `.bzl` modules, memoized file
 /// digests, and the builtins / autoload toplevels. Bazel keeps the equivalent `BzlLoadValue`s in
@@ -360,6 +369,8 @@ pub struct PackageLoader {
 /// validation epoch (every loader built over shared caches starts one).
 #[derive(Default)]
 pub struct LoaderCaches {
+    /// Number of cached modules that turned out stale and were evaluated again.
+    stale_reloads: std::sync::atomic::AtomicU64,
     registry: Mutex<Registry>,
     bzl_cache: Mutex<HashMap<String, BzlResult>>,
     /// SHA-256 of files already hashed by `bzl_entry_fresh`, keyed by path and validated by stat.
@@ -2098,10 +2109,13 @@ impl PackageLoader {
                 }
                 return r;
             }
-            if self.bzl_entry_fresh(&r) {
+            if self.bzl_entry_fresh(&r) && self.bzl_locations_valid(label, &r) {
                 self.caches.bzl_validated.lock().unwrap().insert(key, epoch);
                 return r;
             }
+            self.caches
+                .stale_reloads
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         let result = self.load_bzl_uncached(label, chain);
         // A load-cycle report names the BUILD file and the load path that led into the cycle, so
@@ -2123,6 +2137,30 @@ impl PackageLoader {
             .insert(key.clone(), result.clone());
         self.caches.bzl_validated.lock().unwrap().insert(key, epoch);
         result
+    }
+
+    /// A cached module is only reusable while its package (and those of its transitive loads)
+    /// still exist and no `BUILD` file now splits the `.bzl` file off into a subpackage; the
+    /// module's own file digests do not cover that.
+    fn bzl_locations_valid(&self, label: &Label, entry: &BzlResult) -> bool {
+        let Ok(m) = entry else {
+            return true;
+        };
+        let location_ok = |l: &Label| {
+            if self.cfg.bzl_override.is_some()
+                || l.package_identifier().repository().name() == "_builtins"
+            {
+                return true;
+            }
+            matches!(
+                self.cfg.lookup.lookup(l.package_identifier()),
+                PackageLookup::Found { .. }
+            ) && self.cfg.lookup.label_crossing_subpackage_error(l).is_none()
+        };
+        location_ok(label)
+            && m.transitive_loads
+                .iter()
+                .all(|k| Label::parse_canonical(k).map_or(true, |l| location_ok(&l)))
     }
 
     fn load_bzl_uncached(self: &Arc<Self>, label: &Label, chain: &[String]) -> BzlResult {

@@ -356,6 +356,34 @@ fn bzl_cache_shared_between_loaders_revalidates_by_digest() {
 }
 
 #[test]
+fn shared_bzl_cache_rechecks_package_boundaries() {
+    let fs = Arc::new(InMemoryFileSystem::default());
+    let root = PathFragment::create("/ws");
+    fs.create_directory_and_parents(&root).unwrap();
+    write(&fs, &root, "BUILD", "");
+    write(&fs, &root, "pkg/BUILD", "");
+    write(&fs, &root, "pkg/sub/foo.bzl", "y = 1\n");
+
+    let caches = Arc::new(zel_packages::LoaderCaches::default());
+    let new_loader = || {
+        PackageLoader::with_caches(
+            LoaderConfig::new(
+                Arc::clone(&fs) as Arc<dyn FileSystem>,
+                Arc::new(SimpleRepoResolver::new(root.clone())),
+            ),
+            Arc::clone(&caches),
+        )
+    };
+    let lbl = Label::parse_canonical("//pkg:sub/foo.bzl").unwrap();
+    assert!(new_loader().load_bzl_export(&lbl, "y").is_ok());
+
+    // A new BUILD file turns `pkg/sub` into a subpackage; the unchanged .bzl must not be reused.
+    write(&fs, &root, "pkg/sub/BUILD", "");
+    assert!(new_loader().load_bzl_export(&lbl, "y").is_err());
+    assert!(caches.stale_reloads() >= 1);
+}
+
+#[test]
 fn bzl_observed_digest_memo_still_detects_changes() {
     let fs = Arc::new(InMemoryFileSystem::default());
     let root = PathFragment::create("/ws");

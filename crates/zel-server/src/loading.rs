@@ -78,6 +78,9 @@ impl RepoResolver for SlotRepoResolver {
 }
 
 /// Flattens a (possibly repeated, comma-separated) list option into strings.
+/// Stale `.bzl` reloads after which the shared loader caches are dropped.
+const MAX_STALE_BZL_RELOADS: u64 = 512;
+
 pub(crate) fn opt_list(parsed: &ParsedCommandOptions, name: &str) -> Vec<String> {
     fn collect(v: &zel_options::OptionValue, out: &mut Vec<String>) {
         match v {
@@ -154,6 +157,9 @@ impl ServerRuntime {
         // fetches external repos on demand and applies canonical repo mappings. Delegate through
         // the live slot so a reused `TargetResolver`'s loader always resolves through the active
         // command's Bzlmod resolver, and skip scanning `output_base/external` when Bzlmod is active.
+        // Part of the key under which `.bzl` caches are shared: cached modules are bound to the
+        // repository mapping they were evaluated under.
+        let mut resolver_key = String::from("bzlmod");
         let repo_resolver: Arc<dyn zel_packages::lookup::RepoResolver> =
             if self.repo_resolver.slot().get().is_some() {
                 Arc::new(SlotRepoResolver {
@@ -205,6 +211,19 @@ impl ServerRuntime {
                         }
                     }
                 }
+                let mut ext: Vec<String> = resolver
+                    .external
+                    .iter()
+                    .map(|(k, v)| format!("{k}={}", v.path_string()))
+                    .collect();
+                ext.sort();
+                let mut app: Vec<String> = resolver
+                    .apparent
+                    .iter()
+                    .map(|(k, v)| format!("{k}={}", v.name()))
+                    .collect();
+                app.sort();
+                resolver_key = format!("workspace:{ext:?}:{app:?}");
                 Arc::new(resolver)
             };
         // Package loading is memoized in the persistent Skyframe graph: the loader reads through
@@ -424,7 +443,36 @@ impl ServerRuntime {
         );
         self.configure_watchfs(parsed);
         self.sync_skyframe(&sig_parts);
-        let caches = self.loader_caches_for_current_signature();
+        // Bzlmod resolution inputs that are not part of the loading signature.
+        use std::fmt::Write as _;
+        let mut cache_key = resolver_key;
+        for name in [
+            "enable_bzlmod",
+            "enable_workspace",
+            "registry",
+            "override_module",
+            "inject_repository",
+            "check_direct_dependencies",
+            "ignore_dev_dependency",
+            "lockfile_mode",
+            "vendor_dir",
+            "incompatible_use_plus_in_repo_names",
+            "module_mirrors",
+            "allow_yanked_versions",
+        ] {
+            let _ = write!(cache_key, "|{name}={:?}", opt_list(parsed, name));
+        }
+        // Builtins read from a custom path and autoloaded symbols are cached without
+        // re-validating their source files, so those configurations keep per-loader state.
+        let shareable = matches!(
+            cfg.semantics.experimental_builtins_bzl_path.as_str(),
+            "" | "%bundled%"
+        ) && cfg.incompatible_autoload_externally.is_empty();
+        let caches = if shareable {
+            self.loader_caches_for(&cache_key)
+        } else {
+            Arc::new(zel_packages::LoaderCaches::default())
+        };
         PackageLoader::with_caches(cfg, caches)
     }
 
@@ -433,17 +481,23 @@ impl ServerRuntime {
     /// contents). They outlive the command, like Bazel's `BzlLoadValue` nodes; a signature
     /// change starts over. Modules are re-validated against their observed file digests when a
     /// new loader first uses them.
-    fn loader_caches_for_current_signature(&self) -> Arc<zel_packages::LoaderCaches> {
+    fn loader_caches_for(&self, cache_key: &str) -> Arc<zel_packages::LoaderCaches> {
         let sig = self
             .synced_command
             .lock()
             .unwrap()
             .as_ref()
-            .map(|(_, sig)| sig.clone())
+            .map(|(_, sig)| format!("{sig}|{cache_key}"))
             .unwrap_or_default();
         let mut slot = self.loader_caches.lock().unwrap();
         match &*slot {
-            Some((key, caches)) if *key == sig => caches.clone(),
+            // Reloading changed modules leaves their old definitions in the registry; start over
+            // once enough have piled up.
+            Some((key, caches))
+                if *key == sig && caches.stale_reloads() < MAX_STALE_BZL_RELOADS =>
+            {
+                caches.clone()
+            }
             _ => {
                 let caches = Arc::new(zel_packages::LoaderCaches::default());
                 *slot = Some((sig, caches.clone()));
