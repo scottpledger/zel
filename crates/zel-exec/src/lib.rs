@@ -3037,6 +3037,9 @@ fn execute_action_inner(
         }
         missing
     };
+    // Cleared once the action is committed to running: from then on its own sub-actions and
+    // post-execution digests (discovered inputs) must observe the filesystem, not the store.
+    let memoize_inputs = std::cell::Cell::new(true);
     let input_digest_with = |p: &str, check_ttl: bool| -> Option<String> {
         let lookup_hybrid = || {
             hybrid_path_digest(
@@ -3046,7 +3049,9 @@ fn execute_action_inner(
                 p,
                 remote_runner,
                 check_ttl,
-                opts.output_metadata.as_deref(),
+                opts.output_metadata
+                    .as_deref()
+                    .filter(|_| memoize_inputs.get()),
             )
         };
         if constant_metadata_paths.contains(p) || p == "bazel-out/volatile-status.txt" {
@@ -3348,6 +3353,12 @@ fn execute_action_inner(
     // `ActionCacheChecker.getTokenIfNeedToExecute`: on a miss, evict the stale entry (under every
     // output key) before execution starts, so an interrupted run cannot leave it behind.
     action_cache.remove_all(outputs.iter().map(|o| o.exec_path.path_string()));
+    // The action will (re)write outputs: drop memoized digests and stop memoizing for the rest of
+    // this execution (sub-actions, discovered inputs) until the wrapper clears the store again.
+    if let Some(store) = opts.output_metadata.as_deref() {
+        store.invalidate_all();
+    }
+    memoize_inputs.set(false);
 
     let owner = action.owner();
     let loc = build_file_location(opts.workspace_dir.as_ref(), owner);
