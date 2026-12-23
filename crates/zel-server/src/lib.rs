@@ -298,7 +298,7 @@ pub struct ServerRuntime {
     pub(crate) synced_command: Mutex<Option<(u64, String)>>,
     pub(crate) last_sync_option_parts: Mutex<Option<Vec<String>>>,
     /// `.bzl` evaluation caches kept across commands, keyed by loading signature.
-    pub(crate) loader_caches: Mutex<Option<(String, Arc<zel_packages::LoaderCaches>)>>,
+    pub(crate) loader_caches: Mutex<Vec<(String, Arc<zel_packages::LoaderCaches>)>>,
     pub action_cache: Arc<CompactPersistentActionCache>,
     pub server_pid: u32,
     pub shutdown_requested: AtomicBool,
@@ -642,7 +642,7 @@ impl ServerRuntime {
             command_seq: std::sync::atomic::AtomicU64::new(0),
             synced_command: Mutex::new(None),
             last_sync_option_parts: Mutex::new(None),
-            loader_caches: Mutex::new(None),
+            loader_caches: Mutex::new(Vec::new()),
             action_cache: Arc::new(action_cache),
             server_pid,
             shutdown_requested: AtomicBool::new(false),

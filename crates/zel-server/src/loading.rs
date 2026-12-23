@@ -80,6 +80,8 @@ impl RepoResolver for SlotRepoResolver {
 /// Flattens a (possibly repeated, comma-separated) list option into strings.
 /// Stale `.bzl` reloads after which the shared loader caches are dropped.
 const MAX_STALE_BZL_RELOADS: u64 = 512;
+/// Shared cache sets kept, one per loading signature and resolver key.
+const MAX_SHARED_CACHE_SETS: usize = 4;
 
 pub(crate) fn opt_list(parsed: &ParsedCommandOptions, name: &str) -> Vec<String> {
     fn collect(v: &zel_options::OptionValue, out: &mut Vec<String>) {
@@ -489,21 +491,23 @@ impl ServerRuntime {
             .as_ref()
             .map(|(_, sig)| format!("{sig}|{cache_key}"))
             .unwrap_or_default();
-        let mut slot = self.loader_caches.lock().unwrap();
-        match &*slot {
+        let mut slots = self.loader_caches.lock().unwrap();
+        if let Some(i) = slots.iter().position(|(key, _)| *key == sig) {
             // Reloading changed modules leaves their old definitions in the registry; start over
             // once enough have piled up.
-            Some((key, caches))
-                if *key == sig && caches.stale_reloads() < MAX_STALE_BZL_RELOADS =>
-            {
-                caches.clone()
+            if slots[i].1.stale_reloads() < MAX_STALE_BZL_RELOADS {
+                return slots[i].1.clone();
             }
-            _ => {
-                let caches = Arc::new(zel_packages::LoaderCaches::default());
-                *slot = Some((sig, caches.clone()));
-                caches
-            }
+            slots.remove(i);
         }
+        let caches = Arc::new(zel_packages::LoaderCaches::default());
+        slots.push((sig, caches.clone()));
+        // Commands that run without the Bzlmod resolver installed (`info`, `license`) use a
+        // different key; keep a few so they do not evict the build caches.
+        if slots.len() > MAX_SHARED_CACHE_SETS {
+            slots.remove(0);
+        }
+        caches
     }
 
     /// Once per command: invalidate whatever changed on disk since the previous command and

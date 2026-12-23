@@ -2107,15 +2107,27 @@ impl PackageLoader {
                 for p in paths {
                     let _ = self.fs().stat(p, true);
                 }
-                return r;
+                // Likewise touch the `BUILD` files that locate the module's package, so every
+                // package that loads it depends on them.
+                if self.bzl_locations_valid(label, &r) {
+                    return r;
+                }
             }
             if self.bzl_entry_fresh(&r) && self.bzl_locations_valid(label, &r) {
                 self.caches.bzl_validated.lock().unwrap().insert(key, epoch);
                 return r;
             }
-            self.caches
-                .stale_reloads
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            // Cached errors without observed files are re-evaluated every time; they are not
+            // evidence of changed sources.
+            let was_reusable = match &r {
+                Ok(_) => true,
+                Err(e) => !e.observed_files.is_empty(),
+            };
+            if was_reusable {
+                self.caches
+                    .stale_reloads
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
         }
         let result = self.load_bzl_uncached(label, chain);
         // A load-cycle report names the BUILD file and the load path that led into the cycle, so
