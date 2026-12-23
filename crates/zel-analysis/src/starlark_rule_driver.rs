@@ -638,7 +638,8 @@ fn convert_rule_attrs(
     });
     for name in attr_order {
         let attr = &attrs[name];
-        if HIDDEN_ATTRS.contains(&name.as_str()) {
+        // Aspects (the `hook` callers) see `aspect_hints` in `ctx.rule.attr`; rules do not.
+        if HIDDEN_ATTRS.contains(&name.as_str()) && !(name == "aspect_hints" && hook.is_some()) {
             continue;
         }
         let explicit = if name == "name" {

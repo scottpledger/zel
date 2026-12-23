@@ -2151,6 +2151,45 @@ top = rule(implementation = _top, attrs = {"deps": attr.label_list(aspects = [as
 }
 
 #[test]
+fn aspect_reads_aspect_hints_of_the_target_it_decorates() {
+    let ws = Ws::new(&[
+        (
+            "defs.bzl",
+            r#"
+HintInfo = provider(fields = ["n"])
+SeenInfo = provider(fields = ["n"])
+def _hint(ctx):
+    return [HintInfo(n = ctx.attr.n)]
+hint = rule(implementation = _hint, attrs = {"n": attr.int()})
+def _asp(target, ctx):
+    total = 0
+    for h in ctx.rule.attr.aspect_hints:
+        total += h[HintInfo].n
+    return [SeenInfo(n = total)]
+asp = aspect(implementation = _asp, attr_aspects = ["deps"])
+def _leaf(ctx):
+    return []
+leaf = rule(implementation = _leaf, attrs = {"deps": attr.label_list()})
+def _top(ctx):
+    out = ctx.actions.declare_file("o")
+    ctx.actions.write(out, ",".join([str(d[SeenInfo].n) for d in ctx.attr.deps]))
+    return [DefaultInfo(files = depset([out]))]
+top = rule(implementation = _top, attrs = {"deps": attr.label_list(aspects = [asp])})
+"#,
+        ),
+        (
+            "BUILD",
+            "load(\":defs.bzl\", \"hint\", \"leaf\", \"top\")\nhint(name = \"h1\", n = 2)\nhint(name = \"h2\", n = 20)\nleaf(name = \"a\", aspect_hints = [\":h1\", \":h2\"])\nleaf(name = \"b\")\ntop(name = \"t\", deps = [\":a\", \":b\"])\n",
+        ),
+    ]);
+    let ct = ws.analyze("//:t").unwrap();
+    let ActionKind::FileWrite { content, .. } = &ct.typed_actions[0].kind else {
+        panic!()
+    };
+    assert_eq!(content.render(), b"22,0");
+}
+
+#[test]
 fn omitted_values_parameter_without_default_is_a_missing_mandatory_attribute() {
     let ws = Ws::new(&[
         (

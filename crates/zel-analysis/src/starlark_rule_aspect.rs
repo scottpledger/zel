@@ -335,6 +335,10 @@ fn collect_propagating_aspects(
     dynamic_attrs: &std::collections::HashMap<usize, Vec<String>>,
 ) -> Vec<(Value, Arc<zel_packages::aspect::AspectDef>)> {
     let mut selected: Vec<(Value, Arc<zel_packages::aspect::AspectDef>)> = Vec::new();
+    // `aspect_hints` targets are only read by aspects; aspects never propagate along them.
+    if attr_name == "aspect_hints" {
+        return selected;
+    }
     for (v, def) in aspects_path.iter().rev() {
         // Do not propagate over an attribute owned by the aspect itself.
         if def.attrs.iter().any(|a| aspect_attr_matches(&a.name, attr_name)) {
