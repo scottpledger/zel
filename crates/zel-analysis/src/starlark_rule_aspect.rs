@@ -529,6 +529,7 @@ fn apply_aspect_path(
             .filter(|(i, (id, _))| *i < inherited_aspects || applied_so_far.iter().any(|(_, d)| d.id == *id))
             .map(|(_, entry)| entry.clone())
             .collect();
+        let sig_path_for_handle = sig_aspect_path.clone();
         let sig = format!(
             "{}|{}#{}|{}|{}|{}|{}|{:?}",
             current_ct.label.canonical_form(),
@@ -970,7 +971,16 @@ fn apply_aspect_path(
         let st2 = st.clone();
         ectx.host = Some(Arc::new(move |c, n, p, k| dispatch(&st2, c, n, p, k)));
         crate::debug_lines::install_print_handler(&mut ectx);
-        let target_v = target_value(current_ct.clone());
+        // The handle given to the implementation (and kept by providers that store `target`) must
+        // not depend on the later aspects of this path either, like the cache key above.
+        let handle_ct = if current_ct.aspect_path == sig_path_for_handle {
+            current_ct.clone()
+        } else {
+            let mut so_far = (*current_ct).clone();
+            so_far.aspect_path = sig_path_for_handle;
+            Arc::new(so_far)
+        };
+        let target_v = target_value(handle_ct);
         let ret = ectx
             .call_value(
                 def.implementation.clone(),
