@@ -1326,15 +1326,39 @@ pub fn apply_aspect_cli(
     }
     let def = zel_packages::aspect::aspect_of(aspect_v)
         .ok_or_else(|| format!("expected an aspect, got value of type '{}'", aspect_v.type_name()))?;
-    let mut params = BTreeMap::new();
-    for a in &def.attrs {
-        if a.name.starts_with('_') {
-            continue;
-        }
-        if let Some(raw) = raw_params.get(&a.name) {
-            params.insert(a.name.clone(), aspect_param_value(&def.display_id(), a, raw)?);
+    // `--aspects_parameters` apply to the aspect and to every aspect it requires.
+    let mut path = Vec::new();
+    collect_aspect_path(aspect_v, &mut Vec::new(), &mut Vec::new(), &mut path)?;
+    // Parameters travel as one typed value per name, so every aspect that declares the name has
+    // to accept the raw string and convert it to the same value; the named aspect is checked
+    // first, then what it requires.
+    let mut params: BTreeMap<String, (String, AttrValue)> = BTreeMap::new();
+    for (_, d) in path.iter().rev() {
+        for a in &d.attrs {
+            if a.name.starts_with('_') {
+                continue;
+            }
+            let Some(raw) = raw_params.get(&a.name) else {
+                continue;
+            };
+            let value = aspect_param_value(&d.display_id(), a, raw)?;
+            match params.get(&a.name) {
+                None => {
+                    params.insert(a.name.clone(), (d.display_id(), value));
+                }
+                Some((first_aspect, first)) if *first != value => {
+                    return Err(format!(
+                        "aspect parameter '{}' is declared with different types by {first_aspect} and {}",
+                        a.name,
+                        d.display_id()
+                    ));
+                }
+                Some(_) => {}
+            }
         }
     }
+    let params: BTreeMap<String, AttrValue> = params.into_iter().map(|(k, (_, v))| (k, v)).collect();
+    let _ = def;
     apply_aspect_with_params(inputs, ct, aspect_v, &params)
 }
 
