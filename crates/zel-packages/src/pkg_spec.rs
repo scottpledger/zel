@@ -34,17 +34,38 @@ pub enum PackageSpec {
     Negative(Box<PackageSpec>),
 }
 
+/// Why a package specification string is invalid; `Display` matches Bazel's messages.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum PackageSpecError {
+    #[error("Cannot negate \"{0}\" package specification")]
+    NegatedKeyword(String),
+    #[error("invalid package name '{0}': must start with '//', '@', or be 'public' or 'private'")]
+    InvalidPrefix(String),
+    #[error("invalid package name '{0}': missing '//'")]
+    MissingSlashes(String),
+    #[error("invalid package name '{0}': package names may not contain ':'")]
+    ColonInName(String),
+    #[error("invalid package name '{spec}': {reason}")]
+    InvalidName { spec: String, reason: String },
+}
+
+impl From<PackageSpecError> for String {
+    fn from(e: PackageSpecError) -> String {
+        e.to_string()
+    }
+}
+
 impl PackageSpec {
     /// Parses a spec like `PackageSpecification.fromString(mapping, repo, spec, true, true)`.
     pub fn parse(
         mapping: &RepositoryMapping,
         repo: &RepositoryName,
         spec: &str,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, PackageSpecError> {
         let (negative, spec) = match spec.strip_prefix('-') {
             Some(rest) => {
                 if rest == "public" || rest == "private" {
-                    return Err(format!("Cannot negate \"{rest}\" package specification"));
+                    return Err(PackageSpecError::NegatedKeyword(rest.to_string()));
                 }
                 (true, rest)
             }
@@ -62,16 +83,14 @@ impl PackageSpec {
         mapping: &RepositoryMapping,
         repo: &RepositoryName,
         spec: &str,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, PackageSpecError> {
         match spec {
             "public" => return Ok(Self::AllPackages),
             "private" => return Ok(Self::NoPackages),
             _ => {}
         }
         if !spec.starts_with("//") && !spec.starts_with('@') {
-            return Err(format!(
-                "invalid package name '{spec}': must start with '//', '@', or be 'public' or 'private'"
-            ));
+            return Err(PackageSpecError::InvalidPrefix(spec.to_string()));
         }
         // `//pkg:__pkg__` and `//pkg:__subpackages__` (in any repo form) are valid package specs.
         if let Ok(mut label) = Label::parse_with_repo_mapping(spec, mapping) {
@@ -100,7 +119,7 @@ impl PackageSpec {
             let rest = rest.trim_start_matches('@');
             let idx = rest
                 .find("//")
-                .ok_or_else(|| format!("invalid package name '{spec}': missing '//'"))?;
+                .ok_or_else(|| PackageSpecError::MissingSlashes(spec.to_string()))?;
             let r = &rest[..idx];
             let repo = if canonical {
                 RepositoryName::create_unvalidated(r)
@@ -123,12 +142,14 @@ impl PackageSpec {
         }
         // A `//pkg:all`-style spec is not valid here.
         if pkg.contains(':') {
-            return Err(format!(
-                "invalid package name '{spec}': package names may not contain ':'"
-            ));
+            return Err(PackageSpecError::ColonInName(spec.to_string()));
         }
-        let id = PackageIdentifier::create(repo_name, PathFragment::create(pkg))
-            .map_err(|e| format!("invalid package name '{spec}': {e}"))?;
+        let id = PackageIdentifier::create(repo_name, PathFragment::create(pkg)).map_err(|e| {
+            PackageSpecError::InvalidName {
+                spec: spec.to_string(),
+                reason: e.to_string(),
+            }
+        })?;
         Ok(if beneath {
             Self::AllBeneath(id)
         } else {
@@ -561,7 +582,7 @@ mod tests {
         PackageIdentifier::create_in_main_repo(p).unwrap()
     }
 
-    fn spec(s: &str) -> Result<PackageSpec, String> {
+    fn spec(s: &str) -> Result<PackageSpec, PackageSpecError> {
         PackageSpec::parse(
             &RepositoryMapping::always_fallback(),
             &RepositoryName::main(),
@@ -625,14 +646,21 @@ mod tests {
     #[test]
     fn spec_errors() {
         assert_eq!(
-            spec("foo/bar").unwrap_err(),
+            spec("foo/bar").unwrap_err().to_string(),
             "invalid package name 'foo/bar': must start with '//', '@', or be 'public' or 'private'"
         );
         assert_eq!(
-            spec("-public").unwrap_err(),
+            spec("-public").unwrap_err().to_string(),
             "Cannot negate \"public\" package specification"
         );
-        assert!(spec("//a:b").is_err());
+        assert_eq!(
+            spec("//a:b").unwrap_err().to_string(),
+            "invalid package name '//a:b': package names may not contain ':'"
+        );
+        assert_eq!(
+            spec("@repo").unwrap_err().to_string(),
+            "invalid package name '@repo': missing '//'"
+        );
         assert_eq!(spec("//a:__pkg__").unwrap(), PackageSpec::Single(pkg("a")));
         assert_eq!(
             spec("//a:__subpackages__").unwrap(),
