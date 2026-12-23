@@ -46,14 +46,23 @@ pub struct Runfiles {
 /// Deduplicates `artifacts` in compile-order (later element wins on equal runfiles path / exec path),
 /// preserving postorder insertion semantics.
 fn dedup_keep_last(items: Vec<Artifact>) -> Vec<Artifact> {
-    let mut seen = BTreeSet::new();
     let mut rev = Vec::with_capacity(items.len());
-    for a in items.into_iter().rev() {
-        if seen.insert(a.exec_path.path_string().to_string()) {
-            rev.push(a);
+    {
+        let mut seen: std::collections::HashSet<&str> =
+            std::collections::HashSet::with_capacity(items.len());
+        let mut keep = vec![false; items.len()];
+        for (i, a) in items.iter().enumerate().rev() {
+            if seen.insert(a.exec_path.path_string()) {
+                keep[i] = true;
+            }
+        }
+        drop(seen);
+        for (a, k) in items.into_iter().zip(keep) {
+            if k {
+                rev.push(a);
+            }
         }
     }
-    rev.reverse();
     rev
 }
 
@@ -148,64 +157,83 @@ impl Runfiles {
     /// runfiles paths and adopts the stricter `conflict_policy_error`.
     pub fn merge(&self, other: &Runfiles) -> Runfiles {
         let mut out = self.clone();
-        out.conflict_policy_error |= other.conflict_policy_error;
-        out.generate_init_py_files |= other.generate_init_py_files;
+        out.merge_in_place(other);
+        out
+    }
+
+    /// [`Runfiles::merge`] that accumulates into `self` instead of cloning it. Folding many
+    /// runfiles through `merge` copies the whole accumulator each step (quadratic in the number
+    /// of artifacts), which dominated analysis time and memory for large `filegroup`s.
+    pub fn merge_in_place(&mut self, other: &Runfiles) {
+        self.conflict_policy_error |= other.conflict_policy_error;
+        self.generate_init_py_files |= other.generate_init_py_files;
         if other.is_empty() {
-            out.nested = self.nested_set();
-            out.symlink_entries = self.ordered_symlinks();
-            out.root_symlink_entries = self.ordered_root_symlinks();
+            self.nested = self.nested_set();
+            self.symlink_entries = self.ordered_symlinks();
+            self.root_symlink_entries = self.ordered_root_symlinks();
             for e in &other.empty_filenames {
-                if !out.empty_filenames.contains(e) {
-                    out.empty_filenames.push(e.clone());
+                if !self.empty_filenames.contains(e) {
+                    self.empty_filenames.push(e.clone());
                 }
             }
-            out.suppress_init |= other.suppress_init;
-            return out;
+            self.suppress_init |= other.suppress_init;
+            return;
         }
-        out.nested = crate::nested_set::NSet::build(
-            crate::nested_set::COMPILE_ORDER,
-            vec![],
-            vec![self.nested_set(), other.nested_set()],
-        );
-        out.artifacts.extend(other.artifacts.iter().cloned());
-        out.artifacts = dedup_keep_last(std::mem::take(&mut out.artifacts));
-        for (k, v) in other.ordered_symlinks() {
-            out.symlinks.insert(k, v);
-        }
-        if !self.symlinks.is_empty()
+        let both_nested = vec![self.nested_set(), other.nested_set()];
+        self.nested =
+            crate::nested_set::NSet::build(crate::nested_set::COMPILE_ORDER, vec![], both_nested);
+        self.artifacts.extend(other.artifacts.iter().cloned());
+        self.artifacts = dedup_keep_last(std::mem::take(&mut self.artifacts));
+        let mut combined_symlinks = if !self.symlinks.is_empty()
             || !other.symlinks.is_empty()
             || !self.symlink_entries.is_empty()
             || !other.symlink_entries.is_empty()
         {
-            let mut combined = self.ordered_symlinks();
-            combined.extend(other.ordered_symlinks());
-            out.symlink_entries = combined;
-        }
-        for (k, v) in other.ordered_root_symlinks() {
-            out.root_symlinks.insert(k, v);
-        }
-        if !self.root_symlinks.is_empty()
+            Some(self.ordered_symlinks())
+        } else {
+            None
+        };
+        let mut combined_root = if !self.root_symlinks.is_empty()
             || !other.root_symlinks.is_empty()
             || !self.root_symlink_entries.is_empty()
             || !other.root_symlink_entries.is_empty()
         {
-            let mut combined = self.ordered_root_symlinks();
-            combined.extend(other.ordered_root_symlinks());
-            out.root_symlink_entries = combined;
+            Some(self.ordered_root_symlinks())
+        } else {
+            None
+        };
+        for (k, v) in other.ordered_symlinks() {
+            if let Some(c) = &mut combined_symlinks {
+                c.push((k.clone(), v.clone()));
+            }
+            self.symlinks.insert(k, v);
+        }
+        if let Some(c) = combined_symlinks {
+            self.symlink_entries = c;
+        }
+        for (k, v) in other.ordered_root_symlinks() {
+            if let Some(c) = &mut combined_root {
+                c.push((k.clone(), v.clone()));
+            }
+            self.root_symlinks.insert(k, v);
+        }
+        if let Some(c) = combined_root {
+            self.root_symlink_entries = c;
         }
         for e in &other.empty_filenames {
-            if !out.empty_filenames.contains(e) {
-                out.empty_filenames.push(e.clone());
+            if !self.empty_filenames.contains(e) {
+                self.empty_filenames.push(e.clone());
             }
         }
-        out.suppress_init |= other.suppress_init;
-        out
+        self.suppress_init |= other.suppress_init;
     }
 
     pub fn merge_all<'a>(items: impl IntoIterator<Item = &'a Runfiles>) -> Runfiles {
-        items
-            .into_iter()
-            .fold(Runfiles::default(), |acc, r| acc.merge(r))
+        let mut acc = Runfiles::default();
+        for r in items {
+            acc.merge_in_place(r);
+        }
+        acc
     }
 
     /// Computes the manifest entries `(runfiles-relative path, source exec path or "")` matching
