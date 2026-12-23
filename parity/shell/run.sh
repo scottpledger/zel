@@ -95,6 +95,28 @@ fi
 [[ -x "${ZEL}" ]] || { echo "zel binary not found: ${ZEL}" >&2; exit 2; }
 fetch_upstream
 
+# `linux-sandbox` needs unprivileged user namespaces with mounts. Recent Ubuntu images (the
+# GitHub `ubuntu-latest` runner) restrict them through AppArmor, which makes zel (like Bazel)
+# stop registering the `linux-sandbox` strategy and fails the upstream sandboxing tests that
+# need it. Lift the restriction when it is the cause and passwordless sudo is available.
+enable_unprivileged_userns() {
+  [[ "$(uname -s)" == Linux ]] || return 0
+  command -v unshare >/dev/null || return 0
+  unshare -Urm true 2>/dev/null && return 0
+  local knob=kernel.apparmor_restrict_unprivileged_userns
+  # `sysctl` lives in /sbin, which is not on every user's PATH; sudo's secure_path has it.
+  if sudo -n sysctl -n "${knob}" >/dev/null 2>&1; then
+    echo "unprivileged user namespaces are restricted; setting ${knob}=0" >&2
+    sudo -n sysctl -w "${knob}=0" >&2 || true
+  fi
+  if unshare -Urm true 2>/dev/null; then
+    echo "unprivileged user namespaces: available" >&2
+  else
+    echo "WARNING: unprivileged user namespaces are unavailable; linux-sandbox tests will fail" >&2
+  fi
+}
+enable_unprivileged_userns
+
 # Locate the Bash runfiles library vendored with rules_shell.
 RUNFILES_BASH="$(ls "${ROOT}"/third_party/bcr/rules_shell/*/shell/runfiles/runfiles.bash | tail -1)"
 unset USE_ZEL_VERSION USE_BAZEL_VERSION ZEL_SKIP_WRAPPER BAZELISK_SKIP_WRAPPER
