@@ -265,9 +265,9 @@ pub(crate) trait RootAnalysisHook {
     );
     /// Analysis failed without `--keep_going`: the build stops and nothing else is submitted.
     fn analysis_aborted(&mut self);
-    /// `Action::instance_key`s of the actions already analyzed when their root was handed to
-    /// the streaming executor. They cannot be unbuilt, so a conflict must be resolved in their
-    /// favor.
+    /// `Action::instance_key`s of the actions a conflict must be resolved in favor of: those
+    /// already analyzed when their root was handed to the streaming executor (they cannot be
+    /// unbuilt) and those the incremental conflict check accepted.
     fn streamed_actions(&self) -> HashSet<u64> {
         HashSet::new()
     }
@@ -411,6 +411,8 @@ pub(crate) struct StreamingSession<'a> {
     /// Actions rejected by a conflict while `--keep_going` kept the run going: the roots that
     /// reach them are left out of the stream (the final conflict resolution fails them).
     rejected: HashSet<u64>,
+    /// Every action registered with the conflict index, streamed or not.
+    registered: HashSet<u64>,
     watcher: Option<AnalysisOperationWatcher>,
     overlap: u32,
     /// The streamed run was abandoned (a conflict that `--keep_going` cannot isolate, a target that may be incompatible with the
@@ -448,6 +450,7 @@ impl<'a> StreamingSession<'a> {
             submitted: HashSet::new(),
             streamed: HashSet::new(),
             rejected: HashSet::new(),
+            registered: HashSet::new(),
             watcher: None,
             overlap: overlap_percentage(parsed),
             abandoned: false,
@@ -512,6 +515,11 @@ impl RootAnalysisHook for StreamingSession<'_> {
         let mut conflicts = Vec::new();
         for ct in &reachable {
             if self.indexed.insert(Arc::as_ptr(ct) as usize) {
+                self.registered.extend(
+                    ct.typed_actions
+                        .iter()
+                        .map(zel_analysis::Action::instance_key),
+                );
                 conflicts.extend(self.conflicts.add_target(ct.clone()));
             }
         }
@@ -613,7 +621,12 @@ impl RootAnalysisHook for StreamingSession<'_> {
     }
 
     fn streamed_actions(&self) -> HashSet<u64> {
-        self.streamed.clone()
+        // The final conflict resolution must reach the incremental verdicts: every action that
+        // the index accepted wins over the ones it rejected, streamed or not (a root left out
+        // of the stream may hold the winning action).
+        let mut first = self.streamed.clone();
+        first.extend(self.registered.difference(&self.rejected));
+        first
     }
 }
 
