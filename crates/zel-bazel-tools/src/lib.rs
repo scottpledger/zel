@@ -242,6 +242,21 @@ mod tests {
         assert!(read("tools/launcher/launcher_maker.exe")
             .unwrap()
             .starts_with(b"MZ"));
+        for name in ["tw.exe", "xml.exe"] {
+            assert!(read(&format!("tools/test/{name}"))
+                .unwrap()
+                .starts_with(b"MZ"));
+            #[cfg(target_arch = "x86_64")]
+            assert_eq!(
+                read(&format!("tools/test/{name}")),
+                read(&format!("tools/test/windows-x86_64/{name}"))
+            );
+            #[cfg(target_arch = "aarch64")]
+            assert_eq!(
+                read(&format!("tools/test/{name}")),
+                read(&format!("tools/test/windows-arm64/{name}"))
+            );
+        }
         #[cfg(target_arch = "x86_64")]
         assert_eq!(
             read("tools/launcher/launcher.exe"),

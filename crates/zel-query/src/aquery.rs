@@ -400,11 +400,17 @@ fn executable_actions(
             root_relative_path: zel_vfs::PathFragment::create(p),
             owner_label: label.clone(),
         };
+        // `TestActionBuilder`: Windows runs tests through the native wrapper and XML writer.
+        let (test_wrapper, xml_writer) = if cfg!(windows) {
+            ("tools/test/tw.exe", "tools/test/xml.exe")
+        } else {
+            ("tools/test/test-setup.sh", "tools/test/generate-xml.sh")
+        };
         let mut tr = Action::new(
             label.clone(),
             "TestRunner",
             ActionKind::Spawn {
-                executable: format!("{tools_prefix}/tools/test/test-setup.sh"),
+                executable: format!("{tools_prefix}/{test_wrapper}"),
                 arguments: vec![zel_analysis::CommandLineArgs {
                     deferred: None,
                     args: vec![short],
@@ -415,8 +421,8 @@ fn executable_actions(
         );
         tr.progress_message = Some(format!("Testing {}", label.canonical_form()));
         tr.inputs.push(tree_dir);
-        tr.inputs.push(tool("tools/test/test-setup.sh"));
-        tr.inputs.push(tool("tools/test/generate-xml.sh"));
+        tr.inputs.push(tool(test_wrapper));
+        tr.inputs.push(tool(xml_writer));
         for n in ["test.log", "test.xml", "test.cache_status"] {
             tr.outputs.push(out_art(n, false));
         }

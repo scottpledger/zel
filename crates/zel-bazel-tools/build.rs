@@ -58,6 +58,23 @@ fn table(out: &mut String, name: &str, root: &Path, prebuilt: Option<&Path>) {
                     path.to_string_lossy()
                 );
             }
+            // The Windows-native test wrapper and XML writer (`//tools/test:test_wrapper` and
+            // `:xml_writer` on Windows), shipped prebuilt in Bazel's `embedded_tools/tools/test`.
+            for name in ["tw.exe", "xml.exe"] {
+                let path = prebuilt.join(arch).join(name);
+                let _ = writeln!(
+                    out,
+                    "    ({:?}, include_bytes!({:?})),",
+                    format!("tools/test/{arch}/{name}"),
+                    path.to_string_lossy()
+                );
+                let _ =
+                    write!(out,
+                    "    #[cfg(target_arch = {rust_arch:?})]\n    ({:?}, include_bytes!({:?})),\n",
+                    format!("tools/test/{name}"),
+                    path.to_string_lossy()
+                );
+            }
         }
     }
     out.push_str("];\n");
