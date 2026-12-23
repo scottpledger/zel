@@ -1182,6 +1182,10 @@ impl ServerRuntime {
         let mut deferred_aspect_error: Option<String> = None;
         let aspect_specs = top_level_aspect_specs(parsed);
         for spec in aspect_specs.iter().cloned() {
+            if deferred_aspect_error.is_some() {
+                // The first load failure is the one reported.
+                break;
+            }
             if spec == "ValidateTarget" {
                 aspects.push(zel_starlark::Value::Host("native_aspect".into(), spec));
                 continue;
@@ -1474,6 +1478,10 @@ impl ServerRuntime {
                     }
                 }
             }
+        }
+        if deferred_aspect_error.is_some() {
+            // The build cannot succeed: never stream roots into execution.
+            hook = None;
         }
         if let Some(h) = hook.as_deref_mut() {
             let labels: Vec<String> = root_labels
@@ -2239,9 +2247,7 @@ impl ServerRuntime {
                 dirs.insert(ct.label.to_string(), ct.configuration.mnemonic());
             }
         }
-        if let Some(message) =
-            deferred_aspect_error.filter(|_| failed.is_empty() && !loading_failed)
-        {
+        if let Some(message) = deferred_aspect_error {
             writeln_bytes(stderr, &message);
             writeln_bytes(stderr, "ERROR: Build did NOT complete successfully");
             return Err(ExitCode::BUILD_FAILURE);
