@@ -20,6 +20,33 @@ use std::cmp::Ordering;
 use std::fmt;
 use std::hash::{Hash, Hasher};
 
+/// Failure of a `BigInt` conversion or shift; `Display` matches Bazel's messages.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum BigIntError {
+    #[error("int too large to convert to float")]
+    TooLargeForFloat,
+    #[error("negative shift count: {0}")]
+    NegativeShift(i64),
+    #[error("shift count too large: {0}")]
+    ShiftTooLarge(i64),
+    #[error("invalid radix: {0}")]
+    InvalidRadix(u32),
+    #[error("empty string")]
+    EmptyString,
+    #[error("invalid integer literal")]
+    InvalidLiteral,
+    #[error("invalid digit '{digit}' for radix {radix}")]
+    InvalidDigit { digit: char, radix: u32 },
+    #[error("can't convert float {0} to int")]
+    NonFiniteFloat(&'static str),
+}
+
+impl From<BigIntError> for String {
+    fn from(e: BigIntError) -> String {
+        e.to_string()
+    }
+}
+
 /// Arbitrary-precision integer with sign and base-2^32 magnitude limbs.
 /// Limbs are ordered least-significant first.
 /// Canonical representation: zero has `is_negative = false` and `limbs.is_empty()`.
@@ -164,12 +191,12 @@ impl BigInt {
 
     /// Converts to `f64`, failing when the magnitude does not fit in a finite
     /// double (Bazel: `int too large to convert to float`).
-    pub fn to_f64_checked(&self) -> Result<f64, String> {
+    pub fn to_f64_checked(&self) -> Result<f64, BigIntError> {
         let f = self.to_f64();
         if f.is_finite() {
             Ok(f)
         } else {
-            Err("int too large to convert to float".to_string())
+            Err(BigIntError::TooLargeForFloat)
         }
     }
 
@@ -591,20 +618,20 @@ impl BigInt {
     }
 
     /// Left shift: `x << shift`.
-    pub fn shl(&self, shift: i64) -> Result<Self, String> {
+    pub fn shl(&self, shift: i64) -> Result<Self, BigIntError> {
         if shift < 0 {
-            return Err(format!("negative shift count: {shift}"));
+            return Err(BigIntError::NegativeShift(shift));
         }
         if shift >= 512 {
-            return Err(format!("shift count too large: {shift}"));
+            return Err(BigIntError::ShiftTooLarge(shift));
         }
         Ok(self.shl_bits(shift as usize))
     }
 
     /// Right shift: `x >> shift`.
-    pub fn shr(&self, shift: i64) -> Result<Self, String> {
+    pub fn shr(&self, shift: i64) -> Result<Self, BigIntError> {
         if shift < 0 {
-            return Err(format!("negative shift count: {shift}"));
+            return Err(BigIntError::NegativeShift(shift));
         }
         if self.is_zero() || shift == 0 {
             return Ok(self.clone());
@@ -647,13 +674,13 @@ impl BigInt {
         Ok(r)
     }
 
-    pub fn from_str_radix(s: &str, radix: u32) -> Result<Self, String> {
+    pub fn from_str_radix(s: &str, radix: u32) -> Result<Self, BigIntError> {
         if !(2..=36).contains(&radix) {
-            return Err(format!("invalid radix: {radix}"));
+            return Err(BigIntError::InvalidRadix(radix));
         }
         let s = s.trim();
         if s.is_empty() {
-            return Err("empty string".to_string());
+            return Err(BigIntError::EmptyString);
         }
         let (is_negative, s) = if let Some(stripped) = s.strip_prefix('-') {
             (true, stripped)
@@ -678,7 +705,7 @@ impl BigInt {
             _ => s,
         };
         if s.is_empty() {
-            return Err("invalid integer literal".to_string());
+            return Err(BigIntError::InvalidLiteral);
         }
 
         let mut acc = Self::zero();
@@ -686,7 +713,7 @@ impl BigInt {
         for c in s.chars() {
             let digit = c
                 .to_digit(radix)
-                .ok_or_else(|| format!("invalid digit '{c}' for radix {radix}"))?;
+                .ok_or(BigIntError::InvalidDigit { digit: c, radix })?;
             acc = acc.mul(&r).add(&Self::from_u64(digit as u64));
         }
         acc.is_negative = is_negative;
@@ -694,7 +721,7 @@ impl BigInt {
         Ok(acc)
     }
 
-    pub fn from_str_auto(s: &str) -> Result<Self, String> {
+    pub fn from_str_auto(s: &str) -> Result<Self, BigIntError> {
         let s = s.trim();
         let (sign, s) = if let Some(rest) = s.strip_prefix('-') {
             ("-", rest)
@@ -860,7 +887,7 @@ pub fn compare_int_and_float(x: &BigInt, y: f64) -> Ordering {
 
 /// Converts a finite `f64` to an exact `BigInt` truncating toward zero (like Bazel's
 /// `StarlarkFloat.finiteDoubleToIntExact`).
-pub fn finite_double_to_int_exact(x: f64) -> Result<BigInt, String> {
+pub fn finite_double_to_int_exact(x: f64) -> Result<BigInt, BigIntError> {
     if !x.is_finite() {
         let s = if x.is_nan() {
             "nan"
@@ -869,7 +896,7 @@ pub fn finite_double_to_int_exact(x: f64) -> Result<BigInt, String> {
         } else {
             "-inf"
         };
-        return Err(format!("can't convert float {s} to int"));
+        return Err(BigIntError::NonFiniteFloat(s));
     }
     if x == 0.0 {
         return Ok(BigInt::zero());
@@ -1126,5 +1153,61 @@ mod tests {
         let hex_s = "0x100000000";
         let hex_val = BigInt::from_str_auto(hex_s).unwrap();
         assert_eq!(hex_val, BigInt::from_i64(1).shl(32).unwrap());
+    }
+}
+
+#[cfg(test)]
+mod big_int_error_tests {
+    use super::*;
+
+    #[test]
+    fn big_int_error_messages_are_unchanged() {
+        let big = BigInt::from_str_radix("1", 10).unwrap().shl(500).unwrap();
+        let huge = big.mul(&big).mul(&big);
+        assert_eq!(
+            huge.to_f64_checked().unwrap_err().to_string(),
+            "int too large to convert to float"
+        );
+        let one = BigInt::from_u64(1);
+        assert_eq!(
+            one.shl(-1).unwrap_err().to_string(),
+            "negative shift count: -1"
+        );
+        assert_eq!(
+            one.shl(512).unwrap_err().to_string(),
+            "shift count too large: 512"
+        );
+        assert_eq!(
+            one.shr(-3).unwrap_err().to_string(),
+            "negative shift count: -3"
+        );
+        assert_eq!(
+            BigInt::from_str_radix("1", 1).unwrap_err().to_string(),
+            "invalid radix: 1"
+        );
+        assert_eq!(
+            BigInt::from_str_radix(" ", 10).unwrap_err().to_string(),
+            "empty string"
+        );
+        assert_eq!(
+            BigInt::from_str_radix("-", 10).unwrap_err().to_string(),
+            "invalid integer literal"
+        );
+        assert_eq!(
+            BigInt::from_str_radix("12z", 10).unwrap_err().to_string(),
+            "invalid digit 'z' for radix 10"
+        );
+        assert_eq!(
+            finite_double_to_int_exact(f64::NAN)
+                .unwrap_err()
+                .to_string(),
+            "can't convert float nan to int"
+        );
+        assert_eq!(
+            finite_double_to_int_exact(f64::NEG_INFINITY)
+                .unwrap_err()
+                .to_string(),
+            "can't convert float -inf to int"
+        );
     }
 }

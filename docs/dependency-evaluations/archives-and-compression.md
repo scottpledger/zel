@@ -79,3 +79,22 @@ Only `ruzstd` is an external compression crate today.
   delta and symlink cases, so the swap is provable.
 * Before any swap: confirm the crate resolves under `@rules_rs`, record the binary-size and
   compile-time delta, and run `cargo-deny` once #342 adds it.
+
+## Follow-up results (after trying the swaps)
+
+* **zel-util deflate/gzip decode: done (#674).** `miniz_oxide` replaces the custom inflate.
+  A differential run of old against new over about 2,700 valid streams produced identical output
+  and identical consumed-byte counts. The streams were `gzip -1/-6/-9` output and our own compressor.
+* **bzip2 (`zel-bzlmod/src/codecs/bz2.rs`): not swapped.** The decoder emulates commons-compress
+  behaviour that the Bazel-parity tests depend on, and the crates do not expose it:
+  * `archive.rs` maps individual internal errors to commons-compress messages, for example
+    "Ran out of selectors during run" to "Unexpected end of stream" and "Huffman length out of
+    range" to "Corrupted input, zvec value negative". libbz2 and the pure-Rust ports report
+    every malformed stream as one generic data error, so these messages cannot be reproduced.
+  * Bad block CRCs must emit the block's bytes before failing, and `tar_stream_or_error` reads
+    that partial output to decide what Bazel's tar reader would have seen. Whole-block output
+    ordering in libbz2 is not the same contract.
+  Swapping would be provable for valid input but would regress error parity, so it stays custom.
+* **zel-bzlmod `inflate`/`inflate64`: not swapped.** The same engine serves Deflate and Deflate64,
+  `inflate_limit` enforces Bazel's size limit, and `archive.rs` maps its error strings. Only the
+  Deflate half could move to `miniz_oxide`, which would leave two decoders instead of one.

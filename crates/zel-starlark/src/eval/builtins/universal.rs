@@ -509,7 +509,7 @@ pub fn eval_universal_function_with_semantics(
             };
             let val = match x {
                 Value::Float(f) => *f,
-                Value::Int(i) => i.to_f64_checked().map_err(StarlarkError)?,
+                Value::Int(i) => i.to_f64_checked()?,
                 Value::Bool(b) => {
                     if *b {
                         1.0
@@ -829,9 +829,7 @@ pub fn eval_universal_function_with_semantics(
 
             let val = match x {
                 Value::Int(i) => i.clone(),
-                Value::Float(f) => {
-                    crate::bigint::finite_double_to_int_exact(*f).map_err(StarlarkError)?
-                }
+                Value::Float(f) => crate::bigint::finite_double_to_int_exact(*f)?,
                 Value::Bool(b) => BigInt::from_u64(if *b { 1 } else { 0 }),
                 Value::String(s) => parse_starlark_int_str(s, None)?,
                 other => {

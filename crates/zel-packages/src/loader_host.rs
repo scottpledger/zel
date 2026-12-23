@@ -415,7 +415,14 @@ impl PackageLoader {
             }
         }
         if name == "cc_internal.check_private_api" {
-            return zel_builtins::cc_internal::check_private_api_in(ctx, &pos, &kw)
+            return zel_builtins::cc_internal::check_private_api_in(ctx, &pos, &kw, &|| {
+                    self.cfg
+                        .lookup
+                        .resolver
+                        .root_module_repo_name()
+                        .into_iter()
+                        .collect()
+                })
                 .map_err(|e| herr(ctx, e.0));
         }
         if let Some(r) = zel_builtins::call(name, pos.clone(), kw.clone()) {
@@ -1472,7 +1479,7 @@ impl PackageLoader {
                 ));
             }
             let spec = PackageSpec::parse(&mapping, owner.repository(), raw)
-                .map_err(|e| herr(ctx, e))?;
+                .map_err(|e| herr(ctx, e.to_string()))?;
             if matches!(spec, PackageSpec::Negative(_)) {
                 return Err(herr(
                     ctx,
@@ -1583,7 +1590,12 @@ impl PackageLoader {
             .map(|m| if m.starts_with('@') { format!(":{m}") } else { m })
             .collect();
         matches.sort_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
-        Ok(mk_list(matches.into_iter().map(Value::String).collect()))
+        // `glob()` returns a fresh mutable list (`StarlarkList.copyOf(thread.mutability(), ..)`),
+        // so macros may `append`/`extend` it (e.g. rules_python's `distribution_filegroup`).
+        Ok(mk_mutable_list(
+            matches.into_iter().map(Value::String).collect(),
+            &ctx.mutability,
+        ))
     }
 
     fn run_glob(
@@ -1703,7 +1715,11 @@ impl PackageLoader {
         };
         let mut m = self.run_glob(ctx, st, &include, &exclude, GlobOp::Subpackages, allow_empty)?;
         m.sort_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
-        Ok(mk_list(m.into_iter().map(Value::String).collect()))
+        // Mutable like `glob()` (`StarlarkList.copyOf(thread.mutability(), ..)`).
+        Ok(mk_mutable_list(
+            m.into_iter().map(Value::String).collect(),
+            &ctx.mutability,
+        ))
     }
 
     fn native_package(
@@ -1804,7 +1820,7 @@ impl PackageLoader {
         let loc = fmt_loc(&ctx.last_call_loc);
         for f in files {
             if let Err(e) = zel_cmdline::validator::validate_target_name(&f) {
-                return Err(herr(ctx, e));
+                return Err(herr(ctx, e.to_string()));
             }
             match s.targets.get(&f) {
                 Some(Target::InputFile { .. }) => {
@@ -3116,6 +3132,41 @@ impl PackageLoader {
         fields.insert("_attr_type".into(), Value::String(kind.to_string()));
         for (k, v) in kw {
             fields.insert(k, v);
+        }
+        // `StarlarkAttrModule.createAttribute`: a label default written as a string is resolved
+        // when `attr.label()` runs, against the repository of the .bzl evaluating it (the thread's
+        // `LabelConverter`), not later against whichever .bzl passes the attribute to `rule()`.
+        // E.g. rules_go's `attr.label(default = "//go/config:pure")` used from a rule defined in
+        // another repository must still mean `@io_bazel_rules_go//go/config:pure`.
+        if matches!(kind, "label" | "label_list") {
+            if let (Some(d), Some((pkg, mapping))) =
+                (fields.get("default").cloned(), ctx.current_label_ctx())
+            {
+                let cctx = ConvertCtx {
+                    pkg: &pkg,
+                    mapping: &mapping,
+                    rule_class: "attr",
+                };
+                let resolve = |v: &Value| match v {
+                    Value::String(sv) => convert_label(sv, &cctx).map(Value::Label).ok(),
+                    _ => None,
+                };
+                let resolved = match &d {
+                    Value::String(_) if kind == "label" => resolve(&d),
+                    Value::List(l) if kind == "label_list" => {
+                        let items = l.lock().unwrap().elements.clone();
+                        items
+                            .iter()
+                            .map(|i| resolve(i).or_else(|| Some(i.clone()).filter(|v| matches!(v, Value::Label(_)))))
+                            .collect::<Option<Vec<_>>>()
+                            .map(|out| Value::List(Arc::new(Mutex::new(zel_starlark::StarlarkList::new(out)))))
+                    }
+                    _ => None,
+                };
+                if let Some(r) = resolved {
+                    fields.insert("default".into(), r);
+                }
+            }
         }
         Ok(register_attr_descriptor(fields))
     }
