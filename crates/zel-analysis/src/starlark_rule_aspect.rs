@@ -435,6 +435,8 @@ fn apply_aspect_path(
                 )?;
             } else if key == "InstrumentedFilesInfo" {
                 merge_instrumented_files(&mut out, value)?;
+            } else if key == "DefaultInfo" {
+                merge_default_info(&mut out, &added_default_info(&inner, &decorated))?;
             } else {
                 out.providers.insert(key.clone(), value.clone());
             }
@@ -509,6 +511,8 @@ fn apply_aspect_path(
                         })?;
                     } else if key == "InstrumentedFilesInfo" {
                         merge_instrumented_files(&mut out, value)?;
+                    } else if key == "DefaultInfo" {
+                        merge_default_info(&mut out, &added_default_info(&gen, &decorated))?;
                     } else if out.providers.insert(key.clone(), value.clone()).is_some() {
                         return Err(format!("Provider '{key}' provided by the aspect is already provided by the output file"));
                     }
@@ -1192,6 +1196,18 @@ fn record_aspect_step(inputs: &AnalysisInputs, prev: &ConfiguredTarget, next: &C
 }
 
 /// Merges an aspect's `OutputGroupInfo` into `ct` (union of files per group).
+/// A `DefaultInfo` carrying the files an aspect added to `original`'s files-to-build.
+fn added_default_info(original: &ConfiguredTarget, decorated: &ConfiguredTarget) -> Value {
+    let added: Vec<Artifact> = decorated
+        .default_info
+        .files
+        .iter()
+        .filter(|f| !original.default_info.files.contains(f))
+        .cloned()
+        .collect();
+    provider_instance("DefaultInfo", vec![("files", files_depset(&added))])
+}
+
 /// `ConfiguredAspect`: the files of an aspect's `DefaultInfo` are unioned into the target's
 /// files-to-build; the aspect may set nothing but `files`.
 fn merge_default_info(ct: &mut ConfiguredTarget, v: &Value) -> Result<(), String> {

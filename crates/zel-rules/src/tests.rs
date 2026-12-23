@@ -2226,6 +2226,41 @@ top = rule(implementation = _top, attrs = {"dep": attr.label(aspects = [asp])})
 }
 
 #[test]
+fn aspect_default_info_files_reach_the_alias_files() {
+    let ws = Ws::new(&[
+        (
+            "defs.bzl",
+            r#"
+def _asp(target, ctx):
+    f = ctx.actions.declare_file("from_aspect_" + target.label.name)
+    ctx.actions.write(f, "hi")
+    return [DefaultInfo(files = depset([f]))]
+asp = aspect(implementation = _asp)
+def _leaf(ctx):
+    f = ctx.actions.declare_file("from_rule_" + ctx.label.name)
+    ctx.actions.write(f, "hi")
+    return [DefaultInfo(files = depset([f]))]
+leaf = rule(implementation = _leaf)
+def _top(ctx):
+    out = ctx.actions.declare_file("o")
+    ctx.actions.write(out, ",".join(sorted([f.basename for f in ctx.files.dep])))
+    return [DefaultInfo(files = depset([out]))]
+top = rule(implementation = _top, attrs = {"dep": attr.label(aspects = [asp])})
+"#,
+        ),
+        (
+            "BUILD",
+            "load(\":defs.bzl\", \"leaf\", \"top\")\nleaf(name = \"a\")\nalias(name = \"al\", actual = \":a\")\ntop(name = \"t\", dep = \":al\")\n",
+        ),
+    ]);
+    let ct = ws.analyze("//:t").unwrap();
+    let ActionKind::FileWrite { content, .. } = &ct.typed_actions[0].kind else {
+        panic!()
+    };
+    assert_eq!(content.render(), b"from_aspect_a,from_rule_a");
+}
+
+#[test]
 fn omitted_values_parameter_without_default_is_a_missing_mandatory_attribute() {
     let ws = Ws::new(&[
         (
