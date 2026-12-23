@@ -242,6 +242,19 @@ mod tests {
         assert!(read("tools/launcher/launcher_maker.exe")
             .unwrap()
             .starts_with(b"MZ"));
+        assert!(read("tools/def_parser/def_parser.exe")
+            .unwrap()
+            .starts_with(b"MZ"));
+        #[cfg(target_arch = "x86_64")]
+        assert_eq!(
+            read("tools/def_parser/def_parser.exe"),
+            read("tools/def_parser/windows-x86_64/def_parser.exe")
+        );
+        #[cfg(target_arch = "aarch64")]
+        assert_eq!(
+            read("tools/def_parser/def_parser.exe"),
+            read("tools/def_parser/windows-arm64/def_parser.exe")
+        );
         for name in ["tw.exe", "xml.exe"] {
             assert!(read(&format!("tools/test/{name}"))
                 .unwrap()

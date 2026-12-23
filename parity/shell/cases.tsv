@@ -194,7 +194,6 @@ pass	src/test/shell/integration/aquery_test.sh	test_aquery_include_template_subs
 pass	src/test/shell/integration/aquery_test.sh	test_aquery_include_template_substitution_for_template_expand_action
 pass	src/test/shell/integration/aquery_test.sh	test_aquery_multiple_expand_templates
 pass	src/test/shell/integration/aquery_test.sh	test_starlark_action_with_reqs_has_deterministic_action_key
-# #742: aquery text output omits the ExecutionInfo line for exec_properties
 pass	src/test/shell/integration/aquery_test.sh	test_execution_info
 pass	src/test/shell/integration/aquery_test.sh	test_unicode_text
 pass	src/test/shell/integration/aquery_test.sh	test_file_write
@@ -513,13 +512,9 @@ xfail	src/test/shell/integration/build_event_stream_test.sh	test_action_ids
 # Expected regexp '"name":"foo_outputs"' not found.
 xfail	src/test/shell/integration/build_event_stream_test.sh	test_bep_output_groups
 pass	src/test/shell/integration/build_event_stream_test.sh	test_action_timing_details
-# bazel build failed.
 pass	src/test/shell/integration/build_event_stream_test.sh	test_aspect_artifacts
-# bazel build failed.
 pass	src/test/shell/integration/build_event_stream_test.sh	test_aspect_target_summary
-# Unexpected regexp 'aborted' found.
 pass	src/test/shell/integration/build_event_stream_test.sh	test_aspect_with_failing_target_summary
-# Unexpected regexp 'aborted' found.
 pass	src/test/shell/integration/build_event_stream_test.sh	test_aspect_with_requires_failing_target_summary
 pass	src/test/shell/integration/build_event_stream_test.sh	test_failing_aspect
 # Expected regexp '^completed ' not found exactly once (found 0 times instead).
@@ -682,13 +677,10 @@ pass	src/test/shell/integration/aspect_test.sh	test_aspect_in_non_existent_overr
 pass	src/test/shell/integration/aspect_test.sh	test_exec_aspect
 # #737: ERROR: <path> in //test:defs.bzl%my_aspect aspect on dep_rule rule //test:bad_dep: 
 xfail	src/test/shell/integration/aspect_test.sh	test_failing_exec_aspect_plus_allow_list
-# #738: Expected regexp 'objects,.*bytes retained' not found.
 pass	src/test/shell/integration/dump_test.sh	test_memory_summary
 # #738: Expected regexp '"net.starlark.java.eval.Module": 1' not found.
 xfail	src/test/shell/integration/dump_test.sh	test_memory_shallow
-# #738: Expected regexp '"PACKAGE:a":' not found.
 pass	src/test/shell/integration/dump_test.sh	test_memory_full
-# #738: Expected regexp 'Needle reached by path:' not found.
 pass	src/test/shell/integration/dump_test.sh	test_memory_needle
 # #738: Expected regexp '^.*InputFileConfiguredTarget\": 2' not found.
 xfail	src/test/shell/integration/dump_test.sh	test_memory_transitive

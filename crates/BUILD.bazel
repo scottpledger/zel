@@ -212,7 +212,9 @@ emit() {
     case "$$rel" in
       tools/launcher/windows-x86_64/*.exe) arch=x86_64; dir=tools/launcher ;;
       tools/launcher/windows-arm64/*.exe) arch=aarch64; dir=tools/launcher ;;
+      tools/def_parser/windows-x86_64/*.exe) arch=x86_64; dir=tools/def_parser ;;
       tools/test/windows-x86_64/*.exe) arch=x86_64; dir=tools/test ;;
+      tools/def_parser/windows-arm64/*.exe) arch=aarch64; dir=tools/def_parser ;;
       tools/test/windows-arm64/*.exe) arch=aarch64; dir=tools/test ;;
       *) continue ;;
     esac

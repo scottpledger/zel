@@ -19,6 +19,9 @@ the Zel binary's target architecture, not the machine doing the compilation.
 No VC runtime DLLs are redistributed by Zel. Install the corresponding
 [Microsoft Visual C++ Redistributable](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist)
 on the execution machine.
+| def_parser.exe | `9ba59cfec4ea740b8444f0a7b017702dde2f9518f23c9a06e69a11bf903f817e` |
+
+`def_parser.exe` (from `embedded_tools/tools/def_parser/` in the same release) generates the `.def` export list that the `windows_export_all_symbols` feature needs when `cc_library`/`cc_binary` build DLLs. `@bazel_tools//tools/def_parser:def_parser` selects it on a Windows host.
 
 ## Windows test wrapper and XML writer
 

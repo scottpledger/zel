@@ -2789,7 +2789,11 @@ pub(crate) fn select_actions(
             if let Some(e) = &ct.default_info.executable {
                 push_art(&mut work, e.exec_path.path_string());
             }
-            if (default_on && !explicit_non_modifying_groups) || require_test_files {
+            // Runfiles are only built for executable roots (their runfiles tree); a library's
+            // runfiles (for example the per-library DLLs on Windows) are not top-level outputs.
+            if ((default_on && !explicit_non_modifying_groups) || require_test_files)
+                && top_level_builds_runfiles(ct)
+            {
                 for a in ct
                     .default_info
                     .default_runfiles
@@ -2920,6 +2924,13 @@ pub(crate) fn requested_output_group(parsed: &ParsedCommandOptions, group: &str)
     };
     (group == validation_group && crate::exec_phase::opt_bool(parsed, "run_validations", true))
         || selected_group(parsed, group)
+}
+
+/// Whether building `ct` as a top-level target also builds its runfiles. Bazel only builds them
+/// for executable roots (their runfiles tree); a library's runfiles, such as its per-library
+/// DLLs on Windows, are not top-level outputs.
+pub(crate) fn top_level_builds_runfiles(ct: &ConfiguredTarget) -> bool {
+    ct.default_info.executable.is_some() || ct.runfiles_support.is_some()
 }
 
 /// `--output_groups` selection (`BuildRequestOptions.outputGroups`): values without a `+`/`-`
