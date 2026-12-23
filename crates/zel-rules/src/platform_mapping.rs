@@ -39,11 +39,19 @@ pub struct MappingFlags {
 /// Per-mapping memo of `PlatformMapping::map` results (`PlatformMappingValue`'s
 /// `mappingCache`). It is not part of the mapping's identity: clones start empty and all memos
 /// compare equal.
-#[derive(Debug, Default)]
+#[derive(Default)]
 struct MapMemo {
     entries: Mutex<HashMap<BuildConfigurationKey, BuildConfigurationKey>>,
     hits: AtomicU64,
     misses: AtomicU64,
+}
+
+/// The memo is invisible in `Debug` output: `AnalysisConfig::fingerprint` hashes it, and the
+/// fingerprint must not change as results are memoized.
+impl std::fmt::Debug for MapMemo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("MapMemo")
+    }
 }
 
 impl Clone for MapMemo {
@@ -443,7 +451,8 @@ mod tests {
         cfg.cpu = "three".into();
         mapping.map(&cfg).unwrap();
         assert_eq!(mapping.memo_stats(), (3, 2));
-        // The memo is not part of the mapping's identity.
+        // The memo is not part of the mapping's identity or its `Debug` output (fingerprint).
         assert_eq!(mapping, mapping.clone());
+        assert_eq!(format!("{mapping:?}"), format!("{:?}", mapping.clone()));
     }
 }
