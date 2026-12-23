@@ -2762,15 +2762,7 @@ pub fn execute_action_with(
     reporter: &Reporter,
     opts: &ExecOptions,
 ) -> io::Result<ActionExecutionOutcome> {
-    let store = opts.output_metadata.as_deref();
-    let output_paths = || action.outputs().into_iter().map(|o| o.exec_path);
-    // Drop stale per-build digests of this action's outputs before the cache check, so a rewound
-    // action never trusts a value recorded before its output was lost.
-    if let Some(store) = store {
-        let paths: Vec<_> = output_paths().collect();
-        store.invalidate(paths.iter().map(zel_vfs::PathFragment::path_string));
-    }
-    let result = execute_action_with_rewind(
+    execute_action_with_rewind(
         action,
         execroot,
         fs,
@@ -2779,20 +2771,43 @@ pub fn execute_action_with(
         opts,
         false,
         None,
+    )
+}
+
+/// Runs `execute_action_inner`, then drops every memoized artifact digest if the action ran or
+/// failed (it may have rewritten outputs, including ones reachable through symlinks or nested
+/// inside tree artifacts). Up-to-date actions touch nothing, so a warm build keeps its store.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn execute_action_with_rewind(
+    action: &ActionAnalysisMetadata,
+    execroot: &PathFragment,
+    fs: &dyn FileSystem,
+    action_cache: &CompactPersistentActionCache,
+    reporter: &Reporter,
+    opts: &ExecOptions,
+    force_rewind: bool,
+    implicit_generated_input: Option<&PathFragment>,
+) -> io::Result<ActionExecutionOutcome> {
+    let result = execute_action_inner(
+        action,
+        execroot,
+        fs,
+        action_cache,
+        reporter,
+        opts,
+        force_rewind,
+        implicit_generated_input,
     );
-    // An action that ran (or failed) may have rewritten its outputs; an up-to-date one did not,
-    // so its freshly recorded digests stay for later consumers.
-    if let Some(store) = store {
+    if let Some(store) = opts.output_metadata.as_deref() {
         if !matches!(&result, Ok(o) if o.cache_hit) {
-            let paths: Vec<_> = output_paths().collect();
-            store.invalidate(paths.iter().map(zel_vfs::PathFragment::path_string));
+            store.invalidate_all();
         }
     }
     result
 }
 
 #[allow(clippy::too_many_arguments)]
-fn execute_action_with_rewind(
+fn execute_action_inner(
     action: &ActionAnalysisMetadata,
     execroot: &PathFragment,
     fs: &dyn FileSystem,
@@ -3145,15 +3160,7 @@ fn execute_action_with_rewind(
                 .ok()
                 .map(|t| digest.hex_unresolved_symlink(&t))
         } else {
-            hybrid_path_digest(
-                digest,
-                fs,
-                execroot,
-                rel,
-                remote_runner,
-                check_ttl,
-                opts.output_metadata.as_deref(),
-            )
+            hybrid_path_digest(digest, fs, execroot, rel, remote_runner, check_ttl, None)
         }
     };
     let out_digest = |o: &Artifact| -> Option<String> { out_digest_with(o, true) };

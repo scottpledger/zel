@@ -28,7 +28,8 @@ use std::sync::Mutex;
 /// Memoized digests of generated artifacts keyed by exec-root-relative path.
 #[derive(Debug, Default)]
 pub struct ArtifactMetadataStore {
-    digests: Mutex<HashMap<String, String>>,
+    /// `(generation, digests)`; the generation advances on every `invalidate_all`.
+    digests: Mutex<(u64, HashMap<String, String>)>,
     hits: AtomicU64,
     computes: AtomicU64,
 }
@@ -39,32 +40,39 @@ impl ArtifactMetadataStore {
     }
 
     /// Returns the memoized digest of `rel`, or computes and records it. A `None` result (missing
-    /// artifact) is never recorded.
+    /// artifact) is never recorded, nor is a value computed while an invalidation happened.
     pub fn get_or_compute(
         &self,
         rel: &str,
         compute: impl FnOnce() -> Option<String>,
     ) -> Option<String> {
-        if let Ok(m) = self.digests.lock() {
-            if let Some(d) = m.get(rel) {
-                self.hits.fetch_add(1, Ordering::Relaxed);
-                return Some(d.clone());
+        let generation = match self.digests.lock() {
+            Ok(m) => {
+                if let Some(d) = m.1.get(rel) {
+                    self.hits.fetch_add(1, Ordering::Relaxed);
+                    return Some(d.clone());
+                }
+                m.0
             }
-        }
+            Err(_) => return compute(),
+        };
         self.computes.fetch_add(1, Ordering::Relaxed);
         let d = compute()?;
         if let Ok(mut m) = self.digests.lock() {
-            m.insert(rel.to_string(), d.clone());
+            if m.0 == generation {
+                m.1.insert(rel.to_string(), d.clone());
+            }
         }
         Some(d)
     }
 
-    /// Forgets the recorded digest of each path (the producing action ran or may have run).
-    pub fn invalidate<'a>(&self, paths: impl IntoIterator<Item = &'a str>) {
+    /// Forgets every recorded digest. Called when an action ran (or failed): its outputs may
+    /// alias or nest inside other memoized paths (symlinks, tree children, runfiles), so exact-path
+    /// invalidation would be unsound. A digest computed concurrently is discarded.
+    pub fn invalidate_all(&self) {
         if let Ok(mut m) = self.digests.lock() {
-            for p in paths {
-                m.remove(p);
-            }
+            m.0 += 1;
+            m.1.clear();
         }
     }
 
@@ -95,9 +103,23 @@ mod tests {
             assert_eq!(d.as_deref(), Some("d1"));
         }
         assert_eq!((n, s.hits(), s.computes()), (1, 2, 1));
-        s.invalidate(["bazel-out/a"]);
+        s.invalidate_all();
         let d = s.get_or_compute("bazel-out/a", || Some("d2".into()));
         assert_eq!(d.as_deref(), Some("d2"));
+    }
+
+    #[test]
+    fn in_flight_value_is_dropped_after_invalidation() {
+        let s = ArtifactMetadataStore::new();
+        let d = s.get_or_compute("a", || {
+            s.invalidate_all();
+            Some("old".into())
+        });
+        assert_eq!(d.as_deref(), Some("old"));
+        assert_eq!(
+            s.get_or_compute("a", || Some("new".into())).as_deref(),
+            Some("new")
+        );
     }
 
     #[test]

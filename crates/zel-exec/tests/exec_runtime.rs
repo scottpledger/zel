@@ -1983,9 +1983,8 @@ fn derived_input_digest_is_computed_once_per_build() {
     for c in &consumers {
         assert!(run(c, &w, &cache, &opts).cache_hit);
     }
-    // Only the consumers' own outputs are re-digested (after their pre-check invalidation);
-    // `mid` stays memoized.
-    assert_eq!(store.computes() - before, 2);
+    // `mid` was memoized by the cold consumer runs and is reused by both up-to-date checks.
+    assert_eq!(store.computes(), before);
     assert!(store.hits() >= 2);
     // Re-running the producer drops the memoized digest so consumers rerun.
     let producer_again = spawn(
