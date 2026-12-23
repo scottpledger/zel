@@ -82,6 +82,11 @@ pub trait DepResolver: Send + Sync {
         Ok(())
     }
 
+    /// Memo of Starlark transition results (`StarlarkTransitionCache`), if the resolver keeps one.
+    fn transition_cache(&self) -> Option<&crate::transition::TransitionCache> {
+        None
+    }
+
     /// The package loader behind this resolver (`genquery` evaluates its query against it).
     fn package_loader(&self) -> Option<Arc<zel_packages::PackageLoader>> {
         None
