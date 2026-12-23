@@ -1406,7 +1406,7 @@ impl DigestCache {
     }
 
     fn insert(&mut self, key: DigestKey, entry: DigestEntry, capacity: usize) {
-        let half = capacity.div_ceil(2).max(1);
+        let half = (capacity / 2).max(1);
         self.old.remove(&key);
         if !self.young.contains_key(&key) && self.young.len() >= half {
             self.old = std::mem::take(&mut self.young);
@@ -1418,6 +1418,16 @@ impl DigestCache {
             if self.young.len() > capacity {
                 self.young.clear();
             }
+        }
+    }
+
+    /// Enforces a lowered capacity immediately.
+    fn shrink(&mut self, capacity: usize) {
+        if self.young.len() + self.old.len() > capacity {
+            self.old.clear();
+        }
+        if self.young.len() > capacity {
+            self.young.clear();
         }
     }
 
@@ -1452,6 +1462,8 @@ pub fn set_computed_digest_cache_capacity(max_entries: usize) {
     COMPUTED_DIGEST_CACHE_CAPACITY.store(max_entries, std::sync::atomic::Ordering::Relaxed);
     if max_entries == 0 {
         clear_computed_digests();
+    } else if let Ok(mut w) = COMPUTED_DIGEST_CACHE.write() {
+        w.shrink(max_entries);
     }
 }
 
@@ -5629,6 +5641,18 @@ mod tests {
         // Newest entries are retained (inserting keeps working past the limit) and old ones go.
         assert!(c.get(&key(99), 10).is_some());
         assert!(c.get(&key(0), 10).is_none());
+    }
+
+    #[test]
+    fn digest_cache_odd_capacity_keeps_full_capacity_and_shrink_applies() {
+        let mut c = DigestCache::default();
+        let key = |i: u64| (DigestFunction::Sha256, format!("f{i}"));
+        for i in 0..7 {
+            c.insert(key(i), digest_entry(i), 7);
+        }
+        assert!(c.young.len() + c.old.len() >= 4);
+        c.shrink(2);
+        assert!(c.young.len() + c.old.len() <= 2);
     }
 
     #[test]

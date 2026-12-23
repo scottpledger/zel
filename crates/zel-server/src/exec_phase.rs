@@ -72,7 +72,7 @@ pub(crate) fn opt_last(p: &ParsedCommandOptions, name: &str) -> Option<String> {
 /// zero or negative disables the cache).
 fn computed_digest_cache_size(p: &ParsedCommandOptions) -> usize {
     opt_last(p, "cache_computed_file_digests")
-        .and_then(|v| v.parse::<i64>().ok())
+        .and_then(|v| zel_options::converters::convert_long(&v).ok())
         .map_or(zel_exec::DEFAULT_COMPUTED_DIGEST_CACHE_CAPACITY, |n| {
             n.max(0) as usize
         })
@@ -1955,7 +1955,7 @@ pub(crate) fn finish_execution(
         }
         // `--experimental_ui_max_stdouterr_bytes`: oversized action output is skipped with a note.
         let max_bytes: usize = match opt_last(parsed, "experimental_ui_max_stdouterr_bytes")
-            .and_then(|v| v.parse::<i64>().ok())
+            .and_then(|v| zel_options::converters::convert_long(&v).ok())
         {
             Some(n) if n >= 0 => n as usize,
             Some(_) => usize::MAX,
@@ -4270,7 +4270,7 @@ pub(crate) fn run_tests(
 
     let ui_max_stdouterr_bytes: Option<usize> =
         match opt_last(parsed, "experimental_ui_max_stdouterr_bytes")
-            .and_then(|v| v.parse::<i64>().ok())
+            .and_then(|v| zel_options::converters::convert_long(&v).ok())
         {
             Some(n) if n >= 0 => Some(n as usize),
             _ => None,
@@ -4279,7 +4279,7 @@ pub(crate) fn run_tests(
     let emit_test_live = |j: &Job, r: &TestResult, err_buf: &mut Vec<u8>, out_buf: &mut Vec<u8>| {
         let mode = parsed.test_output.as_str();
         let max_test_output_bytes: i64 = opt_last(parsed, "max_test_output_bytes")
-            .and_then(|v| v.parse::<i64>().ok())
+            .and_then(|v| zel_options::converters::convert_long(&v).ok())
             .unwrap_or(-1);
 
         if mode == "streamed" && input.runtime.is_none() {
@@ -5208,7 +5208,7 @@ pub(crate) fn run_tests(
 
     let mode = parsed.test_output.as_str();
     let max_test_output_bytes: i64 = opt_last(parsed, "max_test_output_bytes")
-        .and_then(|v| v.parse::<i64>().ok())
+        .and_then(|v| zel_options::converters::convert_long(&v).ok())
         .unwrap_or(-1);
     let mut ansi = zel_exec::test_runner::AnsiPrinter::new(ui_use_color(parsed));
     let print_relative_logs = opt_bool(parsed, "print_relative_test_log_paths", false);
