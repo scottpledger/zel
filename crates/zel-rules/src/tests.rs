@@ -4160,6 +4160,69 @@ current_launcher_binary(name = "launcher")
 }
 
 #[test]
+fn string_label_attr_default_resolves_in_the_repo_that_created_the_attribute() {
+    // rules_go declares `attr.label(default = "//go/config:pure")` in its own `.bzl`; a rule that
+    // merges those attrs in another repository (gvisor's `nogo_objdump`) must still get
+    // `@dep//go/config:pure`, not a package of the main repository.
+    let fs = Arc::new(InMemoryFileSystem::default());
+    let main_root = PathFragment::create("/ws");
+    let dep_root = PathFragment::create("/dep");
+    for d in ["/ws", "/dep/go/config"] {
+        fs.create_directory_and_parents(&PathFragment::create(d))
+            .unwrap();
+    }
+    fs.write_file(&PathFragment::create("/dep/BUILD"), b"")
+        .unwrap();
+    fs.write_file(
+        &PathFragment::create("/dep/go/config/BUILD"),
+        b"package(default_visibility = ['//visibility:public'])\nfilegroup(name = 'pure')\n",
+    )
+    .unwrap();
+    fs.write_file(
+        &PathFragment::create("/dep/defs.bzl"),
+        br#"
+ATTRS = {
+    "_pure": attr.label(default = "//go/config:pure"),
+    "_pures": attr.label_list(default = ["//go/config:pure"]),
+}
+"#,
+    )
+    .unwrap();
+    fs.write_file(
+        &PathFragment::create("/ws/defs.bzl"),
+        br#"
+load("@dep//:defs.bzl", "ATTRS")
+
+def _impl(ctx):
+    for l in [ctx.attr._pure.label] + [t.label for t in ctx.attr._pures]:
+        if l.workspace_name != "dep" or l.package != "go/config":
+            fail("unexpected label " + str(l))
+    return []
+
+r = rule(implementation = _impl, attrs = dict(ATTRS))
+"#,
+    )
+    .unwrap();
+    fs.write_file(
+        &PathFragment::create("/ws/BUILD"),
+        b"load(':defs.bzl', 'r')\nr(name = 'x')\n",
+    )
+    .unwrap();
+    let mut repo_resolver = SimpleRepoResolver::new(main_root);
+    repo_resolver.external.insert("dep".into(), dep_root);
+    repo_resolver
+        .apparent
+        .insert("dep".into(), RepositoryName::create("dep").unwrap());
+    let lc = LoaderConfig::new(fs, Arc::new(repo_resolver));
+    let r = TargetResolver::new(PackageLoader::new(lc), AnalysisConfig::new());
+    r.analyze(
+        &Label::parse_canonical("//:x").unwrap(),
+        &BuildConfigurationKey::target("k8", "fastbuild"),
+    )
+    .unwrap();
+}
+
+#[test]
 fn string_set_and_transition_validation_parity() {
     let ws = Ws::new(&[
         (

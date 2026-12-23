@@ -3133,6 +3133,41 @@ impl PackageLoader {
         for (k, v) in kw {
             fields.insert(k, v);
         }
+        // `StarlarkAttrModule.createAttribute`: a label default written as a string is resolved
+        // when `attr.label()` runs, against the repository of the .bzl evaluating it (the thread's
+        // `LabelConverter`), not later against whichever .bzl passes the attribute to `rule()`.
+        // E.g. rules_go's `attr.label(default = "//go/config:pure")` used from a rule defined in
+        // another repository must still mean `@io_bazel_rules_go//go/config:pure`.
+        if matches!(kind, "label" | "label_list") {
+            if let (Some(d), Some((pkg, mapping))) =
+                (fields.get("default").cloned(), ctx.current_label_ctx())
+            {
+                let cctx = ConvertCtx {
+                    pkg: &pkg,
+                    mapping: &mapping,
+                    rule_class: "attr",
+                };
+                let resolve = |v: &Value| match v {
+                    Value::String(sv) => convert_label(sv, &cctx).map(Value::Label).ok(),
+                    _ => None,
+                };
+                let resolved = match &d {
+                    Value::String(_) if kind == "label" => resolve(&d),
+                    Value::List(l) if kind == "label_list" => {
+                        let items = l.lock().unwrap().elements.clone();
+                        items
+                            .iter()
+                            .map(|i| resolve(i).or_else(|| Some(i.clone()).filter(|v| matches!(v, Value::Label(_)))))
+                            .collect::<Option<Vec<_>>>()
+                            .map(|out| Value::List(Arc::new(Mutex::new(zel_starlark::StarlarkList::new(out)))))
+                    }
+                    _ => None,
+                };
+                if let Some(r) = resolved {
+                    fields.insert("default".into(), r);
+                }
+            }
+        }
         Ok(register_attr_descriptor(fields))
     }
 }
