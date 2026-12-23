@@ -2336,6 +2336,51 @@ r = rule(implementation = _r)
 }
 
 #[test]
+fn command_line_aspect_parameter_shared_with_a_required_aspect_must_agree() {
+    let ws = Ws::new(&[
+        (
+            "defs.bzl",
+            r#"
+def _base(target, ctx):
+    return []
+base = aspect(implementation = _base, attrs = {"p": attr.int(values = [3, 4])})
+def _top(target, ctx):
+    return []
+top = aspect(implementation = _top, requires = [base], attrs = {"p": attr.string()})
+def _bad(target, ctx):
+    return []
+bad = aspect(implementation = _bad, requires = [base])
+def _r(ctx):
+    return []
+r = rule(implementation = _r)
+"#,
+        ),
+        ("BUILD", "load(':defs.bzl', 'r')\nr(name = 'r')\n"),
+    ]);
+    let cfg = BuildConfigurationKey::target("k8", "fastbuild");
+    let label = Label::parse_canonical("//:r").unwrap();
+    let analyze = |aspect: &str, value: &str| {
+        let r = ws.resolver();
+        let asp = r
+            .loader()
+            .load_bzl_export(&Label::parse_canonical("//:defs.bzl").unwrap(), aspect)
+            .unwrap();
+        let params = [("p".to_string(), value.to_string())].into_iter().collect();
+        r.analyze_with_aspects(&label, &cfg, std::slice::from_ref(&asp), &params)
+    };
+    // `top` declares `p` as a string and the required `base` as an integer: the value cannot be
+    // typed both ways.
+    let e = analyze("top", "4").unwrap_err();
+    assert!(
+        e.contains("aspect parameter 'p' is declared with different types"),
+        "{e}"
+    );
+    // A value the required aspect rejects is an error even though nothing else declares `p`.
+    let e = analyze("bad", "9").unwrap_err();
+    assert!(e.contains("has to be one of"), "{e}");
+}
+
+#[test]
 fn aspect_parameters_use_starlark_integer_and_boolean_syntax() {
     let ws = Ws::new(&[
         (
