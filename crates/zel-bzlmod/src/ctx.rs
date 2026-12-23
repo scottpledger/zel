@@ -3071,7 +3071,7 @@ fn errno_text(e: &std::io::Error) -> String {
 }
 
 /// Start of the private-use block that carries bytes which are not valid UTF-8.
-const RAW_BYTE_BASE: u32 = 0xF700;
+use zel_starlark::eval::builtins::string_methods::RAW_BYTE_BASE;
 
 /// Decodes file bytes for `rctx.read()`. Valid UTF-8 passes through; every byte that is not part of a
 /// valid sequence becomes `U+F700 + byte` so that [`encode_file_string`] restores the exact bytes
