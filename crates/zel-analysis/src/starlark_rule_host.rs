@@ -53,7 +53,9 @@ fn dispatch(
         return r;
     }
     if name == "cc_internal.check_private_api" {
-        return zel_builtins::cc_internal::check_private_api_in(ctx, &pos, &kw);
+        return zel_builtins::cc_internal::check_private_api_in(ctx, &pos, &kw, &|| {
+            st.inputs.resolver.root_module_repo_name().into_iter().collect()
+        });
     }
     zel_builtins::set_artifact_path_resolver(|v| artifact_of(v).map(|a| a.exec_path.path_string().to_string()));
     // Native part of Bazel's builtins (`cc_internal`, `_builtins.internal.*`, DottedVersion).

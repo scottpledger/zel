@@ -638,9 +638,9 @@ xfail	src/test/shell/integration/aspect_test.sh	test_cycle_under_command_line_as
 pass	src/test/shell/integration/aspect_test.sh	test_aspect_required_providers_with_toplevel_aspects
 pass	src/test/shell/integration/aspect_test.sh	test_aspect_required_providers_default_no_required_providers
 # #737: Unexpected regexp 'my_aspect runs on target @@\?//a:target_with_ab_not_advertised' found.
-xfail	src/test/shell/integration/aspect_test.sh	test_aspect_required_providers_flat_set_of_required_providers
+pass	src/test/shell/integration/aspect_test.sh	test_aspect_required_providers_flat_set_of_required_providers
 # #737: Unexpected regexp 'my_aspect runs on target @@\?//a:target_with_ab_not_advertised' found.
-xfail	src/test/shell/integration/aspect_test.sh	test_aspect_required_providers_with_list_of_required_providers_lists
+pass	src/test/shell/integration/aspect_test.sh	test_aspect_required_providers_with_list_of_required_providers_lists
 pass	src/test/shell/integration/aspect_test.sh	test_aspects_propagating_other_aspects
 # #737: Expected regexp 'Aspect 'c' applied on target: @@\?//pkg:x' not found exactly once (found 3 times instead).
 xfail	src/test/shell/integration/aspect_test.sh	test_aspects_propagating_other_aspects_stack_of_required_aspects
