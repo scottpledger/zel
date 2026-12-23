@@ -746,30 +746,35 @@ pub fn parse_json(s: &str) -> Result<Json, String> {
     Ok(v)
 }
 
-const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-
 pub fn base64_encode(data: &[u8]) -> String {
     zel_util::base64_encode(data)
 }
 
+/// Lenient decoder for JSON `bytes` fields: standard alphabet, everything from the first `=` on
+/// ignored, a lone trailing sextet dropped, `None` on any other non-alphabet byte.
 pub fn base64_decode(s: &str) -> Option<Vec<u8>> {
-    let mut out = Vec::new();
-    let mut buf = 0u32;
-    let mut bits = 0;
-    for c in s.bytes() {
-        if c == b'=' {
-            break;
-        }
-        let v = B64.iter().position(|&x| x == c)? as u32;
-        buf = (buf << 6) | v;
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push((buf >> bits) as u8);
-            buf &= (1 << bits) - 1;
-        }
+    use base64::engine::general_purpose::{GeneralPurpose, GeneralPurposeConfig};
+    use base64::Engine as _;
+    const LENIENT: GeneralPurpose = GeneralPurpose::new(
+        &base64::alphabet::STANDARD,
+        GeneralPurposeConfig::new()
+            .with_encode_padding(false)
+            .with_decode_padding_mode(base64::engine::DecodePaddingMode::RequireNone)
+            .with_decode_allow_trailing_bits(true),
+    );
+    let body = s.split('=').next().unwrap_or("").as_bytes();
+    if !body
+        .iter()
+        .all(|c| c.is_ascii_alphanumeric() || *c == b'+' || *c == b'/')
+    {
+        return None;
     }
-    Some(out)
+    let body = if body.len() % 4 == 1 {
+        &body[..body.len() - 1]
+    } else {
+        body
+    };
+    LENIENT.decode(body).ok()
 }
 
 /// protobuf-JSON of a `WorkRequest` (`JsonFormat.printer().omittingInsignificantWhitespace()`,
@@ -3806,6 +3811,48 @@ mod tests {
         assert_eq!(o.max_instances_for("Other"), 6);
         assert_eq!(WorkerOptions::default().max_instances_for("X"), 4);
         assert_eq!(WorkerOptions::default().max_multiplex_instances_for("X"), 8);
+    }
+
+    #[test]
+    fn base64_decode_matches_hand_rolled_reference() {
+        fn reference(s: &str) -> Option<Vec<u8>> {
+            const T: &[u8; 64] =
+                b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            let mut out = Vec::new();
+            let mut buf = 0u32;
+            let mut bits = 0;
+            for c in s.bytes() {
+                if c == b'=' {
+                    break;
+                }
+                let v = T.iter().position(|&x| x == c)? as u32;
+                buf = (buf << 6) | v;
+                bits += 6;
+                if bits >= 8 {
+                    bits -= 8;
+                    out.push((buf >> bits) as u8);
+                    buf &= (1 << bits) - 1;
+                }
+            }
+            Some(out)
+        }
+        let alphabet = ['A', 'Z', 'g', '9', '+', '/', '=', '-', '_', ' ', 'é'];
+        let mut frontier = vec![String::new()];
+        for _ in 0..6 {
+            let mut next = Vec::new();
+            for s in &frontier {
+                for c in alphabet {
+                    let mut t = s.clone();
+                    t.push(c);
+                    next.push(t);
+                }
+            }
+            for s in &next {
+                assert_eq!(base64_decode(s), reference(s), "input {s:?}");
+            }
+            frontier = next;
+        }
+        assert_eq!(base64_decode(""), Some(vec![]));
     }
 
     #[test]
