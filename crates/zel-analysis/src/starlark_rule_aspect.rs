@@ -1326,15 +1326,21 @@ pub fn apply_aspect_cli(
     }
     let def = zel_packages::aspect::aspect_of(aspect_v)
         .ok_or_else(|| format!("expected an aspect, got value of type '{}'", aspect_v.type_name()))?;
+    // `--aspects_parameters` apply to the aspect and to every aspect it requires.
+    let mut path = Vec::new();
+    collect_aspect_path(aspect_v, &mut Vec::new(), &mut Vec::new(), &mut path)?;
     let mut params = BTreeMap::new();
-    for a in &def.attrs {
-        if a.name.starts_with('_') {
-            continue;
-        }
-        if let Some(raw) = raw_params.get(&a.name) {
-            params.insert(a.name.clone(), aspect_param_value(&def.display_id(), a, raw)?);
+    for (_, d) in path.iter().rev() {
+        for a in &d.attrs {
+            if a.name.starts_with('_') || params.contains_key(&a.name) {
+                continue;
+            }
+            if let Some(raw) = raw_params.get(&a.name) {
+                params.insert(a.name.clone(), aspect_param_value(&d.display_id(), a, raw)?);
+            }
         }
     }
+    let _ = def;
     apply_aspect_with_params(inputs, ct, aspect_v, &params)
 }
 

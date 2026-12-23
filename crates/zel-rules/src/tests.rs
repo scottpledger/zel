@@ -2296,6 +2296,46 @@ asp = aspect(
 }
 
 #[test]
+fn command_line_aspect_parameters_reach_required_aspects() {
+    let ws = Ws::new(&[
+        (
+            "defs.bzl",
+            r#"
+BaseInfo = provider(fields = ["p"])
+def _base(target, ctx):
+    return [BaseInfo(p = ctx.attr.p)]
+base = aspect(implementation = _base, attrs = {"p": attr.int(values = [3, 4])})
+def _top(target, ctx):
+    out = ctx.actions.declare_file("result")
+    ctx.actions.write(out, "p=" + str(target[BaseInfo].p))
+    return [OutputGroupInfo(report = depset([out]))]
+top = aspect(implementation = _top, requires = [base])
+def _r(ctx):
+    return []
+r = rule(implementation = _r)
+"#,
+        ),
+        ("BUILD", "load(':defs.bzl', 'r')\nr(name = 'r')\n"),
+    ]);
+    let r = ws.resolver();
+    let asp = r
+        .loader()
+        .load_bzl_export(&Label::parse_canonical("//:defs.bzl").unwrap(), "top")
+        .unwrap();
+    let cfg = BuildConfigurationKey::target("k8", "fastbuild");
+    let label = Label::parse_canonical("//:r").unwrap();
+    // The parameter belongs to the required aspect, not to the one named on the command line.
+    let params = [("p".to_string(), "4".to_string())].into_iter().collect();
+    let ct = r
+        .analyze_with_aspects(&label, &cfg, std::slice::from_ref(&asp), &params)
+        .unwrap();
+    let ActionKind::FileWrite { content, .. } = &ct.typed_actions.last().unwrap().kind else {
+        panic!()
+    };
+    assert_eq!(content.render(), b"p=4");
+}
+
+#[test]
 fn aspect_parameters_use_starlark_integer_and_boolean_syntax() {
     let ws = Ws::new(&[
         (
