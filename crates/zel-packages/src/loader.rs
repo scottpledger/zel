@@ -619,6 +619,15 @@ fn mk_list(v: Vec<Value>) -> Value {
     val
 }
 
+/// A list owned by the evaluating thread's mutability, so it stays mutable during that
+/// evaluation and is frozen with it (`StarlarkList.copyOf(thread.mutability(), ..)`).
+fn mk_mutable_list(v: Vec<Value>, mutability: &Arc<zel_starlark::Mutability>) -> Value {
+    Value::List(Arc::new(Mutex::new(StarlarkList::new_in(
+        v,
+        Arc::clone(mutability),
+    ))))
+}
+
 fn mk_dict(items: Vec<(Value, Value)>) -> Value {
     let val = Value::Dict(Arc::new(Mutex::new(
         StarlarkDict::from_entries(items).unwrap_or_default(),
