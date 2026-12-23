@@ -153,7 +153,7 @@ while IFS=$'\t' read -r expect path func <&3; do
     RUNFILES_DIR="${SRC}" TEST_SRCDIR="${SRC}" TEST_TMPDIR="${tdir}/tmp" \
     TEST_UNDECLARED_OUTPUTS_DIR="${tdir}/undeclared" TEST_WORKSPACE=_main \
     TESTBRIDGE_TEST_ONLY="${func}" PRODUCT_NAME=bazel BASH_ENV="${SRC}/preload.bash" \
-    "${TIMEOUT_CMD[@]}" bash "${SRC}/io_bazel/${path}" </dev/null 2>&1)"
+    ${TIMEOUT_CMD[@]+"${TIMEOUT_CMD[@]}"} bash "${SRC}/io_bazel/${path}" </dev/null 2>&1)"
   rc=$?
   if [[ "${expect}" == xfail ]]; then
     if [[ ${rc} -ne 0 ]]; then echo "XFAIL: ${id}"; xfail=$((xfail + 1))
