@@ -1490,7 +1490,7 @@ mod cc_native_tests {
         let short = declare("_virtual_includes/abc/config.h");
         assert!(short.ends_with("/bin/_virtual_includes/abc/config.h"), "{short}");
         assert!(!short.contains("external/xz+"), "{short}");
-        for bad in ["../x.h", "a/../../x.h", "/abs/x.h"] {
+        for bad in ["../x.h", "a/../../x.h", "/abs/x.h", "C:/abs/x.h", r"C:\abs\x.h"] {
             let v = actions_method(&st, &mut EvalContext::default(), "declare_shareable_artifact", &actions, &[Value::String(bad.into())], &BTreeMap::new());
             assert!(v.is_err(), "{bad} must be rejected");
         }

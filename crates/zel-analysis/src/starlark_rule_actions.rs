@@ -1164,7 +1164,7 @@ fn actions_method(
             // and absolute paths), now that no `external/<repo>/` prefix is prepended to it.
             let frag = PathFragment::create(&path);
             let fs = path_of_frag(&frag);
-            if fs == ".." || fs.starts_with("../") || fs.starts_with('/') {
+            if fs == ".." || fs.starts_with("../") || frag.is_absolute() {
                 return err(format!(
                     "the output artifact '{fs}' contains uplevel references or is absolute for target '{}'",
                     st.label.canonical_form()
