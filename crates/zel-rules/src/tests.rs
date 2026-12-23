@@ -2083,7 +2083,10 @@ def _asp(target, ctx):
 asp = aspect(implementation = _asp, attr_aspects = ["deps"], required_providers = [Marker])
 def _marked(ctx):
     return [Marker()]
-marked = rule(implementation = _marked, attrs = {"deps": attr.label_list()})
+marked = rule(implementation = _marked, attrs = {"deps": attr.label_list()}, provides = [Marker])
+def _unadvertised(ctx):
+    return [Marker()]
+unadvertised = rule(implementation = _unadvertised, attrs = {"deps": attr.label_list()})
 def _plain(ctx):
     return []
 plain = rule(implementation = _plain, attrs = {"deps": attr.label_list()})
@@ -2099,14 +2102,16 @@ top = rule(implementation = _top, attrs = {"deps": attr.label_list(aspects = [as
         ),
         (
             "BUILD",
-            "load(\":defs.bzl\", \"marked\", \"plain\", \"top\")\nmarked(name = \"m\")\nplain(name = \"p\")\ntop(name = \"t\", deps = [\":m\", \":p\"])\n",
+            "load(\":defs.bzl\", \"marked\", \"plain\", \"top\", \"unadvertised\")\nmarked(name = \"m\")\nplain(name = \"p\")\nunadvertised(name = \"u\")\ntop(name = \"t\", deps = [\":m\", \":p\", \":u\"])\n",
         ),
     ]);
     let ct = ws.analyze("//:t").unwrap();
     let ActionKind::FileWrite { content, .. } = &ct.typed_actions[0].kind else {
         panic!()
     };
-    assert_eq!(content.render(), b"True,False");
+    // `required_providers` are matched against the rule class's advertised providers
+    // (`provides`), so a rule that returns `Marker` without advertising it is skipped too.
+    assert_eq!(content.render(), b"True,False,False");
 }
 
 #[test]
