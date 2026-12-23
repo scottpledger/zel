@@ -356,7 +356,7 @@ pub struct PackageLoader {
     /// `exported_toplevels` of `@_builtins//:exports.bzl` (computed on first use).
     builtin_toplevels: Mutex<BuiltinToplevels>,
     /// Parsed `--incompatible_autoload_externally` configuration (or validation error).
-    autoload_symbols: Result<crate::autoload::AutoloadSymbols, String>,
+    autoload_symbols: Result<crate::autoload::AutoloadSymbols, crate::autoload::AutoloadError>,
     /// Lazily loaded autoloaded symbol values from external ruleset repositories.
     autoload_values: Mutex<AutoloadValues>,
     /// Notifies concurrent threads waiting on an in-flight `autoload_values` load.
@@ -752,8 +752,8 @@ impl PackageLoader {
     }
 
     /// Validation error from `--incompatible_autoload_externally`, if any.
-    pub fn autoload_error(&self) -> Option<&str> {
-        self.autoload_symbols.as_ref().err().map(String::as_str)
+    pub fn autoload_error(&self) -> Option<&crate::autoload::AutoloadError> {
+        self.autoload_symbols.as_ref().err()
     }
 
     pub fn config(&self) -> &LoaderConfig {
@@ -2606,7 +2606,7 @@ impl PackageLoader {
     ) -> Result<(), String> {
         let autoloads = match &self.autoload_symbols {
             Ok(a) => a,
-            Err(e) => return Err(e.clone()),
+            Err(e) => return Err(e.to_string()),
         };
         if !autoloads.is_enabled() {
             return Ok(());
