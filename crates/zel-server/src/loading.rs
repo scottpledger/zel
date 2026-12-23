@@ -442,7 +442,7 @@ impl ServerRuntime {
         }
         let (_report, any_changed) = self.skyframe.sync_and_detect_changes(&sig);
         if any_changed {
-            self.invalidate_analysis_cache();
+            self.invalidate_analysis_cache("file changes detected during loading");
         }
         *self.last_sync_option_parts.lock().unwrap() = Some(option_parts.to_vec());
         *synced = Some((seq, sig));
