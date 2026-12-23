@@ -14,3 +14,14 @@ whose SHA-256 is `b3084be02062def7f967f094b57113c246fa2c4bad31f8814ef886fe9ca643
 | --- | --- |
 | launcher.exe | `407db8fc1fd7feb7f66fb3f05415d265dc6187422ccbb5dea301661149cff329` |
 | launcher_maker.exe | `4b4feaa0d320c620ff76a272c0728fe3d7b16db4634dd56a98a570589956fb67` |
+
+## Windows test wrapper and XML writer
+
+`tw.exe` (`//tools/test:test_wrapper`) and `xml.exe` (`//tools/test:xml_writer`) are taken from
+`embedded_tools/tools/test/` of the same release archive. Bazel runs tests on Windows through
+`tw.exe` instead of `test-setup.sh`, and `xml.exe` writes `test.xml` instead of `generate-xml.sh`.
+
+| File | SHA-256 |
+| --- | --- |
+| tw.exe | `1cdfec82c560aebaba119e3e9b1b9418c6469a60b7e389eee051bc67b563573b` |
+| xml.exe | `cba434f827d120fdff965ce37ef791300e53e3d9720bad690d696c5988e255c2` |

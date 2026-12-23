@@ -19,3 +19,14 @@ the Zel binary's target architecture, not the machine doing the compilation.
 No VC runtime DLLs are redistributed by Zel. Install the corresponding
 [Microsoft Visual C++ Redistributable](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist)
 on the execution machine.
+
+## Windows test wrapper and XML writer
+
+`tw.exe` (`//tools/test:test_wrapper`) and `xml.exe` (`//tools/test:xml_writer`) are taken from
+`embedded_tools/tools/test/` of the same release archive. Bazel runs tests on Windows through
+`tw.exe` instead of `test-setup.sh`, and `xml.exe` writes `test.xml` instead of `generate-xml.sh`.
+
+| File | SHA-256 |
+| --- | --- |
+| tw.exe | `d1b5367220f6835f3f10ad1bf66b3088f1c500ac8f679cfa113e167293b10111` |
+| xml.exe | `f24456e5746e0ffb6035624dd0d9e2847faaae4baedc6b5051fbdf4a2e703d32` |
