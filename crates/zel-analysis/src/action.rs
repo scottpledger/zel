@@ -1205,7 +1205,7 @@ impl Action {
                             continue;
                         }
                     }
-                    let art = Artifact {
+                    let art = Artifact::from(crate::ArtifactData {
                         is_source: false,
                         is_tree_artifact: false,
                         root: crate::ArtifactRoot::Bin,
@@ -1223,7 +1223,7 @@ impl Action {
                             .unwrap_or(&path),
                         ),
                         owner_label: self.owner.clone(),
-                    };
+                    });
                     let param_inputs = if spec.has_tree_artifacts() {
                         tree_inputs.clone()
                     } else {

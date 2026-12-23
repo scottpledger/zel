@@ -1785,8 +1785,42 @@ impl ConfigurationTransition {
 }
 
 /// Represents a source or generated file in the action graph, matching `Artifact.java`.
+///
+/// Artifacts are cloned constantly (every action carries its full flattened input list, and
+/// runfiles and depsets hold more), so the data sits behind an `Arc`: cloning is a refcount bump
+/// instead of copying three heap strings per artifact. Reads go through `Deref`; mutation is
+/// copy-on-write through `DerefMut`.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Artifact(std::sync::Arc<ArtifactData>);
+
+impl std::fmt::Debug for Artifact {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(&*self.0, f)
+    }
+}
+
+impl std::ops::Deref for Artifact {
+    type Target = ArtifactData;
+    fn deref(&self) -> &ArtifactData {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for Artifact {
+    fn deref_mut(&mut self) -> &mut ArtifactData {
+        std::sync::Arc::make_mut(&mut self.0)
+    }
+}
+
+impl From<ArtifactData> for Artifact {
+    fn from(d: ArtifactData) -> Self {
+        Self(std::sync::Arc::new(d))
+    }
+}
+
+/// The fields of an [`Artifact`].
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct Artifact {
+pub struct ArtifactData {
     pub is_source: bool,
     pub is_tree_artifact: bool,
     /// Which output root the artifact lives under (`Source` for source files).
@@ -1846,7 +1880,7 @@ impl Artifact {
             };
             (PathFragment::create(repo_rel), exec)
         };
-        Self {
+        Self::from(ArtifactData {
             is_source: true,
             is_tree_artifact: false,
             root: ArtifactRoot::Source,
@@ -1855,7 +1889,7 @@ impl Artifact {
             exec_path,
             root_relative_path,
             owner_label,
-        }
+        })
     }
 
     /// `OutputDirectories.getBinDirectory(repository)`: `bazel-out/<repo>/<mnemonic>/bin`
@@ -1974,7 +2008,7 @@ impl Artifact {
         } else {
             PathFragment::create(&format!("{bin_dir}/{root_relative_path}"))
         };
-        Self {
+        Self::from(ArtifactData {
             is_source: false,
             is_tree_artifact: false,
             root,
@@ -1983,7 +2017,7 @@ impl Artifact {
             exec_path,
             root_relative_path,
             owner_label,
-        }
+        })
     }
 
     /// Base name (`foo.txt` of `a/b/foo.txt`).

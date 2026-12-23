@@ -1311,7 +1311,7 @@ fn actions_method(
             let template = want_file(arg(pos, kw, 1, "template").ok_or_else(|| StarlarkError(format!("{method}() missing argument: template")))?, method, "template")?;
             let name = want_str(arg(pos, kw, 2, "output_file_name").ok_or_else(|| StarlarkError(format!("{method}() missing argument: output_file_name")))?, method, "output_file_name")?;
             let is_volatile = method == "transform_version_file";
-            let status_file = Artifact {
+            let status_file = Artifact::from(crate::ArtifactData {
                 is_source: false,
                 is_tree_artifact: false,
                 root: ArtifactRoot::Bin,
@@ -1328,7 +1328,7 @@ fn actions_method(
                     "stable-status.txt"
                 }),
                 owner_label: st.label.clone(),
-            };
+            });
             let out_v = declare_ext(
                 st,
                 "file",
@@ -3093,7 +3093,7 @@ fn eval_template_ctx_method(
                     "declare_file(): invalid relative filename '{filename}'"
                 ));
             }
-            let a = Artifact {
+            let a = Artifact::from(crate::ArtifactData {
                 is_source: false,
                 is_tree_artifact: false,
                 root: dir.root,
@@ -3101,8 +3101,8 @@ fn eval_template_ctx_method(
                 is_constant_metadata: false,
                 exec_path: dir.exec_path.get_relative_str(&norm),
                 root_relative_path: dir.root_relative_path.get_relative_str(&norm),
-                owner_label: dir.owner_label,
-            };
+                owner_label: dir.owner_label.clone(),
+            });
             st.declared_files
                 .lock()
                 .unwrap()

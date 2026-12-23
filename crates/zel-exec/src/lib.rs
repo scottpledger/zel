@@ -1724,7 +1724,7 @@ fn collect_tree_children(
 ) -> io::Result<()> {
     visit_tree_artifact(fs, base_abs, |rel, ev| {
         if matches!(ev, TreeVisitEvent::File(_)) {
-            let child_art = Artifact {
+            let child_art = Artifact::from(zel_analysis::ArtifactData {
                 is_source: false,
                 is_tree_artifact: false,
                 root: parent_art.root,
@@ -1733,7 +1733,7 @@ fn collect_tree_children(
                 exec_path: parent_art.exec_path.get_relative_str(rel),
                 root_relative_path: parent_art.root_relative_path.get_relative_str(rel),
                 owner_label: owner.clone(),
-            };
+            });
             out.push((rel.to_string(), child_art));
         }
         Ok(())
@@ -5614,7 +5614,7 @@ mod tests {
             argv,
             mnemonic: "CppCompile".into(),
             inputs: inputs.iter().map(|input| input.exec_path.clone()).collect(),
-            tool_inputs: vec![tool.exec_path],
+            tool_inputs: vec![tool.exec_path.clone()],
             ..Default::default()
         };
         prune_scanned_include_inputs(&mut spawn, Some(&reachable));
@@ -6210,7 +6210,7 @@ mod tests {
                 let mut acts = Vec::new();
                 for (rel, in_art) in discovered_children.get("src").into_iter().flatten() {
                     let out_rel = format!("{rel}.out");
-                    let out_art = Artifact {
+                    let out_art = Artifact::from(zel_analysis::ArtifactData {
                         is_source: false,
                         is_tree_artifact: false,
                         root: self.out_dir.root,
@@ -6222,7 +6222,7 @@ mod tests {
                             .root_relative_path
                             .get_relative_str(&out_rel),
                         owner_label: self.owner.clone(),
-                    };
+                    });
                     let env = BTreeMap::from([
                         ("ZEL_SUB_MAPPER_MODE".to_string(), "1".to_string()),
                         ("ZEL_SUB_MAPPER_REL".to_string(), rel.clone()),
