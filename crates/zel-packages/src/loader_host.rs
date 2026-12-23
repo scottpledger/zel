@@ -419,10 +419,8 @@ impl PackageLoader {
                     self.cfg
                         .lookup
                         .resolver
-                        .mapping(&zel_cmdline::RepositoryName::main())
-                        .entries()
-                        .filter(|(a, c)| c.name().is_empty() && !a.is_empty())
-                        .map(|(a, _)| a.clone())
+                        .root_module_repo_name()
+                        .into_iter()
                         .collect()
                 })
                 .map_err(|e| herr(ctx, e.0));

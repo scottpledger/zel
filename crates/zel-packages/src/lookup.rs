@@ -114,6 +114,12 @@ pub trait RepoResolver: Send + Sync {
     fn module_name_and_version(&self, _repo: &RepositoryName) -> Option<(String, String)> {
         None
     }
+    /// The root module's `repo_name` (its `module(repo_name = ...)`, defaulting to its name), the
+    /// only apparent name of the main repository that `BuiltinRestriction` allowlist entries
+    /// match (`moduleRepoName`). `None` without Bzlmod.
+    fn root_module_repo_name(&self) -> Option<String> {
+        None
+    }
     /// Resolves a Bzlmod module (by `module_name` and legacy `repo_name`, e.g. `"protobuf"` /
     /// `"com_google_protobuf"`, `"rules_cc"` / `"rules_cc"`) to its canonical repository name
     /// across the resolved dependency graph (`AutoloadSymbols.getLoadKeys`).

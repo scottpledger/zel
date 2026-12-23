@@ -143,6 +143,12 @@ pub trait DepResolver: Send + Sync {
         Vec::new()
     }
 
+    /// The root module's `repo_name` (`BuiltinRestriction`'s `moduleRepoName`); `None` without
+    /// Bzlmod.
+    fn root_module_repo_name(&self) -> Option<String> {
+        None
+    }
+
     /// Canonical repository names of the packages transitively loaded by the configured target
     /// `label` in `cfg` (deterministic per target, independent of what else was loaded so far).
     fn loaded_package_repos(&self, _label: &Label, _cfg: &BuildConfigurationKey) -> Vec<String> {
