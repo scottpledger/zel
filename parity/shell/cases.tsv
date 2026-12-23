@@ -516,9 +516,13 @@ xfail	src/test/shell/integration/build_event_stream_test.sh	test_action_ids
 # Expected regexp '"name":"foo_outputs"' not found.
 xfail	src/test/shell/integration/build_event_stream_test.sh	test_bep_output_groups
 pass	src/test/shell/integration/build_event_stream_test.sh	test_action_timing_details
+# bazel build failed.
 pass	src/test/shell/integration/build_event_stream_test.sh	test_aspect_artifacts
+# bazel build failed.
 pass	src/test/shell/integration/build_event_stream_test.sh	test_aspect_target_summary
+# Unexpected regexp 'aborted' found.
 pass	src/test/shell/integration/build_event_stream_test.sh	test_aspect_with_failing_target_summary
+# Unexpected regexp 'aborted' found.
 pass	src/test/shell/integration/build_event_stream_test.sh	test_aspect_with_requires_failing_target_summary
 pass	src/test/shell/integration/build_event_stream_test.sh	test_failing_aspect
 # Expected regexp '^completed ' not found exactly once (found 0 times instead).
@@ -656,13 +660,13 @@ pass	src/test/shell/integration/aspect_test.sh	test_aspect_requires_aspect_no_pr
 # #737: Expected regexp 'aspect_b run on target t4' not found.
 xfail	src/test/shell/integration/aspect_test.sh	test_aspect_requires_aspect_no_providers_duplicates_2
 # #736: ERROR: <path> Aspect parameter attribute 'p1' has a bad default value: has to be one of 'p1_v1', 'p1_v2' inste
-xfail	src/test/shell/integration/aspect_test.sh	test_top_level_aspects_parameters
+pass	src/test/shell/integration/aspect_test.sh	test_top_level_aspects_parameters
 # #736: ERROR: <path> Aspect parameter attribute 'p' has a bad default value: has to be one of 'p_v1', 'p_v2' instead 
-xfail	src/test/shell/integration/aspect_test.sh	test_top_level_aspects_parameters_with_same_aspect_propagated_from_rule
+pass	src/test/shell/integration/aspect_test.sh	test_top_level_aspects_parameters_with_same_aspect_propagated_from_rule
 # #736: ERROR: <path> Aspect parameter attribute 'p' has a bad default value: has to be one of 'p_v1', 'p_v2' instead 
-xfail	src/test/shell/integration/aspect_test.sh	test_top_level_aspects_parameters_invalid_multiple_param_values
+pass	src/test/shell/integration/aspect_test.sh	test_top_level_aspects_parameters_invalid_multiple_param_values
 # #736: ERROR: invalid value 'val' for aspect parameter 'p' (type int)
-xfail	src/test/shell/integration/aspect_test.sh	test_int_top_level_aspects_parameters_invalid_value
+pass	src/test/shell/integration/aspect_test.sh	test_int_top_level_aspects_parameters_invalid_value
 # #737: ERROR: <path> in //test:defs.bzl%aspect_b aspect on r1 rule //test:t3: aspect parameter 'p' is mandatory but h
 xfail	src/test/shell/integration/aspect_test.sh	test_aspect_runs_once_with_diff_order_in_base_aspects
 pass	src/test/shell/integration/aspect_test.sh	test_aspect_on_target_with_exec_gp
@@ -683,10 +687,13 @@ pass	src/test/shell/integration/aspect_test.sh	test_aspect_in_non_existent_overr
 pass	src/test/shell/integration/aspect_test.sh	test_exec_aspect
 # #737: ERROR: <path> in //test:defs.bzl%my_aspect aspect on dep_rule rule //test:bad_dep: 
 xfail	src/test/shell/integration/aspect_test.sh	test_failing_exec_aspect_plus_allow_list
+# #738: Expected regexp 'objects,.*bytes retained' not found.
 pass	src/test/shell/integration/dump_test.sh	test_memory_summary
 # #738: Expected regexp '"net.starlark.java.eval.Module": 1' not found.
 xfail	src/test/shell/integration/dump_test.sh	test_memory_shallow
+# #738: Expected regexp '"PACKAGE:a":' not found.
 pass	src/test/shell/integration/dump_test.sh	test_memory_full
+# #738: Expected regexp 'Needle reached by path:' not found.
 pass	src/test/shell/integration/dump_test.sh	test_memory_needle
 # #738: Expected regexp '^.*InputFileConfiguredTarget\": 2' not found.
 xfail	src/test/shell/integration/dump_test.sh	test_memory_transitive

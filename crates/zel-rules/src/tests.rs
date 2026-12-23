@@ -2110,6 +2110,38 @@ top = rule(implementation = _top, attrs = {"deps": attr.label_list(aspects = [as
 }
 
 #[test]
+fn omitted_values_parameter_without_default_is_a_missing_mandatory_attribute() {
+    let ws = Ws::new(&[
+        (
+            "defs.bzl",
+            r#"
+def _asp(target, ctx):
+    return []
+asp = aspect(
+    implementation = _asp,
+    attrs = {"suffix": attr.string(values = ["txt", "log"])},
+)
+"#,
+        ),
+        ("BUILD", "filegroup(name = \"fg\")\n"),
+    ]);
+    let r = ws.resolver();
+    let asp = r
+        .loader()
+        .load_bzl_export(&Label::parse_canonical("//:defs.bzl").unwrap(), "asp")
+        .unwrap();
+    let cfg = BuildConfigurationKey::target("k8", "fastbuild");
+    let l = Label::parse_canonical("//:fg").unwrap();
+    let e = r
+        .analyze_with_aspects(&l, &cfg, std::slice::from_ref(&asp), &Default::default())
+        .unwrap_err();
+    assert!(
+        e.contains("Missing mandatory attribute 'suffix' for aspect '//:defs.bzl%asp'."),
+        "{e}"
+    );
+}
+
+#[test]
 fn top_level_aspect_with_actions_output_groups_and_parameters() {
     let ws = Ws::new(&[
         (
@@ -2438,6 +2470,25 @@ p = rule(implementation = _p)
     ]);
     let e = ws.analyze("//:nothing").unwrap_err();
     assert!(e.contains("Aspect parameter attribute 'x' must have type 'bool', 'int' or 'string' and use the 'values' restriction."), "{e}");
+    // The implicit defaults ("", 0) of `attr.string` / `attr.int` are not checked against `values`
+    // (`hasDefault` in `StarlarkRuleClassFunctions.aspect`); an explicit default still is.
+    let ws = Ws::new(&[
+        (
+            "defs.bzl",
+            "def _a(target, ctx):\n    return []\nok = aspect(implementation = _a, attrs = {\"s\": attr.string(values = [\"a\", \"b\"]), \"i\": attr.int(values = [3, 4])})\n",
+        ),
+        ("BUILD", "load(':defs.bzl', 'ok')\nfilegroup(name = 'nothing')\n"),
+    ]);
+    ws.analyze("//:nothing").unwrap();
+    let ws = Ws::new(&[
+        (
+            "defs.bzl",
+            "def _a(target, ctx):\n    return []\nbad = aspect(implementation = _a, attrs = {\"s\": attr.string(default = \"c\", values = [\"a\", \"b\"])})\n",
+        ),
+        ("BUILD", "load(':defs.bzl', 'bad')\n"),
+    ]);
+    let e = ws.analyze("//:nothing").unwrap_err();
+    assert!(e.contains("Aspect parameter attribute 's' has a bad default value: has to be one of 'a', 'b' instead of 'c'"), "{e}");
     let ws = Ws::new(&[
         ("defs.bzl", "P = provider()\ndef _a(target, ctx):\n    return []\nbad = aspect(implementation = _a, apply_to_generating_rules = True, required_providers = [P])\n"),
         ("BUILD", "load(':defs.bzl', 'bad')\n"),
