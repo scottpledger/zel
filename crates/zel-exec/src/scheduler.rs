@@ -255,6 +255,15 @@ impl<A: Borrow<ActionAnalysisMetadata> + Clone> ActionSubmitter<'_, A> {
         }
     }
 
+    /// Stops scheduling new actions, as after a failure without `--keep_going`: running actions
+    /// finish, everything queued or submitted later stays `NotRun`. Has no effect on a
+    /// `--keep_going` schedule, which keeps running independent actions.
+    pub fn stop(&self) {
+        let mut st = self.state.lock().unwrap();
+        st.stop = true;
+        self.cv.notify_all();
+    }
+
     /// True once the build stopped scheduling new actions (a failure without `--keep_going`).
     pub fn stopped(&self) -> bool {
         let st = self.state.lock().unwrap();
@@ -1745,6 +1754,27 @@ mod tests {
             .iter()
             .all(|a| a.state == ActionState::Succeeded));
         assert!(res.cycle.is_none());
+    }
+
+    #[test]
+    fn streaming_stop_leaves_later_submissions_unrun() {
+        let r = root("stream-stop");
+        let a = sh(
+            "echo a > bazel-out/k8-fastbuild/bin/pkg/s.out",
+            vec![],
+            vec![out("bazel-out/k8-fastbuild/bin/pkg/s.out")],
+        );
+        let path =
+            std::path::Path::new(r.path_string()).join("bazel-out/k8-fastbuild/bin/pkg/s.out");
+        let res = stream(&r, 2, false, |sub| {
+            sub.release();
+            sub.stop();
+            assert!(sub.stopped());
+            sub.submit(vec![std::sync::Arc::new(a)]);
+        });
+        assert_eq!(res.actions[0].state, ActionState::NotRun);
+        assert!(!path.exists());
+        assert!(res.cycle.is_none(), "{:?}", res.cycle);
     }
 
     #[test]
