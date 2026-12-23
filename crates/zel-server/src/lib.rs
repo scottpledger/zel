@@ -704,6 +704,19 @@ impl ServerRuntime {
             || std::env::var("ZEL_EXPLAIN_ANALYSIS_REUSE").is_ok_and(|v| on(&v))
     }
 
+    /// Records that `last_resolver` reflects the current state generation, which also absorbs
+    /// the invalidation reasons recorded so far.
+    pub(crate) fn mark_resolver_current(&self) {
+        self.last_resolver_gen.store(
+            self.state_generation.load(Ordering::SeqCst),
+            Ordering::SeqCst,
+        );
+        self.analysis_invalidation_reasons
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+    }
+
     pub(crate) fn bump_state_generation(&self, reason: &'static str) {
         self.state_generation.fetch_add(1, Ordering::SeqCst);
         self.analysis_invalidation_reasons
@@ -2955,10 +2968,7 @@ impl ServerRuntime {
             }
         };
         *self.last_resolver.lock().unwrap() = Some(analysis.resolver.clone());
-        self.last_resolver_gen.store(
-            self.state_generation.load(Ordering::SeqCst),
-            Ordering::SeqCst,
-        );
+        self.mark_resolver_current();
         if analysis.dump_frontier_manifest_only {
             for line in &analysis.frontier_manifest {
                 writeln_bytes(stdout, line);

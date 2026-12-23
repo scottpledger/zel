@@ -484,11 +484,13 @@ impl ServerRuntime {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut result = Ok(());
         let mut cache_discarded = false;
+        let mut discard_reason = "configuration change discarded analysis cache";
         let mut env_changed = false;
         if let Some(prev) = guard.as_ref() {
             if prev.was_discarded {
                 zel_analysis::reset_registered_configurations();
                 cache_discarded = true;
+                discard_reason = "--discard_analysis_cache used in the previous build";
                 writeln_bytes(stderr, "WARNING: --discard_analysis_cache was used in the previous build, discarding analysis cache.");
             } else {
                 let mut relevant: Vec<String> = Vec::new();
@@ -541,7 +543,7 @@ impl ServerRuntime {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if cache_discarded {
-                self.bump_state_generation("configuration change discarded analysis cache");
+                self.bump_state_generation(discard_reason);
                 // The discarded configured targets no longer count towards `dump --rules`.
                 self.rule_action_counts
                     .lock()
@@ -1154,10 +1156,6 @@ impl ServerRuntime {
             miss_reason = Some(reasons.join(", "));
             TargetResolver::new(loader.clone(), acfg)
         };
-        self.analysis_invalidation_reasons
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clear();
         if self.explain_analysis_reuse() {
             let msg = match &miss_reason {
                 None => "INFO: Analysis reuse: reusing the previous analysis state".to_string(),
