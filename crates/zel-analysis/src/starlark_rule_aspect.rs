@@ -5,7 +5,11 @@
 //
 // Mirrors `AspectContext`, `AspectResolutionHelpers`, `ConfiguredAspect`, `MergedConfiguredTarget`.
 
-fn validate_aspect_allowed_value(attr: &Attribute, v: &AttrValue) -> Result<(), String> {
+fn validate_aspect_allowed_value(
+    attr: &Attribute,
+    v: &AttrValue,
+    aspect: Option<&str>,
+) -> Result<(), String> {
     let Some(allowed) = &attr.allowed_values else {
         return Ok(());
     };
@@ -17,8 +21,10 @@ fn validate_aspect_allowed_value(attr: &Attribute, v: &AttrValue) -> Result<(), 
         _ => return Ok(()),
     };
     if !allowed.contains(&rendered) {
+        // `StarlarkDefinedAspect.extractTopLevelParameters` prefixes the aspect name.
+        let prefix = aspect.map(|a| format!("{a}: ")).unwrap_or_default();
         return Err(format!(
-            "invalid value in '{}' attribute: has to be one of {} instead of '{rendered}'",
+            "{prefix}invalid value in '{}' attribute: has to be one of {} instead of '{rendered}'",
             attr.name,
             allowed
                 .iter()
@@ -30,13 +36,18 @@ fn validate_aspect_allowed_value(attr: &Attribute, v: &AttrValue) -> Result<(), 
     Ok(())
 }
 
-/// Converts a `--aspects_parameters` style string into the value of aspect attribute `attr`.
-fn aspect_param_value(attr: &Attribute, raw: &str) -> Result<AttrValue, String> {
+/// Converts a `--aspects_parameters` style string into the value of attribute `attr` of the
+/// top-level aspect `aspect` (`StarlarkDefinedAspect.extractTopLevelParameters`).
+fn aspect_param_value(aspect: &str, attr: &Attribute, raw: &str) -> Result<AttrValue, String> {
     let bad = || {
         format!(
-            "invalid value '{raw}' for aspect parameter '{}' (type {})",
+            "{aspect}: expected value of type '{}' for attribute '{}' but got '{raw}'",
+            match attr.ty {
+                AttrType::Int => "int",
+                AttrType::Bool => "bool",
+                _ => attr.ty.name(),
+            },
             attr.name,
-            attr.ty.name()
         )
     };
     let v = match attr.ty {
@@ -61,7 +72,7 @@ fn aspect_param_value(attr: &Attribute, raw: &str) -> Result<AttrValue, String> 
         AttrType::Bool => AttrValue::Bool(parse_bazel_bool(raw).ok_or_else(bad)?),
         _ => return Err(bad()),
     };
-    validate_aspect_allowed_value(attr, &v)?;
+    validate_aspect_allowed_value(attr, &v, Some(aspect))?;
     Ok(v)
 }
 
@@ -767,9 +778,27 @@ fn apply_aspect_path(
                 .get(&a.name)
                 .cloned()
                 .or_else(|| a.default.clone());
+            // A parameter without an explicit default (the implicit "" / 0 / false of
+            // `attr.string` / `attr.int` / `attr.bool`) is required
+            // (`requiredParams` in `StarlarkRuleClassFunctions.aspect`): when it is omitted and
+            // the implicit value is not one of its `values`, report it as missing rather than as
+            // an invalid value.
+            let implicit_default = matches!(&v, Some(AttrValue::Str(s)) if s.is_empty())
+                || matches!(&v, Some(AttrValue::Int(0)));
+            if !params.contains_key(&a.name)
+                && implicit_default
+                && v.as_ref()
+                    .is_some_and(|v| validate_aspect_allowed_value(a, v, None).is_err())
+            {
+                return Err(wrap(format!(
+                    "Missing mandatory attribute '{}' for aspect '{}'.",
+                    a.name,
+                    def.display_id()
+                )));
+            }
             match v {
                 Some(v) => {
-                    validate_aspect_allowed_value(a, &v).map_err(wrap)?;
+                    validate_aspect_allowed_value(a, &v, None).map_err(wrap)?;
                     arule.extra.attr_values.insert(a.name.clone(), v);
                 }
                 None => {
@@ -1202,7 +1231,7 @@ pub fn apply_aspect_cli(
             continue;
         }
         if let Some(raw) = raw_params.get(&a.name) {
-            params.insert(a.name.clone(), aspect_param_value(a, raw)?);
+            params.insert(a.name.clone(), aspect_param_value(&def.display_id(), a, raw)?);
         }
     }
     apply_aspect_with_params(inputs, ct, aspect_v, &params)
@@ -1211,6 +1240,30 @@ pub fn apply_aspect_cli(
 #[cfg(test)]
 mod aspect_matching_tests {
     use super::aspect_attr_matches;
+
+    #[test]
+    fn top_level_aspect_parameter_errors_name_the_aspect() {
+        use super::aspect_param_value;
+        use zel_packages::attr::{AttrType, Attribute};
+        let aspect = "//test:defs.bzl%aspect_a";
+        let int = Attribute::new("p", AttrType::Int);
+        assert_eq!(
+            aspect_param_value(aspect, &int, "val").unwrap_err(),
+            "//test:defs.bzl%aspect_a: expected value of type 'int' for attribute 'p' but got 'val'"
+        );
+        let boolean = Attribute::new("b", AttrType::Bool);
+        assert_eq!(
+            aspect_param_value(aspect, &boolean, "x").unwrap_err(),
+            "//test:defs.bzl%aspect_a: expected value of type 'bool' for attribute 'b' but got 'x'"
+        );
+        let mut restricted = Attribute::new("s", AttrType::String);
+        restricted.allowed_values = Some(vec!["a".into(), "b".into()]);
+        assert!(aspect_param_value(aspect, &restricted, "a").is_ok());
+        assert_eq!(
+            aspect_param_value(aspect, &restricted, "c").unwrap_err(),
+            "//test:defs.bzl%aspect_a: invalid value in 's' attribute: has to be one of 'a', 'b' instead of 'c'"
+        );
+    }
 
     #[test]
     fn implicit_attribute_names_match_aspect_names() {
