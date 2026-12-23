@@ -145,13 +145,12 @@ pub struct ActionConfig {
 }
 
 /// A string with `%{var}` references (`StringChunk`s).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Chunk {
     Literal(String),
     Var(String),
-    /// `%{path:<exec path>}` (`RelativePathChunk`, Bazel 9.1+): a relative Unix-style exec path
-    /// that is emitted as written (path mapping is not applied).
-    RelativePath(String),
+    /// `%{path:<exec path>}`: a literal relative exec path (Bazel's `RelativePathChunk`).
+    Path(String),
 }
 
 /// `CcToolchainFeatures`.
@@ -186,6 +185,22 @@ pub struct FeatureConfiguration {
 // ---------------------------------------------------------------------------------------------
 // Parsing
 
+/// Mirrors `PathFragment.createForOs(path, OS.LINUX)` normalization: drops empty and `.` segments
+/// (repeated or trailing slashes), and collapses `a/..`; leading `..` segments are kept.
+fn normalize_exec_path(path: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in path.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." if parts.last().is_some_and(|l| *l != "..") => {
+                parts.pop();
+            }
+            other => parts.push(other),
+        }
+    }
+    parts.join("/")
+}
+
 pub fn parse_chunks(s: &str) -> Res<Vec<Chunk>> {
     let mut out = Vec::new();
     let mut lit = String::new();
@@ -216,15 +231,17 @@ pub fn parse_chunks(s: &str) -> Res<Vec<Chunk>> {
                     if let Some(path) = name.strip_prefix("path:") {
                         if path.is_empty() {
                             return err(format!(
-                                "Invalid toolchain configuration: expected path after 'path:' in '{s}'"
+                                "Invalid toolchain configuration: expected path after 'path:' at position {} while parsing a flag containing '{s}'",
+                                i + 2
                             ));
                         }
                         if path.starts_with('/') {
                             return err(format!(
-                                "Invalid toolchain configuration: expected relative Unix-style path after 'path:' in '{s}'"
+                                "Invalid toolchain configuration: expected relative Unix-style path after 'path:' at position {} while parsing a flag containing '{s}'",
+                                i + 2
                             ));
                         }
-                        out.push(Chunk::RelativePath(path.to_string()));
+                        out.push(Chunk::Path(normalize_exec_path(path)));
                     } else {
                         out.push(Chunk::Var(name));
                     }
@@ -1102,7 +1119,7 @@ impl Scope<'_> {
             match c {
                 Chunk::Literal(l) => s.push_str(l),
                 Chunk::Var(v) => s.push_str(&string_value(v, &self.get(v, path_of)?)?),
-                Chunk::RelativePath(p) => s.push_str(p),
+                Chunk::Path(p) => s.push_str(p),
             }
         }
         Ok(s)
@@ -1458,15 +1475,25 @@ mod tests {
     }
 
     #[test]
-    fn path_patterns_are_literal_exec_paths() {
-        // Bazel 9.1+ `StringValueParser`: `%{path:<relative path>}` is a `RelativePathChunk`, not
-        // a variable reference (apple_support's layering_check flag uses it).
-        let chunks = parse_chunks("-fmodule-map-file=%{path:bazel-out/bin/a.modulemap}").unwrap();
-        assert!(matches!(
-            chunks.as_slice(),
-            [Chunk::Literal(l), Chunk::RelativePath(p)]
-                if l == "-fmodule-map-file=" && p == "bazel-out/bin/a.modulemap"
-        ));
+    fn parses_path_chunks_as_literal_exec_paths() {
+        let chunks = parse_chunks("-f=%{path:bazel-out/bin/x.modulemap}:%{v}").unwrap();
+        assert_eq!(
+            chunks,
+            vec![
+                Chunk::Literal("-f=".into()),
+                Chunk::Path("bazel-out/bin/x.modulemap".into()),
+                Chunk::Literal(":".into()),
+                Chunk::Var("v".into()),
+            ]
+        );
+        assert_eq!(
+            parse_chunks("%{path:a//./b/../c/}").unwrap(),
+            vec![Chunk::Path("a/c".into())]
+        );
+        assert_eq!(
+            parse_chunks("%{path:../x}").unwrap(),
+            vec![Chunk::Path("../x".into())]
+        );
         assert!(parse_chunks("%{path:}")
             .unwrap_err()
             .0

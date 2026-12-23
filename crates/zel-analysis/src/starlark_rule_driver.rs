@@ -1272,6 +1272,12 @@ pub fn analyze_starlark_rule(
         executable_struct: Value::Struct(Arc::new(StructValue::new(exe_fields))),
         outputs_struct: Value::Struct(Arc::new(StructValue::new(outputs_fields))),
         predeclared,
+        label_list_attrs: rc
+            .attrs
+            .iter()
+            .filter(|(_, a)| matches!(a.ty, AttrType::LabelList))
+            .map(|(n, _)| n.clone())
+            .collect(),
         default_executable,
         default_executable_accessed: Mutex::new(false),
         actions: Mutex::new(Vec::new()),

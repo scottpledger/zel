@@ -1717,6 +1717,7 @@ mod java_compile_lowering_tests {
             executable_struct: empty_struct.clone(),
             outputs_struct: empty_struct,
             predeclared: Vec::new(),
+            label_list_attrs: BTreeSet::new(),
             default_executable: None,
             default_executable_accessed: Mutex::new(false),
             actions: Mutex::new(Vec::new()),
