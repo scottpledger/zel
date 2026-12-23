@@ -276,6 +276,8 @@ pub(crate) trait RootAnalysisHook {
 enum ExecutorMsg {
     Submit(Vec<Arc<ActionAnalysisMetadata>>),
     Release,
+    /// The build is over: running actions finish, nothing queued starts.
+    Stop,
 }
 
 /// Runs the streaming scheduler on its own thread so actions execute while the calling thread
@@ -313,6 +315,7 @@ impl StreamingExecutor {
                             match msg {
                                 ExecutorMsg::Submit(actions) => submitter.submit(actions),
                                 ExecutorMsg::Release => submitter.release(),
+                                ExecutorMsg::Stop => submitter.stop(),
                             }
                         }
                     },
@@ -338,6 +341,11 @@ impl StreamingExecutor {
 
     pub(crate) fn release(&self) {
         self.send(ExecutorMsg::Release);
+    }
+
+    /// Stops starting new actions (only effective without `--keep_going`).
+    pub(crate) fn stop(&self) {
+        self.send(ExecutorMsg::Stop);
     }
 
     /// Lets everything held back run, waits for all submitted actions and returns the schedule.
@@ -468,6 +476,11 @@ impl<'a> StreamingSession<'a> {
     /// sequential flow.
     pub(crate) fn abandon(&mut self) {
         if let Some(executor) = self.executor.take() {
+            // The results are dropped: without `--keep_going` the build ends here, so actions
+            // that have not started yet need not run (Bazel interrupts the execution too).
+            if !self.parsed.keep_going {
+                executor.stop();
+            }
             let _ = executor.finish();
         }
         self.reporter.discard_deferred_action_events();

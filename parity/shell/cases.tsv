@@ -653,7 +653,7 @@ xfail	src/test/shell/integration/aspect_test.sh	test_aspect_has_access_to_aspect
 xfail	src/test/shell/integration/aspect_test.sh	test_aspect_has_access_to_aspect_hints_attribute_in_starlark_rules
 pass	src/test/shell/integration/aspect_test.sh	test_aspect_requires_aspect_no_providers_duplicates
 # #737: Expected regexp 'aspect_b run on target t4' not found.
-xfail	src/test/shell/integration/aspect_test.sh	test_aspect_requires_aspect_no_providers_duplicates_2
+pass	src/test/shell/integration/aspect_test.sh	test_aspect_requires_aspect_no_providers_duplicates_2
 # #736: ERROR: <path> Aspect parameter attribute 'p1' has a bad default value: has to be one of 'p1_v1', 'p1_v2' inste
 pass	src/test/shell/integration/aspect_test.sh	test_top_level_aspects_parameters
 # #736: ERROR: <path> Aspect parameter attribute 'p' has a bad default value: has to be one of 'p_v1', 'p_v2' instead 
