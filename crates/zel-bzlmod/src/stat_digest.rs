@@ -84,7 +84,10 @@ fn stat_of(md: &std::fs::Metadata) -> Stat {
 /// the file matches a digest taken earlier in this process.
 pub fn sha256_file(path: &Path) -> std::io::Result<String> {
     let before = stat_of(&std::fs::metadata(path)?);
-    if before.mtime_ns != 0 {
+    // Without ctime and inode (non-Unix) size and mtime alone cannot rule out a same-size rewrite
+    // that preserves mtime, so only Unix trusts the cache.
+    let trusted = cfg!(unix) && before.mtime_ns != 0;
+    if trusted {
         let guard = cache().lock().unwrap();
         if let Some(e) = guard.get(path) {
             if e.stat == before && e.observed_ns.saturating_sub(before.mtime_ns) >= RACY_WINDOW_NS {
@@ -96,7 +99,7 @@ pub fn sha256_file(path: &Path) -> std::io::Result<String> {
     let bytes = std::fs::read(path)?;
     let digest = crate::hash::sha256_hex(&bytes);
     // Only remember the digest if the file did not change while it was being read.
-    if before.mtime_ns != 0
+    if trusted
         && std::fs::metadata(path)
             .map(|m| stat_of(&m) == before)
             .unwrap_or(false)
@@ -146,7 +149,7 @@ mod tests {
         assert_eq!(d2, crate::hash::sha256_hex(b"two"));
         // Unchanged file is served from the cache.
         assert_eq!(sha256_file(&f).unwrap(), d2);
-        assert!(cache().lock().unwrap().contains_key(&f));
+        assert_eq!(cache().lock().unwrap().contains_key(&f), cfg!(unix));
         assert!(sha256_file(&dir.join("missing")).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
