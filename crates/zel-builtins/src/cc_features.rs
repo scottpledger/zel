@@ -149,6 +149,9 @@ pub struct ActionConfig {
 pub enum Chunk {
     Literal(String),
     Var(String),
+    /// `%{path:<exec path>}` (`RelativePathChunk`, Bazel 9.1+): a relative Unix-style exec path
+    /// that is emitted as written (path mapping is not applied).
+    RelativePath(String),
 }
 
 /// `CcToolchainFeatures`.
@@ -210,7 +213,21 @@ pub fn parse_chunks(s: &str) -> Res<Vec<Chunk>> {
                             "Invalid toolchain configuration: empty variable name in '{s}'"
                         ));
                     }
-                    out.push(Chunk::Var(name));
+                    if let Some(path) = name.strip_prefix("path:") {
+                        if path.is_empty() {
+                            return err(format!(
+                                "Invalid toolchain configuration: expected path after 'path:' in '{s}'"
+                            ));
+                        }
+                        if path.starts_with('/') {
+                            return err(format!(
+                                "Invalid toolchain configuration: expected relative Unix-style path after 'path:' in '{s}'"
+                            ));
+                        }
+                        out.push(Chunk::RelativePath(path.to_string()));
+                    } else {
+                        out.push(Chunk::Var(name));
+                    }
                     i += 2 + end + 1;
                 }
                 _ => {
@@ -1085,6 +1102,7 @@ impl Scope<'_> {
             match c {
                 Chunk::Literal(l) => s.push_str(l),
                 Chunk::Var(v) => s.push_str(&string_value(v, &self.get(v, path_of)?)?),
+                Chunk::RelativePath(p) => s.push_str(p),
             }
         }
         Ok(s)
@@ -1437,6 +1455,26 @@ mod tests {
 
     fn mk_list(items: Vec<Value>) -> Value {
         Value::List(Arc::new(Mutex::new(StarlarkList::new(items))))
+    }
+
+    #[test]
+    fn path_patterns_are_literal_exec_paths() {
+        // Bazel 9.1+ `StringValueParser`: `%{path:<relative path>}` is a `RelativePathChunk`, not
+        // a variable reference (apple_support's layering_check flag uses it).
+        let chunks = parse_chunks("-fmodule-map-file=%{path:bazel-out/bin/a.modulemap}").unwrap();
+        assert!(matches!(
+            chunks.as_slice(),
+            [Chunk::Literal(l), Chunk::RelativePath(p)]
+                if l == "-fmodule-map-file=" && p == "bazel-out/bin/a.modulemap"
+        ));
+        assert!(parse_chunks("%{path:}")
+            .unwrap_err()
+            .0
+            .contains("expected path after 'path:'"));
+        assert!(parse_chunks("%{path:/abs}")
+            .unwrap_err()
+            .0
+            .contains("expected relative Unix-style path"));
     }
 
     #[test]
