@@ -194,6 +194,7 @@ pass	src/test/shell/integration/aquery_test.sh	test_aquery_include_template_subs
 pass	src/test/shell/integration/aquery_test.sh	test_aquery_include_template_substitution_for_template_expand_action
 pass	src/test/shell/integration/aquery_test.sh	test_aquery_multiple_expand_templates
 pass	src/test/shell/integration/aquery_test.sh	test_starlark_action_with_reqs_has_deterministic_action_key
+# #742: aquery text output omits the ExecutionInfo line for exec_properties
 pass	src/test/shell/integration/aquery_test.sh	test_execution_info
 pass	src/test/shell/integration/aquery_test.sh	test_unicode_text
 pass	src/test/shell/integration/aquery_test.sh	test_file_write
@@ -439,8 +440,7 @@ pass	src/test/shell/integration/sandboxing_test.sh	test_sandbox_local_used_with_
 xfail	src/test/shell/integration/sandboxing_test.sh	test_sandbox_base_top_is_removed
 pass	src/test/shell/integration/sandboxing_test.sh	test_sandbox_old_contents_not_reused_in_consecutive_builds
 pass	src/test/shell/integration/sandboxing_test.sh	test_sandbox_hardening_with_cgroups_v1
-# #743: linux-sandbox is not registered on the CI runner
-xfail	src/test/shell/integration/sandboxing_test.sh	test_sandbox_hardening_with_cgroups_v2
+pass	src/test/shell/integration/sandboxing_test.sh	test_sandbox_hardening_with_cgroups_v2
 pass	src/test/shell/integration/sandboxing_test.sh	test_sandboxed_genrule
 pass	src/test/shell/integration/sandboxing_test.sh	test_sandboxed_genrule_with_tools
 pass	src/test/shell/integration/sandboxing_test.sh	test_sandbox_relative_symlink_in_inputs
@@ -453,16 +453,14 @@ pass	src/test/shell/integration/sandboxing_test.sh	test_sandbox_undeclared_deps_
 xfail	src/test/shell/integration/sandboxing_test.sh	test_sandbox_undeclared_deps_starlark
 pass	src/test/shell/integration/sandboxing_test.sh	test_sandbox_undeclared_deps_starlark_with_local_tag
 pass	src/test/shell/integration/sandboxing_test.sh	test_sandbox_cyclic_symlink_in_inputs
-# #743: linux-sandbox is not registered on the CI runner
-xfail	src/test/shell/integration/sandboxing_test.sh	test_requires_root
+pass	src/test/shell/integration/sandboxing_test.sh	test_requires_root
 pass	src/test/shell/integration/sandboxing_test.sh	test_sandbox_proc_self
 # build should have failed.
 xfail	src/test/shell/integration/sandboxing_test.sh	test_succeeding_action_with_ioexception_while_copying_outputs_throws_correct_exception
 # ERROR: <path> Executing genrule //:test failed: (Exit 1): bash failed: error executing Genrule command (from g
 xfail	src/test/shell/integration/sandboxing_test.sh	test_failing_action_with_ioexception_while_copying_outputs_throws_correct_exception
 pass	src/test/shell/integration/sandboxing_test.sh	test_read_non_hermetic_tmp
-# #743: linux-sandbox is not registered on the CI runner (hermetic /tmp)
-xfail	src/test/shell/integration/sandboxing_test.sh	test_read_hermetic_tmp
+pass	src/test/shell/integration/sandboxing_test.sh	test_read_hermetic_tmp
 pass	src/test/shell/integration/sandboxing_test.sh	test_read_hermetic_tmp_user_override
 pass	src/test/shell/integration/sandboxing_test.sh	test_write_non_hermetic_tmp
 pass	src/test/shell/integration/sandboxing_test.sh	test_write_hermetic_tmp
