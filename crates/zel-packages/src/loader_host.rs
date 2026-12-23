@@ -1479,7 +1479,7 @@ impl PackageLoader {
                 ));
             }
             let spec = PackageSpec::parse(&mapping, owner.repository(), raw)
-                .map_err(|e| herr(ctx, e))?;
+                .map_err(|e| herr(ctx, e.to_string()))?;
             if matches!(spec, PackageSpec::Negative(_)) {
                 return Err(herr(
                     ctx,
