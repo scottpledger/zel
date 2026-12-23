@@ -20,7 +20,7 @@ volatile ones `max_idle_secs`, `connect_timeout_secs`, `local_startup_timeout_se
 | `delete_output_base_on_shutdown` | Daemon removes the output base on exit. |
 | `ignore_all_rc_files`, `system_rc`, `workspace_rc`, `home_rc`, `bazelrc` | Client rc discovery (`zel-options::rc`). |
 | `unlimit_coredumps` | Daemon: `setrlimit(RLIMIT_CORE, ∞)`. |
-| `write_command_log` | Server: `command.log` is only written when enabled (`clean` never writes it). |
+| `write_command_log` | Ignored (as in Bazel). `command.log` is written only for commands run with the `--write_command_log` command option (default off); every command deletes the previous log first, and `clean` never writes it. |
 | `windows_enable_symlinks` | Windows only: n/a on Unix. |
 | `experimental_remote_repo_contents_cache` | Not implemented (accepted; restart-relevant). |
 | `experimental_run_in_user_cgroup`, `experimental_cgroup_parent` | Linux cgroups: not implemented (accepted; restart-relevant). |

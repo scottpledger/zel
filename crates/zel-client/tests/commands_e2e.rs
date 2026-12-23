@@ -937,7 +937,7 @@ fn startup_options_failure_detail_out_command_port_and_friends() {
         s(&o.stderr)
     );
     // Volatile options (--client_debug, --preemptible) did not restart the server.
-    // --nowrite_command_log: command.log is not (re)written.
+    // The startup `--nowrite_command_log` is ignored and command.log is not written by default.
     let _ = fs::remove_file(e.ob.join("command.log"));
     let o = e.run(
         &[

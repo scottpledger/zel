@@ -340,22 +340,67 @@ pub struct ServerRuntime {
     pub(crate) thread_dumper: introspection::ThreadDumper,
     /// Most recent `UpdateTerminalSize` applied by the daemon.
     pub last_terminal_size: Mutex<Option<TerminalSizeUpdate>>,
+    /// The `--logging` level the server log was last configured with
+    /// (`DebugLoggerConfigurator.currentVerbosityLevel`); `None` before the first command.
+    pub(crate) log_verbosity: Mutex<Option<u8>>,
     /// Skyframe's in-memory action nodes: the configuration fingerprint of the last execution
     /// phase and the outputs of the actions that completed under it (such actions are not
     /// re-evaluated, so they do not count in the `INFO: N processes` summary).
     pub(crate) eval_memo: Mutex<(String, std::collections::HashSet<String>, bool)>,
 }
 
-/// `clean` does not write a command log (otherwise it could not delete the output base), and
-/// `--nowrite_command_log` disables it.
-fn command_log_enabled(startup: &[String], command: &str) -> bool {
-    !startup.iter().any(|o| {
-        o == "--nowrite_command_log"
-            || matches!(
-                o.strip_prefix("--write_command_log="),
-                Some("false" | "0" | "no" | "f" | "n")
-            )
-    }) && command != "clean"
+/// `CommandLogModule`: the command log is written only when the `--write_command_log` command
+/// option (default false, the last occurrence wins) is set, and never for `clean` (otherwise it
+/// could not delete the output base). The deprecated startup option of the same name is ignored.
+fn command_log_enabled(cmd_args: &[String], command: &str) -> bool {
+    if command == "clean" {
+        return false;
+    }
+    let mut enabled = false;
+    for a in cmd_args {
+        if a == "--" {
+            break;
+        }
+        if a == "--write_command_log" {
+            enabled = true;
+        } else if a == "--nowrite_command_log" {
+            enabled = false;
+        } else if let Some(v) = a.strip_prefix("--write_command_log=") {
+            if let Ok(b) = zel_options::convert_boolean(v) {
+                enabled = b;
+            }
+        }
+    }
+    enabled
+}
+
+/// `Converters.LogLevelConverter`: `--logging=<0..6>` (default 3, `Level.INFO`), the last valid
+/// occurrence wins. Returns the level's `java.util.logging.Level` name.
+fn logging_level(cmd_args: &[String]) -> u8 {
+    let mut level = 3u8;
+    let mut args = cmd_args.iter();
+    while let Some(a) = args.next() {
+        if a == "--" {
+            break;
+        }
+        let value = if a == "--logging" {
+            args.next().map(String::as_str)
+        } else {
+            a.strip_prefix("--logging=")
+        };
+        if let Some(v) = value {
+            if let Ok(n @ 0..=6) = v.parse::<u8>() {
+                level = n;
+            }
+        }
+    }
+    level
+}
+
+fn logging_level_name(level: u8) -> &'static str {
+    [
+        "OFF", "SEVERE", "WARNING", "INFO", "FINE", "FINER", "FINEST",
+    ][usize::from(level.min(6))]
 }
 
 thread_local! {
@@ -632,6 +677,7 @@ impl ServerRuntime {
             focus_state: Mutex::new(introspection::FocusState::default()),
             thread_dumper: introspection::ThreadDumper::new(),
             last_terminal_size: Mutex::new(None),
+            log_verbosity: Mutex::new(None),
             eval_memo: Mutex::new((String::new(), Default::default(), false)),
         }
     }
@@ -879,9 +925,14 @@ impl ServerRuntime {
             .invocation_policy
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = req.invocation_policy.clone();
-        if command_log_enabled(&startup, command) {
+        {
+            // `CommandLogModule.getOutputListener`: the previous command's log is deleted, then a
+            // new one is teed only when the command asked for it.
             let ob = std::path::Path::new(self.dirs.output_base.path_string());
-            live::start_command_log(&ob.join("command.log"));
+            let _ = std::fs::remove_file(ob.join("command.log"));
+            if command_log_enabled(cmd_args, command) {
+                live::start_command_log(&ob.join("command.log"));
+            }
         }
         match zel_exec::digest::digest_function_from_startup_options(&startup) {
             Ok(f) => {
@@ -1328,22 +1379,41 @@ impl ServerRuntime {
 
         // Output base bookkeeping: `command.log` (output of the last command) and the server log
         // analog of `java.log`.
-        // `clean` does not write a command log (otherwise it could not delete the output base),
-        // and `--nowrite_command_log` disables it.
-        let write_command_log = command_log_enabled(&startup, command);
-        if write_command_log {
+        // `clean` neither writes a command log nor a server log (otherwise it could not delete
+        // the output base); the command log is only written when `--write_command_log` is set.
+        let write_command_log = command_log_enabled(cmd_args, command);
+        if command != "clean" {
             let ob = std::path::Path::new(self.dirs.output_base.path_string());
             let _ = zel_exec::layout::ensure_output_base_layout(
                 ob,
                 Some(std::path::Path::new(self.dirs.install_base.path_string())),
             );
-            // Output already streamed was teed live; only the remainder is appended. Without a
-            // live sink (direct dispatch) the whole log is written at once.
-            if !crate::live::finish_command_log(&stderr, &stdout) {
-                let (mut log_out, mut log_err) = crate::live::take_history();
-                log_out.extend_from_slice(&stdout);
-                log_err.extend_from_slice(&stderr);
-                let _ = zel_exec::layout::write_command_log(ob, &log_out, &log_err);
+            if write_command_log {
+                // Output already streamed was teed live; only the remainder is appended. Without a
+                // live sink (direct dispatch) the whole log is written at once.
+                if !crate::live::finish_command_log(&stderr, &stdout) {
+                    let (mut log_out, mut log_err) = crate::live::take_history();
+                    log_out.extend_from_slice(&stdout);
+                    log_err.extend_from_slice(&stderr);
+                    let _ = zel_exec::layout::write_command_log(ob, &log_out, &log_err);
+                }
+            }
+            // `DebugLoggerConfigurator.setupLogging`: the server log records the level whenever
+            // it differs from the one it was last configured with (always for the first command).
+            let level = logging_level(cmd_args);
+            let level_changed = self
+                .log_verbosity
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .replace(level)
+                != Some(level);
+            if level_changed {
+                let _ = zel_exec::layout::append_server_log(
+                    ob,
+                    self.server_pid,
+                    zel_exec::layout::server_start_secs(),
+                    &format!("I Log level: {}", logging_level_name(level)),
+                );
             }
             let _ = zel_exec::layout::append_server_log(
                 ob,

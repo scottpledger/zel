@@ -899,10 +899,63 @@ fn default_jvm_out_is_truncated_on_server_restart() {
 #[test]
 fn command_log_is_written_by_the_server_command() {
     let e = Env::new("cmdlog");
-    let o = e.run(&[], &["version"]);
+    let o = e.run(&[], &["version", "--write_command_log"]);
     assert_eq!(o.status.code(), Some(0), "{}", s(&o.stderr));
     let log = fs::read_to_string(e.ob.join("command.log")).unwrap();
     assert!(log.contains("Build label:"), "{log}");
+}
+
+#[test]
+fn command_log_is_off_by_default_and_the_startup_option_is_ignored() {
+    // `CommandLogModule`: `--write_command_log` is a command option defaulting to false, the old
+    // log is deleted at the start of every command, and the startup option of the same name is
+    // a no-op.
+    let e = Env::new("cmdlogdef");
+    let o = e.run(&[], &["version", "--write_command_log"]);
+    assert_eq!(o.status.code(), Some(0), "{}", s(&o.stderr));
+    assert!(e.ob.join("command.log").exists());
+    let o = e.run(&[], &["version"]);
+    assert_eq!(o.status.code(), Some(0), "{}", s(&o.stderr));
+    assert!(
+        !e.ob.join("command.log").exists(),
+        "a command without --write_command_log deletes the previous log"
+    );
+    let o = e.run(&["--write_command_log"], &["version"]);
+    assert_eq!(o.status.code(), Some(0), "{}", s(&o.stderr));
+    assert!(
+        !e.ob.join("command.log").exists(),
+        "the startup option is ignored"
+    );
+    let o = e.run(
+        &[],
+        &["version", "--write_command_log", "--nowrite_command_log"],
+    );
+    assert_eq!(o.status.code(), Some(0), "{}", s(&o.stderr));
+    assert!(
+        !e.ob.join("command.log").exists(),
+        "the last occurrence wins"
+    );
+}
+
+#[test]
+fn server_log_records_the_logging_level_when_it_changes() {
+    // `DebugLoggerConfigurator.setupLogging` logs "Log level: <level>" the first time and
+    // whenever `--logging` differs from the previous command.
+    let e = Env::new("loglevel");
+    let server_log = || {
+        let java_log = e.ob.join("java.log");
+        fs::read_to_string(fs::canonicalize(java_log).unwrap()).unwrap()
+    };
+    let o = e.run(&[], &["version", "--logging", "6"]);
+    assert_eq!(o.status.code(), Some(0), "{}", s(&o.stderr));
+    let o = e.run(&[], &["version", "--logging=6"]);
+    assert_eq!(o.status.code(), Some(0), "{}", s(&o.stderr));
+    let log = server_log();
+    assert_eq!(log.matches("Log level: FINEST").count(), 1, "{log}");
+    let o = e.run(&[], &["version"]);
+    assert_eq!(o.status.code(), Some(0), "{}", s(&o.stderr));
+    let log = server_log();
+    assert_eq!(log.matches("Log level: INFO").count(), 1, "{log}");
 }
 
 #[test]
