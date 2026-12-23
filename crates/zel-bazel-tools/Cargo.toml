@@ -9,3 +9,4 @@ build = "build.rs"
 workspace = true
 
 [dependencies]
+thiserror = { workspace = true }

@@ -233,6 +233,7 @@ rust_library(
     ],
     crate_name = "zel_bazel_tools",
     edition = "2021",
+    deps = ["@crates//:thiserror"],
     rustc_env = {"OUT_DIR": "$${pwd}/$(BINDIR)/crates/zel-bazel-tools/gen"},
 )
 

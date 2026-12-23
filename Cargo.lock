@@ -1544,6 +1544,9 @@ dependencies = [
 [[package]]
 name = "zel-bazel-tools"
 version = "0.0.1"
+dependencies = [
+ "thiserror",
+]
 
 [[package]]
 name = "zel-builtins"
