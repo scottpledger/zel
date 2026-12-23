@@ -185,7 +185,9 @@ conflict(name = "healthy", path = "healthy.txt")
                 res.err
             );
             assert!(res.err.contains("INFO: Found 6 targets..."), "{}", res.err);
-            assert!(!w.ws.join("bazel-bin/tree").exists());
+            // Skymeld lets `c` (analyzed before the prefix conflict with `d` surfaced) run, as in
+            // Bazel; `d` never ran because its output would sit below the file `c` wrote.
+            assert!(!w.ws.join("bazel-bin/tree/child").exists());
         } else {
             assert!(!w.ws.join("bazel-bin/healthy.txt").exists());
         }

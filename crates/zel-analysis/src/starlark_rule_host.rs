@@ -53,7 +53,9 @@ fn dispatch(
         return r;
     }
     if name == "cc_internal.check_private_api" {
-        return zel_builtins::cc_internal::check_private_api_in(ctx, &pos, &kw);
+        return zel_builtins::cc_internal::check_private_api_in(ctx, &pos, &kw, &|| {
+            st.inputs.resolver.root_module_repo_name().into_iter().collect()
+        });
     }
     zel_builtins::set_artifact_path_resolver(|v| artifact_of(v).map(|a| a.exec_path.path_string().to_string()));
     // Native part of Bazel's builtins (`cc_internal`, `_builtins.internal.*`, DottedVersion).
@@ -1053,6 +1055,15 @@ fn is_alias_override_provider(ct: &ConfiguredTarget, pk: &str) -> bool {
     (ct.is_alias() || ct.is_late_bound_alias) && ALIAS_CLASS_OVERRIDES.contains(&pk)
 }
 
+/// `ConfiguredTarget.getProvider` of an alias: the aliased target's providers (aspects applied to
+/// the alias are merged into the aliased target, see `apply_aspect_path`).
+fn provider_of<'a>(ct: &'a ConfiguredTarget, pk: &str) -> Option<&'a Value> {
+    if is_alias_override_provider(ct, pk) {
+        return None;
+    }
+    ct.get_actual().providers.get(pk)
+}
+
 fn action_attr(act: &Arc<Action>, attr: &str) -> HostResult {
     match attr {
         "mnemonic" => Ok(Value::String(act.mnemonic.clone())),
@@ -1197,11 +1208,7 @@ pub(crate) fn target_provider_lookup(recv: &Value, key: &Value) -> HostResult {
         ))
     })?;
     let actual = ct.get_actual();
-    let found = if is_alias_override_provider(&ct, &pk) {
-        None
-    } else {
-        actual.providers.get(&pk).cloned()
-    };
+    let found = provider_of(&ct, &pk).cloned();
     found.ok_or_else(|| {
         StarlarkError(format!(
             "<target {}> (rule '{}') doesn't contain declared provider '{}'",
@@ -1373,8 +1380,7 @@ fn host_contains(
             let ct = target_of(recv).ok_or_else(|| StarlarkError("invalid Target".into()))?;
             let pk = zel_packages::provider::provider_key_of(key)
                 .ok_or_else(|| StarlarkError("'in <target>' requires a provider as left operand".into()))?;
-            let has = !is_alias_override_provider(&ct, &pk)
-                && ct.get_actual().providers.contains_key(&pk);
+            let has = provider_of(&ct, &pk).is_some();
             Ok(Value::Bool(has))
         }
         "constraint_collection" => {

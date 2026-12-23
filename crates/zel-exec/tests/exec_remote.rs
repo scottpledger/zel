@@ -708,6 +708,8 @@ fn coverage_artifacts_are_materialized_in_minimal_download_mode() {
         cache_results: false,
         exclusive: false,
         xml_generator: None,
+        rule_class: String::new(),
+        execution_platform: None,
         streamed_out: None,
     };
 

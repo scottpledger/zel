@@ -1544,6 +1544,9 @@ dependencies = [
 [[package]]
 name = "zel-bazel-tools"
 version = "0.0.1"
+dependencies = [
+ "thiserror",
+]
 
 [[package]]
 name = "zel-builtins"
@@ -1595,6 +1598,7 @@ dependencies = [
 name = "zel-cmdline"
 version = "0.0.1"
 dependencies = [
+ "thiserror",
  "zel-util",
  "zel-vfs",
 ]
@@ -1711,6 +1715,7 @@ name = "zel-sandbox"
 version = "0.0.1"
 dependencies = [
  "base64",
+ "thiserror",
  "zel-proto",
  "zel-util",
  "zel-vfs",

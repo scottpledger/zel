@@ -29,6 +29,11 @@ def _zel_bazel_tools_data_impl(rctx):
                 crate_dir.get_child("prebuilt").get_child(arch).get_child(name),
                 "zel_res/tools/" + tool + "/" + arch + "/" + name + ".zel_data",
             )
+        for name in ["tw.exe", "xml.exe"]:
+            rctx.symlink(
+                crate_dir.get_child("prebuilt").get_child(arch).get_child(name),
+                "zel_res/tools/test/" + arch + "/" + name + ".zel_data",
+            )
     rctx.file(
         "BUILD.bazel",
         'filegroup(name = "srcs", srcs = glob(["**"]), visibility = ["//visibility:public"])\n',

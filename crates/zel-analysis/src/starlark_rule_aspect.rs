@@ -83,6 +83,32 @@ fn target_matches_required_providers(ct: &ConfiguredTarget, groups: &[Vec<String
         })
 }
 
+/// Providers a Starlark rule class advertises through `rule(provides = ...)`; `None` for native
+/// rule classes, whose advertised providers are not tracked (their actual providers are used).
+/// Bazel's `RequiredProviders.isSatisfiedBy` checks an aspect's `required_providers` against the
+/// *advertised* providers of the target's rule class, so a rule that returns a provider without
+/// advertising it does not get the aspect.
+fn starlark_advertised_providers(rc: &zel_packages::RuleClass) -> Option<Vec<String>> {
+    let spec = rc.starlark.as_ref()?;
+    let provides = spec.kwargs.get("provides");
+    Some(
+        provides
+            .and_then(|p| zel_starlark::eval::builtins::value_to_sequence(p).ok())
+            .unwrap_or_default()
+            .iter()
+            .filter_map(zel_packages::provider::provider_key_of)
+            .collect(),
+    )
+}
+
+fn advertised_matches_required_providers(advertised: &[String], groups: &[Vec<String>]) -> bool {
+    groups.is_empty()
+        || groups.iter().any(|g| {
+            g.iter()
+                .all(|k| advertised.contains(&zel_packages::provider::resolve_provider_ref(k)))
+        })
+}
+
 use zel_packages::aspect::{aspect_requires_other, aspect_sees_aspect};
 
 fn is_aspect_required_by_any(
@@ -363,7 +389,57 @@ fn apply_aspect_path(
     if path.is_empty() || base_ct.providers.contains_key("AnalysisFailureInfo") {
         return Ok(base_ct);
     }
+    // `AspectFunction.createAliasAspect`: an aspect applied to an alias is computed on the aliased
+    // target (so `ctx.label`, the generated files and the actions belong to the real target) and
+    // its providers are then forwarded to the alias (`ConfiguredAspect.forAlias`; the aspect's
+    // actions stay with the real target).
+    if let Some(actual) = base_ct.get_actual_no_follow().filter(|_| base_ct.is_alias()) {
+        // `actual` already carries the aspects applied before (the alias keeps the decorated
+        // target), so aspects chain on top of each other.
+        let mut inner = (**actual).clone();
+        inner.aspect_path = base_ct.aspect_path.clone();
+        let inner = Arc::new(inner);
+        let decorated = apply_aspect_path(inputs, inner.clone(), path, params)?;
+        let mut out = (*base_ct).clone();
+        // Lookups through the alias (`target[Provider]`) read the aliased target, which now has the
+        // aspect's providers merged in.
+        out.actual = Some(decorated.clone());
+        out.aspect_path = decorated.aspect_path.clone();
+        out.aspect_name = decorated.aspect_name.clone();
+        for (key, value) in &decorated.providers {
+            if inner.providers.get(key) == Some(value) {
+                continue;
+            }
+            if key == "OutputGroupInfo" {
+                let fields = decorated
+                    .output_groups
+                    .groups
+                    .iter()
+                    .filter_map(|(name, files)| {
+                        let original = inner.output_groups.groups.get(name);
+                        let added: Vec<_> = files
+                            .iter()
+                            .filter(|file| !original.is_some_and(|existing| existing.contains(file)))
+                            .cloned()
+                            .collect();
+                        (!added.is_empty()).then(|| (name.clone(), files_depset(&added)))
+                    })
+                    .collect();
+                merge_output_groups(
+                    &mut out,
+                    &Value::ProviderInstance { provider_name: "OutputGroupInfo".into(), fields },
+                )?;
+            } else if key == "InstrumentedFilesInfo" {
+                merge_instrumented_files(&mut out, value)?;
+            } else {
+                out.providers.insert(key.clone(), value.clone());
+            }
+        }
+        return Ok(Arc::new(out));
+    }
     let mut seen = base_ct.aspect_path.clone();
+    // Entries that were on the target before this call; the rest are this call's own path.
+    let inherited_aspects = seen.len();
     let mut unique = Vec::new();
     for (value, def) in path {
         let descriptor_params: BTreeMap<_, _> = def.attrs.iter()
@@ -389,6 +465,10 @@ fn apply_aspect_path(
     let mut with_path = (*base_ct).clone();
     with_path.aspect_path = seen;
     let base_ct = Arc::new(with_path);
+    // The aspects already applied to this target (e.g. by the rule's own attribute aspects) are
+    // dropped from `unique`, but they still have to travel with the aspects that require them
+    // when those propagate to the dependencies.
+    let full_path = path;
     let path = unique.as_slice();
     if path.is_empty() {
         return Ok(base_ct);
@@ -443,9 +523,14 @@ fn apply_aspect_path(
 
     // `AspectResolutionHelpers.computeAspectCollection`: filter top-down so an aspect required
     // by an already-kept outer aspect is retained if its own dependencies are present.
+    let advertised = starlark_advertised_providers(&rc);
     let mut kept: Vec<(Value, Arc<zel_packages::aspect::AspectDef>)> = Vec::new();
     for (v, def) in path.iter().rev() {
-        if target_matches_required_providers(&base_ct, &def.required_providers)
+        let satisfied = match &advertised {
+            Some(adv) => advertised_matches_required_providers(adv, &def.required_providers),
+            None => target_matches_required_providers(&base_ct, &def.required_providers),
+        };
+        if satisfied
             || is_aspect_required_by_any(def.id, &kept)
         {
             kept.push((v.clone(), def.clone()));
@@ -484,9 +569,37 @@ fn apply_aspect_path(
         }
 
         let applied_so_far = &kept[..=idx];
+        // What propagates to the dependencies: the aspects applied here, plus the ones that were
+        // already applied to this target (so dropped from `unique`) but are required by them.
+        // Aspects removed by `required_providers` stay behind.
+        let path_for_hook: Vec<(Value, Arc<zel_packages::aspect::AspectDef>)> = {
+            let end = full_path.iter().position(|(_, d)| d.id == def.id).map_or(full_path.len(), |p| p + 1);
+            let mut selected: Vec<(Value, Arc<zel_packages::aspect::AspectDef>)> = Vec::new();
+            for (v, d) in full_path[..end].iter().rev() {
+                let applied_here = applied_so_far.iter().any(|(_, a)| a.id == d.id);
+                let already_applied = !unique.iter().any(|(_, u)| u.id == d.id);
+                if applied_here || (already_applied && is_aspect_required_by_any(d.id, &selected)) {
+                    selected.push((v.clone(), d.clone()));
+                }
+            }
+            selected.reverse();
+            selected
+        };
         let aspect_id = def.display_id();
+        // An aspect's result must not depend on the aspects that merely come later in the path:
+        // `a` (requiring `b`, requiring `c`) reaches a dependency once with `[c]`, once with
+        // `[c, b]` and once with `[c, b, a]`, and `c` on that dependency is the same
+        // `AspectKey` each time.
+        let sig_aspect_path: Vec<_> = current_ct
+            .aspect_path
+            .iter()
+            .enumerate()
+            .filter(|(i, (id, _))| *i < inherited_aspects || applied_so_far.iter().any(|(_, d)| d.id == *id))
+            .map(|(_, entry)| entry.clone())
+            .collect();
+        let sig_path_for_handle = sig_aspect_path.clone();
         let sig = format!(
-            "{}|{}#{}|{}|{}|{}|{}|{:?}",
+            "{}|{}#{}|{}|{}|{}|{}|{:?}|{:?}",
             current_ct.label.canonical_form(),
             current_ct.configuration.mnemonic(),
             current_ct.configuration.short_hash(),
@@ -494,9 +607,15 @@ fn apply_aspect_path(
             current_ct.providers.keys().cloned().collect::<Vec<_>>().join(","),
             current_ct.typed_actions.len(),
             params.iter().map(|(k, v)| format!("{k}={}", v.to_value().repr())).collect::<Vec<_>>().join(";"),
-            current_ct.aspect_path
+            sig_aspect_path,
+            path_for_hook.iter().map(|(_, d)| d.id).collect::<Vec<_>>()
         );
-        if let Some(hit) = resolver.aspect_cache_get(&sig) {
+        if let Some(mut hit) = resolver.aspect_cache_get(&sig) {
+            if hit.aspect_path != current_ct.aspect_path {
+                let mut with_path = (*hit).clone();
+                with_path.aspect_path = current_ct.aspect_path.clone();
+                hit = Arc::new(with_path);
+            }
             record_aspect_step(inputs, &current_ct, &hit, &aspect_id);
             current_ct = hit;
             continue;
@@ -548,7 +667,6 @@ fn apply_aspect_path(
             }
         }
         let dyn_for_retain = dynamic_attrs_map.clone();
-        let path_for_hook: Vec<(Value, Arc<zel_packages::aspect::AspectDef>)> = applied_so_far.to_vec();
         let hook = move |attr_name: &str, dep: Arc<ConfiguredTarget>, _c: &BuildConfigurationKey| {
             let prop = collect_propagating_aspects(&path_for_hook, attr_name, &dyn_for_retain);
             if prop.is_empty() {
@@ -858,6 +976,7 @@ fn apply_aspect_path(
             executable_struct: Value::Struct(Arc::new(StructValue::new(aspect_bundle.exe_fields.clone()))),
             outputs_struct: Value::Struct(Arc::new(StructValue::new(BTreeMap::new()))),
             predeclared: Vec::new(),
+            label_list_attrs: BTreeSet::new(),
             default_executable: None,
             default_executable_accessed: Mutex::new(false),
             actions: Mutex::new(Vec::new()),
@@ -921,7 +1040,16 @@ fn apply_aspect_path(
         let st2 = st.clone();
         ectx.host = Some(Arc::new(move |c, n, p, k| dispatch(&st2, c, n, p, k)));
         crate::debug_lines::install_print_handler(&mut ectx);
-        let target_v = target_value(current_ct.clone());
+        // The handle given to the implementation (and kept by providers that store `target`) must
+        // not depend on the later aspects of this path either, like the cache key above.
+        let handle_ct = if current_ct.aspect_path == sig_path_for_handle {
+            current_ct.clone()
+        } else {
+            let mut so_far = (*current_ct).clone();
+            so_far.aspect_path = sig_path_for_handle;
+            Arc::new(so_far)
+        };
+        let target_v = target_value(handle_ct);
         let ret = ectx
             .call_value(
                 def.implementation.clone(),

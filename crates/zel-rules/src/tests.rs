@@ -586,6 +586,42 @@ r = rule(implementation = _i, attrs = {"srcs": attr.label_list(allow_files = Tru
     );
 }
 
+/// `LocationExpander.buildLocationMap`: `ctx.expand_location` resolves the rule's own declared
+/// outputs and its `srcs`/`tools` attributes even when `targets` is omitted (`run_binary` relies
+/// on this for `$(location libfoo.a)`).
+#[test]
+fn expand_location_resolves_own_outputs_and_srcs_without_targets() {
+    let ws = Ws::new(&[
+        (
+            "p/defs.bzl",
+            r#"
+def _i(ctx):
+    out = ctx.outputs.outs[0]
+    cmd = ctx.expand_location("$(location o.txt) $(location :src)")
+    ctx.actions.write(out, cmd)
+    return [DefaultInfo(files = depset([out]))]
+r = rule(implementation = _i, attrs = {
+    "srcs": attr.label_list(allow_files = True),
+    "outs": attr.output_list(),
+})
+"#,
+        ),
+        (
+            "p/BUILD",
+            "load(\":defs.bzl\", \"r\")\nr(name = \"r\", srcs = [\":src\"], outs = [\"o.txt\"])\nfilegroup(name = \"src\", srcs = [\"s.txt\"])\n",
+        ),
+        ("p/s.txt", "s"),
+    ]);
+    let ct = ws.analyze("//p:r").unwrap();
+    let ActionKind::FileWrite { content, .. } = &ct.typed_actions[0].kind else {
+        panic!()
+    };
+    assert_eq!(
+        String::from_utf8(content.render()).unwrap(),
+        "bazel-out/k8-fastbuild/bin/p/o.txt p/s.txt"
+    );
+}
+
 #[test]
 fn select_resolution_with_config_setting_and_error_text() {
     let ws = Ws::new(&[
@@ -2083,7 +2119,10 @@ def _asp(target, ctx):
 asp = aspect(implementation = _asp, attr_aspects = ["deps"], required_providers = [Marker])
 def _marked(ctx):
     return [Marker()]
-marked = rule(implementation = _marked, attrs = {"deps": attr.label_list()})
+marked = rule(implementation = _marked, attrs = {"deps": attr.label_list()}, provides = [Marker])
+def _unadvertised(ctx):
+    return [Marker()]
+unadvertised = rule(implementation = _unadvertised, attrs = {"deps": attr.label_list()})
 def _plain(ctx):
     return []
 plain = rule(implementation = _plain, attrs = {"deps": attr.label_list()})
@@ -2099,14 +2138,16 @@ top = rule(implementation = _top, attrs = {"deps": attr.label_list(aspects = [as
         ),
         (
             "BUILD",
-            "load(\":defs.bzl\", \"marked\", \"plain\", \"top\")\nmarked(name = \"m\")\nplain(name = \"p\")\ntop(name = \"t\", deps = [\":m\", \":p\"])\n",
+            "load(\":defs.bzl\", \"marked\", \"plain\", \"top\", \"unadvertised\")\nmarked(name = \"m\")\nplain(name = \"p\")\nunadvertised(name = \"u\")\ntop(name = \"t\", deps = [\":m\", \":p\", \":u\"])\n",
         ),
     ]);
     let ct = ws.analyze("//:t").unwrap();
     let ActionKind::FileWrite { content, .. } = &ct.typed_actions[0].kind else {
         panic!()
     };
-    assert_eq!(content.render(), b"True,False");
+    // `required_providers` are matched against the rule class's advertised providers
+    // (`provides`), so a rule that returns `Marker` without advertising it is skipped too.
+    assert_eq!(content.render(), b"True,False,False");
 }
 
 #[test]
@@ -3028,7 +3069,14 @@ use = rule(implementation = _use, attrs = {"tool": attr.label(cfg = config.exec(
         .executable
         .clone()
         .expect("analysis test executable");
-    assert_eq!(exe.exec_path.to_string(), "bazel-out/k8-fastbuild/bin/t");
+    assert_eq!(
+        exe.exec_path.to_string(),
+        if cfg!(windows) {
+            "bazel-out/k8-fastbuild/bin/t.cmd"
+        } else {
+            "bazel-out/k8-fastbuild/bin/t"
+        }
+    );
     let ActionKind::FileWrite {
         content,
         is_executable,
@@ -3041,7 +3089,11 @@ use = rule(implementation = _use, attrs = {"tool": attr.label(cfg = config.exec(
     // (`AnalysisTestActionBuilder`).
     assert_eq!(
         String::from_utf8(content.render()).unwrap(),
-        "#!/bin/sh\necho \\b\\a\\d\\ \\p\\a\\t\\h\\:\\ \\b\\a\\z\\e\\l\\-\\o\\u\\t\\/\\k\\8\\-\\o\\p\\t\\/\\b\\i\\n\\/\\l\\.\\t\\x\\t\nexit 0"
+        if cfg!(windows) {
+            "@echo off\necho bad path: bazel-out/k8-opt/bin/l.txt\nexit /b 0"
+        } else {
+            "#!/bin/sh\necho \\b\\a\\d\\ \\p\\a\\t\\h\\:\\ \\b\\a\\z\\e\\l\\-\\o\\u\\t\\/\\k\\8\\-\\o\\p\\t\\/\\b\\i\\n\\/\\l\\.\\t\\x\\t\nexit 0"
+        }
     );
     // Late-bound default from the configuration option.
     let mut cfg = BuildConfigurationKey::target("k8", "fastbuild");
@@ -4116,6 +4168,69 @@ current_launcher_binary(name = "launcher")
             .path_string(),
         "external/bazel_tools/tools/launcher/launcher"
     );
+}
+
+#[test]
+fn string_label_attr_default_resolves_in_the_repo_that_created_the_attribute() {
+    // rules_go declares `attr.label(default = "//go/config:pure")` in its own `.bzl`; a rule that
+    // merges those attrs in another repository (gvisor's `nogo_objdump`) must still get
+    // `@dep//go/config:pure`, not a package of the main repository.
+    let fs = Arc::new(InMemoryFileSystem::default());
+    let main_root = PathFragment::create("/ws");
+    let dep_root = PathFragment::create("/dep");
+    for d in ["/ws", "/dep/go/config"] {
+        fs.create_directory_and_parents(&PathFragment::create(d))
+            .unwrap();
+    }
+    fs.write_file(&PathFragment::create("/dep/BUILD"), b"")
+        .unwrap();
+    fs.write_file(
+        &PathFragment::create("/dep/go/config/BUILD"),
+        b"package(default_visibility = ['//visibility:public'])\nfilegroup(name = 'pure')\n",
+    )
+    .unwrap();
+    fs.write_file(
+        &PathFragment::create("/dep/defs.bzl"),
+        br#"
+ATTRS = {
+    "_pure": attr.label(default = "//go/config:pure"),
+    "_pures": attr.label_list(default = ["//go/config:pure"]),
+}
+"#,
+    )
+    .unwrap();
+    fs.write_file(
+        &PathFragment::create("/ws/defs.bzl"),
+        br#"
+load("@dep//:defs.bzl", "ATTRS")
+
+def _impl(ctx):
+    for l in [ctx.attr._pure.label] + [t.label for t in ctx.attr._pures]:
+        if l.workspace_name != "dep" or l.package != "go/config":
+            fail("unexpected label " + str(l))
+    return []
+
+r = rule(implementation = _impl, attrs = dict(ATTRS))
+"#,
+    )
+    .unwrap();
+    fs.write_file(
+        &PathFragment::create("/ws/BUILD"),
+        b"load(':defs.bzl', 'r')\nr(name = 'x')\n",
+    )
+    .unwrap();
+    let mut repo_resolver = SimpleRepoResolver::new(main_root);
+    repo_resolver.external.insert("dep".into(), dep_root);
+    repo_resolver
+        .apparent
+        .insert("dep".into(), RepositoryName::create("dep").unwrap());
+    let lc = LoaderConfig::new(fs, Arc::new(repo_resolver));
+    let r = TargetResolver::new(PackageLoader::new(lc), AnalysisConfig::new());
+    r.analyze(
+        &Label::parse_canonical("//:x").unwrap(),
+        &BuildConfigurationKey::target("k8", "fastbuild"),
+    )
+    .unwrap();
 }
 
 #[test]
@@ -6700,7 +6815,10 @@ failure_test(name = "check_failure", target_under_test = ":wrap")
         panic!("expected analysis test script");
     };
     let script = String::from_utf8(content.render()).unwrap();
-    assert!(script.contains("exit 0"), "{script}");
+    assert!(
+        script.contains(if cfg!(windows) { "exit /b 0" } else { "exit 0" }),
+        "{script}"
+    );
 }
 
 #[test]
@@ -9721,7 +9839,10 @@ failure_test(name = "test_transitive_fail", target_under_test = ":depends_on_fai
             panic!("expected FileWrite script for {test_target}");
         };
         let script = String::from_utf8(content.render()).unwrap();
-        assert!(script.contains("exit 0"), "{test_target}:\n{script}");
+        assert!(
+            script.contains(if cfg!(windows) { "exit /b 0" } else { "exit 0" }),
+            "{test_target}:\n{script}"
+        );
     }
 
     // Without allow_analysis_failures, mandatory provider validation still rejects missing providers.

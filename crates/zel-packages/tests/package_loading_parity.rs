@@ -225,6 +225,44 @@ fn label_list_dict_conversion_and_validation() {
 }
 
 #[test]
+fn glob_and_subpackages_results_are_mutable_lists() {
+    // Bazel returns fresh mutable lists from `native.glob()` / `native.subpackages()`;
+    // rules_python's `distribution_filegroup` appends to the glob result.
+    let fs = Arc::new(InMemoryFileSystem::default());
+    let root = PathFragment::create("/ws");
+    write(&fs, &root, "pkg/a.txt", "");
+    write(&fs, &root, "pkg/sub/BUILD", "");
+    write(
+        &fs,
+        &root,
+        "pkg/helper.bzl",
+        r#"
+def distribution(name):
+    srcs = native.glob(["*.txt"])
+    for subpkg in native.subpackages(include = ["*"]):
+        srcs.append("//pkg/" + subpkg + ":distribution")
+    srcs += ["extra.txt"]
+    native.filegroup(name = name, srcs = srcs)
+"#,
+    );
+    write(
+        &fs,
+        &root,
+        "pkg/BUILD",
+        "load(\":helper.bzl\", \"distribution\")\nexports_files([\"extra.txt\"])\ndistribution(name = \"dist\")\n",
+    );
+    let loader = PackageLoader::new(LoaderConfig::new(
+        Arc::clone(&fs) as Arc<dyn FileSystem>,
+        Arc::new(SimpleRepoResolver::new(root)),
+    ));
+    let pkg = loader
+        .load_package(&PackageIdentifier::create_in_main_repo("pkg").unwrap())
+        .unwrap();
+    assert!(!pkg.contains_errors, "{:?}", pkg.events);
+    assert!(pkg.targets.contains_key("dist"));
+}
+
+#[test]
 fn glob_respects_bazelignore_and_repo_ignore_directories() {
     let fs = Arc::new(InMemoryFileSystem::default());
     let root = PathFragment::create("/ws");

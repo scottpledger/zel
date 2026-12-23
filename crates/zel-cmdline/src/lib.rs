@@ -31,7 +31,40 @@ impl fmt::Display for LabelSyntaxError {
 impl std::error::Error for LabelSyntaxError {}
 
 /// Exact port of `com.google.devtools.build.lib.cmdline.LabelValidator`.
+/// Why a target name is invalid (`LabelValidator.validateTargetName`). `Display` matches Bazel's text.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum TargetNameError {
+    #[error("empty target name")]
+    Empty,
+    #[error("target names may not start with '/'")]
+    StartsWithSlash,
+    #[error("target names may not contain up-level references '..'")]
+    UpLevelReference,
+    #[error("target names may not contain '.' as a path segment")]
+    DotSegment,
+    #[error("target names may not contain '//' path separators")]
+    DoubleSlash,
+    #[error(
+        "target names may not end with carriage returns (perhaps the input source is CRLF-terminated)"
+    )]
+    EndsWithCarriageReturn,
+    #[error("target names may not contain non-printable characters: '\\x{0:02X}'")]
+    NonPrintable(u8),
+    #[error("target names may not contain '{0}'")]
+    InvalidCharacter(char),
+    #[error("target names may not end with '/'")]
+    EndsWithSlash,
+}
+
+impl From<TargetNameError> for String {
+    fn from(e: TargetNameError) -> String {
+        e.to_string()
+    }
+}
+
 pub mod validator {
+    use super::TargetNameError;
+
     pub const PACKAGE_NAME_ERROR: &str =
         "package names may contain A-Z, a-z, 0-9, or any of ' !\"#$%&'()*+,-./;<=>?[]^_`{|}~' (any ASCII character except 0-31, 127, ':', or '\\')";
     pub const PACKAGE_NAME_DOT_ERROR: &str = "package name component contains only '.' characters";
@@ -85,27 +118,24 @@ pub mod validator {
         Ok(())
     }
 
-    pub fn validate_target_name(target_name: &str) -> Result<(), String> {
+    pub fn validate_target_name(target_name: &str) -> Result<(), TargetNameError> {
         if target_name.is_empty() {
-            return Err("empty target name".to_string());
+            return Err(TargetNameError::Empty);
         }
         if target_name.starts_with('/') {
-            return Err("target names may not start with '/'".to_string());
+            return Err(TargetNameError::StartsWithSlash);
         }
         if target_name.starts_with('.') {
             if target_name.starts_with("../") || target_name == ".." {
-                return Err("target names may not contain up-level references '..'".to_string());
+                return Err(TargetNameError::UpLevelReference);
             } else if target_name == "." {
                 return Ok(());
             } else if target_name.starts_with("./") {
-                return Err("target names may not contain '.' as a path segment".to_string());
+                return Err(TargetNameError::DotSegment);
             }
         }
         if target_name.ends_with('\r') {
-            return Err(
-                "target names may not end with carriage returns (perhaps the input source is CRLF-terminated)"
-                    .to_string(),
-            );
+            return Err(TargetNameError::EndsWithCarriageReturn);
         }
 
         let bytes = target_name.as_bytes();
@@ -115,32 +145,29 @@ pub mod validator {
             }
             if c == '/' {
                 if target_name[ii..].starts_with("/../") {
-                    return Err("target names may not contain up-level references '..'".to_string());
+                    return Err(TargetNameError::UpLevelReference);
                 } else if target_name[ii..].starts_with("/./") {
-                    return Err("target names may not contain '.' as a path segment".to_string());
+                    return Err(TargetNameError::DotSegment);
                 } else if target_name[ii..].starts_with("//") {
-                    return Err("target names may not contain '//' path separators".to_string());
+                    return Err(TargetNameError::DoubleSlash);
                 }
                 continue;
             }
             let b = bytes[ii];
             if b <= 0x1f || b == 0x7f {
-                return Err(format!(
-                    "target names may not contain non-printable characters: '\\x{:02X}'",
-                    b
-                ));
+                return Err(TargetNameError::NonPrintable(b));
             }
-            return Err(format!("target names may not contain '{c}'"));
+            return Err(TargetNameError::InvalidCharacter(c));
         }
 
         if target_name.ends_with("/..") {
-            return Err("target names may not contain up-level references '..'".to_string());
+            return Err(TargetNameError::UpLevelReference);
         }
         if target_name.ends_with("/.") {
             return Ok(());
         }
         if target_name.ends_with('/') {
-            return Err("target names may not end with '/'".to_string());
+            return Err(TargetNameError::EndsWithSlash);
         }
         Ok(())
     }
@@ -2137,6 +2164,39 @@ mod serialization_codecs {
             assert_eq!(
                 back.owner_repo_if_not_visible(),
                 repo.owner_repo_if_not_visible()
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod target_name_error_tests {
+    use super::validator::validate_target_name;
+
+    #[test]
+    fn target_name_error_messages_are_unchanged() {
+        let cases = [
+            ("", "empty target name"),
+            ("/a", "target names may not start with '/'"),
+            ("../a", "target names may not contain up-level references '..'"),
+            ("./a", "target names may not contain '.' as a path segment"),
+            ("a//b", "target names may not contain '//' path separators"),
+            ("a/", "target names may not end with '/'"),
+            (
+                "a\r",
+                "target names may not end with carriage returns (perhaps the input source is CRLF-terminated)",
+            ),
+            (
+                "a\u{1}",
+                "target names may not contain non-printable characters: '\\x01'",
+            ),
+            ("a:b", "target names may not contain ':'"),
+        ];
+        for (name, msg) in cases {
+            assert_eq!(
+                validate_target_name(name).unwrap_err().to_string(),
+                msg,
+                "{name:?}"
             );
         }
     }

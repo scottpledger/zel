@@ -146,6 +146,7 @@ rust_library(
     deps = [
         ":zel_util",
         ":zel_vfs",
+        "@crates//:thiserror",
     ],
 )
 
@@ -209,14 +210,17 @@ emit() {
     rel=$${rel%.zel_data}
     echo "    (\\"$$rel\\", include_bytes!(\\"$$up$$f\\")),"
     case "$$rel" in
-      tools/launcher/windows-x86_64/*.exe|tools/def_parser/windows-x86_64/*.exe) arch=x86_64 ;;
-      tools/launcher/windows-arm64/*.exe|tools/def_parser/windows-arm64/*.exe) arch=aarch64 ;;
+      tools/launcher/windows-x86_64/*.exe) arch=x86_64; dir=tools/launcher ;;
+      tools/launcher/windows-arm64/*.exe) arch=aarch64; dir=tools/launcher ;;
+      tools/def_parser/windows-x86_64/*.exe) arch=x86_64; dir=tools/def_parser ;;
+      tools/test/windows-x86_64/*.exe) arch=x86_64; dir=tools/test ;;
+      tools/def_parser/windows-arm64/*.exe) arch=aarch64; dir=tools/def_parser ;;
+      tools/test/windows-arm64/*.exe) arch=aarch64; dir=tools/test ;;
       *) continue ;;
     esac
     base=$${rel##*/}
-    tooldir=$${rel#tools/}; tooldir=$${tooldir%%/*}
     echo "    #[cfg(target_arch = \\"$$arch\\")]"
-    echo "    (\\"tools/$$tooldir/$$base\\", include_bytes!(\\"$$up$$f\\")),"
+    echo "    (\\"$$dir/$$base\\", include_bytes!(\\"$$up$$f\\")),"
   done
   echo "];"
 }
@@ -233,6 +237,7 @@ rust_library(
     ],
     crate_name = "zel_bazel_tools",
     edition = "2021",
+    deps = ["@crates//:thiserror"],
     rustc_env = {"OUT_DIR": "$${pwd}/$(BINDIR)/crates/zel-bazel-tools/gen"},
 )
 
@@ -384,6 +389,7 @@ rust_library(
         ":zel_proto",
         ":zel_util",
         ":zel_vfs",
+        "@crates//:thiserror",
         "@crates//:base64",
     ],
 )
