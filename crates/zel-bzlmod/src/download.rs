@@ -11,7 +11,7 @@ use std::net::{TcpStream, ToSocketAddrs};
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Duration;
 use zel_util::percent::percent_decode_lossy as percent_decode;
 
@@ -1331,7 +1331,8 @@ pub struct DownloadTuning {
     pub repo_contents_cache_gc_max_age: Duration,
     /// `--repo_contents_cache_gc_idle_delay`.
     pub repo_contents_cache_gc_idle_delay: Duration,
-    /// `--http_max_parallel_downloads`: bounds concurrent registry requests during module discovery.
+    /// `--http_max_parallel_downloads` (`HttpDownloader` fair semaphore size; also bounds concurrent
+    /// registry requests during module discovery).
     pub http_max_parallel_downloads: usize,
 }
 
@@ -1343,10 +1344,92 @@ impl Default for DownloadTuning {
             repository_cache_hardlinks: false,
             repo_contents_cache_gc_max_age: Duration::from_secs(14 * 86400),
             repo_contents_cache_gc_idle_delay: Duration::from_secs(5 * 60),
-            http_max_parallel_downloads: 8,
+            http_max_parallel_downloads: DEFAULT_HTTP_MAX_PARALLEL_DOWNLOADS,
         }
     }
 }
+
+/// `--http_max_parallel_downloads` default (`CommonCommandOptions.httpMaxParallelDownloads`).
+pub const DEFAULT_HTTP_MAX_PARALLEL_DOWNLOADS: usize = 8;
+
+/// Process-wide counterpart of `HttpDownloader`'s `Semaphore(maxParallelDownloads, true)`: a fair
+/// (FIFO) counting semaphore bounding concurrent HTTP downloads across all repository fetches and
+/// `ctx.download(block = False)` calls. The limit is re-applied from the flag on every download.
+pub(crate) struct DownloadLimiter {
+    state: Mutex<LimiterState>,
+    cv: Condvar,
+}
+
+struct LimiterState {
+    max: usize,
+    in_use: usize,
+    next_ticket: u64,
+    serving: u64,
+}
+
+pub(crate) struct DownloadPermit<'a>(&'a DownloadLimiter);
+
+impl DownloadLimiter {
+    pub(crate) const fn new(max: usize) -> Self {
+        Self {
+            state: Mutex::new(LimiterState {
+                max,
+                in_use: 0,
+                next_ticket: 0,
+                serving: 0,
+            }),
+            cv: Condvar::new(),
+        }
+    }
+
+    /// Resizes the limiter; waiters re-check against the new size.
+    pub(crate) fn set_max(&self, max: usize) {
+        let mut st = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if st.max != max.max(1) {
+            st.max = max.max(1);
+            self.cv.notify_all();
+        }
+    }
+
+    /// Blocks until a permit is free; waiters are served in arrival order.
+    pub(crate) fn acquire(&self) -> DownloadPermit<'_> {
+        let mut st = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let ticket = st.next_ticket;
+        st.next_ticket += 1;
+        while ticket != st.serving || st.in_use >= st.max {
+            st = self
+                .cv
+                .wait(st)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        st.serving += 1;
+        st.in_use += 1;
+        // The next ticket holder may also fit.
+        self.cv.notify_all();
+        DownloadPermit(self)
+    }
+}
+
+impl Drop for DownloadPermit<'_> {
+    fn drop(&mut self) {
+        let mut st = self
+            .0
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        st.in_use -= 1;
+        self.0.cv.notify_all();
+    }
+}
+
+pub(crate) static HTTP_DOWNLOAD_LIMITER: DownloadLimiter =
+    DownloadLimiter::new(DEFAULT_HTTP_MAX_PARALLEL_DOWNLOADS);
 
 impl DownloadTuning {
     pub fn timeout_scaling(&self) -> f64 {
@@ -1379,6 +1462,8 @@ pub struct Downloader {
     pub client_env: BTreeMap<String, String>,
     /// `--experimental_remote_downloader`.
     pub remote_downloader: Option<Arc<dyn crate::remote_downloader::RemoteDownloader>>,
+    /// `--http_max_parallel_downloads`.
+    pub max_parallel_downloads: usize,
     #[cfg(test)]
     pub(crate) extra_root_certs: Option<Vec<Vec<u8>>>,
     #[cfg(test)]
@@ -1402,6 +1487,7 @@ impl std::fmt::Debug for Downloader {
             .field("credential_helpers", &self.credential_helpers)
             .field("client_env", &self.client_env)
             .field("remote_downloader", &self.remote_downloader)
+            .field("max_parallel_downloads", &self.max_parallel_downloads)
             .finish()
     }
 }
@@ -1423,6 +1509,7 @@ impl Default for Downloader {
             credential_helpers: Vec::new(),
             client_env: BTreeMap::new(),
             remote_downloader: None,
+            max_parallel_downloads: DEFAULT_HTTP_MAX_PARALLEL_DOWNLOADS,
             #[cfg(test)]
             extra_root_certs: None,
             #[cfg(test)]
@@ -1658,6 +1745,9 @@ impl Downloader {
             }
         }
 
+        // `HttpDownloader.download` takes a fair permit around the HTTP transfer.
+        HTTP_DOWNLOAD_LIMITER.set_max(self.max_parallel_downloads);
+        let _permit = HTTP_DOWNLOAD_LIMITER.acquire();
         let mut attempt = 0u32;
         let mut wait = if self.retry_max_timeout.is_zero() {
             self.retry_wait
@@ -2822,6 +2912,35 @@ fn candidate_file_names(main_url: &str, output: &Path) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn download_limiter_bounds_concurrency_and_resizes() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let limiter = Arc::new(DownloadLimiter::new(2));
+        let cur = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let (l, c, p) = (limiter.clone(), cur.clone(), peak.clone());
+                std::thread::spawn(move || {
+                    let _permit = l.acquire();
+                    let now = c.fetch_add(1, Ordering::SeqCst) + 1;
+                    p.fetch_max(now, Ordering::SeqCst);
+                    std::thread::sleep(Duration::from_millis(20));
+                    c.fetch_sub(1, Ordering::SeqCst);
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(peak.load(Ordering::SeqCst), 2);
+        // A resize applies to later acquisitions; zero is clamped to one.
+        limiter.set_max(0);
+        let first = limiter.acquire();
+        drop(first);
+        let _second = limiter.acquire();
+    }
+
     use super::*;
     use crate::hash::{sha1_hex, sha256_hex};
     use std::net::TcpListener;

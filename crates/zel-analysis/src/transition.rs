@@ -1114,13 +1114,140 @@ pub fn apply_transition_split_with_resolver(
     apply_transition_split_with_exec_ctx(trans, cfg, attrs, resolver, None)
 }
 
+/// Result of applying a transition: the split key and the resulting configuration of each split.
+pub type TransitionResult = Vec<(Option<String>, BuildConfigurationKey)>;
+
+/// Upper bound on memoized `(transition, attributes)` pairs.
+const TRANSITION_CACHE_LIMIT: usize = 4096;
+
+#[derive(Default)]
+struct TransitionCacheInner {
+    /// `(transition identity, attributes repr)` -> input configuration -> result. The first
+    /// element of the value keeps the transition alive so its identity (address) is not reused.
+    entries: std::collections::HashMap<
+        (usize, String),
+        (
+            Value,
+            std::collections::HashMap<BuildConfigurationKey, TransitionResult>,
+        ),
+    >,
+}
+
+/// Memo of Starlark transition results (`StarlarkTransitionCache`): applying the same
+/// transition with the same attributes to the same configuration runs the implementation once.
+#[derive(Default)]
+pub struct TransitionCache {
+    inner: std::sync::Mutex<TransitionCacheInner>,
+    hits: std::sync::atomic::AtomicU64,
+    misses: std::sync::atomic::AtomicU64,
+}
+
+impl std::fmt::Debug for TransitionCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TransitionCache")
+            .field("stats", &self.stats())
+            .finish()
+    }
+}
+
+impl TransitionCache {
+    /// `(hits, misses)` since creation or the last [`TransitionCache::clear`].
+    pub fn stats(&self) -> (u64, u64) {
+        use std::sync::atomic::Ordering::Relaxed;
+        (self.hits.load(Relaxed), self.misses.load(Relaxed))
+    }
+
+    pub fn clear(&self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.inner.lock().unwrap().entries.clear();
+        self.hits.store(0, Relaxed);
+        self.misses.store(0, Relaxed);
+    }
+
+    fn get(&self, id: &(usize, String), cfg: &BuildConfigurationKey) -> Option<TransitionResult> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let found = self
+            .inner
+            .lock()
+            .unwrap()
+            .entries
+            .get(id)
+            .and_then(|(_, m)| m.get(cfg))
+            .cloned();
+        if found.is_some() {
+            self.hits.fetch_add(1, Relaxed);
+        } else {
+            self.misses.fetch_add(1, Relaxed);
+        }
+        found
+    }
+
+    fn insert(
+        &self,
+        id: (usize, String),
+        trans: &Value,
+        cfg: &BuildConfigurationKey,
+        result: &TransitionResult,
+    ) {
+        let mut inner = self.inner.lock().unwrap();
+        if inner.entries.len() >= TRANSITION_CACHE_LIMIT {
+            inner.entries.clear();
+        }
+        inner
+            .entries
+            .entry(id)
+            .or_insert_with(|| (trans.clone(), std::collections::HashMap::new()))
+            .1
+            .insert(cfg.clone(), result.clone());
+    }
+}
+
+/// Whether `trans` is a plain Starlark transition (an `implementation` function) whose result
+/// depends only on the input configuration and attributes, and so can be memoized.
+fn memoizable_transition(s: &zel_starlark::StructValue) -> bool {
+    s.fields.contains_key("implementation")
+        && [
+            "_composed_transitions",
+            "_build_setting",
+            "_feature_flag_transition_attr",
+            "_analysis_test_transition",
+            "_config_feature_flag_transition",
+        ]
+        .iter()
+        .all(|k| !s.fields.contains_key(*k))
+}
+
 pub fn apply_transition_split_with_exec_ctx(
     trans: &Value,
     cfg: &BuildConfigurationKey,
     attrs: Option<&Value>,
     resolver: Option<&dyn crate::starlark_rule::DepResolver>,
     exec_ctx: Option<&ExecTransitionContext<'_>>,
-) -> Result<Vec<(Option<String>, BuildConfigurationKey)>, String> {
+) -> Result<TransitionResult, String> {
+    if let (Value::Struct(s), Some(cache)) = (trans, resolver.and_then(|r| r.transition_cache())) {
+        if memoizable_transition(s) {
+            let id = (
+                std::sync::Arc::as_ptr(s) as usize,
+                attrs.map(Value::repr).unwrap_or_default(),
+            );
+            if let Some(hit) = cache.get(&id, cfg) {
+                return Ok(hit);
+            }
+            let result = apply_transition_split_uncached(trans, cfg, attrs, resolver, exec_ctx)?;
+            cache.insert(id, trans, cfg, &result);
+            return Ok(result);
+        }
+    }
+    apply_transition_split_uncached(trans, cfg, attrs, resolver, exec_ctx)
+}
+
+fn apply_transition_split_uncached(
+    trans: &Value,
+    cfg: &BuildConfigurationKey,
+    attrs: Option<&Value>,
+    resolver: Option<&dyn crate::starlark_rule::DepResolver>,
+    exec_ctx: Option<&ExecTransitionContext<'_>>,
+) -> Result<TransitionResult, String> {
     let Value::Struct(s) = trans else {
         return Err(format!(
             "unsupported transition value of type '{}'",
@@ -1573,6 +1700,62 @@ mod tests {
         let mut f = BTreeMap::new();
         f.insert("_build_setting".into(), Value::String(kind.into()));
         Value::Struct(std::sync::Arc::new(zel_starlark::StructValue::new(f)))
+    }
+
+    struct CachingResolver(TransitionCache);
+
+    impl crate::starlark_rule::DepResolver for CachingResolver {
+        fn configured_target(
+            &self,
+            label: &zel_cmdline::Label,
+            _cfg: &BuildConfigurationKey,
+        ) -> Result<std::sync::Arc<crate::ConfiguredTarget>, String> {
+            Err(format!("unexpected lookup of {}", label.canonical_form()))
+        }
+
+        fn transition_cache(&self) -> Option<&TransitionCache> {
+            Some(&self.0)
+        }
+    }
+
+    #[test]
+    fn starlark_transition_results_are_memoized_per_cfg_and_attrs() {
+        let t = starlark_transition(
+            "def _impl(settings, attr):\n    return {\"//command_line_option:compilation_mode\": \"opt\"}\n",
+            &["//command_line_option:compilation_mode"],
+        );
+        let resolver = CachingResolver(TransitionCache::default());
+        let base = BuildConfigurationKey::target("k8", "fastbuild");
+        let first = apply_transition_split_with_resolver(&t, &base, None, Some(&resolver)).unwrap();
+        assert_eq!(first[0].1.compilation_mode, "opt");
+        assert_eq!(resolver.0.stats(), (0, 1));
+        for _ in 0..3 {
+            let again =
+                apply_transition_split_with_resolver(&t, &base, None, Some(&resolver)).unwrap();
+            assert_eq!(again, first);
+        }
+        assert_eq!(resolver.0.stats(), (3, 1));
+        // A different input configuration is a different entry.
+        let other = BuildConfigurationKey::target("k8", "dbg");
+        apply_transition_split_with_resolver(&t, &other, None, Some(&resolver)).unwrap();
+        assert_eq!(resolver.0.stats(), (3, 2));
+        // So are different attributes.
+        let attrs = Value::Struct(std::sync::Arc::new(zel_starlark::StructValue::new(
+            BTreeMap::from([("x".to_string(), Value::String("1".into()))]),
+        )));
+        apply_transition_split_with_resolver(&t, &base, Some(&attrs), Some(&resolver)).unwrap();
+        assert_eq!(resolver.0.stats(), (3, 3));
+        // Native transitions are not memoized.
+        apply_transition_split_with_resolver(
+            &native_transition("target"),
+            &base,
+            None,
+            Some(&resolver),
+        )
+        .unwrap();
+        assert_eq!(resolver.0.stats(), (3, 3));
+        resolver.0.clear();
+        assert_eq!(resolver.0.stats(), (0, 0));
     }
 
     #[test]

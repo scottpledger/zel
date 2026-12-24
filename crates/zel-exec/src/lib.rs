@@ -23,6 +23,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
 pub mod action_cache;
+pub mod artifact_metadata;
 pub mod bin_tools;
 pub mod buildjar;
 pub mod digest;
@@ -1120,6 +1121,9 @@ pub struct ExecOptions {
     pub action_execution_salt: String,
     /// Per-build source / non-derived input metadata cache (`SingleBuildFileCache`).
     pub file_cache: Option<Arc<file_cache::SingleBuildFileCache<'static>>>,
+    /// Per-build digests of generated artifacts (`ActionOutputMetadataStore`); `None` disables
+    /// memoization.
+    pub output_metadata: Option<Arc<artifact_metadata::ArtifactMetadataStore>>,
 }
 
 /// Shared compiled `--output_filter` cache (`OutputFilter.RegexOutputFilter`).
@@ -2194,10 +2198,14 @@ fn hybrid_path_digest(
     rel: &str,
     remote: Option<&zel_remote::spawn_runner::RemoteSpawnRunner>,
     check_ttl: bool,
+    store: Option<&artifact_metadata::ArtifactMetadataStore>,
 ) -> Option<String> {
     let abs_path = execroot.get_relative_str(rel);
     let Some(r) = remote else {
-        return path_digest(digest, fs, &abs_path);
+        return match store {
+            Some(st) => st.get_or_compute(rel, || path_digest(digest, fs, &abs_path)),
+            None => path_digest(digest, fs, &abs_path),
+        };
     };
 
     let (canon_rel, canon_abs) = match canonicalize_in_execroot(fs, execroot, &abs_path) {
@@ -2852,8 +2860,40 @@ pub fn execute_action_with(
     )
 }
 
+/// Runs `execute_action_inner`, then drops every memoized artifact digest if the action ran or
+/// failed (it may have rewritten outputs, including ones reachable through symlinks or nested
+/// inside tree artifacts). Up-to-date actions touch nothing, so a warm build keeps its store.
 #[allow(clippy::too_many_arguments)]
-fn execute_action_with_rewind(
+pub(crate) fn execute_action_with_rewind(
+    action: &ActionAnalysisMetadata,
+    execroot: &PathFragment,
+    fs: &dyn FileSystem,
+    action_cache: &CompactPersistentActionCache,
+    reporter: &Reporter,
+    opts: &ExecOptions,
+    force_rewind: bool,
+    implicit_generated_input: Option<&PathFragment>,
+) -> io::Result<ActionExecutionOutcome> {
+    let result = execute_action_inner(
+        action,
+        execroot,
+        fs,
+        action_cache,
+        reporter,
+        opts,
+        force_rewind,
+        implicit_generated_input,
+    );
+    if let Some(store) = opts.output_metadata.as_deref() {
+        if !matches!(&result, Ok(o) if o.cache_hit) {
+            store.invalidate_all();
+        }
+    }
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_action_inner(
     action: &ActionAnalysisMetadata,
     execroot: &PathFragment,
     fs: &dyn FileSystem,
@@ -3083,9 +3123,23 @@ fn execute_action_with_rewind(
         }
         missing
     };
+    // Cleared once the action is committed to running: from then on its own sub-actions and
+    // post-execution digests (discovered inputs) must observe the filesystem, not the store.
+    let memoize_inputs = std::cell::Cell::new(true);
     let input_digest_with = |p: &str, check_ttl: bool| -> Option<String> {
-        let lookup_hybrid =
-            || hybrid_path_digest(digest, fs, execroot, p, remote_runner, check_ttl);
+        let lookup_hybrid = || {
+            hybrid_path_digest(
+                digest,
+                fs,
+                execroot,
+                p,
+                remote_runner,
+                check_ttl,
+                opts.output_metadata
+                    .as_deref()
+                    .filter(|_| memoize_inputs.get()),
+            )
+        };
         if constant_metadata_paths.contains(p) || p == "bazel-out/volatile-status.txt" {
             let target = execroot.get_relative_str(p);
             fs.exists(&target, true)
@@ -3197,7 +3251,7 @@ fn execute_action_with_rewind(
                 .ok()
                 .map(|t| digest.hex_unresolved_symlink(&t))
         } else {
-            hybrid_path_digest(digest, fs, execroot, rel, remote_runner, check_ttl)
+            hybrid_path_digest(digest, fs, execroot, rel, remote_runner, check_ttl, None)
         }
     };
     let out_digest = |o: &Artifact| -> Option<String> { out_digest_with(o, true) };
@@ -3385,6 +3439,12 @@ fn execute_action_with_rewind(
     // `ActionCacheChecker.getTokenIfNeedToExecute`: on a miss, evict the stale entry (under every
     // output key) before execution starts, so an interrupted run cannot leave it behind.
     action_cache.remove_all(outputs.iter().map(|o| o.exec_path.path_string()));
+    // The action will (re)write outputs: drop memoized digests and stop memoizing for the rest of
+    // this execution (sub-actions, discovered inputs) until the wrapper clears the store again.
+    if let Some(store) = opts.output_metadata.as_deref() {
+        store.invalidate_all();
+    }
+    memoize_inputs.set(false);
 
     let owner = action.owner();
     let loc = build_file_location(opts.workspace_dir.as_ref(), owner);
@@ -5408,11 +5468,9 @@ fn validate_and_chmod_tree_artifact(
                         return Err("Too many levels of symbolic links".to_string());
                     }
                     Err(_) => {
-                        let rel = child
-                            .strip_prefix(root)
-                            .unwrap_or(&child)
-                            .to_string_lossy()
-                            .replace('\\', "/");
+                        let rel = zel_vfs::path_encoding::slash_separated(
+                            child.strip_prefix(root).unwrap_or(&child),
+                        );
                         return Err(format!("child {rel} is a dangling symbolic link"));
                     }
                 }

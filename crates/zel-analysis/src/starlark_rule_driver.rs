@@ -2043,6 +2043,15 @@ fn finish_target(
     ct.testonly = rule.testonly;
     ct.is_test = rc.is_test;
     ct.test_exec_group = test_exec_group;
+    if rc.is_test {
+        let platform = test_execution_platform
+            .clone()
+            .or_else(|| st.inputs.exec_platform.clone());
+        ct.test_exec_properties = st
+            .inputs
+            .resolver
+            .execution_properties(rule, cfg, platform.as_deref(), ct.test_exec_group.as_deref().or(Some("test")))?;
+    }
     ct.test_execution_platform = test_execution_platform;
     ct.required_defines = st.required_defines.lock().unwrap().clone();
     ct.warnings = rule_warnings;
