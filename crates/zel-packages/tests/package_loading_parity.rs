@@ -201,7 +201,8 @@ fn label_list_dict_conversion_and_validation() {
         "lld",
         &ctx,
     )
-    .unwrap_err();
+    .unwrap_err()
+    .to_string();
     assert!(
         err.contains("expected value of type 'string' for dict key element, but got 2 (int)"),
         "{err}"
@@ -215,7 +216,8 @@ fn label_list_dict_conversion_and_validation() {
         "lld",
         &ctx,
     )
-    .unwrap_err();
+    .unwrap_err()
+    .to_string();
     assert!(
         err.contains(
             "expected value of type 'list(label)' for dict value element, but got \"bar\" (string)"

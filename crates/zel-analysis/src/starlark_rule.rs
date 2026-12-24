@@ -82,6 +82,11 @@ pub trait DepResolver: Send + Sync {
         Ok(())
     }
 
+    /// Memo of Starlark transition results (`StarlarkTransitionCache`), if the resolver keeps one.
+    fn transition_cache(&self) -> Option<&crate::transition::TransitionCache> {
+        None
+    }
+
     /// The package loader behind this resolver (`genquery` evaluates its query against it).
     fn package_loader(&self) -> Option<Arc<zel_packages::PackageLoader>> {
         None
@@ -641,6 +646,21 @@ impl CtxState {
             self.inputs.sibling_repository_layout,
         )
     }
+    /// An artifact at an exact root-relative path (`getShareableArtifact`): no `external/<repo>/`
+    /// prefix is added, so the caller's path is what appears below the bin directory.
+    fn shareable(&self, cfg: Option<&BuildConfigurationKey>, rel: PathFragment) -> Artifact {
+        Artifact::derived_in_root_unprefixed(
+            &cfg.unwrap_or(&self.cfg).mnemonic(),
+            if cfg.is_some() {
+                ArtifactRoot::Bin
+            } else {
+                self.root()
+            },
+            rel,
+            self.label.clone(),
+            self.inputs.sibling_repository_layout,
+        )
+    }
     fn bin_dir(&self) -> String {
         Artifact::bin_dir_for_repo(
             &self.cfg.mnemonic(),
@@ -1026,7 +1046,7 @@ mod java_native_tests {
         // Cross-compiling to a Linux target platform on a macOS host (default/unresolved host exec
         // platform) must emit `en_US.UTF-8`, never `C.UTF-8`.
         let mut cfg_linux_target = BuildConfigurationKey::target("k8", "fastbuild");
-        cfg_linux_target.platforms = vec!["@@_main//pkg:linux_target".into()];
+        cfg_linux_target.platforms = vec!["@@_main//pkg:linux_target".into()].into();
         let mut inputs_default = AnalysisInputs::new(resolver.clone());
         inputs_default.exec_platform = Some("@@platforms//host:host".into());
         assert_eq!(
@@ -1040,7 +1060,7 @@ mod java_native_tests {
 
         // Cross-compiling to a macOS target platform on a Linux host must emit `C.UTF-8`.
         let mut cfg_macos_target = BuildConfigurationKey::target("darwin_arm64", "fastbuild");
-        cfg_macos_target.platforms = vec!["@@_main//pkg:macos_target".into()];
+        cfg_macos_target.platforms = vec!["@@_main//pkg:macos_target".into()].into();
         assert_eq!(
             utf8_env_for_inputs(&cfg_macos_target, &inputs_default, false)["LC_CTYPE"],
             "C.UTF-8"

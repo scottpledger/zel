@@ -1757,7 +1757,7 @@ mod java_compile_lowering_tests {
         let output = Artifact::derived("k8-fastbuild", PathFragment::create("pkg/lib.jar"), label.clone());
         let ftr = Value::ProviderInstance {
             provider_name: "FilesToRunProvider".into(),
-            fields: BTreeMap::from([("executable".into(), file_value(&builder))]),
+            fields: BTreeMap::from([("executable".into(), file_value(&builder))]).into(),
         };
         let builder_tool = Value::Struct(Arc::new(StructValue::new(BTreeMap::from([
             ("tool".into(), ftr),
@@ -1808,7 +1808,7 @@ mod java_compile_lowering_tests {
         let tool = |exe: &Artifact| {
             let ftr = Value::ProviderInstance {
                 provider_name: "FilesToRunProvider".into(),
-                fields: BTreeMap::from([("executable".into(), file_value(exe))]),
+                fields: BTreeMap::from([("executable".into(), file_value(exe))]).into(),
             };
             Value::Struct(Arc::new(StructValue::new(BTreeMap::from([("tool".into(), ftr)]))))
         };
@@ -1846,7 +1846,7 @@ mod java_compile_lowering_tests {
             let exe = Artifact::source(PathFragment::create(path), label.clone());
             let ftr = Value::ProviderInstance {
                 provider_name: "FilesToRunProvider".into(),
-                fields: BTreeMap::from([("executable".into(), file_value(&exe))]),
+                fields: BTreeMap::from([("executable".into(), file_value(&exe))]).into(),
             };
             Value::Struct(Arc::new(StructValue::new(BTreeMap::from([("tool".into(), ftr)]))))
         };
@@ -1976,7 +1976,7 @@ mod java_compile_lowering_tests {
         let output = Artifact::derived("k8-fastbuild", PathFragment::create("pkg/lib.jar"), label.clone());
         let ftr = Value::ProviderInstance {
             provider_name: "FilesToRunProvider".into(),
-            fields: BTreeMap::from([("executable".into(), file_value(&builder))]),
+            fields: BTreeMap::from([("executable".into(), file_value(&builder))]).into(),
         };
         let builder_tool = Value::Struct(Arc::new(StructValue::new(BTreeMap::from([
             ("tool".into(), ftr),

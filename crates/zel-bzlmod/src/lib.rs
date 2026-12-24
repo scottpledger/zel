@@ -44,6 +44,7 @@ mod round7a_tests;
 pub mod rt;
 pub mod semantics_fp;
 pub mod session;
+pub mod stat_digest;
 pub mod tidy;
 pub mod usages_digest;
 pub mod vendor;
