@@ -1205,6 +1205,7 @@ pub fn execute_cli_with_exec<O: Write + Send, E: Write + Send>(
         workspace_dir: workspace_dir.path_string().to_string(),
         working_dir: cwd.path_string().to_string(),
     };
+    zel_server::register_builtins_install_base(&install_base);
     let dirs = ServerDirectories {
         workspace_dir,
         output_base,

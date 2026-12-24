@@ -608,9 +608,6 @@ impl ServerRuntime {
         zel_bzlmod::session::set_install_base(std::path::Path::new(
             &dirs.install_base.path_string(),
         ));
-        zel_packages::builtins::set_install_base(std::path::Path::new(
-            &dirs.install_base.path_string(),
-        ));
         zel_bzlmod::session::set_output_user_root(std::path::Path::new(
             &dirs.output_user_root.path_string(),
         ));
@@ -6511,12 +6508,21 @@ fn handle_client_stream(
     Ok(())
 }
 
+/// Unpacks the bundled `@_builtins` Starlark tree into `install_base` (as Bazel does with its
+/// embedded files) instead of the system temp directory. Called by the real server entry points
+/// only: it is process-wide, so tests that build many runtimes with short-lived install bases
+/// must not register one.
+pub fn register_builtins_install_base(install_base: &PathFragment) {
+    zel_packages::builtins::set_install_base(std::path::Path::new(install_base.path_string()));
+}
+
 pub fn create_default_runtime(
     workspace_dir: PathFragment,
     output_base: PathFragment,
     install_base: PathFragment,
     output_user_root: PathFragment,
 ) -> Arc<ServerRuntime> {
+    register_builtins_install_base(&install_base);
     let dirs = ServerDirectories {
         workspace_dir,
         output_base,
