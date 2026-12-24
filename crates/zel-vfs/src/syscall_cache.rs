@@ -59,6 +59,8 @@ type StatKey = (PathFragment, bool);
 
 #[derive(Default)]
 struct Cache {
+    /// Real directories outside the cached root (see [`SyscallCachingFileSystem::cacheable_dir`]).
+    stable_dirs: HashMap<PathFragment, FileStatus>,
     stats: HashMap<StatKey, Result<FileStatus, CachedErr>>,
     dirs: HashMap<PathFragment, Vec<Dirent>>,
 }
@@ -89,6 +91,7 @@ impl SyscallCachingFileSystem {
         let mut c = self.cache.lock().unwrap();
         c.stats.clear();
         c.dirs.clear();
+        c.stable_dirs.clear();
     }
 
     /// `(hits, misses)` of cached lookups, for tests and statistics.
@@ -112,6 +115,26 @@ impl SyscallCachingFileSystem {
         !first.starts_with("bazel-")
     }
 
+    /// Whether a real directory at `path` outside the cached root may be remembered.
+    ///
+    /// Resolving a path stats every ancestor, and a package in an external repository sits
+    /// below a long chain of them (`<output_base>/external/<repo>` is a symlink into the
+    /// repository cache, whose own ancestors are resolved again for every lookup). Those
+    /// ancestors are real directories that stay directories for the rest of the command, so
+    /// only an `lstat` that found a directory is remembered. Nothing at or below
+    /// `external/<repo>` is, because a fetch replaces what is there, and neither is anything
+    /// that was not found.
+    fn cacheable_dir(&self, path: &PathFragment) -> bool {
+        let mut after_external = false;
+        for segment in path.path_string().split('/') {
+            if after_external {
+                return false;
+            }
+            after_external = segment == "external";
+        }
+        true
+    }
+
     /// Any mutation through this file system flushes the cache: a change to `path` can alter
     /// the cached result of any descendant (a not-found stat under a directory just created) or
     /// of its parent listing. Source trees are not written during a build, so this is rare.
@@ -133,7 +156,22 @@ impl FileSystem for SyscallCachingFileSystem {
     }
     fn stat(&self, path: &PathFragment, follow_symlinks: bool) -> io::Result<FileStatus> {
         if !self.cacheable(path) {
-            return self.inner.stat(path, follow_symlinks);
+            if follow_symlinks || !self.cacheable_dir(path) {
+                return self.inner.stat(path, follow_symlinks);
+            }
+            if let Some(hit) = self.cache.lock().unwrap().stable_dirs.get(path) {
+                self.hits.fetch_add(1, Ordering::Relaxed);
+                return Ok(hit.clone());
+            }
+            let st = self.inner.stat(path, follow_symlinks)?;
+            if st.is_directory && !st.is_symlink {
+                self.cache
+                    .lock()
+                    .unwrap()
+                    .stable_dirs
+                    .insert(path.clone(), st.clone());
+            }
+            return Ok(st);
         }
         let key = (path.clone(), follow_symlinks);
         if let Some(hit) = self.cache.lock().unwrap().stats.get(&key) {
@@ -297,6 +335,51 @@ mod tests {
         fs.clear();
         assert!(fs.stat(&b, true).is_ok());
         assert_eq!(fs.readdir(&dir).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn real_directories_outside_the_root_are_remembered_except_below_external() {
+        let root = tmp("stable-root");
+        let outside = tmp("stable-outside");
+        std::fs::create_dir_all(outside.join("external/repo/sub")).unwrap();
+        std::fs::write(outside.join("file"), "f").unwrap();
+        let fs = make(&root);
+        let p = |rel: &str| PathFragment::create(outside.join(rel).to_str().unwrap());
+        // A directory is remembered: removing it is not noticed until `clear`.
+        assert!(fs.stat(&p("external"), false).unwrap().is_directory);
+        std::fs::remove_dir_all(outside.join("external/repo")).unwrap();
+        assert!(fs.stat(&p("external"), false).unwrap().is_directory);
+        assert_eq!(fs.counters().0, 1);
+        // Nothing at or below `external/<repo>`, no file, and no followed stat is remembered.
+        std::fs::create_dir_all(outside.join("external/repo2")).unwrap();
+        assert!(fs.stat(&p("external/repo2"), false).is_ok());
+        std::fs::remove_dir_all(outside.join("external/repo2")).unwrap();
+        assert!(fs.stat(&p("external/repo2"), false).is_err());
+        assert!(fs.stat(&p("file"), false).is_ok());
+        std::fs::remove_file(outside.join("file")).unwrap();
+        assert!(fs.stat(&p("file"), false).is_err());
+        assert!(fs.stat(&p("external"), true).is_ok());
+        fs.clear();
+        assert!(fs.stat(&p("external"), false).unwrap().is_directory);
+        assert_eq!(fs.counters().0, 1);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_remembered_directory_replaced_by_a_symlink_is_noticed_after_clear() {
+        let root = tmp("replace-root");
+        let outside = tmp("replace-outside");
+        let elsewhere = tmp("replace-elsewhere");
+        std::fs::create_dir_all(outside.join("cache")).unwrap();
+        let fs = make(&root);
+        let cache = PathFragment::create(outside.join("cache").to_str().unwrap());
+        assert!(fs.stat(&cache, false).unwrap().is_directory);
+        // A new command starts with `clear`, which is what bounds the remembered entries.
+        std::fs::remove_dir_all(outside.join("cache")).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, outside.join("cache")).unwrap();
+        fs.clear();
+        let st = fs.stat(&cache, false).unwrap();
+        assert!(st.is_symlink && !st.is_directory);
     }
 
     #[test]
