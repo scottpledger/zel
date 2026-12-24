@@ -1,0 +1,26 @@
+# TEMPORARY debug workflow for the Windows VM image (deleted with its branch).
+name: win-vm-debug
+on:
+  pull_request:
+    paths:
+      - .github/workflows/win-vm-debug.yml
+jobs:
+  debug:
+    runs-on: [self-hosted, Windows, zel-windows-vm]
+    timeout-minutes: 40
+    steps:
+      - name: Toolchain facts
+        shell: pwsh
+        run: |
+          $vsw = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          & $vsw -products '*' -all -format json | Out-String
+          Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\Include' -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Name
+          Get-Command tr,grep,bash,zip -ErrorAction SilentlyContinue | Select-Object Name,Source
+          $env:PATH -split ';'
+          Get-MpComputerStatus | Select-Object RealTimeProtectionEnabled
+      - name: Time vcvars (what Bazel's auto-configuration runs)
+        shell: cmd
+        run: |
+          for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath`) do set VSDIR=%%i
+          echo VSDIR=%VSDIR%
+          powershell -NoProfile -Command "Measure-Command { cmd /c ('\"' + $env:VSDIR + '\VC\Auxiliary\Build\vcvarsall.bat\" x64 >nul && set') | Out-Null } | Select-Object -ExpandProperty TotalSeconds"
