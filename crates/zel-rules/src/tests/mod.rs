@@ -10548,3 +10548,34 @@ fn reachable_targets_cache_is_dropped_by_package_invalidation() {
     // `a` was forgotten with the package; the memoized answer for the same root must not return it.
     assert!(!has_a(&r.reachable_targets(std::slice::from_ref(&b))));
 }
+
+#[test]
+fn graph_memo_is_dropped_when_the_graph_changes() {
+    let ws = Ws::new(&[(
+        "BUILD",
+        "genrule(name = \"a\", outs = [\"a.txt\"], cmd = \"echo a > $@\")\n\
+         genrule(name = \"b\", outs = [\"b.txt\"], cmd = \"echo b > $@\")\n",
+    )]);
+    let r = ws.resolver();
+    let cfg = BuildConfigurationKey::target("k8", "fastbuild");
+    let a = r
+        .analyze(&Label::parse_canonical("//:a").unwrap(), &cfg)
+        .unwrap();
+    let fp = TargetResolver::slice_fingerprint(std::slice::from_ref(&a));
+    assert!(r.graph_memo_get::<u32>("t", &fp).is_none());
+    let epoch = r.graph_epoch();
+    r.graph_memo_put("t", &fp, epoch, Arc::new(7u32));
+    assert_eq!(r.graph_memo_get::<u32>("t", &fp).as_deref(), Some(&7));
+    // A different fingerprint or value type never matches.
+    assert!(r.graph_memo_get::<u32>("t", &[0, 0, 0]).is_none());
+    assert!(r.graph_memo_get::<String>("t", &fp).is_none());
+    // Analysing another target changes the graph: the entry is gone, and a value computed against
+    // the old epoch is refused.
+    r.analyze(&Label::parse_canonical("//:b").unwrap(), &cfg)
+        .unwrap();
+    assert!(r.graph_memo_get::<u32>("t", &fp).is_none());
+    r.graph_memo_put("t", &fp, epoch, Arc::new(8u32));
+    assert!(r.graph_memo_get::<u32>("t", &fp).is_none());
+    r.graph_memo_put("t", &fp, r.graph_epoch(), Arc::new(9u32));
+    assert_eq!(r.graph_memo_get::<u32>("t", &fp).as_deref(), Some(&9));
+}
