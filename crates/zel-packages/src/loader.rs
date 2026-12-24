@@ -360,8 +360,8 @@ impl LoaderCaches {
     }
 }
 
-/// `(epoch, valid, BUILD file(s) that located the module)`.
-type LocationMemo<T> = (u64, bool, T);
+/// `(epoch, valid, one label per distinct location to re-check)`.
+type ClosureMemo = (u64, bool, Vec<Label>);
 
 /// The loader state that is valid across loaders built from the same configuration: the rule /
 /// macro registry that exported host ids index into, evaluated `.bzl` modules, memoized file
@@ -372,11 +372,9 @@ type LocationMemo<T> = (u64, bool, T);
 /// validation epoch (every loader built over shared caches starts one).
 #[derive(Default)]
 pub struct LoaderCaches {
-    /// Per epoch memo of [`PackageLoader::bzl_locations_valid`]: whether a `.bzl` label's package
-    /// still exists without a subpackage split, and the `BUILD` file that located it.
-    location_memo: Mutex<HashMap<String, LocationMemo<Option<PathFragment>>>>,
-    /// Same, for a module together with its transitive loads (distinct `BUILD` files).
-    closure_memo: Mutex<HashMap<String, LocationMemo<Vec<PathFragment>>>>,
+    /// Per epoch memo of [`PackageLoader::bzl_locations_valid`]: whether a module's package and
+    /// those of its transitive loads are valid, and one label per distinct location to re-check.
+    closure_memo: Mutex<HashMap<String, ClosureMemo>>,
     /// Number of cached modules that turned out stale and were evaluated again.
     stale_reloads: std::sync::atomic::AtomicU64,
     registry: Mutex<Registry>,
@@ -2170,38 +2168,6 @@ impl PackageLoader {
             .caches
             .bzl_epoch
             .load(std::sync::atomic::Ordering::SeqCst);
-        let location_ok = |l: &Label| {
-            if self.cfg.bzl_override.is_some()
-                || l.package_identifier().repository().name() == "_builtins"
-            {
-                return true;
-            }
-            let key = l.canonical_form();
-            let memo = self.caches.location_memo.lock().unwrap().get(&key).cloned();
-            if let Some((e, ok, build_file)) = memo {
-                if e == epoch {
-                    // Still touch the `BUILD` file: a recording file system turns this into a
-                    // dependency of whatever is being loaded now.
-                    if let Some(b) = build_file {
-                        let _ = self.fs().stat(&b, true);
-                    }
-                    return ok;
-                }
-            }
-            let lookup = self.cfg.lookup.lookup(l.package_identifier());
-            let build_file = match &lookup {
-                PackageLookup::Found { build_file } => Some(build_file.clone()),
-                _ => None,
-            };
-            let ok = build_file.is_some()
-                && self.cfg.lookup.label_crossing_subpackage_error(l).is_none();
-            self.caches
-                .location_memo
-                .lock()
-                .unwrap()
-                .insert(key, (epoch, ok, build_file));
-            ok
-        };
         let closure_key = label.canonical_form();
         let memo = self
             .caches
@@ -2210,42 +2176,57 @@ impl PackageLoader {
             .unwrap()
             .get(&closure_key)
             .cloned();
-        if let Some((e, ok, build_files)) = memo {
+        if let Some((e, ok, labels)) = memo {
             if e == epoch {
-                for b in &build_files {
-                    let _ = self.fs().stat(b, true);
+                // Replay the lookups so a recording file system turns the `BUILD` files (and
+                // absent ones) that locate the module's package into dependencies of whatever is
+                // being loaded now.
+                if self.fs().records_dependencies() {
+                    for l in &labels {
+                        self.check_bzl_location(l);
+                    }
                 }
                 return ok;
             }
         }
-        let mut ok = location_ok(label);
-        let mut build_files: Vec<PathFragment> = Vec::new();
+        let mut ok = true;
+        // One representative label per distinct package that needs a boundary check; labels in
+        // the same package and directory resolve identically.
         let mut seen = std::collections::HashSet::new();
-        for k in m.transitive_loads.iter() {
-            if !ok {
-                break;
+        let mut labels: Vec<Label> = Vec::new();
+        let all = std::iter::once(label.clone()).chain(
+            m.transitive_loads
+                .iter()
+                .filter_map(|k| Label::parse_canonical(k).ok()),
+        );
+        for l in all {
+            let dir = l.name().rsplit_once('/').map(|(d, _)| d.to_string());
+            let key = (l.package_identifier().clone(), dir);
+            if !seen.insert(key) {
+                continue;
             }
-            if let Ok(l) = Label::parse_canonical(k) {
-                ok = location_ok(&l);
-            }
-        }
-        if ok {
-            // The `BUILD` files that located the module and its loads, for the fast path.
-            let memo = self.caches.location_memo.lock().unwrap();
-            for k in std::iter::once(&closure_key).chain(m.transitive_loads.iter()) {
-                if let Some((_, _, Some(b))) = memo.get(k) {
-                    if seen.insert(b.clone()) {
-                        build_files.push(b.clone());
-                    }
-                }
-            }
+            ok &= self.check_bzl_location(&l);
+            labels.push(l);
         }
         self.caches
             .closure_memo
             .lock()
             .unwrap()
-            .insert(closure_key, (epoch, ok, build_files));
+            .insert(closure_key, (epoch, ok, labels));
         ok
+    }
+
+    /// Whether the package of `.bzl` label `l` exists and no subpackage splits the file off.
+    fn check_bzl_location(&self, l: &Label) -> bool {
+        if self.cfg.bzl_override.is_some()
+            || l.package_identifier().repository().name() == "_builtins"
+        {
+            return true;
+        }
+        matches!(
+            self.cfg.lookup.lookup(l.package_identifier()),
+            PackageLookup::Found { .. }
+        ) && self.cfg.lookup.label_crossing_subpackage_error(l).is_none()
     }
 
     fn load_bzl_uncached(self: &Arc<Self>, label: &Label, chain: &[String]) -> BzlResult {
