@@ -367,6 +367,23 @@ impl ServerRuntime {
 
     /// Parses a label-valued option (`--platforms=//:p`, `--host_platform=@x//:y`) into canonical
     /// form using the main repository's mapping.
+    /// `BuildView`: "legacy" `--aspects` values (not starting with `//` or `@`) are
+    /// workspace-root-relative file paths, not labels relative to the working directory.
+    pub(crate) fn aspect_file_label(file: &str) -> String {
+        if file.starts_with("//") || file.starts_with('@') {
+            return file.to_string();
+        }
+        let path = file.strip_prefix('/').unwrap_or(file);
+        let mut label = match path.rsplit_once('/') {
+            Some((dir, base)) => format!("//{dir}:{base}"),
+            None => format!("//:{path}"),
+        };
+        if !label.ends_with(".bzl") {
+            label.push_str(".bzl");
+        }
+        label
+    }
+
     pub(crate) fn canonical_option_label(
         loader: &Arc<PackageLoader>,
         raw: &str,
@@ -386,7 +403,7 @@ impl ServerRuntime {
         let Some((file, _)) = spec.rsplit_once('%') else {
             return false;
         };
-        Self::canonical_bzl_option_label(loader, file, relative_dir)
+        Self::canonical_bzl_option_label(loader, &Self::aspect_file_label(file), relative_dir)
             .map(|l| {
                 err.lines().last()
                     == Some(format!("cannot load '{}': no such file", l.canonical_form()).as_str())
@@ -484,11 +501,13 @@ impl ServerRuntime {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut result = Ok(());
         let mut cache_discarded = false;
+        let mut discard_reason = "configuration change discarded analysis cache";
         let mut env_changed = false;
         if let Some(prev) = guard.as_ref() {
             if prev.was_discarded {
                 zel_analysis::reset_registered_configurations();
                 cache_discarded = true;
+                discard_reason = "--discard_analysis_cache used in the previous build";
                 writeln_bytes(stderr, "WARNING: --discard_analysis_cache was used in the previous build, discarding analysis cache.");
             } else {
                 let mut relevant: Vec<String> = Vec::new();
@@ -541,7 +560,7 @@ impl ServerRuntime {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if cache_discarded {
-                self.bump_state_generation();
+                self.bump_state_generation(discard_reason);
                 // The discarded configured targets no longer count towards `dump --rules`.
                 self.rule_action_counts
                     .lock()
@@ -629,7 +648,7 @@ impl ServerRuntime {
         )?;
         self.install_exec_config_hook(parsed, loader)?;
         let mut key = BuildConfigurationKey::target(cpu, &parsed.compilation_mode);
-        key.user_defines = parsed.user_defines.clone();
+        key.user_defines = parsed.user_defines.clone().into();
         // `--define=k=v` (repeatable; later values win).
         for d in opt_list(parsed, "define") {
             if let Some((k, v)) = d.split_once('=') {
@@ -880,6 +899,41 @@ impl ServerRuntime {
         roots: &[PkgTarget],
         key: &BuildConfigurationKey,
         stderr: &mut Vec<u8>,
+        hook: Option<&mut dyn crate::skymeld::RootAnalysisHook>,
+    ) -> Result<AnalysisOutcome, ExitCode> {
+        if !zel_util::phase_timing::enabled() {
+            return self.analyze_roots_impl(parsed, loader, roots, key, stderr, hook);
+        }
+        // `ZEL_ANALYSIS_TIMING`: spans recorded by earlier commands on this server (or before this
+        // call) are dropped, and the table is printed on every exit path, failures included.
+        let _ = zel_util::phase_timing::take();
+        let start = std::time::Instant::now();
+        let result = self.analyze_roots_impl(parsed, loader, roots, key, stderr, hook);
+        let stats = zel_util::phase_timing::take();
+        let mut table = zel_util::phase_timing::render(&stats, start.elapsed())
+            .trim_end()
+            .to_string();
+        table.push('\n');
+        // A failed analysis ends its stderr with `ERROR: Build did NOT complete successfully`,
+        // which callers look for (`test` adds its own trailer after it): keep it the last line. Any other
+        // ending (for example a multiline diagnostic) is left intact and the table is appended.
+        let trailer: &[u8] = b"ERROR: Build did NOT complete successfully\n";
+        let at = if result.is_err() && stderr.ends_with(trailer) {
+            stderr.len() - trailer.len()
+        } else {
+            stderr.len()
+        };
+        stderr.splice(at..at, table.into_bytes());
+        result
+    }
+
+    fn analyze_roots_impl(
+        &self,
+        parsed: &ParsedCommandOptions,
+        loader: &Arc<PackageLoader>,
+        roots: &[PkgTarget],
+        key: &BuildConfigurationKey,
+        stderr: &mut Vec<u8>,
         mut hook: Option<&mut dyn crate::skymeld::RootAnalysisHook>,
     ) -> Result<AnalysisOutcome, ExitCode> {
         let mut transformed_roots: Vec<zel_packages::Target> = Vec::new();
@@ -1085,36 +1139,107 @@ impl ServerRuntime {
             && opt_list(parsed, "exec_aspects").is_empty()
             && self.last_resolver_gen.load(Ordering::SeqCst)
                 == self.state_generation.load(Ordering::SeqCst);
-        let reusable = if can_reuse_resolver {
+        // Why the previous resolver could not be reused (None when it was).
+        let mut miss_reason: Option<String> = None;
+        let resolver = if can_reuse_resolver {
             let prev = self.last_resolver.lock().unwrap().clone();
-            match prev.filter(|r| !r.has_cli_aspects() && r.config.matches_for_reuse(&acfg)) {
+            match prev {
+                None => {
+                    miss_reason = Some("no previous resolver".to_string());
+                    {
+                        // Free the previous analysis state before the replacement is built, or a
+                        // warm server holds two analysis states at once.
+                        self.discard_last_resolver();
+                        TargetResolver::new(loader.clone(), acfg)
+                    }
+                }
+                Some(r) if r.has_cli_aspects() => {
+                    miss_reason = Some("previous resolver had command-line aspects".to_string());
+                    {
+                        // Free the previous analysis state before the replacement is built, or a
+                        // warm server holds two analysis states at once.
+                        self.discard_last_resolver();
+                        TargetResolver::new(loader.clone(), acfg)
+                    }
+                }
+                Some(r) if !r.config.matches_for_reuse(&acfg) => {
+                    miss_reason = Some(
+                        "analysis configuration (toolchains/platforms/repo mapping/etc.) differs from the previous resolver".to_string(),
+                    );
+                    {
+                        // Free the previous analysis state before the replacement is built, or a
+                        // warm server holds two analysis states at once.
+                        self.discard_last_resolver();
+                        TargetResolver::new(loader.clone(), acfg)
+                    }
+                }
                 Some(r) => match r.project_inputs_changed() {
                     Ok(false) => {
                         r.prepare_for_reuse();
-                        Some(r)
+                        r
                     }
-                    Ok(true) => None,
+                    Ok(true) => {
+                        miss_reason = Some("project inputs changed".to_string());
+                        {
+                            // Free the previous analysis state before the replacement is built, or a
+                            // warm server holds two analysis states at once.
+                            self.discard_last_resolver();
+                            TargetResolver::new(loader.clone(), acfg)
+                        }
+                    }
                     Err(e) => {
                         writeln_bytes(stderr, &format!("ERROR: {e}"));
                         return Err(ExitCode::BUILD_FAILURE);
                     }
                 },
-                None => None,
             }
         } else {
-            None
-        };
-        let resolver = match reusable {
-            Some(r) => r,
-            None => {
-                // The previous command's analysis state (every configured target, edge map and
-                // Starlark value) is garbage now. Free it *before* the replacement is built,
-                // otherwise a warm server holds two analysis states at the same time and its
-                // peak memory doubles.
+            let mut reasons: Vec<String> = Vec::new();
+            if !self.skyframe.is_tracking_incremental_state() {
+                reasons.push("Skyframe is not tracking incremental state".to_string());
+            }
+            if parsed.get_bool("discard_analysis_cache").unwrap_or(false) {
+                reasons.push("--discard_analysis_cache".to_string());
+            }
+            if !top_level_aspect_specs(parsed).is_empty()
+                || !opt_list(parsed, "exec_aspects").is_empty()
+            {
+                reasons.push("command line requests aspects".to_string());
+            }
+            let (last_gen, cur_gen) = (
+                self.last_resolver_gen.load(Ordering::SeqCst),
+                self.state_generation.load(Ordering::SeqCst),
+            );
+            if last_gen != cur_gen {
+                let invalidations = self
+                    .analysis_invalidation_reasons
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .join("; ");
+                reasons.push(format!(
+                    "state generation changed ({last_gen} -> {cur_gen}): {}",
+                    if invalidations.is_empty() {
+                        "unknown"
+                    } else {
+                        &invalidations
+                    }
+                ));
+            }
+            miss_reason = Some(reasons.join(", "));
+            {
+                // Free the previous analysis state before the replacement is built, or a
+                // warm server holds two analysis states at once.
                 self.discard_last_resolver();
                 TargetResolver::new(loader.clone(), acfg)
             }
         };
+        if self.explain_analysis_reuse() {
+            let msg = match &miss_reason {
+                None => "INFO: Analysis reuse: reusing the previous analysis state".to_string(),
+                Some(r) => format!("INFO: Analysis reuse: starting with a new analysis state: {r}"),
+            };
+            writeln_bytes(stderr, &msg);
+        }
         let cache_session = match self.remote_analysis_cache_session(parsed, &resolver.config, key)
         {
             Ok(session) => session,
@@ -1204,6 +1329,8 @@ impl ServerRuntime {
                         "Invalid aspect '{spec}': must be of the form //pkg:file.bzl%aspect_name"
                     )
                 })?;
+                let file = Self::aspect_file_label(file);
+                let file = file.as_str();
                 let label = Self::canonical_bzl_option_label(loader, file, &rel)?;
                 loader.load_bzl_export(&label, name)
             })();
@@ -1233,8 +1360,19 @@ impl ServerRuntime {
                     if e.contains("no such target")
                         || Self::is_missing_top_level_bzl(loader, &spec, &rel, &e) =>
                 {
-                    let file = spec.rsplit_once('%').map(|(f, _)| f).unwrap_or(&spec);
-                    let all = aspect_specs.join(", ");
+                    // Bazel reports the converted label of a legacy `--aspects` path.
+                    let file = spec
+                        .rsplit_once('%')
+                        .map(|(f, _)| Self::aspect_file_label(f))
+                        .unwrap_or_else(|| spec.clone());
+                    let all = aspect_specs
+                        .iter()
+                        .map(|s| match s.rsplit_once('%') {
+                            Some((f, name)) => format!("{}%{name}", Self::aspect_file_label(f)),
+                            None => s.clone(),
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ");
                     let on = roots
                         .first()
                         .map(|r| r.label().canonical_form())

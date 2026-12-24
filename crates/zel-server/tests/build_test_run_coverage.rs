@@ -4152,6 +4152,91 @@ fn use_repo_rule_defined_in_its_own_repo_reports_circular_definition() {
 }
 
 #[test]
+fn starlark_flag_test_canary_marks_print_in_build_bzl_rule_and_aspect() {
+    let w = make_ws("flag-canary");
+    w.write("MODULE.bazel", "module(name = \"w\")\n");
+    w.write(
+        "p/BUILD",
+        "print(\"In BUILD: \")\nload(\":t.bzl\", \"macro\", \"some_rule\")\nmacro()\nsome_rule(name = \"r\")\n",
+    );
+    w.write(
+        "p/t.bzl",
+        r#"
+print("In bzl: ")
+def macro():
+    print("In macro: ")
+def _impl(ctx):
+    print("In rule: ")
+some_rule = rule(implementation = _impl)
+def _aspect_impl(target, ctx):
+    print("In aspect: ")
+    return []
+some_aspect = aspect(implementation = _aspect_impl)
+"#,
+    );
+    let plain = w.run(&["build", "//p:r", "--aspects", "p/t.bzl%some_aspect"]);
+    assert_eq!(plain.code, 0, "{}", plain.err);
+    for what in [
+        "In BUILD: ",
+        "In bzl: ",
+        "In macro: ",
+        "In rule: ",
+        "In aspect: ",
+    ] {
+        assert!(
+            plain.err.contains(&format!("{what}\n")),
+            "{what}: {}",
+            plain.err
+        );
+    }
+    assert!(
+        !plain.err.contains("<== Starlark flag test ==>"),
+        "{}",
+        plain.err
+    );
+    let marked = w.run(&[
+        "build",
+        "//p:r",
+        "--aspects",
+        "p/t.bzl%some_aspect",
+        "--internal_starlark_flag_test_canary",
+    ]);
+    assert_eq!(marked.code, 0, "{}", marked.err);
+    for what in [
+        "In BUILD: ",
+        "In bzl: ",
+        "In macro: ",
+        "In rule: ",
+        "In aspect: ",
+    ] {
+        assert!(
+            marked
+                .err
+                .contains(&format!("{what}<== Starlark flag test ==>")),
+            "{what}: {}",
+            marked.err
+        );
+    }
+}
+
+#[test]
+fn legacy_aspect_path_to_missing_bzl_reports_missing_file() {
+    let w = make_ws("legacy-aspect-missing");
+    w.write(
+        "pkg/BUILD",
+        "genrule(name = \"g\", outs = [\"o\"], cmd = \"touch $@\")\n",
+    );
+    w.write("sub/dir/BUILD", "\n");
+    let r = w.run(&["build", "--aspects=sub/dir/x.bzl%y", "//pkg:g"]);
+    assert_eq!(r.code, 1, "{}", r.err);
+    assert!(
+        r.err.contains("ERROR: Analysis of aspects '[//sub/dir:x.bzl%y] with parameters {} on //pkg:g' failed; build aborted: cannot load '//sub/dir:x.bzl': no such file"),
+        "{}",
+        r.err
+    );
+}
+
+#[test]
 fn build_does_not_build_runfiles_of_non_executable_top_level_targets() {
     let w = make_ws("lib-runfiles-not-built");
     w.write(
