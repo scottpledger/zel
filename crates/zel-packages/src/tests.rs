@@ -3700,8 +3700,11 @@ r(
     );
 }
 
+/// `Attribute.Builder` accepts `mandatory = True` together with a `default` (rules_ml_toolchain's
+/// pywrap rule declares `attr.int(mandatory = True, default = 1)`): the definition loads, and
+/// every rule instance must still set the attribute explicitly.
 #[test]
-fn attr_mandatory_with_non_empty_default_rejected() {
+fn attr_mandatory_with_non_empty_default_is_accepted_but_still_mandatory() {
     let cases = [
         (
             "sl",
@@ -3742,20 +3745,21 @@ fn attr_mandatory_with_non_empty_default_rejected() {
         let bzl = format!(
             "def _impl(ctx): pass\nr = rule(implementation = _impl, attrs = {{'{attr_name}': {attr_expr}}})\n"
         );
-        let ws = Ws::new(&[("defs.bzl", &bzl), ("BUILD", "load('//:defs.bzl', 'r')\n")]);
-        let err = ws.try_load("").expect_err(&format!(
-            "expected error for mandatory attribute '{attr_name}' with non-empty default ({attr_expr})"
-        ));
-        let errs = err
-            .events
-            .iter()
-            .map(super::lookup::PackageEvent::render)
-            .collect::<Vec<_>>()
-            .join("\n");
-        let expected = format!("attribute '{attr_name}' has mandatory=True and a default value");
+        let ws = Ws::new(&[
+            ("defs.bzl", &bzl),
+            ("BUILD", "load('//:defs.bzl', 'r')\nr(name = 't')\n"),
+        ]);
+        let pkg = ws.load("");
+        let errs = errors(&pkg).join("\n");
         assert!(
-            errs.contains(&expected),
-            "for '{attr_name}' ({attr_expr}), expected '{expected}', got: {errs}"
+            errs.contains(&format!(
+                "missing value for mandatory attribute '{attr_name}' in 'r' rule"
+            )),
+            "for '{attr_name}' ({attr_expr}), expected the attribute to stay mandatory, got: {errs}"
+        );
+        assert!(
+            !errs.contains("a default value"),
+            "for '{attr_name}' ({attr_expr}): {errs}"
         );
     }
 }
