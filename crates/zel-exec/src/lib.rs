@@ -124,8 +124,18 @@ pub fn stage_source_artifacts(
     source_artifacts: &[Artifact],
     package_roots: &[PathFragment],
 ) -> io::Result<()> {
+    // Many actions share the same source inputs (toolchain files in particular: a repeat build of
+    // a mid-sized Rust target lists ~800k of them for a few thousand distinct paths), so stage
+    // each (exec path, workspace path) pair once.
+    let mut seen: std::collections::HashSet<(&str, &str)> =
+        std::collections::HashSet::with_capacity(source_artifacts.len().min(1 << 16));
     for art in source_artifacts {
-        if art.is_source {
+        if art.is_source
+            && seen.insert((
+                art.exec_path.path_string(),
+                art.root_relative_path.path_string(),
+            ))
+        {
             let ws_file = workspace_dir.get_relative(&art.root_relative_path);
             let exec_file = execroot.get_relative(&art.exec_path);
             if package_roots.len() <= 1
