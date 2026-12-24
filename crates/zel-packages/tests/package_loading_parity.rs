@@ -2139,7 +2139,7 @@ def legacy(name):
     );
     let cfg = LoaderConfig::new(
         Arc::clone(&fs) as Arc<dyn FileSystem>,
-        Arc::new(SimpleRepoResolver::new(root.clone())),
+        Arc::new(SimpleRepoResolver::new(root)),
     );
     let pkg = PackageLoader::new(cfg)
         .load_package(&PackageIdentifier::create_in_main_repo("pkg").unwrap())

@@ -5214,18 +5214,21 @@ impl PackageLoader {
                 }
             }
             values.remove("name");
-            s.macro_names.insert(inst_name.clone(), loc.clone());
             let parent = s.macro_stack.last().map(|(n, _, _)| n.clone());
             // A symbolic macro instantiated from a legacy macro is located at the legacy macro's
             // call in the BUILD file (the outermost frame), not at the call inside its `.bzl`.
             let location = if s.macro_stack.is_empty() {
+                // Frames without a location (such as a BUILD comprehension) are skipped.
                 ctx.thread
                     .frames
-                    .first()
-                    .map_or(loc, |f| f.location.to_string())
+                    .iter()
+                    .map(|f| f.location.to_string())
+                    .find(|l| !l.is_empty())
+                    .unwrap_or(loc)
             } else {
                 loc
             };
+            s.macro_names.insert(inst_name.clone(), location.clone());
             let call = MacroCall {
                 macro_id: idx,
                 name: inst_name,
