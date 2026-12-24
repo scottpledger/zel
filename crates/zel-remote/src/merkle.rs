@@ -18,6 +18,7 @@
 //! `UploadManifest`-compatible output directory `Tree` construction.
 
 use crate::digest::DigestFn;
+use crate::reapi_client::WorkerBudget;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -157,6 +158,48 @@ impl MerkleTreeComputer {
         Ok(d)
     }
 
+    /// Digests local file inputs on a CPU-sized pool so the (sequential) tree assembly only hits
+    /// the digest cache; Bazel's `MerkleTreeComputer` hashes subtrees on a pool of
+    /// `availableProcessors()` threads. Errors are left for the sequential pass to report.
+    fn prime_file_digests(&self, inputs: &[MerkleInput]) {
+        const MIN_PARALLEL_FILES: usize = 8;
+        let files: Vec<&PathBuf> = inputs
+            .iter()
+            .filter_map(|i| match &i.kind {
+                InputKind::File { local, .. } => Some(local),
+                _ => None,
+            })
+            .collect();
+        if files.len() < MIN_PARALLEL_FILES {
+            return;
+        }
+        // Helper threads come from a process-wide, CPU-sized budget so that concurrent builds
+        // do not oversubscribe the machine; the calling thread always participates.
+        static BUDGET: std::sync::OnceLock<WorkerBudget> = std::sync::OnceLock::new();
+        let budget = BUDGET.get_or_init(|| {
+            WorkerBudget::new(
+                std::thread::available_parallelism().map_or(1, std::num::NonZero::get),
+            )
+        });
+        let grant = budget.grant_up_to(files.len() - 1);
+        let helpers = grant.helpers;
+        if helpers == 0 {
+            return;
+        }
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let work = || loop {
+            let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let Some(path) = files.get(i) else { break };
+            let _ = self.file_digest(path);
+        };
+        std::thread::scope(|s| {
+            for _ in 0..helpers {
+                let _ = std::thread::Builder::new().spawn_scoped(s, work);
+            }
+            work();
+        });
+    }
+
     pub fn build(&self, inputs: &[MerkleInput]) -> io::Result<MerkleTree> {
         if inputs.is_empty() {
             return Ok(MerkleTree {
@@ -167,6 +210,7 @@ impl MerkleTreeComputer {
                 input_bytes: 0,
             });
         }
+        self.prime_file_digests(inputs);
         let mut root = DirBuilder::default();
         let mut blobs: BTreeMap<Digest, BlobSource> = BTreeMap::new();
         let mut input_files = 0usize;

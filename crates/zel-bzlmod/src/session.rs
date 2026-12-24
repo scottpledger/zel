@@ -631,6 +631,12 @@ impl BzlmodConfig {
                     "http_connector_retry_max_timeout",
                     t.http_connector_retry_max_timeout,
                 );
+                if let Some(n) = parsed
+                    .get_int("http_max_parallel_downloads")
+                    .filter(|n| *n > 0)
+                {
+                    t.http_max_parallel_downloads = n as usize;
+                }
                 t.repo_contents_cache_gc_max_age = dur(
                     "repo_contents_cache_gc_max_age",
                     t.repo_contents_cache_gc_max_age,

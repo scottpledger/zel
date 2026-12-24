@@ -74,6 +74,12 @@ impl From<bool> for SourceTrimming {
     }
 }
 
+/// Values derived purely from a [`BuildConfigurationKey`], memoized per distinct key.
+struct DerivedConfigData {
+    checksum: String,
+    node_key: Arc<str>,
+}
+
 /// Key identifying a `BuildConfigurationValue` in Skyframe.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct BuildConfigurationKey {
@@ -1672,20 +1678,42 @@ impl BuildConfigurationKey {
 
     /// `BuildOptions.checksum()` of the (test-trimmed) configuration non-test targets use.
     pub fn checksum(&self) -> String {
+        self.derived().checksum.clone()
+    }
+
+    /// The configuration part of [`analysis_node_key`](crate::serialization::analysis_node_key):
+    /// mnemonic, checksum, semantics and transition baselines. Memoized with the checksum so a
+    /// lookup does not re-render it (cf. Bazel's interned, hash-carrying `BuildConfigurationKey`).
+    pub fn node_cache_key(&self) -> Arc<str> {
+        self.derived().node_key.clone()
+    }
+
+    fn derived(&self) -> Arc<DerivedConfigData> {
         static CACHE: std::sync::OnceLock<
-            std::sync::RwLock<std::collections::HashMap<BuildConfigurationKey, String>>,
+            std::sync::RwLock<
+                std::collections::HashMap<BuildConfigurationKey, Arc<DerivedConfigData>>,
+            >,
         > = std::sync::OnceLock::new();
         let cache = CACHE.get_or_init(|| std::sync::RwLock::new(std::collections::HashMap::new()));
         if let Some(hit) = cache.read().unwrap().get(self) {
             return hit.clone();
         }
-        let sum = self.build_options().checksum();
+        let checksum = self.build_options().checksum();
+        let node_key: Arc<str> = format!(
+            "{}#{}{}#{:?}",
+            self.mnemonic(),
+            checksum,
+            self.semantics_cache_key(),
+            self.flag_transition_baseline
+        )
+        .into();
+        let data = Arc::new(DerivedConfigData { checksum, node_key });
         let mut guard = cache.write().unwrap();
         if guard.len() >= 2048 {
             guard.clear();
         }
-        guard.insert(self.clone(), sum.clone());
-        sum
+        guard.insert(self.clone(), data.clone());
+        data
     }
 
     pub fn short_hash(&self) -> String {
@@ -1936,6 +1964,37 @@ impl Artifact {
         } else {
             PathFragment::create(&format!("{prefix}{}", rel.path_string()))
         }
+    }
+
+    /// Like [`Artifact::derived_in_root_with_layout`], but `root_relative_path` is taken as is: no
+    /// `external/<repo>/` prefix is added for an external owner. This is
+    /// `ActionConstructionContext.getShareableArtifact(rootRelativePath, root)`, whose callers
+    /// (virtual includes, solib symlinks, ...) pass a path that is already root-relative.
+    pub fn derived_in_root_unprefixed(
+        config_mnemonic: &str,
+        root: ArtifactRoot,
+        root_relative_path: PathFragment,
+        owner_label: Label,
+        sibling_repository_layout: bool,
+    ) -> Self {
+        let repo = owner_label.package_identifier().repository();
+        let bin_dir =
+            Self::output_dir_for_repo(config_mnemonic, repo, sibling_repository_layout, root);
+        let exec_path = if root_relative_path.is_empty() {
+            PathFragment::create(&bin_dir)
+        } else {
+            PathFragment::create(&format!("{bin_dir}/{root_relative_path}"))
+        };
+        Self::from(ArtifactData {
+            is_source: false,
+            is_tree_artifact: false,
+            root,
+            is_unresolved_symlink: false,
+            is_constant_metadata: false,
+            exec_path,
+            root_relative_path,
+            owner_label,
+        })
     }
 
     pub fn derived(
@@ -2995,6 +3054,9 @@ pub struct ConfiguredTarget {
     pub test_exec_group: Option<String>,
     /// Execution platform resolved for `test_exec_group` on a test target.
     pub test_execution_platform: Option<String>,
+    /// The target's and execution platform's `exec_properties` for the test exec group
+    /// (`TestTargetProperties.getExecProperties`), applied to the test spawn.
+    pub test_exec_properties: BTreeMap<String, String>,
     /// Resolved default execution platform label of this target (`ToolchainContext.executionPlatform`).
     pub exec_platform: Option<String>,
     /// Resolved named `exec_group` execution platform labels of this target.
@@ -3092,6 +3154,7 @@ impl ConfiguredTarget {
             incompatible: None,
             test_exec_group: None,
             test_execution_platform: None,
+            test_exec_properties: BTreeMap::new(),
             exec_platform: None,
             exec_group_platforms: BTreeMap::new(),
             toolchains: BTreeMap::new(),

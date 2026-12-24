@@ -4056,6 +4056,12 @@ pub(crate) fn run_tests(
                 }
             }
         }
+        // `TestRunnerAction.getExecProperties`: the target's and platform's `exec_properties` for
+        // the `test` exec group reach the test spawn's platform.
+        for (k, v) in &ct.test_exec_properties {
+            info.entry(format!("exec-property:{k}"))
+                .or_insert_with(|| v.clone());
+        }
         let test_strat = opt_last(parsed, "test_strategy");
         let is_exclusive_tag = attrs.tags.iter().any(|t| t == "exclusive");
         let is_exclusive_if_local = attrs.tags.iter().any(|t| t == "exclusive-if-local");
@@ -6566,7 +6572,7 @@ pub(crate) fn collect_test_attempt_outputs(
                     dirs_to_visit.push_back(child);
                 } else if md.is_file() {
                     if let Ok(rel) = child.strip_prefix(&outputs_dir) {
-                        let rel_s = rel.to_string_lossy().replace('\\', "/");
+                        let rel_s = zel_vfs::path_encoding::slash_separated(rel);
                         outputs.push((format!("test.outputs/{rel_s}"), uri(&child)));
                     }
                 }
@@ -6653,10 +6659,7 @@ mod test_bep_outputs_tests {
         std::fs::write(dir.join("test.infrastructure_failure"), b"").unwrap();
 
         let rel_uri = |p: &std::path::Path| {
-            p.strip_prefix(&dir)
-                .unwrap()
-                .to_string_lossy()
-                .replace('\\', "/")
+            zel_vfs::path_encoding::slash_separated(p.strip_prefix(&dir).unwrap())
         };
 
         // 1. `--nozip_undeclared_test_outputs` (Bazel default): `test.outputs/<rel>` with slashes,
