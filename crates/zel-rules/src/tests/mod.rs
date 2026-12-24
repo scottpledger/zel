@@ -10625,10 +10625,7 @@ fn toolchain_patterns_prefetch_their_packages_together() {
         ("c/BUILD", "toolchain_type(name = 'tt')\n"),
     ]);
     let cache = Arc::new(Recording(Default::default()));
-    let mut lc = LoaderConfig::new(
-        ws.fs.clone(),
-        Arc::new(SimpleRepoResolver::new(ws.root)),
-    );
+    let mut lc = LoaderConfig::new(ws.fs.clone(), Arc::new(SimpleRepoResolver::new(ws.root)));
     lc.package_cache = Some(cache.clone());
     let mut acfg = AnalysisConfig::new();
     acfg.toolchain_patterns = vec!["//a:all".into(), "//b:all".into(), "-//c:all".into()];
