@@ -17,6 +17,7 @@
 //! (`CommonPrerequisiteValidator`).
 
 use crate::analyze_target_with;
+use crate::per_thread::PerThread;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 use std::sync::{Arc, Mutex, Weak};
@@ -39,6 +40,11 @@ struct ExpansionCache {
     all_toolchains: Option<(Vec<Label>, Vec<String>, Vec<Label>)>,
     all_exec_platforms: Option<(Vec<Label>, Vec<String>, Vec<Label>)>,
     resolved_toolchain_types: HashMap<Label, Label>,
+    /// `ToolchainContextKey` -> resolution result (`ToolchainResolutionFunction` memo).
+    toolchain_resolutions:
+        HashMap<String, HashMap<BuildConfigurationKey, crate::toolchain::ResolvedToolchains>>,
+    toolchain_resolution_hits: u64,
+    toolchain_resolution_misses: u64,
 }
 
 /// Analysis-wide configuration (registered toolchains, platforms, ...).
@@ -179,8 +185,55 @@ impl AnalysisConfig {
             .insert(raw, resolved);
     }
 
+    /// Looks up a memoized toolchain resolution (counts a hit or a miss).
+    pub(crate) fn cached_toolchain_resolution(
+        &self,
+        key: &str,
+        cfg: &BuildConfigurationKey,
+    ) -> Option<crate::toolchain::ResolvedToolchains> {
+        let mut cache = self.expansion_cache.lock().unwrap();
+        let found = cache
+            .toolchain_resolutions
+            .get(key)
+            .and_then(|m| m.get(cfg))
+            .cloned();
+        if found.is_some() {
+            cache.toolchain_resolution_hits += 1;
+        } else {
+            cache.toolchain_resolution_misses += 1;
+        }
+        found
+    }
+
+    pub(crate) fn cache_toolchain_resolution(
+        &self,
+        key: String,
+        cfg: &BuildConfigurationKey,
+        resolved: crate::toolchain::ResolvedToolchains,
+    ) {
+        self.expansion_cache
+            .lock()
+            .unwrap()
+            .toolchain_resolutions
+            .entry(key)
+            .or_default()
+            .insert(cfg.clone(), resolved);
+    }
+
+    /// `(hits, misses)` of the toolchain resolution memo since the last command started.
+    pub fn toolchain_resolution_memo_stats(&self) -> (u64, u64) {
+        let cache = self.expansion_cache.lock().unwrap();
+        (
+            cache.toolchain_resolution_hits,
+            cache.toolchain_resolution_misses,
+        )
+    }
+
     pub(crate) fn clear_caches(&self) {
         let mut cache = self.expansion_cache.lock().unwrap();
+        cache.toolchain_resolutions.clear();
+        cache.toolchain_resolution_hits = 0;
+        cache.toolchain_resolution_misses = 0;
         cache.toolchain_patterns.clear();
         cache.all_toolchains = None;
         cache.all_exec_platforms = None;
@@ -403,6 +456,69 @@ pub use analysis_cache::{
     AnalysisCache, AnalysisKey, AnalysisNode, AnalysisNodeExport, RestoredAnalysis,
 };
 
+/// A list of dependency edges that rejects duplicates in O(1) per label instead of scanning the
+/// whole list: a target with thousands of dependencies (a big `filegroup`) otherwise costs
+/// quadratically many label and configuration comparisons.
+#[derive(Debug, Clone)]
+struct EdgeVec<E> {
+    items: Vec<E>,
+    by_label: HashMap<Label, Vec<usize>>,
+}
+
+impl<E> Default for EdgeVec<E> {
+    fn default() -> Self {
+        Self {
+            items: Vec::new(),
+            by_label: HashMap::new(),
+        }
+    }
+}
+
+impl<E> std::ops::Deref for EdgeVec<E> {
+    type Target = Vec<E>;
+    fn deref(&self) -> &Vec<E> {
+        &self.items
+    }
+}
+
+impl<E> IntoIterator for EdgeVec<E> {
+    type Item = E;
+    type IntoIter = std::vec::IntoIter<E>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.items.into_iter()
+    }
+}
+
+impl<'a, E> IntoIterator for &'a EdgeVec<E> {
+    type Item = &'a E;
+    type IntoIter = std::slice::Iter<'a, E>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.items.iter()
+    }
+}
+
+impl EdgeVec<(Label, BuildConfigurationKey)> {
+    fn from_vec(items: Vec<(Label, BuildConfigurationKey)>) -> Self {
+        let mut by_label: HashMap<Label, Vec<usize>> = HashMap::new();
+        for (i, (l, _)) in items.iter().enumerate() {
+            by_label.entry(l.clone()).or_default().push(i);
+        }
+        Self { items, by_label }
+    }
+}
+
+impl<E> EdgeVec<E> {
+    /// Appends `entry` unless an already recorded entry for `label` satisfies `same`.
+    fn push_unique(&mut self, label: &Label, entry: E, same: impl Fn(&E) -> bool) {
+        let slots = self.by_label.entry(label.clone()).or_default();
+        if slots.iter().any(|&i| same(&self.items[i])) {
+            return;
+        }
+        slots.push(self.items.len());
+        self.items.push(entry);
+    }
+}
+
 pub struct TargetResolver {
     /// Remote analysis cache consulted before a node is analyzed (see [`AnalysisCache`]).
     analysis_cache: Mutex<Option<Arc<dyn AnalysisCache>>>,
@@ -413,21 +529,32 @@ pub struct TargetResolver {
     project_directories: Mutex<HashMap<Label, Option<Vec<String>>>>,
     package_pieces: Mutex<HashMap<(PackageIdentifier, String), Arc<Package>>>,
     cache: Mutex<HashMap<(String, String), Arc<ConfiguredTarget>>>,
-    stack: Mutex<Vec<(String, String)>>,
+    stack: PerThread<(String, String)>,
     /// The configurations of `stack` (for the full checksums printed in cycle reports).
-    stack_cfg: Mutex<Vec<BuildConfigurationKey>>,
+    stack_cfg: PerThread<BuildConfigurationKey>,
+    /// Memo of Starlark transition results (`StarlarkTransitionCache`).
+    transition_cache: zel_analysis::transition::TransitionCache,
     pkg_sets:
         Mutex<HashMap<(String, String), zel_analysis::nested_set::NSet<zel_analysis::PkgMeta>>>,
+    /// Interned repository mappings, shared by every `PkgMeta` with equal content (see `pkg_meta`).
+    #[allow(clippy::type_complexity)]
+    repo_mappings:
+        Mutex<HashMap<Vec<(String, String)>, zel_util::shared_map::Shared<Vec<(String, String)>>>>,
     /// `CyclesReporter`: cycles (as sorted `label (config)` sets) already printed in full.
     reported_cycles: Mutex<std::collections::HashSet<Vec<String>>>,
     /// Post-analysis queries print cycles in key-hash order themselves: report every cycle in full.
     defer_cycle_dedup: std::sync::atomic::AtomicBool,
     /// Analysis completion order (dependencies before dependents).
     order: Mutex<Vec<Arc<ConfiguredTarget>>>,
+    /// Bumped (after the change is visible) whenever `order`, `all_deps` or `aspects` change, so
+    /// [`reachable_targets`](Self::reachable_targets) can reuse its last answer.
+    reach_epoch: std::sync::atomic::AtomicU64,
+    reach_cache: Mutex<Option<ReachCache>>,
+    graph_memo: Mutex<HashMap<&'static str, GraphMemoEntry>>,
     /// Memoized aspect applications (see `DepResolver::aspect_cache_get`).
     aspects: Mutex<HashMap<String, Arc<ConfiguredTarget>>>,
     exec_aspects: Mutex<(Vec<zel_starlark::Value>, BTreeMap<String, String>)>,
-    active_exec_aspects: Mutex<Vec<(String, String)>>,
+    active_exec_aspects: PerThread<(String, String)>,
     /// Set once top-level CLI `--aspects` have been applied via `analyze_with_aspects`.
     /// Resolvers with CLI aspects must not be reused by subsequent commands without those aspects.
     has_cli_aspects: std::sync::atomic::AtomicBool,
@@ -435,19 +562,20 @@ pub struct TargetResolver {
     /// dependencies pulled in by aspects are recorded in `all_deps` under the aspected target
     /// without mutating `stack` or `edges`.
     #[allow(clippy::type_complexity)]
-    aspect_owners: Mutex<Vec<((String, String), usize)>>,
+    aspect_owners: PerThread<((String, String), usize)>,
     /// Direct dependency edges of configured targets as seen by `check_dependency` (consumer
     /// key -> deps in attribute order); used by `cquery`.
     #[allow(clippy::type_complexity)]
-    edges: Mutex<HashMap<(String, String), Vec<(Label, BuildConfigurationKey)>>>,
+    edges: Mutex<HashMap<(String, String), EdgeVec<(Label, BuildConfigurationKey)>>>,
     /// Direct dependency edges with their attribute names for environment refinement.
     #[allow(clippy::type_complexity)]
-    constraint_edges: Mutex<HashMap<(String, String), Vec<(String, Label, BuildConfigurationKey)>>>,
+    constraint_edges:
+        Mutex<HashMap<(String, String), EdgeVec<(String, Label, BuildConfigurationKey)>>>,
     /// Attribute prerequisites of each analyzed target, excluding pseudo attributes
     /// (`$toolchains`, `[toolchain dependency: ...]`, ...) and edges added by aspects. Used for
     /// `--analysis_testing_deps_limit`.
     #[allow(clippy::type_complexity)]
-    prerequisite_edges: Mutex<HashMap<(String, String), Vec<(Label, BuildConfigurationKey)>>>,
+    prerequisite_edges: Mutex<HashMap<(String, String), EdgeVec<(Label, BuildConfigurationKey)>>>,
     /// All analysis dependency edges recorded across `analyze()` calls (including toolchains,
     /// output files, aliases, transitions, and aspect targets) for root-scoped graph queries.
     #[allow(clippy::type_complexity)]
@@ -517,6 +645,27 @@ fn transitive_visibility_groups(ct: &ConfiguredTarget) -> Vec<String> {
         _ => Vec::new(),
     }
 }
+
+/// A derived value cached by [`TargetResolver::graph_memo_put`].
+struct GraphMemoEntry {
+    epoch: u64,
+    shape: (usize, usize, usize),
+    fingerprint: Vec<usize>,
+    value: Arc<dyn std::any::Any + Send + Sync>,
+}
+
+/// The last [`TargetResolver::reachable_targets`] answer, valid while `epoch` is current.
+struct ReachCache {
+    epoch: u64,
+    /// `(order, all_deps, aspects)` lengths: a cheap second guard for code that changes the graph
+    /// without bumping `epoch`.
+    shape: (usize, usize, usize),
+    roots: Vec<(String, String)>,
+    result: Vec<Arc<ConfiguredTarget>>,
+}
+
+mod invalidation;
+pub use invalidation::PackageInvalidation;
 
 fn key(label: &Label, cfg: &BuildConfigurationKey) -> (String, String) {
     zel_analysis::serialization::analysis_node_key(label, cfg)
@@ -876,17 +1025,22 @@ impl TargetResolver {
             project_directories: Mutex::new(HashMap::new()),
             package_pieces: Mutex::new(HashMap::new()),
             cache: Mutex::new(HashMap::new()),
-            stack: Mutex::new(Vec::new()),
-            stack_cfg: Mutex::new(Vec::new()),
+            stack: PerThread::default(),
+            stack_cfg: PerThread::default(),
+            transition_cache: zel_analysis::transition::TransitionCache::default(),
             pkg_sets: Mutex::new(HashMap::new()),
+            repo_mappings: Mutex::new(HashMap::new()),
             reported_cycles: Mutex::new(Default::default()),
             defer_cycle_dedup: std::sync::atomic::AtomicBool::new(false),
             order: Mutex::new(Vec::new()),
+            reach_epoch: std::sync::atomic::AtomicU64::new(0),
+            reach_cache: Mutex::new(None),
+            graph_memo: Mutex::new(HashMap::new()),
             aspects: Mutex::new(HashMap::new()),
             exec_aspects: Mutex::new((Vec::new(), BTreeMap::new())),
-            active_exec_aspects: Mutex::new(Vec::new()),
+            active_exec_aspects: PerThread::default(),
             has_cli_aspects: std::sync::atomic::AtomicBool::new(false),
-            aspect_owners: Mutex::new(Vec::new()),
+            aspect_owners: PerThread::default(),
             edges: Mutex::new(HashMap::new()),
             constraint_edges: Mutex::new(HashMap::new()),
             prerequisite_edges: Mutex::new(HashMap::new()),
@@ -1433,10 +1587,12 @@ impl TargetResolver {
         // Everything up to the cache lookup runs on every call, including cache hits; its count
         // is the number of dependency lookups and its self time is the cost of the hit path.
         let mut prologue = Some(zel_util::phase_timing::span("analyze_lookup"));
-        let loaded_target = self
-            .package(label.package_identifier())
-            .ok()
-            .and_then(|p| p.targets.get(label.name()).cloned());
+        // The target is only inspected here, so borrow it from the package instead of cloning
+        // the `RuleInstance` on every call (this runs for cache hits too).
+        let loaded_package = self.package(label.package_identifier()).ok();
+        let loaded_target = loaded_package
+            .as_ref()
+            .and_then(|p| p.targets.get(label.name()));
         let is_noconfig = loaded_target.as_ref().is_some_and(|t| match t {
             Target::Rule(r) => {
                 if matches!(
@@ -1458,9 +1614,15 @@ impl TargetResolver {
                         _ => false,
                     })
             }
-            Target::PackageGroup { .. } => true,
+            // `Target.isConfigurable()` is false for `InputFile`, `PackageGroup` and
+            // `EnvironmentGroup`: Bazel analyzes them once with the null configuration
+            // (`TargetAndConfigurationProducer.determineConfiguration`), not once per
+            // configuration a dependent happens to use.
+            Target::PackageGroup { .. }
+            | Target::InputFile { .. }
+            | Target::EnvironmentGroup { .. } => true,
             _ => false,
-        });
+        }) || (loaded_package.is_some() && loaded_target.is_none());
         let mut adj_cfg;
         let mapped_cfg;
         let cfg = if is_noconfig {
@@ -1524,6 +1686,7 @@ impl TargetResolver {
             let entry = deps.entry(owner).or_default();
             if !entry.contains(&k) {
                 entry.push(k.clone());
+                self.bump_reach_epoch();
             }
         }
         if let Some(c) = self.cache.lock().unwrap().get(&k) {
@@ -1663,14 +1826,17 @@ impl TargetResolver {
             let fwd = deps.entry(k.clone()).or_default();
             if !fwd.contains(&actual_k) {
                 fwd.push(actual_k.clone());
+                self.bump_reach_epoch();
             }
             let rev = deps.entry(actual_k).or_default();
             if !rev.contains(&k) {
                 rev.push(k.clone());
+                self.bump_reach_epoch();
             }
         }
         self.cache.lock().unwrap().insert(k, ct.clone());
         self.order.lock().unwrap().push(ct.clone());
+        self.bump_reach_epoch();
         Ok(ct)
     }
 
@@ -1723,7 +1889,50 @@ impl TargetResolver {
 
     /// Every configured target transitively reachable from `roots`, in analysis order, plus
     /// aspect-decorated targets attached to reachable nodes.
+    /// Drops everything this resolver caches about the analysis (configured targets, edges,
+    /// packages, transitions, the reachability cache).
+    ///
+    /// A configured target's actions hold deferred `Args` snapshots, which hold this resolver, so
+    /// every configured target is in a strong reference cycle with the resolver. Dropping the last
+    /// outside handle therefore frees nothing; call this when the analysis is discarded to cut the
+    /// cycle (the resolver is unusable for analysis afterwards).
+    pub fn release_analysis_state(&self) {
+        self.cache.lock().unwrap().clear();
+        self.order.lock().unwrap().clear();
+        self.edges.lock().unwrap().clear();
+        self.constraint_edges.lock().unwrap().clear();
+        self.prerequisite_edges.lock().unwrap().clear();
+        self.all_deps.lock().unwrap().clear();
+        self.aspects.lock().unwrap().clear();
+        self.pkg_sets.lock().unwrap().clear();
+        self.packages.lock().unwrap().clear();
+        self.package_pieces.lock().unwrap().clear();
+        self.edge_warnings.lock().unwrap().clear();
+        self.config.clear_caches();
+        self.transition_cache.clear();
+        *self.reach_cache.lock().unwrap() = None;
+    }
+
     pub fn reachable_targets(&self, roots: &[Arc<ConfiguredTarget>]) -> Vec<Arc<ConfiguredTarget>> {
+        // A command asks for the same closure several times (analysis result, platform checks,
+        // action-graph checks) and a warm server asks again on every command, while the graph is
+        // unchanged. Re-deriving it is O(graph) with a String key per node, so keep the last answer
+        // until the graph changes.
+        let epoch = self.reach_epoch.load(std::sync::atomic::Ordering::SeqCst);
+        let root_keys: Vec<(String, String)> = roots
+            .iter()
+            .map(|r| key(&r.label, &r.configuration))
+            .collect();
+        let shape = (
+            self.order.lock().unwrap().len(),
+            self.all_deps.lock().unwrap().len(),
+            self.aspects.lock().unwrap().len(),
+        );
+        if let Some(c) = self.reach_cache.lock().unwrap().as_ref() {
+            if c.epoch == epoch && c.shape == shape && c.roots == root_keys {
+                return c.result.clone();
+            }
+        }
         let reachable = self.reachable_keys(roots);
         let mut v: Vec<Arc<ConfiguredTarget>> = self
             .order
@@ -1738,16 +1947,111 @@ impl TargetResolver {
                 v.push(ct.clone());
             }
         }
+        // Only keep the answer if nothing changed while it was being computed.
+        if self.reach_epoch.load(std::sync::atomic::Ordering::SeqCst) == epoch {
+            *self.reach_cache.lock().unwrap() = Some(ReachCache {
+                epoch,
+                shape,
+                roots: root_keys,
+                result: v.clone(),
+            });
+        }
         v
+    }
+
+    /// Identity of a slice of configured targets for [`graph_memo_get`](Self::graph_memo_get):
+    /// its length and a content hash of every target's label, configuration, action outputs and
+    /// extra-action artifacts. Content (not `Arc` addresses) because callers rebuild targets as
+    /// temporary copies (top-level aspects, extra-action shadows) whose addresses may be reused.
+    pub fn slice_fingerprint(targets: &[Arc<ConfiguredTarget>]) -> [usize; 3] {
+        use std::hash::{Hash, Hasher};
+        let mut h1 = std::collections::hash_map::DefaultHasher::new();
+        let mut h2 = std::collections::hash_map::DefaultHasher::new();
+        for ct in targets {
+            ct.label.canonical_form().hash(&mut h1);
+            ct.configuration.checksum().hash(&mut h1);
+            ct.typed_actions.len().hash(&mut h2);
+            for action in &ct.typed_actions {
+                action.outputs.len().hash(&mut h2);
+                for out in &action.outputs {
+                    out.exec_path.path_string().hash(&mut h2);
+                }
+            }
+            ct.extra_action_artifacts.is_some().hash(&mut h2);
+        }
+        [targets.len(), h1.finish() as usize, h2.finish() as usize]
+    }
+
+    /// Current analysis-graph epoch; pass it to [`graph_memo_put`](Self::graph_memo_put) so a value
+    /// computed while the graph changed is not stored.
+    pub fn graph_epoch(&self) -> u64 {
+        self.reach_epoch.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn graph_shape(&self) -> (usize, usize, usize) {
+        (
+            self.order.lock().unwrap().len(),
+            self.all_deps.lock().unwrap().len(),
+            self.aspects.lock().unwrap().len(),
+        )
+    }
+
+    /// A value derived from the whole analysis graph (post-analysis checks that walk every
+    /// reachable target), cached under `name` while the graph is unchanged and `fingerprint`
+    /// matches. Bazel keeps such results in the graph node of each configured target, so a
+    /// no-change build does not redo them.
+    pub fn graph_memo_get<T: std::any::Any + Send + Sync>(
+        &self,
+        name: &'static str,
+        fingerprint: &[usize],
+    ) -> Option<Arc<T>> {
+        let epoch = self.graph_epoch();
+        let shape = self.graph_shape();
+        let memo = self.graph_memo.lock().unwrap();
+        let e = memo.get(name)?;
+        if e.epoch != epoch || e.shape != shape || e.fingerprint != fingerprint {
+            return None;
+        }
+        e.value.clone().downcast::<T>().ok()
+    }
+
+    /// Stores `value` for [`graph_memo_get`](Self::graph_memo_get) unless the graph changed since
+    /// `epoch_at_start`.
+    pub fn graph_memo_put<T: std::any::Any + Send + Sync>(
+        &self,
+        name: &'static str,
+        fingerprint: &[usize],
+        epoch_at_start: u64,
+        value: Arc<T>,
+    ) {
+        if self.graph_epoch() != epoch_at_start {
+            return;
+        }
+        let shape = self.graph_shape();
+        self.graph_memo.lock().unwrap().insert(
+            name,
+            GraphMemoEntry {
+                epoch: epoch_at_start,
+                shape,
+                fingerprint: fingerprint.to_vec(),
+                value,
+            },
+        );
+    }
+
+    fn bump_reach_epoch(&self) {
+        self.reach_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Resets per-command transient bookkeeping while preserving cached configured targets,
     /// loaded packages, dependency edges, and toolchain/platform expansion caches.
     pub fn prepare_for_reuse(&self) {
-        self.stack.lock().unwrap().clear();
-        self.stack_cfg.lock().unwrap().clear();
+        self.stack.clear_all();
+        self.stack_cfg.clear_all();
         self.package_pieces.lock().unwrap().clear();
-        self.aspect_owners.lock().unwrap().clear();
+        self.aspect_owners.clear_all();
+        self.repo_mappings.lock().unwrap().clear();
         self.reported_cycles.lock().unwrap().clear();
         self.warnings.lock().unwrap().clear();
         self.defer_cycle_dedup
@@ -1890,9 +2194,26 @@ impl TargetResolver {
     /// `Package.Metadata` of the package of `label` (repository name + the repository mapping).
     fn pkg_meta(&self, label: &Label) -> zel_analysis::PkgMeta {
         let repo = label.repository().name().to_string();
+        let package = format!("{}//{}", repo, label.package_name());
+        // Recomputed on every call (a repository's mapping can still change while module
+        // extensions are being evaluated), but identical mappings are interned so that every
+        // package and configured target of a repository shares one copy.
+        let entries = <Self as DepResolver>::repo_mapping_entries(self, &repo);
+        let mapping = {
+            let mut cache = self.repo_mappings.lock().unwrap();
+            match cache.get(&entries) {
+                Some(m) => m.clone(),
+                None => {
+                    let m: zel_util::shared_map::Shared<Vec<(String, String)>> =
+                        entries.clone().into();
+                    cache.insert(entries, m.clone());
+                    m
+                }
+            }
+        };
         zel_analysis::PkgMeta {
-            package: format!("{}//{}", repo, label.package_name()),
-            mapping: <Self as DepResolver>::repo_mapping_entries(self, &repo),
+            package,
+            mapping,
             repo,
         }
     }
@@ -2008,6 +2329,7 @@ impl TargetResolver {
                 }
             }
         }
+        self.bump_reach_epoch();
     }
 
     pub fn clear_exec(&self) {
@@ -2043,6 +2365,7 @@ impl TargetResolver {
             .lock()
             .unwrap()
             .retain(|k, _| kept_keys.contains(k));
+        self.bump_reach_epoch();
     }
 
     pub fn retain_exec_only(&self) {
@@ -2084,6 +2407,7 @@ impl TargetResolver {
         self.reported_cycles.lock().unwrap().clear();
         self.warnings.lock().unwrap().clear();
         self.aspects.lock().unwrap().clear();
+        self.bump_reach_epoch();
     }
 
     pub fn update_for_command(&self, mut config: AnalysisConfig) {
@@ -2093,6 +2417,7 @@ impl TargetResolver {
             }));
         }
         self.config.clear_caches();
+        self.transition_cache.clear();
         if !self.config.matches_for_reuse(&config) {
             self.retain_exec_only();
             if config.sibling_repository_layout != self.config.sibling_repository_layout {
@@ -2113,7 +2438,7 @@ impl TargetResolver {
             .lock()
             .unwrap()
             .get(&key(label, cfg))
-            .cloned()
+            .map(|e| e.items.clone())
             .unwrap_or_default()
     }
 
@@ -2293,9 +2618,8 @@ impl TargetResolver {
                         let v = e.entry(owner).or_default();
                         for l in cvs {
                             let dcfg = cfg.to_core_only();
-                            if !v.iter().any(|(x, c)| *x == l && *c == dcfg) {
-                                v.push((l, dcfg));
-                            }
+                            let entry = (l.clone(), dcfg.clone());
+                            v.push_unique(&l, entry, |(x, c)| *x == l && *c == dcfg);
                         }
                     }
                 }
@@ -2338,7 +2662,8 @@ impl TargetResolver {
             }
             _ => {}
         }
-        if std::env::var_os("ZEL_PHASE_TRACE").is_some() {
+        static PHASE_TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *PHASE_TRACE.get_or_init(|| std::env::var_os("ZEL_PHASE_TRACE").is_some()) {
             eprintln!(
                 "ANALYZE_UNCACHED exit {} ({})",
                 label.canonical_form(),
@@ -2804,8 +3129,21 @@ impl TargetResolver {
         if target_label.package_identifier() == consumer.label.package_identifier() {
             return;
         }
-        let Ok(pkg) = self.loader.load_package(target_label.package_identifier()) else {
-            return;
+        // The resolver's memo skips a clone of the package for the common case; a package that is
+        // not memoized (including one with errors, whose targets are still readable here) goes
+        // through the loader as before.
+        let memoized = self
+            .packages
+            .lock()
+            .unwrap()
+            .get(target_label.package_identifier())
+            .cloned();
+        let pkg = match memoized {
+            Some(pkg) => pkg,
+            None => match self.loader.load_package(target_label.package_identifier()) {
+                Ok(pkg) => Arc::new(pkg),
+                Err(_) => return,
+            },
         };
         let (generating, rule) = match pkg.targets.get(target_label.name()) {
             Some(zel_packages::Target::Rule(r)) => (None, r),
@@ -2949,6 +3287,10 @@ impl DepResolver for TargetResolver {
         Some(self.loader.clone())
     }
 
+    fn transition_cache(&self) -> Option<&zel_analysis::transition::TransitionCache> {
+        Some(&self.transition_cache)
+    }
+
     fn constraint_dependency_targets(
         &self,
         label: &Label,
@@ -3075,7 +3417,7 @@ impl DepResolver for TargetResolver {
                 .lock()
                 .unwrap()
                 .get(&top)
-                .cloned()
+                .map(|e| e.items.clone())
                 .unwrap_or_default(),
             None => self.direct_deps(label, cfg),
         };
@@ -3126,6 +3468,7 @@ impl DepResolver for TargetResolver {
 
     fn aspect_cache_put(&self, key: String, value: Arc<ConfiguredTarget>) {
         self.aspects.lock().unwrap().insert(key, value);
+        self.bump_reach_epoch();
     }
 
     fn push_aspect_owner(&self, label: &Label, cfg: &BuildConfigurationKey) {
@@ -3324,12 +3667,11 @@ impl DepResolver for TargetResolver {
             {
                 let mut e = self.edges.lock().unwrap();
                 let v = e.entry(owner.clone()).or_default();
-                if !v
-                    .iter()
-                    .any(|(l, c)| *l == dep.label && *c == dep.configuration)
-                {
-                    v.push((dep.label.clone(), dep.configuration.clone()));
-                }
+                v.push_unique(
+                    &dep.label,
+                    (dep.label.clone(), dep.configuration.clone()),
+                    |(l, c)| *l == dep.label && *c == dep.configuration,
+                );
             }
             let in_aspect = {
                 let ao = self.aspect_owners.lock().unwrap();
@@ -3339,25 +3681,23 @@ impl DepResolver for TargetResolver {
             if !in_aspect && !attr.starts_with('[') && !attr.starts_with('$') {
                 let mut pe = self.prerequisite_edges.lock().unwrap();
                 let v = pe.entry(owner.clone()).or_default();
-                if !v
-                    .iter()
-                    .any(|(l, c)| *l == dep.label && *c == dep.configuration)
-                {
-                    v.push((dep.label.clone(), dep.configuration.clone()));
-                }
+                v.push_unique(
+                    &dep.label,
+                    (dep.label.clone(), dep.configuration.clone()),
+                    |(l, c)| *l == dep.label && *c == dep.configuration,
+                );
             }
             let mut e = self.constraint_edges.lock().unwrap();
             let v = e.entry(owner).or_default();
-            if !v
-                .iter()
-                .any(|(a, l, c)| a == attr && *l == dep.label && *c == dep.configuration)
-            {
-                v.push((
+            v.push_unique(
+                &dep.label,
+                (
                     attr.to_string(),
                     dep.label.clone(),
                     dep.configuration.clone(),
-                ));
-            }
+                ),
+                |(a, l, c)| a == attr && *l == dep.label && *c == dep.configuration,
+            );
         }
         let prefix = || {
             let loc = consumer

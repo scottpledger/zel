@@ -30,6 +30,7 @@ use crate::{
     PackagePieceFunction, PackagePieceValue, ProfilerSlot, SkyFunction, SkyFunctionError,
     SkyFunctionName, SkyKey, SkyValue, StringSkyValue, LOADING_OPTIONS_KEY,
 };
+use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, RwLock};
 use zel_cmdline::PackageIdentifier;
@@ -50,6 +51,12 @@ pub struct SyncReport {
     /// Why `sync_and_detect_changes` reported a change (diagnostics for #825): the first few
     /// keys whose re-evaluated value actually differed, or a description of the broader cause.
     pub change_causes: Vec<String>,
+    /// Every key whose re-evaluated value actually differed, when `sync_and_detect_changes` could
+    /// enumerate them all (`changed_keys_complete`); empty otherwise.
+    pub changed_keys: Vec<SkyKey>,
+    /// `changed_keys` is the exact set of changes: no state reset, no loading-option change, no
+    /// "everything modified" and no evaluation failure.
+    pub changed_keys_complete: bool,
 }
 
 pub struct SkyframeExecutor {
@@ -263,6 +270,16 @@ impl SkyframeExecutor {
             .store(threads.max(1), Ordering::SeqCst);
     }
 
+    /// `--loading_phase_threads`: evaluator threads used for each package load.
+    pub fn set_package_load_threads(&self, threads: usize) {
+        self.package_load_threads
+            .store(threads.max(1), Ordering::SeqCst);
+    }
+
+    pub fn package_load_threads(&self) -> usize {
+        self.package_load_threads.load(Ordering::SeqCst)
+    }
+
     /// Updates the deleted-package option and invalidates cached package lookups.
     pub fn set_deleted_packages(&self, deleted: std::collections::BTreeSet<PackageIdentifier>) {
         let mut current = self.deleted_packages.write().unwrap();
@@ -366,6 +383,24 @@ impl SkyframeExecutor {
                 }
                 ModifiedFileSet::Keys(keys) if keys.is_empty() => false,
                 ModifiedFileSet::Keys(keys) => {
+                    let mut kinds: std::collections::BTreeMap<String, usize> = Default::default();
+                    for k in keys {
+                        let name = format!("{k:?}");
+                        let kind = name
+                            .split(['(', ' ', '{'])
+                            .next()
+                            .unwrap_or("?")
+                            .to_string();
+                        *kinds.entry(kind).or_default() += 1;
+                    }
+                    report.change_causes.push(format!(
+                        "modified keys by kind: {}",
+                        kinds
+                            .iter()
+                            .map(|(k, n)| format!("{k}={n}"))
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    ));
                     let res = self.evaluator.evaluate_with(
                         keys,
                         &EvaluationOptions {
@@ -392,6 +427,8 @@ impl SkyframeExecutor {
                                 .change_causes
                                 .push(format!("... and {} more changed keys", changed.len() - 5));
                         }
+                        report.changed_keys = changed.iter().map(|k| (*k).clone()).collect();
+                        report.changed_keys_complete = true;
                         !changed.is_empty()
                     }
                 }
@@ -414,6 +451,7 @@ impl SkyframeExecutor {
     /// The `PackageCache` hook to install in `LoaderConfig::package_cache`.
     pub fn package_cache(self: &Arc<Self>) -> Arc<dyn PackageCache> {
         Arc::new(SkyframePackageCache {
+            prefetched_fetch_failures: Mutex::new(HashMap::new()),
             exec: Arc::clone(self),
         })
     }
@@ -439,6 +477,11 @@ impl SkyframeExecutor {
 
 struct SkyframePackageCache {
     exec: Arc<SkyframeExecutor>,
+    /// Repository fetch failures seen by `prefetch`, kept for the `load` that needs the package so
+    /// it reports that first attempt instead of fetching again. The graph nodes are invalidated
+    /// right away (such failures are never memoized across commands), and this cache lives only
+    /// as long as one command's loader, so an entry no `load` consumes is simply dropped.
+    prefetched_fetch_failures: Mutex<HashMap<PackageIdentifier, PackageLoadError>>,
 }
 
 impl PackageCache for SkyframePackageCache {
@@ -447,6 +490,9 @@ impl PackageCache for SkyframePackageCache {
         loader: &Arc<PackageLoader>,
         id: &PackageIdentifier,
     ) -> Result<Package, PackageLoadError> {
+        if let Some(e) = self.prefetched_fetch_failures.lock().unwrap().remove(id) {
+            return Err(e);
+        }
         *self.exec.pkg_ctx.loader.lock().unwrap() = Some(Arc::downgrade(loader));
         let key = SkyKey::PackageLoad(id.clone());
         let opts = EvaluationOptions {
@@ -478,6 +524,37 @@ impl PackageCache for SkyframePackageCache {
                     events: Vec::new(),
                     repo_fetch_error: None,
                 })
+            }
+        }
+    }
+
+    fn prefetch(&self, loader: &Arc<PackageLoader>, ids: &[PackageIdentifier]) {
+        *self.exec.pkg_ctx.loader.lock().unwrap() = Some(Arc::downgrade(loader));
+        let keys: Vec<SkyKey> = ids.iter().cloned().map(SkyKey::PackageLoad).collect();
+        let opts = EvaluationOptions {
+            // Errors surface later, from the `load` of the package that is actually needed.
+            keep_going: true,
+            threads: self.exec.package_load_threads.load(Ordering::SeqCst),
+            cancel: None,
+        };
+        {
+            // A fresh evaluation supersedes any failure remembered from an earlier prefetch.
+            let mut kept = self.prefetched_fetch_failures.lock().unwrap();
+            for id in ids {
+                kept.remove(id);
+            }
+        }
+        let res = self.exec.evaluator.evaluate_with(&keys, &opts);
+        for (id, key) in ids.iter().zip(&keys) {
+            // Same rule as `load`: fetch failures depend on state outside the recording FS.
+            if let Some(Err(e)) = res.get::<PackageLoadValue>(key).map(|v| &v.0) {
+                if e.repo_fetch_error.is_some() {
+                    self.prefetched_fetch_failures
+                        .lock()
+                        .unwrap()
+                        .insert(id.clone(), e.clone());
+                    self.exec.evaluator.invalidate(std::slice::from_ref(key));
+                }
             }
         }
     }

@@ -32,6 +32,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
+use zel_vfs::typed_paths::ExecPath;
 use zel_vfs::PathFragment;
 
 /// `SandboxOptions` (the subset that affects Unix runners).
@@ -1114,7 +1115,7 @@ impl SandboxHelpers {
     pub fn get_outputs(spawn: &Spawn) -> SandboxOutputs {
         let mut files = BTreeMap::new();
         let mut dirs = BTreeMap::new();
-        let is_dir_out = |p: &PathFragment| -> bool {
+        let is_dir_out = |p: &ExecPath| -> bool {
             spawn.output_dirs.contains(p)
                 || (spawn.mnemonic == "TestRunner"
                     && (p.path_string().ends_with("/test.outputs")
@@ -1123,14 +1124,14 @@ impl SandboxHelpers {
         for out in &spawn.outputs {
             let mapped = spawn.path_mapper.map(out);
             if is_dir_out(out) {
-                dirs.insert(out.clone(), mapped);
+                dirs.insert(out.clone().into_fragment(), mapped);
             } else {
-                files.insert(out.clone(), mapped);
+                files.insert(out.clone().into_fragment(), mapped);
             }
         }
         for dir in &spawn.output_dirs {
             let mapped = spawn.path_mapper.map(dir);
-            dirs.entry(dir.clone()).or_insert(mapped);
+            dirs.entry(dir.clone().into_fragment()).or_insert(mapped);
         }
         SandboxOutputs { files, dirs }
     }
@@ -2927,7 +2928,7 @@ impl SandboxRunner {
                     // external repositories; inputs of the sandbox symlink through them via
                     // absolute paths. When those targets live under /tmp they must stay
                     // visible despite the hermetic /tmp (otherwise `sh_test` fails with 127).
-                    collect_execroot_symlink_targets(&self.exec_root, 0, &mut tmp_roots);
+                    tmp_roots.extend(cached_execroot_symlink_targets(&self.exec_root));
                     for p in &tmp_roots {
                         if let Ok(rel) = p.strip_prefix("/tmp") {
                             if let Some(first) = rel.components().next() {
@@ -3615,7 +3616,10 @@ mod tests {
             argv: vec!["/bin/sh".into(), "-c".into(), script.into()],
             env: BTreeMap::new(),
             inputs: inputs.iter().map(|s| PathFragment::create(s)).collect(),
-            outputs: outputs.iter().map(|s| PathFragment::create(s)).collect(),
+            outputs: outputs
+                .iter()
+                .map(|s| ExecPath::from_fragment(PathFragment::create(s)))
+                .collect(),
             execution_info: BTreeMap::new(),
             ..Default::default()
         }
@@ -4755,15 +4759,139 @@ mod windows_sandbox_tests {
     }
 }
 
+/// Memoizes `collect_execroot_symlink_targets` per execroot. The walk reads every directory of
+/// the execroot and canonicalizes every symlink in it (hundreds of `external/<repo>` links), and
+/// was repeated for each sandboxed action. The result is reused while no directory the walk
+/// depended on has changed: the directories it listed and every directory traversed while
+/// resolving a link (a symlink is added, removed or replaced through its directory, which bumps
+/// that directory's mtime). Walks that hit an I/O error, or that depend on a directory modified
+/// within the last couple of seconds (a second change could share its timestamp), are not cached.
+fn cached_execroot_symlink_targets(exec_root: &Path) -> Vec<PathBuf> {
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, SystemTime};
+    type Entry = (BTreeMap<PathBuf, SystemTime>, Vec<PathBuf>);
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, Entry>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some((dirs, targets)) = cache.lock().unwrap().get(exec_root) {
+        let unchanged = dirs.iter().all(|(d, m)| {
+            std::fs::symlink_metadata(d)
+                .and_then(|md| md.modified())
+                .is_ok_and(|now| now == *m)
+        });
+        if unchanged {
+            return targets.clone();
+        }
+    }
+    let started = SystemTime::now();
+    let mut walk = SymlinkWalk {
+        complete: true,
+        ..SymlinkWalk::default()
+    };
+    collect_execroot_symlink_targets_in(exec_root, 0, &mut walk);
+    let trusted = walk.complete
+        && walk.dirs.values().all(|m| {
+            started
+                .duration_since(*m)
+                .is_ok_and(|age| age > Duration::from_secs(2))
+        });
+    if trusted {
+        cache
+            .lock()
+            .unwrap()
+            .insert(exec_root.to_path_buf(), (walk.dirs, walk.targets.clone()));
+    }
+    walk.targets
+}
+
+#[derive(Default)]
+struct SymlinkWalk {
+    targets: Vec<PathBuf>,
+    /// Every directory the result depends on, with its mtime from before it was first read.
+    dirs: BTreeMap<PathBuf, std::time::SystemTime>,
+    /// False once any listing or metadata read failed (the result may be missing links).
+    complete: bool,
+}
+
+impl SymlinkWalk {
+    fn watch(&mut self, dir: &Path) {
+        if !self.dirs.contains_key(dir) {
+            match std::fs::symlink_metadata(dir).and_then(|m| m.modified()) {
+                Ok(m) => {
+                    self.dirs.insert(dir.to_path_buf(), m);
+                }
+                Err(_) => self.complete = false,
+            }
+        }
+    }
+
+    /// `fs::canonicalize` for an absolute path, watching the directory each component is looked
+    /// up in. `None` when the path is dangling, loops or is not absolute.
+    fn canonicalize(&mut self, path: &Path) -> Option<PathBuf> {
+        use std::path::Component;
+        if !path.is_absolute() {
+            self.complete = false;
+            return None;
+        }
+        let mut pending: Vec<std::ffi::OsString> = Vec::new();
+        let push_components = |p: &Path, pending: &mut Vec<std::ffi::OsString>| {
+            for c in p.components().rev() {
+                pending.push(c.as_os_str().to_os_string());
+            }
+        };
+        push_components(path, &mut pending);
+        let mut cur = PathBuf::from("/");
+        let mut hops = 0;
+        while let Some(c) = pending.pop() {
+            match Path::new(&c).components().next() {
+                Some(Component::RootDir) => cur = PathBuf::from("/"),
+                Some(Component::CurDir) | None => {}
+                Some(Component::ParentDir) => {
+                    cur.pop();
+                }
+                Some(Component::Normal(name)) => {
+                    self.watch(&cur);
+                    let next = cur.join(name);
+                    let md = std::fs::symlink_metadata(&next).ok()?;
+                    if md.file_type().is_symlink() {
+                        hops += 1;
+                        if hops > 40 {
+                            return None;
+                        }
+                        let target = std::fs::read_link(&next).ok()?;
+                        if target.is_absolute() {
+                            cur = PathBuf::from("/");
+                        }
+                        push_components(&target, &mut pending);
+                    } else {
+                        cur = next;
+                    }
+                }
+                Some(Component::Prefix(_)) => return None,
+            }
+        }
+        Some(cur)
+    }
+}
+
 /// Collects the targets (both as named and canonicalized) of symlinks found in the execroot, so
 /// that those living under `/tmp` can be kept visible inside the hermetic `/tmp`. The walk does
 /// not follow symlinks (so it cannot loop), has no depth bound and skips `bazel-out` (outputs hold no workspace links).
-fn collect_execroot_symlink_targets(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+fn collect_execroot_symlink_targets_in(dir: &Path, depth: usize, walk: &mut SymlinkWalk) {
+    // Record the mtime before listing, so a change made during the walk invalidates the entry.
+    walk.watch(dir);
     let Ok(rd) = std::fs::read_dir(dir) else {
+        walk.complete = false;
         return;
     };
-    for ent in rd.flatten() {
-        let Ok(ft) = ent.file_type() else { continue };
+    for ent in rd {
+        let Ok(ent) = ent else {
+            walk.complete = false;
+            continue;
+        };
+        let Ok(ft) = ent.file_type() else {
+            walk.complete = false;
+            continue;
+        };
         let path = ent.path();
         if ft.is_symlink() {
             if let Ok(target) = std::fs::read_link(&path) {
@@ -4772,14 +4900,61 @@ fn collect_execroot_symlink_targets(dir: &Path, depth: usize, out: &mut Vec<Path
                 } else {
                     dir.join(target)
                 };
-                out.push(named);
+                walk.targets.push(named);
             }
-            if let Ok(real) = std::fs::canonicalize(&path) {
-                out.push(real);
+            if let Some(real) = walk.canonicalize(&path) {
+                walk.targets.push(real);
             }
         } else if ft.is_dir() && !(depth == 0 && ent.file_name() == "bazel-out") {
-            collect_execroot_symlink_targets(&path, depth + 1, out);
+            collect_execroot_symlink_targets_in(&path, depth + 1, walk);
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod execroot_symlink_target_cache_tests {
+    use super::*;
+
+    #[test]
+    fn cached_targets_follow_symlink_changes_in_the_execroot() {
+        let root = std::env::temp_dir().join(format!("zel-exec-targets-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let ext = root.join("external");
+        std::fs::create_dir_all(&ext).unwrap();
+        let (a, b) = (root.join("a"), root.join("b"));
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        std::os::unix::fs::symlink(&a, ext.join("repo")).unwrap();
+        let canon = |p: &Path| std::fs::canonicalize(p).unwrap();
+        assert!(cached_execroot_symlink_targets(&root).contains(&canon(&a)));
+        // Wait until the directories are old enough for the cache to trust them, then repeat.
+        std::thread::sleep(std::time::Duration::from_millis(2200));
+        assert!(cached_execroot_symlink_targets(&root).contains(&canon(&a)));
+        assert!(cached_execroot_symlink_targets(&root).contains(&canon(&a)));
+        std::fs::remove_file(ext.join("repo")).unwrap();
+        std::os::unix::fs::symlink(&b, ext.join("repo")).unwrap();
+        let after = cached_execroot_symlink_targets(&root);
+        assert!(after.contains(&canon(&b)));
+        assert!(!after.contains(&canon(&a)));
+        // A link in the execroot that goes through a link outside it: retargeting the outer link
+        // changes the canonical target without touching any execroot directory.
+        let outside = root.join("outside");
+        let (c, d) = (root.join("c"), root.join("d"));
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::create_dir_all(&c).unwrap();
+        std::fs::create_dir_all(&d).unwrap();
+        std::os::unix::fs::symlink(&c, outside.join("hop")).unwrap();
+        std::os::unix::fs::symlink(outside.join("hop"), ext.join("via")).unwrap();
+        // The new link is too fresh to trust; once old enough, a cached result must still follow it.
+        std::thread::sleep(std::time::Duration::from_millis(2200));
+        assert!(cached_execroot_symlink_targets(&root).contains(&canon(&c)));
+        assert!(cached_execroot_symlink_targets(&root).contains(&canon(&c)));
+        std::fs::remove_file(outside.join("hop")).unwrap();
+        std::os::unix::fs::symlink(&d, outside.join("hop")).unwrap();
+        let after = cached_execroot_symlink_targets(&root);
+        assert!(after.contains(&canon(&d)));
+        assert!(!after.contains(&canon(&c)));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
 

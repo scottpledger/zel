@@ -1895,12 +1895,17 @@ mod tests {
 
         // Blocking client reports wait message with owner metadata, then acquires once dropped.
         let ob_wait = ob.clone();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
         let waiter = std::thread::spawn(move || {
+            started_tx.send(()).unwrap();
             let mut wait_err = Vec::new();
             let (_lock, waited_ms) = acquire_output_base_lock(&ob_wait, false, true, &mut wait_err)
                 .expect("blocking lock must succeed after holder drops");
             (waited_ms, String::from_utf8(wait_err).unwrap())
         });
+        // Only start the hold timer once the waiter thread is running: on a loaded CI machine it can
+        // be scheduled late enough to find the lock already released (`waited_ms=0`).
+        started_rx.recv().unwrap();
         std::thread::sleep(Duration::from_millis(150));
         drop(held_lock);
 

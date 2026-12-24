@@ -1553,7 +1553,7 @@ mod tests {
         let link = out("bazel-out/k8-fastbuild/bin/pkg/link");
         let consumer = ActionAnalysisMetadata::SymlinkAction {
             owner: Label::parse_canonical("//pkg:t").unwrap(),
-            input_path: intermediate.exec_path.clone(),
+            input_path: intermediate.exec_path.clone().into_fragment(),
             output: link.clone(),
             is_executable: false,
             progress_message: None,

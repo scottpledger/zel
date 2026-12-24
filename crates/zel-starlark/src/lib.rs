@@ -4016,7 +4016,7 @@ impl EvalContext {
                     }
                     return Ok(Value::ProviderInstance {
                         provider_name: name,
-                        fields: converted,
+                        fields: converted.into(),
                     });
                 }
                 let fields = construct_native_provider(&name, eval_pos, eval_kw)?;
@@ -4026,7 +4026,7 @@ impl EvalContext {
                     } else {
                         name
                     },
-                    fields,
+                    fields: fields.into(),
                 })
             }
             Value::RuleCallable { rule_class, .. } => {

@@ -572,6 +572,12 @@ pub fn ensure_output_base_layout(
     for d in ["execroot", "external", "server", "action_cache"] {
         std::fs::create_dir_all(output_base.join(d))?;
     }
+    // `BlazeDirectories`: the execroot base is marked so convenience symlinks left behind by an
+    // earlier output base are still recognized (`ProcessPackageDirectory.isInExecRoot`).
+    let marker = output_base.join("execroot").join("DO_NOT_BUILD_HERE");
+    if !marker.exists() {
+        std::fs::write(&marker, b"")?;
+    }
     if let Some(ib) = install_base {
         // The install base exists in real Bazel (the client extracts the embedded binaries and
         // tools there); keep the link from dangling so tools can be installed into it.

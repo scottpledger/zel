@@ -829,6 +829,14 @@ impl fmt::Display for DigestHashFunction {
     }
 }
 
+/// Reads a dependency-recording file system observed: paths whose state was read (including
+/// absent ones) and directories whose listing was read.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Observations {
+    pub files: Vec<PathFragment>,
+    pub dirs: Vec<PathFragment>,
+}
+
 /// Metadata for a file or directory in the VFS, matching `FileStatus.java`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileStatus {
@@ -867,6 +875,22 @@ pub struct Dirent {
 /// Virtual File System abstraction matching `com.google.devtools.build.lib.vfs.FileSystem`.
 pub trait FileSystem: Send + Sync {
     fn digest_hash_function(&self) -> DigestHashFunction;
+    /// Whether reads through this file system are recorded as dependencies of the computation in
+    /// progress, so a cache hit must replay the reads it stands for.
+    fn records_dependencies(&self) -> bool {
+        false
+    }
+    /// Starts collecting the reads this thread makes through a dependency-recording file
+    /// system, until [`FileSystem::end_observation_capture`]. Calls nest. No-op elsewhere.
+    fn begin_observation_capture(&self) {}
+    /// Ends the innermost capture and returns what it saw (also still recorded for any
+    /// enclosing capture or recording). `None` when this file system does not record.
+    fn end_observation_capture(&self) -> Option<Observations> {
+        None
+    }
+    /// Records `observed` as if the reads had just been made again, so a memoized result can
+    /// stand in for them without touching the disk.
+    fn replay_observations(&self, _observed: &Observations) {}
     fn stat(&self, path: &PathFragment, follow_symlinks: bool) -> io::Result<FileStatus>;
     fn stat_nullable(&self, path: &PathFragment, follow_symlinks: bool) -> Option<FileStatus> {
         self.stat(path, follow_symlinks).ok()

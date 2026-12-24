@@ -21,7 +21,6 @@ use crate::types::range::RangeList;
 use crate::types::select::{SelectorElement, SelectorList};
 use crate::types::set::StarlarkSet;
 use crate::types::struct_value::StructValue;
-use std::collections::BTreeMap;
 use std::fmt;
 use std::fmt::Write as _;
 use std::hash::{Hash, Hasher};
@@ -114,6 +113,11 @@ fn builtin_function_repr(name: &str) -> String {
         }
     }
     if let Some((recv, method)) = h.split_once('.') {
+        // A native rule (`native.filegroup`) prints as Bazel's `<built-in rule NAME>`;
+        // rules_cc/with_cfg.bzl-style code dispatches on that prefix.
+        if recv == "rule" {
+            return format!("<built-in rule {method}>");
+        }
         return format!("<built-in method {method} of {recv} value>");
     }
     format!("<built-in function {h}>")
@@ -145,7 +149,7 @@ pub enum Value {
     },
     ProviderInstance {
         provider_name: String,
-        fields: BTreeMap<String, Value>,
+        fields: zel_util::shared_map::SharedMap<String, Value>,
     },
     RuleCallable {
         rule_class: String,
@@ -1278,6 +1282,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn native_rule_repr_matches_bazel() {
+        assert_eq!(
+            Value::BuiltinFunction("host:rule.filegroup".into()).repr(),
+            "<built-in rule filegroup>"
+        );
+        assert_eq!(
+            Value::BuiltinFunction("host:ctx.path".into()).repr(),
+            "<built-in method path of ctx value>"
+        );
+    }
+
+    #[test]
     fn freeze_cyclic_containers_without_deadlock_or_overflow() {
         let list = Value::List(Arc::new(Mutex::new(StarlarkList::new(vec![]))));
         if let Value::List(l) = &list {
@@ -1297,7 +1313,7 @@ mod tests {
         assert!(dict.is_immutable());
 
         let holder = Value::List(Arc::new(Mutex::new(StarlarkList::new(vec![]))));
-        let mut fields = BTreeMap::new();
+        let mut fields = std::collections::BTreeMap::new();
         fields.insert("items".into(), holder.clone());
         let wrapped = Value::Struct(Arc::new(StructValue::new(fields)));
         if let Value::List(l) = &holder {

@@ -31,7 +31,7 @@ pub struct Registry {
     mirrors: Vec<String>,
     known: Option<FileHashes>,
     mode: KnownHashesMode,
-    registry_json: Mutex<Option<Option<Json>>>,
+    registry_json: Mutex<Option<Result<Option<Json>, String>>>,
     pub timeout_secs: u64,
     /// Repository cache consulted (by lockfile hash) before touching the network, and fed after downloads.
     repo_cache: Option<crate::download::RepositoryCache>,
@@ -116,11 +116,11 @@ pub fn file_url_to_path(url: &str) -> Result<PathBuf, String> {
 }
 
 #[derive(Clone, Default)]
-struct RegistryAuthCtx {
+pub(crate) struct RegistryAuthCtx {
     helpers: Vec<(String, std::path::PathBuf)>,
     client_env: std::collections::BTreeMap<String, String>,
     // Reuse trust roots only within one resolution so later commands reload system trust.
-    tls_config: Option<std::sync::Arc<std::sync::OnceLock<ureq::tls::TlsConfig>>>,
+    tls_config: Option<std::sync::Arc<crate::download::TlsCache>>,
     /// `--http_timeout_scaling` / `--http_connector_retry_max_timeout`.
     tuning: crate::download::DownloadTuning,
 }
@@ -137,6 +137,17 @@ impl Drop for RegistryAuthGuard {
     }
 }
 
+/// The auth context of the calling thread, for handing to worker threads (the context is thread-local).
+pub(crate) fn current_auth_context() -> RegistryAuthCtx {
+    REGISTRY_AUTH.with(|c| c.borrow().clone())
+}
+
+/// Installs `ctx` (from [`current_auth_context`]) on the calling thread until the guard drops.
+pub(crate) fn install_auth_context(ctx: RegistryAuthCtx) -> RegistryAuthGuard {
+    let prev = REGISTRY_AUTH.with(|c| std::mem::replace(&mut *c.borrow_mut(), ctx));
+    RegistryAuthGuard(prev)
+}
+
 pub(crate) fn push_auth_context(
     helpers: Vec<(String, std::path::PathBuf)>,
     client_env: std::collections::BTreeMap<String, String>,
@@ -148,7 +159,7 @@ pub(crate) fn push_auth_context(
         *r = RegistryAuthCtx {
             helpers,
             client_env,
-            tls_config: Some(std::sync::Arc::new(std::sync::OnceLock::new())),
+            tls_config: Some(std::sync::Arc::new(crate::download::TlsCache::default())),
             tuning,
         };
         prev
@@ -433,6 +444,12 @@ fn fetch_http_with_retries(
 
 thread_local! {
     static REGISTRY_WARNINGS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Hands warnings collected on another thread to this thread's list, in the order a sequential
+/// read would have produced them.
+pub(crate) fn push_registry_warnings(warnings: Vec<String>) {
+    REGISTRY_WARNINGS.with(|w| w.borrow_mut().extend(warnings));
 }
 
 /// Warnings produced while reading registry files since the last call.
@@ -784,20 +801,28 @@ impl Registry {
     }
 
     fn bazel_registry_json(&self, hashes: &mut FileHashes) -> Result<Option<Json>, String> {
-        if let Some(c) = self.registry_json.lock().unwrap().clone() {
-            return Ok(c);
+        // Hold the lock across the fetch so that concurrent lookups (parallel repo-spec prefetch)
+        // share one request, exactly as sequential lookups share the cached result. A failure is
+        // remembered too: it fails the resolution, so later modules must not repeat the request.
+        let mut cached = self.registry_json.lock().unwrap();
+        if let Some(c) = cached.clone() {
+            return c;
         }
+        let result = self.fetch_bazel_registry_json(hashes);
+        *cached = Some(result.clone());
+        result
+    }
+
+    fn fetch_bazel_registry_json(&self, hashes: &mut FileHashes) -> Result<Option<Json>, String> {
         let url = join_url(&self.url, &["bazel_registry.json"]);
         let txt = self.grab_text(&url, true, hashes)?;
-        let parsed = match txt {
+        Ok(match txt {
             Some(t) if !t.trim().is_empty() => Some(
                 str::parse::<Json>(&t)
                     .map_err(|e| format!("Unable to parse json at url {url}: {e}"))?,
             ),
             _ => None,
-        };
-        *self.registry_json.lock().unwrap() = Some(parsed.clone());
-        Ok(parsed)
+        })
     }
 
     /// Builds the `RepoSpec` for `key` from `source.json`; failures read
