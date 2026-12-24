@@ -1331,7 +1331,8 @@ pub struct DownloadTuning {
     pub repo_contents_cache_gc_max_age: Duration,
     /// `--repo_contents_cache_gc_idle_delay`.
     pub repo_contents_cache_gc_idle_delay: Duration,
-    /// `--http_max_parallel_downloads` (`HttpDownloader` fair semaphore size).
+    /// `--http_max_parallel_downloads` (`HttpDownloader` fair semaphore size; also bounds concurrent
+    /// registry requests during module discovery).
     pub http_max_parallel_downloads: usize,
 }
 
@@ -5009,7 +5010,11 @@ mod tests {
         let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
         let seen2 = seen.clone();
         std::thread::spawn(move || {
-            for _ in 0..n {
+            // Only connections that carry a request count towards `n`: a client that aborts the
+            // handshake, or opens a connection it never uses, must not use up a slot meant for a
+            // later request (the listener would close early and the client sees "Connection refused").
+            let mut served = 0;
+            while served < n {
                 let Ok((mut tcp, _)) = l.accept() else {
                     break;
                 };
@@ -5032,6 +5037,7 @@ mod tests {
                     if req_buf.is_empty() {
                         continue;
                     }
+                    served += 1;
                     let raw = String::from_utf8_lossy(&req_buf).into_owned();
                     let path = raw
                         .lines()

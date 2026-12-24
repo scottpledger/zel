@@ -51,7 +51,9 @@ fn worker_spawn(env: &Env, out: &str, text: &str, extra: &[&str], info: &[(&str,
         ],
         inputs: vec![PathFragment::create(&params)],
         tool_inputs: vec![PathFragment::create(tool)],
-        outputs: vec![PathFragment::create(out)],
+        outputs: vec![zel_vfs::typed_paths::ExecPath::from_fragment(
+            PathFragment::create(out),
+        )],
         ..Default::default()
     };
     // Real tools receive --persistent_worker from the runner; drop the placeholder.

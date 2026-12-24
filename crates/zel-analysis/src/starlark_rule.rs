@@ -1046,7 +1046,7 @@ mod java_native_tests {
         // Cross-compiling to a Linux target platform on a macOS host (default/unresolved host exec
         // platform) must emit `en_US.UTF-8`, never `C.UTF-8`.
         let mut cfg_linux_target = BuildConfigurationKey::target("k8", "fastbuild");
-        cfg_linux_target.platforms = vec!["@@_main//pkg:linux_target".into()];
+        cfg_linux_target.platforms = vec!["@@_main//pkg:linux_target".into()].into();
         let mut inputs_default = AnalysisInputs::new(resolver.clone());
         inputs_default.exec_platform = Some("@@platforms//host:host".into());
         assert_eq!(
@@ -1060,7 +1060,7 @@ mod java_native_tests {
 
         // Cross-compiling to a macOS target platform on a Linux host must emit `C.UTF-8`.
         let mut cfg_macos_target = BuildConfigurationKey::target("darwin_arm64", "fastbuild");
-        cfg_macos_target.platforms = vec!["@@_main//pkg:macos_target".into()];
+        cfg_macos_target.platforms = vec!["@@_main//pkg:macos_target".into()].into();
         assert_eq!(
             utf8_env_for_inputs(&cfg_macos_target, &inputs_default, false)["LC_CTYPE"],
             "C.UTF-8"
@@ -1211,7 +1211,7 @@ def _bad_kwargs_impl(ctx):
         let make_rule = |label_str: &str, func: Value| -> RuleInstance {
             let rc = Arc::new(RuleClass {
                 name: "probe".into(),
-                attrs: BTreeMap::new(),
+                attrs: Default::default(),
                 attr_order: vec!["name".into()],
                 implicit: BTreeMap::new(),
                 is_test: false,
@@ -1237,7 +1237,7 @@ def _bad_kwargs_impl(ctx):
             RuleInstance {
                 label: Label::parse_canonical(label_str).unwrap(),
                 rule_class: "probe".into(),
-                attrs: BTreeMap::new(),
+                attrs: Default::default(),
                 srcs: Vec::new(),
                 deps: Vec::new(),
                 outs: Vec::new(),
@@ -1425,7 +1425,7 @@ def _cross_sib(ctx):
                 RuleInstance {
                     label: Label::parse_canonical(canon_label).unwrap(),
                     rule_class: "ext_decl".into(),
-                    attrs: BTreeMap::new(),
+                    attrs: Default::default(),
                     srcs: Vec::new(),
                     deps: Vec::new(),
                     outs: Vec::new(),
@@ -1593,7 +1593,7 @@ def _rule_impl(ctx):
         let make_rule = |label_str: &str| -> RuleInstance {
             let rc = Arc::new(RuleClass {
                 name: "mapper".into(),
-                attrs: BTreeMap::new(),
+                attrs: Default::default(),
                 attr_order: vec!["name".into()],
                 implicit: BTreeMap::new(),
                 is_test: false,
@@ -1619,7 +1619,7 @@ def _rule_impl(ctx):
             RuleInstance {
                 label: Label::parse_canonical(label_str).unwrap(),
                 rule_class: "mapper".into(),
-                attrs: BTreeMap::new(),
+                attrs: Default::default(),
                 srcs: Vec::new(),
                 deps: Vec::new(),
                 outs: Vec::new(),
@@ -1666,8 +1666,12 @@ def _rule_impl(ctx):
                 root: in_dir.root,
                 is_unresolved_symlink: false,
                 is_constant_metadata: false,
-                exec_path: in_dir.exec_path.get_relative_str("sub/item.txt"),
-                root_relative_path: in_dir.root_relative_path.get_relative_str("sub/item.txt"),
+                exec_path: zel_vfs::typed_paths::ExecPath::from_fragment(
+                    in_dir.exec_path.get_relative_str("sub/item.txt"),
+                ),
+                root_relative_path: zel_vfs::typed_paths::RootRelativePath::from_fragment(
+                    in_dir.root_relative_path.get_relative_str("sub/item.txt"),
+                ),
                 owner_label: in_dir.owner_label.clone(),
             });
             let mut discovered = BTreeMap::new();
@@ -1852,7 +1856,7 @@ mod transition_attr_wrapping_tests {
         let mut rule = RuleInstance {
             label: Label::parse_canonical("//:probe").unwrap(),
             rule_class: "probe".into(),
-            attrs: BTreeMap::new(),
+            attrs: Default::default(),
             srcs: Vec::new(),
             deps: Vec::new(),
             outs: Vec::new(),

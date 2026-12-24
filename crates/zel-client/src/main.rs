@@ -53,7 +53,48 @@ fn canonical_cwd() -> String {
     normalize_canonical_path(&resolved)
 }
 
+#[cfg(target_os = "linux")]
+#[global_allocator]
+static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
+/// Heap-profiling builds: dump a jemalloc profile whenever `$ZEL_HEAP_DUMP_DIR/request` exists
+/// (the file is removed once the dump is written), so `jeprof` can attribute live memory to
+/// allocation call sites at a chosen moment of a build. Needs `MALLOC_CONF=prof:true,...`.
+#[cfg(feature = "heap-profile")]
+fn start_heap_dump_watcher() {
+    let Some(dir) = std::env::var_os("ZEL_HEAP_DUMP_DIR") else {
+        return;
+    };
+    let dir = std::path::PathBuf::from(dir);
+    std::thread::spawn(move || {
+        let mut n = 0u32;
+        loop {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            let req = dir.join("request");
+            if req.exists() {
+                let name = std::fs::read_to_string(&req).unwrap_or_default();
+                let name = name.trim();
+                let out = dir.join(format!(
+                    "heap.{n}.{}.heap",
+                    if name.is_empty() { "dump" } else { name }
+                ));
+                n += 1;
+                let mut c = std::ffi::CString::new(out.to_string_lossy().as_bytes())
+                    .unwrap()
+                    .into_bytes_with_nul();
+                let p = c.as_mut_ptr() as *const std::ffi::c_char;
+                // SAFETY: `prof.dump` takes a NUL-terminated C string path.
+                let r = unsafe { tikv_jemalloc_ctl::raw::write(b"prof.dump\0", p) };
+                eprintln!("heap dump {}: {r:?}", out.display());
+                let _ = std::fs::remove_file(&req);
+            }
+        }
+    });
+}
+
 fn main() {
+    #[cfg(feature = "heap-profile")]
+    start_heap_dump_watcher();
     {
         #[cfg(windows)]
         use zel_client::daemon_client::run_async_expunge_leftover;

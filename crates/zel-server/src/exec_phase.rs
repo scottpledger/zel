@@ -3259,8 +3259,10 @@ fn coverage_artifact(exec_path: &str, owner: &zel_cmdline::Label) -> Artifact {
         root: zel_analysis::ArtifactRoot::Bin,
         is_unresolved_symlink: false,
         is_constant_metadata: false,
-        exec_path: PathFragment::create(exec_path),
-        root_relative_path: PathFragment::create(exec_path),
+        exec_path: zel_vfs::typed_paths::ExecPath::from_fragment(PathFragment::create(exec_path)),
+        root_relative_path: zel_vfs::typed_paths::RootRelativePath::from_fragment(
+            PathFragment::create(exec_path),
+        ),
         owner_label: owner.clone(),
     })
 }

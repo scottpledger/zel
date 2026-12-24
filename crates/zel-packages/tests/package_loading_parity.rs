@@ -201,7 +201,8 @@ fn label_list_dict_conversion_and_validation() {
         "lld",
         &ctx,
     )
-    .unwrap_err();
+    .unwrap_err()
+    .to_string();
     assert!(
         err.contains("expected value of type 'string' for dict key element, but got 2 (int)"),
         "{err}"
@@ -215,7 +216,8 @@ fn label_list_dict_conversion_and_validation() {
         "lld",
         &ctx,
     )
-    .unwrap_err();
+    .unwrap_err()
+    .to_string();
     assert!(
         err.contains(
             "expected value of type 'list(label)' for dict value element, but got \"bar\" (string)"
@@ -283,6 +285,7 @@ fn glob_respects_bazelignore_and_repo_ignore_directories() {
         deleted_packages: Default::default(),
         package_roots: Vec::new(),
         execroot: None,
+        subpackage_memo: Default::default(),
     };
     let gctx = GlobContext {
         cost: None,
@@ -321,6 +324,67 @@ fn bzl_cache_invalidates_when_file_changes() {
         loader.load_bzl_export(&lbl, "y").unwrap(),
         Value::Int(zel_starlark::BigInt::from_i64(2))
     );
+}
+
+#[test]
+fn bzl_cache_shared_between_loaders_revalidates_by_digest() {
+    let fs = Arc::new(InMemoryFileSystem::default());
+    let root = PathFragment::create("/ws");
+    fs.create_directory_and_parents(&root).unwrap();
+    write(&fs, &root, "BUILD", "");
+    write(&fs, &root, "pkg/BUILD", "");
+    write(&fs, &root, "pkg/foo.bzl", "y = 1\n");
+
+    let caches = Arc::new(zel_packages::LoaderCaches::default());
+    let new_loader = || {
+        PackageLoader::with_caches(
+            LoaderConfig::new(
+                Arc::clone(&fs) as Arc<dyn FileSystem>,
+                Arc::new(SimpleRepoResolver::new(root.clone())),
+            ),
+            Arc::clone(&caches),
+        )
+    };
+    let lbl = Label::parse_canonical("//pkg:foo.bzl").unwrap();
+    let int = |n| Value::Int(zel_starlark::BigInt::from_i64(n));
+    assert_eq!(new_loader().load_bzl_export(&lbl, "y").unwrap(), int(1));
+
+    // A second loader starts a new epoch, re-validates the cached module by digest and keeps it.
+    let second = new_loader();
+    assert_eq!(second.load_bzl_export(&lbl, "y").unwrap(), int(1));
+    assert!(second.bzl_observed_files(&lbl).is_ok());
+
+    // A changed file is detected by the next loader that shares the caches.
+    write(&fs, &root, "pkg/foo.bzl", "y = 2\n");
+    assert_eq!(new_loader().load_bzl_export(&lbl, "y").unwrap(), int(2));
+}
+
+#[test]
+fn shared_bzl_cache_rechecks_package_boundaries() {
+    let fs = Arc::new(InMemoryFileSystem::default());
+    let root = PathFragment::create("/ws");
+    fs.create_directory_and_parents(&root).unwrap();
+    write(&fs, &root, "BUILD", "");
+    write(&fs, &root, "pkg/BUILD", "");
+    write(&fs, &root, "pkg/sub/foo.bzl", "y = 1\n");
+
+    let caches = Arc::new(zel_packages::LoaderCaches::default());
+    let new_loader = || {
+        PackageLoader::with_caches(
+            LoaderConfig::new(
+                Arc::clone(&fs) as Arc<dyn FileSystem>,
+                Arc::new(SimpleRepoResolver::new(root.clone())),
+            ),
+            Arc::clone(&caches),
+        )
+    };
+    let lbl = Label::parse_canonical("//pkg:sub/foo.bzl").unwrap();
+    assert!(new_loader().load_bzl_export(&lbl, "y").is_ok());
+
+    // A new BUILD file turns `pkg/sub` into a subpackage; the unchanged .bzl must not be reused.
+    write(&fs, &root, "pkg/sub/BUILD", "");
+    assert!(new_loader().load_bzl_export(&lbl, "y").is_err());
+    assert!(caches.stale_reloads() >= 1);
 }
 
 #[test]

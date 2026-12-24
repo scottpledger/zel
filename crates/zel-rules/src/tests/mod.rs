@@ -785,7 +785,7 @@ r = rule(implementation = _impl, output_to_genfiles = True)
         ),
     ]);
     let mut cfg = BuildConfigurationKey::target("k8", "fastbuild");
-    cfg.platforms = vec!["//:target".into()];
+    cfg.platforms = vec!["//:target".into()].into();
     cfg.options.insert(
         "incompatible_merge_genfiles_directory".into(),
         "false".into(),
@@ -3638,7 +3638,7 @@ r(name = "wants_blue", cv = ":blue")
     ]);
     let run = |target: &str| {
         let mut cfg = BuildConfigurationKey::target("k8", "fastbuild");
-        cfg.platforms = vec!["//:p_red".to_string()];
+        cfg.platforms = vec!["//:p_red".to_string()].into();
         let (r, cfg) = ws.resolver_with(cfg, AnalysisConfig::new());
         let ct = r
             .analyze(&Label::parse_canonical(target).unwrap(), &cfg)
@@ -9064,7 +9064,7 @@ override_test(name = "t_override")
     //    `//:target_matching_exec` via `@bazel_tools//tools/test:default_test_toolchain`.
     let r = make_resolver();
     let mut cfg = BuildConfigurationKey::target("k8", "fastbuild");
-    cfg.platforms = vec!["//:target_matching_exec".to_string()];
+    cfg.platforms = vec!["//:target_matching_exec".to_string()].into();
     let ct = r
         .analyze(&Label::parse_canonical("//:t").unwrap(), &cfg)
         .unwrap();
@@ -9143,7 +9143,7 @@ override_test(name = "t_override")
     //    still allows building the test target by falling back to the first compatible platform.
     let r2 = make_resolver();
     let mut unmatched_cfg = BuildConfigurationKey::target("k8", "fastbuild");
-    unmatched_cfg.platforms = vec!["//:unmatched_target".to_string()];
+    unmatched_cfg.platforms = vec!["//:unmatched_target".to_string()].into();
     let ct_unmatched = r2
         .analyze(&Label::parse_canonical("//:t").unwrap(), &unmatched_cfg)
         .unwrap();
@@ -10488,3 +10488,115 @@ use_tc = rule(implementation = _use, toolchains = ["//dbgtc:tt"])
 }
 
 mod doc_extract;
+
+#[test]
+fn reachable_targets_is_cached_until_the_graph_changes() {
+    let ws = Ws::new(&[(
+        "BUILD",
+        "genrule(name = \"a\", outs = [\"a.txt\"], cmd = \"echo a > $@\")\n\
+         genrule(name = \"b\", srcs = [\":a\"], outs = [\"b.txt\"], cmd = \"cat $(SRCS) > $@\")\n\
+         genrule(name = \"c\", outs = [\"c.txt\"], cmd = \"echo c > $@\")\n",
+    )]);
+    let r = ws.resolver();
+    let cfg = BuildConfigurationKey::target("k8", "fastbuild");
+    let b = r
+        .analyze(&Label::parse_canonical("//:b").unwrap(), &cfg)
+        .unwrap();
+    let names = |v: &[Arc<ConfiguredTarget>]| -> Vec<String> {
+        v.iter().map(|c| c.label.canonical_form()).collect()
+    };
+    let first = r.reachable_targets(std::slice::from_ref(&b));
+    assert_eq!(
+        names(&first),
+        names(&r.reachable_targets(std::slice::from_ref(&b)))
+    );
+    assert!(
+        names(&first).contains(&"@@//:a".to_string())
+            || names(&first).iter().any(|n| n.ends_with("//:a"))
+    );
+    // Analysing another target changes the graph: a different root set must not reuse the answer,
+    // and the first root's answer must still be right afterwards.
+    let c = r
+        .analyze(&Label::parse_canonical("//:c").unwrap(), &cfg)
+        .unwrap();
+    let only_c = r.reachable_targets(std::slice::from_ref(&c));
+    assert!(names(&only_c).iter().all(|n| !n.ends_with("//:b")));
+    assert_eq!(
+        names(&first),
+        names(&r.reachable_targets(std::slice::from_ref(&b)))
+    );
+}
+
+#[test]
+fn reachable_targets_cache_is_dropped_by_package_invalidation() {
+    let ws = Ws::new(&[(
+        "BUILD",
+        "genrule(name = \"a\", outs = [\"a.txt\"], cmd = \"echo a > $@\")\n\
+         genrule(name = \"b\", srcs = [\":a\"], outs = [\"b.txt\"], cmd = \"cat $(SRCS) > $@\")\n",
+    )]);
+    let r = ws.resolver();
+    let cfg = BuildConfigurationKey::target("k8", "fastbuild");
+    let b = r
+        .analyze(&Label::parse_canonical("//:b").unwrap(), &cfg)
+        .unwrap();
+    let has_a =
+        |v: &[Arc<ConfiguredTarget>]| v.iter().any(|c| c.label.canonical_form().ends_with("//:a"));
+    assert!(has_a(&r.reachable_targets(std::slice::from_ref(&b))));
+    // The package really changes (its contents are compared on reload; identical ones are kept).
+    ws.write(
+        "BUILD",
+        "genrule(name = \"a\", outs = [\"a2.txt\"], cmd = \"echo a > $@\")\n\
+         genrule(name = \"b\", srcs = [\":a\"], outs = [\"b.txt\"], cmd = \"cat $(SRCS) > $@\")\n",
+    );
+    let pkgs: std::collections::HashSet<_> =
+        [zel_cmdline::PackageIdentifier::create_in_main_repo("").unwrap()].into();
+    assert!(r.invalidate_packages(&pkgs).is_some());
+    // `a` was forgotten with the package; the memoized answer for the same root must not return it.
+    assert!(!has_a(&r.reachable_targets(std::slice::from_ref(&b))));
+}
+
+#[test]
+fn graph_memo_is_dropped_when_the_graph_changes() {
+    let ws = Ws::new(&[(
+        "BUILD",
+        "genrule(name = \"a\", outs = [\"a.txt\"], cmd = \"echo a > $@\")\n\
+         genrule(name = \"b\", outs = [\"b.txt\"], cmd = \"echo b > $@\")\n",
+    )]);
+    let r = ws.resolver();
+    let cfg = BuildConfigurationKey::target("k8", "fastbuild");
+    let a = r
+        .analyze(&Label::parse_canonical("//:a").unwrap(), &cfg)
+        .unwrap();
+    let fp = TargetResolver::slice_fingerprint(std::slice::from_ref(&a));
+    assert!(r.graph_memo_get::<u32>("t", &fp).is_none());
+    let epoch = r.graph_epoch();
+    r.graph_memo_put("t", &fp, epoch, Arc::new(7u32));
+    assert_eq!(r.graph_memo_get::<u32>("t", &fp).as_deref(), Some(&7));
+    // A different fingerprint or value type never matches.
+    assert!(r.graph_memo_get::<u32>("t", &[0, 0, 0]).is_none());
+    assert!(r.graph_memo_get::<String>("t", &fp).is_none());
+    // Analysing another target changes the graph: the entry is gone, and a value computed against
+    // the old epoch is refused.
+    let b = r
+        .analyze(&Label::parse_canonical("//:b").unwrap(), &cfg)
+        .unwrap();
+    // The fingerprint is by content: a rebuilt copy matches, a different target does not, and the
+    // middle of a slice counts (not only its first and last element).
+    assert_eq!(
+        fp,
+        TargetResolver::slice_fingerprint(&[Arc::new((*a).clone())])
+    );
+    assert_ne!(
+        fp,
+        TargetResolver::slice_fingerprint(std::slice::from_ref(&b))
+    );
+    assert_ne!(
+        TargetResolver::slice_fingerprint(&[a.clone(), a.clone(), b.clone()]),
+        TargetResolver::slice_fingerprint(&[a, b.clone(), b])
+    );
+    assert!(r.graph_memo_get::<u32>("t", &fp).is_none());
+    r.graph_memo_put("t", &fp, epoch, Arc::new(8u32));
+    assert!(r.graph_memo_get::<u32>("t", &fp).is_none());
+    r.graph_memo_put("t", &fp, r.graph_epoch(), Arc::new(9u32));
+    assert_eq!(r.graph_memo_get::<u32>("t", &fp).as_deref(), Some(&9));
+}

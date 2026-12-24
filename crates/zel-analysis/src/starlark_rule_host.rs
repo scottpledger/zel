@@ -436,7 +436,7 @@ fn files_to_run_for(deps: Option<&Vec<Arc<ConfiguredTarget>>>, exe: &Value) -> V
     }
     Value::ProviderInstance {
         provider_name: "FilesToRunProvider".to_string(),
-        fields: BTreeMap::from([("executable".to_string(), exe.clone())]),
+        fields: BTreeMap::from([("executable".to_string(), exe.clone())]).into(),
     }
 }
 
@@ -1183,7 +1183,7 @@ fn target_attr(ct: &Arc<ConfiguredTarget>, attr: &str) -> HostResult {
             .cloned()
             .unwrap_or_else(|| Value::ProviderInstance {
                 provider_name: "OutputGroupInfo".to_string(),
-                fields: BTreeMap::new(),
+                fields: BTreeMap::new().into(),
             })),
         other => err(format!("'Target' value has no field or method '{other}'")),
     }
@@ -1489,8 +1489,8 @@ fn ctx_attr(st: &Arc<CtxState>, attr: &str) -> HostResult {
             root: ArtifactRoot::Bin,
             is_unresolved_symlink: false,
             is_constant_metadata: false,
-            exec_path: PathFragment::create("bazel-out/stable-status.txt"),
-            root_relative_path: PathFragment::create("stable-status.txt"),
+            exec_path: zel_vfs::typed_paths::ExecPath::from_fragment(PathFragment::create("bazel-out/stable-status.txt")),
+            root_relative_path: zel_vfs::typed_paths::RootRelativePath::from_fragment(PathFragment::create("stable-status.txt")),
             owner_label: st.label.clone(),
         })),
         "version_file" => file_value(&Artifact::from(crate::ArtifactData {
@@ -1499,8 +1499,8 @@ fn ctx_attr(st: &Arc<CtxState>, attr: &str) -> HostResult {
             root: ArtifactRoot::Bin,
             is_unresolved_symlink: false,
             is_constant_metadata: true,
-            exec_path: PathFragment::create("bazel-out/volatile-status.txt"),
-            root_relative_path: PathFragment::create("volatile-status.txt"),
+            exec_path: zel_vfs::typed_paths::ExecPath::from_fragment(PathFragment::create("bazel-out/volatile-status.txt")),
+            root_relative_path: zel_vfs::typed_paths::RootRelativePath::from_fragment(PathFragment::create("volatile-status.txt")),
             owner_label: st.label.clone(),
         })),
         "build_file_path" => {

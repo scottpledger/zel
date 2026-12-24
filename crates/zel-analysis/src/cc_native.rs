@@ -1917,7 +1917,7 @@ mod cc_native_tests {
         let rule = RuleInstance {
             label: label.clone(),
             rule_class: "cc_library".into(),
-            attrs: BTreeMap::new(),
+            attrs: Default::default(),
             srcs: Vec::new(),
             deps: Vec::new(),
             outs: Vec::new(),
@@ -2187,7 +2187,7 @@ mod cc_native_tests {
         });
         let rc = Arc::new(zel_packages::RuleClass {
             name: "my_cpp_rule".into(),
-            attrs: BTreeMap::new(),
+            attrs: Default::default(),
             attr_order: Vec::new(),
             implicit: BTreeMap::new(),
             is_test: false,
@@ -2204,7 +2204,7 @@ mod cc_native_tests {
         let rule = RuleInstance {
             label,
             rule_class: "my_cpp_rule".into(),
-            attrs: BTreeMap::new(),
+            attrs: Default::default(),
             srcs: Vec::new(),
             deps: Vec::new(),
             outs: Vec::new(),

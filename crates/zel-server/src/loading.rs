@@ -96,6 +96,11 @@ impl RepoResolver for SlotRepoResolver {
 }
 
 /// Flattens a (possibly repeated, comma-separated) list option into strings.
+/// Stale `.bzl` reloads after which the shared loader caches are dropped.
+const MAX_STALE_BZL_RELOADS: u64 = 512;
+/// Shared cache sets kept, one per loading signature and resolver key.
+const MAX_SHARED_CACHE_SETS: usize = 4;
+
 pub(crate) fn opt_list(parsed: &ParsedCommandOptions, name: &str) -> Vec<String> {
     fn collect(v: &zel_options::OptionValue, out: &mut Vec<String>) {
         match v {
@@ -172,6 +177,9 @@ impl ServerRuntime {
         // fetches external repos on demand and applies canonical repo mappings. Delegate through
         // the live slot so a reused `TargetResolver`'s loader always resolves through the active
         // command's Bzlmod resolver, and skip scanning `output_base/external` when Bzlmod is active.
+        // Part of the key under which `.bzl` caches are shared: cached modules are bound to the
+        // repository mapping they were evaluated under.
+        let mut resolver_key = String::from("bzlmod");
         let repo_resolver: Arc<dyn zel_packages::lookup::RepoResolver> =
             if self.repo_resolver.slot().get().is_some() {
                 Arc::new(SlotRepoResolver {
@@ -223,6 +231,19 @@ impl ServerRuntime {
                         }
                     }
                 }
+                let mut ext: Vec<String> = resolver
+                    .external
+                    .iter()
+                    .map(|(k, v)| format!("{k}={}", v.path_string()))
+                    .collect();
+                ext.sort();
+                let mut app: Vec<String> = resolver
+                    .apparent
+                    .iter()
+                    .map(|(k, v)| format!("{k}={}", v.name()))
+                    .collect();
+                app.sort();
+                resolver_key = format!("workspace:{ext:?}:{app:?}");
                 Arc::new(resolver)
             };
         // Package loading is memoized in the persistent Skyframe graph: the loader reads through
@@ -454,7 +475,69 @@ impl ServerRuntime {
             "auto",
         ));
         self.sync_skyframe(&sig_parts);
-        PackageLoader::new(cfg)
+        // Bzlmod resolution inputs that are not part of the loading signature.
+        use std::fmt::Write as _;
+        let mut cache_key = resolver_key;
+        for name in [
+            "enable_bzlmod",
+            "enable_workspace",
+            "registry",
+            "override_module",
+            "inject_repository",
+            "check_direct_dependencies",
+            "ignore_dev_dependency",
+            "lockfile_mode",
+            "vendor_dir",
+            "incompatible_use_plus_in_repo_names",
+            "module_mirrors",
+            "allow_yanked_versions",
+        ] {
+            let _ = write!(cache_key, "|{name}={:?}", opt_list(parsed, name));
+        }
+        // Builtins read from a custom path and autoloaded symbols are cached without
+        // re-validating their source files, so those configurations keep per-loader state.
+        let shareable = matches!(
+            cfg.semantics.experimental_builtins_bzl_path.as_str(),
+            "" | "%bundled%"
+        ) && cfg.incompatible_autoload_externally.is_empty();
+        let caches = if shareable {
+            self.loader_caches_for(&cache_key)
+        } else {
+            Arc::new(zel_packages::LoaderCaches::default())
+        };
+        PackageLoader::with_caches(cfg, caches)
+    }
+
+    /// The `.bzl` evaluation caches shared by every loader built under the loading signature
+    /// last synced into the graph (loading options plus `MODULE.bazel`/lockfile/`WORKSPACE`
+    /// contents). They outlive the command, like Bazel's `BzlLoadValue` nodes; a signature
+    /// change starts over. Modules are re-validated against their observed file digests when a
+    /// new loader first uses them.
+    fn loader_caches_for(&self, cache_key: &str) -> Arc<zel_packages::LoaderCaches> {
+        let sig = self
+            .synced_command
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|(_, sig)| format!("{sig}|{cache_key}"))
+            .unwrap_or_default();
+        let mut slots = self.loader_caches.lock().unwrap();
+        if let Some(i) = slots.iter().position(|(key, _)| *key == sig) {
+            // Reloading changed modules leaves their old definitions in the registry; start over
+            // once enough have piled up.
+            if slots[i].1.stale_reloads() < MAX_STALE_BZL_RELOADS {
+                return slots[i].1.clone();
+            }
+            slots.remove(i);
+        }
+        let caches = Arc::new(zel_packages::LoaderCaches::default());
+        slots.push((sig, caches.clone()));
+        // Commands that run without the Bzlmod resolver installed (`info`, `license`) use a
+        // different key; keep a few so they do not evict the build caches.
+        if slots.len() > MAX_SHARED_CACHE_SETS {
+            slots.remove(0);
+        }
+        caches
     }
 
     /// Once per command: invalidate whatever changed on disk since the previous command and
@@ -471,7 +554,7 @@ impl ServerRuntime {
             return;
         }
         let (report, any_changed) = self.skyframe.sync_and_detect_changes(&sig);
-        if any_changed {
+        if any_changed && !self.try_invalidate_changed_packages(&report) {
             self.invalidate_analysis_cache(format!(
                 "changes detected during loading ({} modified keys via {}; {})",
                 report.modified_keys,
@@ -481,6 +564,110 @@ impl ServerRuntime {
         }
         *self.last_sync_option_parts.lock().unwrap() = Some(option_parts.to_vec());
         *synced = Some((seq, sig));
+    }
+
+    /// When the only detected changes are edits of main-repository `BUILD` files or directory listings, forgets
+    /// just those packages and the configured targets depending on them instead of the whole
+    /// previous resolver (#825). Returns whether that was done.
+    fn try_invalidate_changed_packages(&self, report: &zel_skyframe::executor::SyncReport) -> bool {
+        use std::collections::HashSet;
+        if !report.changed_keys_complete || report.changed_keys.is_empty() {
+            return false;
+        }
+        let ws = self
+            .dirs
+            .workspace_dir
+            .path_string()
+            .trim_end_matches('/')
+            .to_string();
+        let mut pkgs: HashSet<zel_cmdline::PackageIdentifier> = HashSet::new();
+        for k in &report.changed_keys {
+            match k {
+                zel_skyframe::SkyKey::FileState(rp) => {
+                    let abs = rp.as_path();
+                    let abs = abs.path_string();
+                    let Some(rel) = abs.strip_prefix(&ws).and_then(|r| r.strip_prefix('/')) else {
+                        return false;
+                    };
+                    let (dir, base) = rel.rsplit_once('/').unwrap_or(("", rel));
+                    if base != "BUILD" && base != "BUILD.bazel" {
+                        return false;
+                    }
+                    let Ok(id) = zel_cmdline::PackageIdentifier::create_in_main_repo(dir) else {
+                        return false;
+                    };
+                    pkgs.insert(id);
+                }
+                // A directory listing changed, e.g. the convenience symlinks a build creates in
+                // the workspace root. Only globs of the packages enclosing that directory can
+                // observe it.
+                zel_skyframe::SkyKey::DirectoryListingState(rp) => {
+                    let abs = rp.as_path();
+                    let abs = abs.path_string();
+                    let rel = if abs == ws {
+                        ""
+                    } else if let Some(r) = abs.strip_prefix(&ws).and_then(|r| r.strip_prefix('/'))
+                    {
+                        r
+                    } else {
+                        return false;
+                    };
+                    let mut dir = String::new();
+                    let comps = std::iter::once("").chain(rel.split('/').filter(|c| !c.is_empty()));
+                    for comp in comps {
+                        if !comp.is_empty() {
+                            if !dir.is_empty() {
+                                dir.push('/');
+                            }
+                            dir.push_str(comp);
+                        }
+                        let Ok(id) = zel_cmdline::PackageIdentifier::create_in_main_repo(&dir)
+                        else {
+                            return false;
+                        };
+                        pkgs.insert(id);
+                    }
+                }
+                _ => return false,
+            }
+        }
+        let Some(resolver) = self.last_resolver.lock().unwrap().clone() else {
+            return false;
+        };
+        let Some(inv) = resolver.invalidate_packages(&pkgs) else {
+            return false;
+        };
+        {
+            let mut counts = self
+                .rule_action_counts
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut aspect_counts = self
+                .aspect_action_counts
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for (label, checksum) in &inv.dirtied_targets {
+                let k = format!("{label}@{checksum}");
+                counts.remove(&k);
+                aspect_counts.retain(|key, _| !key.starts_with(&k));
+            }
+        }
+        let mut names: Vec<String> = pkgs
+            .iter()
+            .map(zel_cmdline::PackageIdentifier::canonical_form)
+            .collect();
+        names.sort();
+        self.analysis_partial_invalidations
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(format!(
+                "kept the analysis state; of {} candidate package(s) ({}) {} re-evaluated to identical contents, {} configured targets in or depending on the rest are re-analyzed",
+                pkgs.len(),
+                names.join(", "),
+                inv.unchanged_packages,
+                inv.dirtied_targets.len(),
+            ));
+        true
     }
 
     /// Refreshes the cached `loading_signature` after `CommandResolver::finish()` flushes

@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use zel_sandbox::{Spawn, SpawnStatus};
+use zel_vfs::typed_paths::ExecPath;
 use zel_vfs::PathFragment;
 
 /// Bazel's `tools/test/test-setup.sh`, embedded verbatim.
@@ -984,7 +985,7 @@ fn run_xml_generator_spawn(
         argv,
         env,
         inputs: vec![PathFragment::create(&rel(&dir.join("test.log")))],
-        outputs: vec![PathFragment::create(&rel(&dir.join("test.xml")))],
+        outputs: vec![rel(&dir.join("test.xml")).as_str().into()],
         optional_outputs: Vec::new(),
         execution_info: info,
         kill_delay: e.runtime.kill_delay,
@@ -1148,6 +1149,7 @@ fn run_attempt(
     outputs.push(rel_exec(&dir.join("test.outputs_manifest/MANIFEST")));
     outputs.push(rel_exec(&dir.join("test.outputs_manifest/ANNOTATIONS")));
     outputs.push(rel_exec(&dir.join("test.outputs_manifest/ANNOTATIONS.pb")));
+    let outputs: Vec<ExecPath> = outputs.into_iter().map(ExecPath::from_fragment).collect();
     let optional_outputs = outputs.clone();
     let sp = Spawn {
         mnemonic: "TestRunner".into(),

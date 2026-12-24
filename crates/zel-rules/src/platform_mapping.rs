@@ -194,7 +194,7 @@ impl PlatformMapping {
         } else {
             for (flags, platform) in &self.flags {
                 if flags.matches(cfg) {
-                    out.platforms = vec![platform.clone()];
+                    out.platforms = vec![platform.clone()].into();
                     break;
                 }
             }
@@ -301,7 +301,7 @@ impl MappingFlags {
             )?;
             if name == "platforms" {
                 if let zel_analysis::build_options::ConfigValue::List(platforms) = &setting.value {
-                    cfg.platforms = platforms.clone();
+                    cfg.platforms = platforms.clone().into();
                 }
             }
             let key = format!("//command_line_option:{name}");
@@ -389,7 +389,7 @@ mod tests {
         assert_eq!(parsed.map(&cfg).unwrap().cpu, "one");
         cfg.platforms.clear();
         cfg.cpu = "two".into();
-        assert_eq!(parsed.map(&cfg).unwrap().platforms, ["//:b"]);
+        assert_eq!(parsed.map(&cfg).unwrap().platforms[..], ["//:b"]);
         for invalid in [
             "unknown:\n",
             "platforms:\n//:a\n",
