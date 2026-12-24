@@ -10440,7 +10440,7 @@ fn toolchain_patterns_prefetch_their_packages_together() {
     let cache = Arc::new(Recording(Default::default()));
     let mut lc = LoaderConfig::new(
         ws.fs.clone(),
-        Arc::new(SimpleRepoResolver::new(ws.root.clone())),
+        Arc::new(SimpleRepoResolver::new(ws.root)),
     );
     lc.package_cache = Some(cache.clone());
     let mut acfg = AnalysisConfig::new();
