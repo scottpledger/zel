@@ -3602,14 +3602,14 @@ mod tests {
             )),
         );
         assert_ne!(plain.node_cache_key(), restoring.node_cache_key());
+        // Once the setting is set, the entry matters and stays in the key.
         let mut still_set = touched.clone();
         still_set.flag_values.insert("//:unset".into(), "x".into());
-        assert_ne!(touched.node_cache_key(), {
-            let mut c = plain.clone();
-            c.flag_values.insert("//:unset".into(), "x".into());
-            c.node_cache_key()
-        });
-        let _ = still_set;
+        let mut without_entry = plain;
+        without_entry
+            .flag_values
+            .insert("//:unset".into(), "x".into());
+        assert_ne!(still_set.node_cache_key(), without_entry.node_cache_key());
     }
 
     #[test]
