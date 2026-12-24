@@ -3586,26 +3586,29 @@ mod tests {
     fn node_key_ignores_baseline_entries_for_unset_settings() {
         let plain = BuildConfigurationKey::target("k8", "fastbuild");
         let mut touched = plain.clone();
-        touched.flag_transition_baseline.insert("//:unset".into(), None);
+        touched
+            .flag_transition_baseline
+            .insert("//:unset".into(), None);
         assert_eq!(plain.checksum(), touched.checksum());
         assert_eq!(plain.node_cache_key(), touched.node_cache_key());
         // An entry that restores a value, or one for a setting that is still set, stays.
         let mut restoring = plain.clone();
         restoring.flag_transition_baseline.insert(
             "//:set".into(),
-            Some(("a".into(), build_setting_type::BuildSettingType::default(), None)),
+            Some((
+                "a".into(),
+                build_setting_type::BuildSettingType::default(),
+                None,
+            )),
         );
         assert_ne!(plain.node_cache_key(), restoring.node_cache_key());
         let mut still_set = touched.clone();
         still_set.flag_values.insert("//:unset".into(), "x".into());
-        assert_ne!(
-            touched.node_cache_key(),
-            {
-                let mut c = plain.clone();
-                c.flag_values.insert("//:unset".into(), "x".into());
-                c.node_cache_key()
-            }
-        );
+        assert_ne!(touched.node_cache_key(), {
+            let mut c = plain.clone();
+            c.flag_values.insert("//:unset".into(), "x".into());
+            c.node_cache_key()
+        });
         let _ = still_set;
     }
 
