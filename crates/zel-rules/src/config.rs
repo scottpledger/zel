@@ -96,7 +96,7 @@ fn actual_option_list(
     canonical: &str,
 ) -> Vec<String> {
     if canonical == "platforms" {
-        return cfg.platforms.clone();
+        return (*cfg.platforms).clone();
     }
     if let Some(zel_analysis::build_options::ConfigValue::List(l)) = bo.get(canonical) {
         if !l.is_empty() || !cfg.options.contains_key(canonical) {

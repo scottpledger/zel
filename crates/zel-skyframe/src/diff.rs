@@ -258,31 +258,14 @@ impl DiffAwareness for StatDiffAwareness {
         evaluator: &InMemoryMemoizingEvaluator,
         fs: &dyn FileSystem,
     ) -> ModifiedFileSet {
-        let nodes = evaluator.snapshot_values(&[
-            SkyFunctionName::FILE_STATE,
-            SkyFunctionName::DIRECTORY_LISTING_STATE,
-        ]);
-        if nodes.is_empty() {
-            return ModifiedFileSet::Nothing;
-        }
-        let threads = self.threads.clamp(1, nodes.len());
-        let chunk = nodes.len().div_ceil(threads);
-        let dirty: std::sync::Mutex<Vec<SkyKey>> = std::sync::Mutex::new(Vec::new());
-        std::thread::scope(|s| {
-            for part in nodes.chunks(chunk) {
-                let dirty = &dirty;
-                s.spawn(move || {
-                    let mut local = Vec::new();
-                    for (k, v) in part {
-                        if is_dirty(k, v.as_ref(), fs) {
-                            local.push(k.clone());
-                        }
-                    }
-                    dirty.lock().unwrap().extend(local);
-                });
-            }
-        });
-        let mut d = dirty.into_inner().unwrap();
+        let mut d = evaluator.par_filter_keys(
+            &[
+                SkyFunctionName::FILE_STATE,
+                SkyFunctionName::DIRECTORY_LISTING_STATE,
+            ],
+            self.threads,
+            |k, v| is_dirty(k, v, fs),
+        );
         if d.is_empty() {
             ModifiedFileSet::Nothing
         } else {
