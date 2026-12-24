@@ -536,11 +536,10 @@ pub struct TargetResolver {
     transition_cache: zel_analysis::transition::TransitionCache,
     pkg_sets:
         Mutex<HashMap<(String, String), zel_analysis::nested_set::NSet<zel_analysis::PkgMeta>>>,
-    /// `Package.Metadata` per package (`repo//package`) and the repository mapping per repository,
-    /// shared by every configured target (see `pkg_meta`).
-    pkg_metas: Mutex<HashMap<String, zel_analysis::PkgMeta>>,
+    /// Interned repository mappings, shared by every `PkgMeta` with equal content (see `pkg_meta`).
     #[allow(clippy::type_complexity)]
-    repo_mappings: Mutex<HashMap<String, zel_util::shared_map::Shared<Vec<(String, String)>>>>,
+    repo_mappings:
+        Mutex<HashMap<Vec<(String, String)>, zel_util::shared_map::Shared<Vec<(String, String)>>>>,
     /// `CyclesReporter`: cycles (as sorted `label (config)` sets) already printed in full.
     reported_cycles: Mutex<std::collections::HashSet<Vec<String>>>,
     /// Post-analysis queries print cycles in key-hash order themselves: report every cycle in full.
@@ -1021,7 +1020,6 @@ impl TargetResolver {
             stack_cfg: PerThread::default(),
             transition_cache: zel_analysis::transition::TransitionCache::default(),
             pkg_sets: Mutex::new(HashMap::new()),
-            pkg_metas: Mutex::new(HashMap::new()),
             repo_mappings: Mutex::new(HashMap::new()),
             reported_cycles: Mutex::new(Default::default()),
             defer_cycle_dedup: std::sync::atomic::AtomicBool::new(false),
@@ -1939,8 +1937,6 @@ impl TargetResolver {
         self.stack_cfg.clear_all();
         self.package_pieces.lock().unwrap().clear();
         self.aspect_owners.clear_all();
-        // Repository mappings may have changed between commands; both caches refill lazily.
-        self.pkg_metas.lock().unwrap().clear();
         self.repo_mappings.lock().unwrap().clear();
         self.reported_cycles.lock().unwrap().clear();
         self.warnings.lock().unwrap().clear();
@@ -2085,30 +2081,27 @@ impl TargetResolver {
     fn pkg_meta(&self, label: &Label) -> zel_analysis::PkgMeta {
         let repo = label.repository().name().to_string();
         let package = format!("{}//{}", repo, label.package_name());
-        if let Some(m) = self.pkg_metas.lock().unwrap().get(&package) {
-            return m.clone();
-        }
-        // One shared mapping per repository: every package of a repository (and every
-        // configured target of a package) would otherwise carry its own copy.
+        // Recomputed on every call (a repository's mapping can still change while module
+        // extensions are being evaluated), but identical mappings are interned so that every
+        // package and configured target of a repository shares one copy.
+        let entries = <Self as DepResolver>::repo_mapping_entries(self, &repo);
         let mapping = {
             let mut cache = self.repo_mappings.lock().unwrap();
-            match cache.get(&repo) {
+            match cache.get(&entries) {
                 Some(m) => m.clone(),
                 None => {
                     let m: zel_util::shared_map::Shared<Vec<(String, String)>> =
-                        <Self as DepResolver>::repo_mapping_entries(self, &repo).into();
-                    cache.insert(repo.clone(), m.clone());
+                        entries.clone().into();
+                    cache.insert(entries, m.clone());
                     m
                 }
             }
         };
-        let meta = zel_analysis::PkgMeta {
-            package: package.clone(),
+        zel_analysis::PkgMeta {
+            package,
             mapping,
             repo,
-        };
-        self.pkg_metas.lock().unwrap().insert(package, meta.clone());
-        meta
+        }
     }
 
     /// `ConfiguredObjectValue.getTransitivePackages` (`TransitiveDependencyState.PackageCollector`):

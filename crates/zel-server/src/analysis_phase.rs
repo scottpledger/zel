@@ -1158,6 +1158,7 @@ impl ServerRuntime {
                     {
                         // Free the previous analysis state before the replacement is built, or a
                         // warm server holds two analysis states at once.
+                        drop(r); // `r` would otherwise keep the old state alive.
                         self.discard_last_resolver();
                         TargetResolver::new(loader.clone(), acfg)
                     }
@@ -1169,6 +1170,7 @@ impl ServerRuntime {
                     {
                         // Free the previous analysis state before the replacement is built, or a
                         // warm server holds two analysis states at once.
+                        drop(r); // `r` would otherwise keep the old state alive.
                         self.discard_last_resolver();
                         TargetResolver::new(loader.clone(), acfg)
                     }
@@ -1183,6 +1185,7 @@ impl ServerRuntime {
                         {
                             // Free the previous analysis state before the replacement is built, or a
                             // warm server holds two analysis states at once.
+                            drop(r); // `r` would otherwise keep the old state alive.
                             self.discard_last_resolver();
                             TargetResolver::new(loader.clone(), acfg)
                         }
