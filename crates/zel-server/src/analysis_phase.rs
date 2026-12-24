@@ -367,6 +367,23 @@ impl ServerRuntime {
 
     /// Parses a label-valued option (`--platforms=//:p`, `--host_platform=@x//:y`) into canonical
     /// form using the main repository's mapping.
+    /// `BuildView`: "legacy" `--aspects` values (not starting with `//` or `@`) are
+    /// workspace-root-relative file paths, not labels relative to the working directory.
+    pub(crate) fn aspect_file_label(file: &str) -> String {
+        if file.starts_with("//") || file.starts_with('@') {
+            return file.to_string();
+        }
+        let path = file.strip_prefix('/').unwrap_or(file);
+        let mut label = match path.rsplit_once('/') {
+            Some((dir, base)) => format!("//{dir}:{base}"),
+            None => format!("//:{path}"),
+        };
+        if !label.ends_with(".bzl") {
+            label.push_str(".bzl");
+        }
+        label
+    }
+
     pub(crate) fn canonical_option_label(
         loader: &Arc<PackageLoader>,
         raw: &str,
@@ -386,7 +403,7 @@ impl ServerRuntime {
         let Some((file, _)) = spec.rsplit_once('%') else {
             return false;
         };
-        Self::canonical_bzl_option_label(loader, file, relative_dir)
+        Self::canonical_bzl_option_label(loader, &Self::aspect_file_label(file), relative_dir)
             .map(|l| {
                 err.lines().last()
                     == Some(format!("cannot load '{}': no such file", l.canonical_form()).as_str())
@@ -1287,6 +1304,8 @@ impl ServerRuntime {
                         "Invalid aspect '{spec}': must be of the form //pkg:file.bzl%aspect_name"
                     )
                 })?;
+                let file = Self::aspect_file_label(file);
+                let file = file.as_str();
                 let label = Self::canonical_bzl_option_label(loader, file, &rel)?;
                 loader.load_bzl_export(&label, name)
             })();
@@ -1316,8 +1335,19 @@ impl ServerRuntime {
                     if e.contains("no such target")
                         || Self::is_missing_top_level_bzl(loader, &spec, &rel, &e) =>
                 {
-                    let file = spec.rsplit_once('%').map(|(f, _)| f).unwrap_or(&spec);
-                    let all = aspect_specs.join(", ");
+                    // Bazel reports the converted label of a legacy `--aspects` path.
+                    let file = spec
+                        .rsplit_once('%')
+                        .map(|(f, _)| Self::aspect_file_label(f))
+                        .unwrap_or_else(|| spec.clone());
+                    let all = aspect_specs
+                        .iter()
+                        .map(|s| match s.rsplit_once('%') {
+                            Some((f, name)) => format!("{}%{name}", Self::aspect_file_label(f)),
+                            None => s.clone(),
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ");
                     let on = roots
                         .first()
                         .map(|r| r.label().canonical_form())
