@@ -455,10 +455,6 @@ impl EdgeVec<(Label, BuildConfigurationKey)> {
 }
 
 impl<E> EdgeVec<E> {
-    fn into_vec(self) -> Vec<E> {
-        self.items
-    }
-
     /// Appends `entry` unless an already recorded entry for `label` satisfies `same`.
     fn push_unique(&mut self, label: &Label, entry: E, same: impl Fn(&E) -> bool) {
         let slots = self.by_label.entry(label.clone()).or_default();
