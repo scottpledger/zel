@@ -1135,7 +1135,9 @@ impl Rt {
         #[cfg(unix)]
         if let Some(ib) = crate::session::install_base() {
             let shared = ib.join("embedded_tools");
-            let shared_marker = ib.join("embedded_tools.digest");
+            // The digest marker lives inside the tree, so a tree renamed into place is complete and
+            // marked in one atomic step.
+            let shared_marker = shared.join(".zel_embedded_tools_digest");
             let is_fresh = || {
                 shared.join("MODULE.bazel").exists()
                     && shared.join("BUILD.bazel").exists()
@@ -1180,6 +1182,11 @@ impl Rt {
                         SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
                     ));
                     write_bazel_tools_dir(&tmp)?;
+                    std::fs::write(
+                        tmp.join(".zel_embedded_tools_digest"),
+                        format!("{digest}\n"),
+                    )
+                    .map_err(|e| e.to_string())?;
                     if std::fs::rename(&tmp, &shared).is_err() {
                         let _ = remove_any(&tmp);
                         if !shared.join("MODULE.bazel").exists() {
