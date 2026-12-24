@@ -608,6 +608,9 @@ impl ServerRuntime {
         zel_bzlmod::session::set_install_base(std::path::Path::new(
             &dirs.install_base.path_string(),
         ));
+        zel_packages::builtins::set_install_base(std::path::Path::new(
+            &dirs.install_base.path_string(),
+        ));
         zel_bzlmod::session::set_output_user_root(std::path::Path::new(
             &dirs.output_user_root.path_string(),
         ));
