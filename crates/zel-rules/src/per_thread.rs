@@ -49,7 +49,18 @@ impl<T> PerThread<T> {
     /// it is never an error (a poisoned map is still valid).
     pub(crate) fn lock(&self) -> Result<PerThreadGuard<'_, T>, Infallible> {
         let id = std::thread::current().id();
-        let mut all = self.stacks.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut all = if zel_util::phase_timing::enabled() {
+            match self.stacks.try_lock() {
+                Ok(g) => g,
+                Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    let _wait = zel_util::phase_timing::span("lock:per_thread_stacks");
+                    self.stacks.lock().unwrap_or_else(PoisonError::into_inner)
+                }
+            }
+        } else {
+            self.stacks.lock().unwrap_or_else(PoisonError::into_inner)
+        };
         all.entry(id).or_default();
         Ok(PerThreadGuard { all, id })
     }
