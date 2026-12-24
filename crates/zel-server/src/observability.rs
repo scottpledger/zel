@@ -4467,11 +4467,22 @@ mod tests {
                     )
                 });
             assert!(
-                event.contains(&format!("\"cname\":\"{cname}\""))
-                    // Zero-valued buckets before the first non-zero sample have empty `args`.
-                    && (series != "memory" || event.contains(&format!("\"{series}\":"))),
+                event.contains(&format!("\"cname\":\"{cname}\"")),
                 "{lane}: {event}"
             );
+            // Zero-valued buckets before the first non-zero sample have empty `args`, and how many
+            // there are depends on sampler timing (on slow runners the first bucket is often
+            // empty), so look at the whole lane rather than only its first event.
+            if series == "memory" {
+                assert!(
+                    trace
+                        .lines()
+                        .any(|e| e.contains(&format!("\"name\":\"{lane}\""))
+                            && e.contains(&format!("\"{series}\":"))),
+                    "{lane}: no sample with a value: {}",
+                    &trace[..trace.len().min(3000)]
+                );
+            }
         }
         assert!(!trace.contains("pressure stall level"), "{trace}");
         assert!(!trace.contains("SkyFunction ("), "{trace}");

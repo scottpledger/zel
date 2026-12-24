@@ -358,6 +358,8 @@ pub struct Rt {
     pub lock: Mutex<LockState>,
     pub resolution: Arc<Resolution>,
     pub(crate) state: Mutex<RtState>,
+    /// Signalled when an in-flight repo fetch finishes (see `RtState::fetching`).
+    pub(crate) fetch_done: std::sync::Condvar,
     pub(crate) log: Mutex<Vec<String>>,
     /// `report_progress` status events (UI-only; not part of the command log).
     pub(crate) progress: Mutex<Vec<String>>,
@@ -439,7 +441,12 @@ pub(crate) struct RtState {
     pub fetched_recorded_inputs: HashMap<String, Vec<String>>,
     /// Filesystem stamps for every `.bzl` file evaluated/loaded by this `Rt`.
     pub bzl_file_stamps: HashMap<PathBuf, FileStamp>,
-    pub fetching: Vec<String>,
+    /// Repos with a fetch in flight, mapped to the thread running it (single-flight: other
+    /// threads asking for the same repo wait on `Rt::fetch_done` instead of fetching it again).
+    pub fetching: HashMap<String, std::thread::ThreadId>,
+    /// Threads currently blocked on another thread's in-flight fetch, and the repo they wait for.
+    /// Used to detect circular dependencies that span threads.
+    pub fetch_waiting: HashMap<std::thread::ThreadId, String>,
     /// Active collectors for repos created by calling repository rules inside an extension.
     pub collectors: Vec<RepoCollector>,
     pub ctxs: Vec<Option<crate::ctx::CtxData>>,
@@ -680,6 +687,7 @@ impl Rt {
                 me: me.clone(),
                 ..Default::default()
             }),
+            fetch_done: std::sync::Condvar::new(),
             log: Mutex::new(initial_log),
             progress: Mutex::new(vec![]),
         })

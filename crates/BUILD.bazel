@@ -270,6 +270,7 @@ rust_library(
     crate_name = "zel_packages",
     edition = "2021",
     deps = [
+        "@crates//:libc",
         "@crates//:thiserror",
         ":zel_bazel_tools",
         ":zel_builtins",

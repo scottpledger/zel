@@ -360,6 +360,8 @@ pub struct PackageLoader {
     bzl_epoch: std::sync::atomic::AtomicU64,
     bzl_validated: Mutex<HashMap<String, u64>>,
     /// `exported_toplevels` of `@_builtins//:exports.bzl` (computed on first use).
+    /// Why the bundled `@_builtins` tree could not be unpacked, if it could not.
+    builtins_materialize_error: Option<String>,
     builtin_toplevels: Mutex<BuiltinToplevels>,
     /// Parsed `--incompatible_autoload_externally` configuration (or validation error).
     autoload_symbols: Result<crate::autoload::AutoloadSymbols, crate::autoload::AutoloadError>,
@@ -753,9 +755,16 @@ impl PackageLoader {
             cfg.incompatible_disable_autoloads_in_main_repo,
         );
         // Serve `@_builtins` (Bazel's embedded Starlark builtins) next to the configured repos.
+        let mut builtins_materialize_error = None;
         let builtins_root = match cfg.semantics.experimental_builtins_bzl_path.as_str() {
             "" => None,
-            "%bundled%" => crate::builtins::materialize().ok(),
+            "%bundled%" => match crate::builtins::materialize() {
+                Ok(root) => Some(root),
+                Err(e) => {
+                    builtins_materialize_error = Some(e);
+                    None
+                }
+            },
             path => Some(PathFragment::create(path)),
         };
         if let Some(root) = builtins_root {
@@ -766,6 +775,7 @@ impl PackageLoader {
         }
         Arc::new(Self {
             builtin_toplevels: Mutex::new(BuiltinToplevels::Unloaded),
+            builtins_materialize_error,
             autoload_symbols,
             autoload_values: Mutex::new(AutoloadValues::Unloaded),
             autoload_values_cv: std::sync::Condvar::new(),
@@ -1237,7 +1247,9 @@ impl PackageLoader {
         ctx.captured_prints = Some(Vec::new());
         self.install_build_globals(&mut ctx);
         self.inject_builtin_toplevels(&mut ctx, true);
-        let injection = if self.cfg.semantics.experimental_builtins_bzl_path != "%bundled%" {
+        let injection = if self.cfg.semantics.experimental_builtins_bzl_path != "%bundled%"
+            || self.builtins_materialize_error.is_some()
+        {
             self.builtins_error().map_or(Ok(()), Err)
         } else {
             Ok(())
@@ -2262,6 +2274,7 @@ impl PackageLoader {
             });
             let template = Arc::new(Self {
                 builtin_toplevels: Mutex::new(BuiltinToplevels::Loading),
+                builtins_materialize_error: None,
                 autoload_symbols: Ok(crate::autoload::AutoloadSymbols::empty()),
                 autoload_values: Mutex::new(AutoloadValues::Unloaded),
                 autoload_values_cv: std::sync::Condvar::new(),
@@ -2291,6 +2304,10 @@ impl PackageLoader {
     /// stay in place; the error is available from [`PackageLoader::builtins_error`].
     fn inject_builtin_toplevels(self: &Arc<Self>, ctx: &mut EvalContext, is_build: bool) {
         if self.cfg.semantics.experimental_builtins_bzl_path.is_empty() {
+            return;
+        }
+        if let Some(e) = &self.builtins_materialize_error {
+            *self.builtin_toplevels.lock().unwrap() = BuiltinToplevels::Failed(e.clone());
             return;
         }
         {
@@ -2868,7 +2885,9 @@ impl PackageLoader {
                     );
                 }
                 self.inject_builtin_toplevels(&mut ctx, false);
-                if self.cfg.semantics.experimental_builtins_bzl_path != "%bundled%" {
+                if self.cfg.semantics.experimental_builtins_bzl_path != "%bundled%"
+                    || self.builtins_materialize_error.is_some()
+                {
                     if let Some(msg) = self.builtins_error() {
                         return Err(BzlError {
                             events: vec![PackageEvent::error(None, msg.clone())],
