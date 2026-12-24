@@ -94,12 +94,22 @@ pub const TEST_OPTIONS: &str =
 
 /// `option name -> (class, schema)`.
 pub fn find_option(name: &str) -> Option<(&'static str, &'static ConfigOption)> {
-    for (cls, opts) in CONFIG_OPTION_CLASSES {
-        if let Ok(i) = opts.binary_search_by(|o| o.name.cmp(name)) {
-            return Some((cls, &opts[i]));
+    // Called for nearly every configuration option read during analysis, so index all classes
+    // once instead of binary-searching each of them per call. The first class that declares a
+    // name wins, as in the sequential search.
+    static INDEX: std::sync::OnceLock<
+        std::collections::HashMap<&'static str, (&'static str, &'static ConfigOption)>,
+    > = std::sync::OnceLock::new();
+    let index = INDEX.get_or_init(|| {
+        let mut m = std::collections::HashMap::new();
+        for (cls, opts) in CONFIG_OPTION_CLASSES {
+            for o in *opts {
+                m.entry(o.name).or_insert((*cls, o));
+            }
         }
-    }
-    None
+        m
+    });
+    index.get(name).copied()
 }
 
 /// Unit separator encoding multiple raw occurrences of a non-comma-separated list option in
@@ -756,6 +766,23 @@ fn label_sort_key(k: &str) -> (String, String, String) {
 impl BuildOptions {
     /// All fragments with every option at its default; `cpu`/`host_cpu` follow the host.
     pub fn defaults(host_cpu: &str) -> Self {
+        // Memoized per host cpu (cf. Bazel's `BuildOptionsCache`): rebuilding every option's
+        // initial value on each `build_options()` call dominated analysis lookups.
+        static CACHE: std::sync::OnceLock<std::sync::Mutex<BTreeMap<String, BuildOptions>>> =
+            std::sync::OnceLock::new();
+        let cache = CACHE.get_or_init(Default::default);
+        if let Some(hit) = cache.lock().unwrap().get(host_cpu) {
+            return hit.clone();
+        }
+        let built = Self::build_defaults(host_cpu);
+        cache
+            .lock()
+            .unwrap()
+            .insert(host_cpu.to_string(), built.clone());
+        built
+    }
+
+    fn build_defaults(host_cpu: &str) -> Self {
         let mut fragments = BTreeMap::new();
         for (cls, opts) in CONFIG_OPTION_CLASSES {
             let mut m = BTreeMap::new();

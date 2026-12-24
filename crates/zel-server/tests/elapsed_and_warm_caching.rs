@@ -488,7 +488,8 @@ emit(name = "app", src = "@local_data//:val.txt", tag = "t1")
         "warm build with unchanged inputs must reuse TargetResolver analysis cache"
     );
 
-    // 3. Edit BUILD -> must invalidate analysis cache (even within racy window), keep Bzlmod cache
+    // 3. Edit BUILD -> must re-analyze that package (even within racy window) and keep the Bzlmod
+    //    cache; only the package and its dependents are forgotten, the resolver is kept (#825).
     w.write(
         "BUILD",
         r#"
@@ -501,8 +502,8 @@ emit(name = "app", src = "@local_data//:val.txt", tag = "t2")
     assert_eq!(code, 0, "{err}");
     let r3 = w.rt.last_resolver.lock().unwrap().clone().unwrap();
     assert!(
-        !Arc::ptr_eq(&r2, &r3),
-        "editing BUILD must invalidate cached TargetResolver"
+        Arc::ptr_eq(&r2, &r3),
+        "editing BUILD must only dirty the edited package, not drop the TargetResolver"
     );
     assert_eq!(
         line_count(&fetch_log),
@@ -2091,5 +2092,145 @@ emit(name = "app", src = "@scan//:names.txt")
         line_count(&fetch_log),
         1,
         "first warm build must not re-fetch a repo whose DIRENTS input is the workspace root"
+    );
+}
+
+/// #825: editing one package's `BUILD` file forgets only that package and its dependents; the
+/// resolver and the analysis of unrelated packages are kept.
+#[test]
+fn editing_a_build_file_reanalyzes_only_dependent_targets() {
+    let w = Ws::new("build-edit-partial");
+    let p1 = |cmd: &str| {
+        format!(
+            "genrule(name = \"a\", visibility = [\"//visibility:public\"], outs = [\"a.txt\"], cmd = \"echo {cmd} > $@\")\n"
+        )
+    };
+    let p2 = |cmd: &str| {
+        format!(
+            "genrule(name = \"b\", srcs = [\"//p1:a\"], outs = [\"b.txt\"], cmd = \"echo b > $@\")\ngenrule(name = \"c\", outs = [\"c.txt\"], cmd = \"echo {cmd} > $@\")\n"
+        )
+    };
+    w.write("p1/BUILD", &p1("one"));
+    w.write("p2/BUILD", &p2("c"));
+    // Analysis only: executing genrules needs a POSIX toolbox on Windows.
+    let argv = ["build", "--nobuild", "//p2:b", "//p2:c"];
+    let named = |r: &Arc<zel_rules::TargetResolver>, name: &str| {
+        r.analyzed_targets()
+            .into_iter()
+            .filter(|ct| ct.label.name() == name)
+            .collect::<Vec<_>>()
+    };
+    let same = |a: &[Arc<zel_analysis::ConfiguredTarget>],
+                b: &[Arc<zel_analysis::ConfiguredTarget>]| {
+        !a.is_empty() && a.len() == b.len() && a.iter().all(|x| b.iter().any(|y| Arc::ptr_eq(x, y)))
+    };
+    let disjoint = |a: &[Arc<zel_analysis::ConfiguredTarget>],
+                    b: &[Arc<zel_analysis::ConfiguredTarget>]| {
+        !b.is_empty() && a.iter().all(|x| !b.iter().any(|y| Arc::ptr_eq(x, y)))
+    };
+
+    let (code, _, err) = w.run(&argv);
+    assert_eq!(code, 0, "{err}");
+    let r1 = w.rt.last_resolver.lock().unwrap().clone().unwrap();
+    let (a1, b1, c1) = (named(&r1, "a"), named(&r1, "b"), named(&r1, "c"));
+    assert!(format!("{:?}", a1[0].actions).contains("echo one"));
+
+    // Changing p1's action re-analyzes //p1:a and its dependent //p2:b, but keeps the resolver
+    // and the unrelated //p2:c.
+    w.write("p1/BUILD", &p1("two"));
+    let (code, _, err) = w.run(&argv);
+    assert_eq!(code, 0, "{err}");
+    let r2 = w.rt.last_resolver.lock().unwrap().clone().unwrap();
+    assert!(
+        Arc::ptr_eq(&r1, &r2),
+        "a BUILD-only edit must keep the resolver"
+    );
+    let (a2, b2, c2) = (named(&r2, "a"), named(&r2, "b"), named(&r2, "c"));
+    assert!(disjoint(&a1, &a2), "edited target must be re-analyzed");
+    assert!(disjoint(&b1, &b2), "dependent must be re-analyzed");
+    assert!(same(&c1, &c2), "unrelated target must stay cached");
+    assert!(format!("{:?}", a2[0].actions).contains("echo two"));
+
+    // Editing a package nothing else depends on leaves //p1 alone.
+    w.write("p2/BUILD", &p2("c2"));
+    let (code, _, err) = w.run(&argv);
+    assert_eq!(code, 0, "{err}");
+    let r3 = w.rt.last_resolver.lock().unwrap().clone().unwrap();
+    assert!(Arc::ptr_eq(&r1, &r3));
+    let (a3, c3) = (named(&r3, "a"), named(&r3, "c"));
+    assert!(same(&a2, &a3), "//p1:a must stay cached");
+    assert!(disjoint(&c2, &c3));
+    assert!(format!("{:?}", c3[0].actions).contains("echo c2"));
+
+    // A package that gains something consumed without a dependency edge (toolchain machinery,
+    // aliases, environments, package groups) is never invalidated precisely.
+    w.write(
+        "p2/BUILD",
+        &format!(
+            "{}package_group(name = \"pg\", packages = [\"//...\"])\n",
+            p2("c2")
+        ),
+    );
+    let (code, _, err) = w.run(&argv);
+    assert_eq!(code, 0, "{err}");
+    let r5 = w.rt.last_resolver.lock().unwrap().clone().unwrap();
+    assert!(
+        !Arc::ptr_eq(&r1, &r5),
+        "adding a package_group must drop the whole resolver"
+    );
+    let r1 = r5;
+    w.write(
+        "p2/BUILD",
+        &format!("{}toolchain_type(name = \"tt\")\n", p2("c2")),
+    );
+    let (code, _, err) = w.run(&argv);
+    assert_eq!(code, 0, "{err}");
+    let r4 = w.rt.last_resolver.lock().unwrap().clone().unwrap();
+    assert!(
+        !Arc::ptr_eq(&r1, &r4),
+        "adding a toolchain_type must drop the whole resolver"
+    );
+}
+
+/// #825: the convenience symlinks a cold build creates in the workspace root change the root
+/// directory listing; the second build must keep the resolver and keep unrelated packages.
+#[test]
+fn root_listing_change_after_cold_build_keeps_the_resolver() {
+    let w = Ws::new("root-listing");
+    w.write("x.txt", "x");
+    w.write(
+        "BUILD",
+        "filegroup(name = \"g\", srcs = glob([\"*.txt\"]))\n",
+    );
+    w.write(
+        "sub/BUILD",
+        "genrule(name = \"s\", outs = [\"s.out\"], cmd = \"echo s > $@\")\n",
+    );
+    let argv = ["build", "--nobuild", "//...", "--lockfile_mode=off"];
+    let named = |r: &Arc<zel_rules::TargetResolver>, name: &str| {
+        r.analyzed_targets()
+            .into_iter()
+            .filter(|ct| ct.label.name() == name)
+            .collect::<Vec<_>>()
+    };
+    let (code, _, err) = w.run(&argv);
+    assert_eq!(code, 0, "{err}");
+    let r1 = w.rt.last_resolver.lock().unwrap().clone().unwrap();
+    let s1 = named(&r1, "s");
+    // A new file in the workspace root changes its listing (like bazel-* convenience symlinks).
+    w.write("y.txt", "y");
+    let (code, _, err) = w.run(&argv);
+    assert_eq!(code, 0, "{err}");
+    let r2 = w.rt.last_resolver.lock().unwrap().clone().unwrap();
+    assert!(
+        Arc::ptr_eq(&r1, &r2),
+        "a root listing change must not drop the resolver"
+    );
+    let s2 = named(&r2, "s");
+    assert!(
+        !s1.is_empty()
+            && s1.len() == s2.len()
+            && s1.iter().all(|x| s2.iter().any(|y| Arc::ptr_eq(x, y))),
+        "//sub:s must stay cached"
     );
 }
