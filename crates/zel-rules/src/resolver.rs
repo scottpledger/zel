@@ -1084,18 +1084,13 @@ impl TargetResolver {
             ));
         }
         let pkg = Arc::new(pkg);
-        self.packages
-            .lock()
-            .unwrap()
+        zel_util::phase_timing::locked(&self.packages, "lock:packages")
             .insert(id.clone(), pkg.clone());
         Ok(pkg)
     }
 
     fn package_for_target(&self, label: &Label) -> Result<Arc<Package>, String> {
-        if let Some(package) = self
-            .packages
-            .lock()
-            .unwrap()
+        if let Some(package) = zel_util::phase_timing::locked(&self.packages, "lock:packages")
             .get(label.package_identifier())
         {
             return Ok(package.clone());
@@ -2277,7 +2272,7 @@ impl TargetResolver {
         let mut constraint_edges = self.constraint_edges.lock().unwrap();
         let mut all_deps = zel_util::phase_timing::locked(&self.all_deps, "lock:all_deps");
         let mut pkg_sets = self.pkg_sets.lock().unwrap();
-        for (k, ct) in other.cache.lock().unwrap().iter() {
+        for (k, ct) in zel_util::phase_timing::locked(&other.cache, "lock:cache").iter() {
             if (ct.configuration.is_exec && ct.configuration.short_hash() == "04bf134")
                 || ct.configuration.core_only
             {
@@ -2290,7 +2285,8 @@ impl TargetResolver {
                     constraint_edges.insert(k.clone(), e.clone());
                 }
                 let actual_k = key(&ct.label, &ct.configuration);
-                let other_all_deps = other.all_deps.lock().unwrap();
+                let other_all_deps =
+                    zel_util::phase_timing::locked(&other.all_deps, "lock:all_deps");
                 if let Some(d) = other_all_deps.get(k) {
                     all_deps.insert(k.clone(), d.clone());
                 }
@@ -2333,9 +2329,7 @@ impl TargetResolver {
             .lock()
             .unwrap()
             .retain(|k, _| kept_keys.contains(k));
-        self.all_deps
-            .lock()
-            .unwrap()
+        zel_util::phase_timing::locked(&self.all_deps, "lock:all_deps")
             .retain(|k, _| kept_keys.contains(k));
         self.pkg_sets
             .lock()
@@ -2372,9 +2366,7 @@ impl TargetResolver {
             .lock()
             .unwrap()
             .retain(|k, _| kept_keys.contains(k));
-        self.all_deps
-            .lock()
-            .unwrap()
+        zel_util::phase_timing::locked(&self.all_deps, "lock:all_deps")
             .retain(|k, _| kept_keys.contains(k));
         self.pkg_sets
             .lock()
@@ -3108,10 +3100,7 @@ impl TargetResolver {
         // The resolver's memo skips a clone of the package for the common case; a package that is
         // not memoized (including one with errors, whose targets are still readable here) goes
         // through the loader as before.
-        let memoized = self
-            .packages
-            .lock()
-            .unwrap()
+        let memoized = zel_util::phase_timing::locked(&self.packages, "lock:packages")
             .get(target_label.package_identifier())
             .cloned();
         let pkg = match memoized {

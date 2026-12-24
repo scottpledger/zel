@@ -52,7 +52,8 @@ impl<T> PerThread<T> {
         let mut all = if zel_util::phase_timing::enabled() {
             match self.stacks.try_lock() {
                 Ok(g) => g,
-                Err(_) => {
+                Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => {
                     let _wait = zel_util::phase_timing::span("lock:per_thread_stacks");
                     self.stacks.lock().unwrap_or_else(PoisonError::into_inner)
                 }
