@@ -877,17 +877,19 @@ impl PatternResolver {
         }
         let name = abs.base_name();
         let in_execroot = |depth: usize| -> bool {
-            let segs: Vec<&str> = target_str.split('/').filter(|s| !s.is_empty()).collect();
-            if segs.len() <= depth {
+            // Drop the last `depth` segments textually so any root prefix (`/`, `//server/`,
+            // `C:/`) is kept as written.
+            let mut cand = target_str.trim_end_matches('/');
+            for _ in 0..depth {
+                match cand.rfind('/') {
+                    Some(i) => cand = &cand[..i],
+                    None => return false,
+                }
+            }
+            if cand.rsplit('/').next() != Some("execroot") {
                 return false;
             }
-            let cand = &segs[..segs.len() - depth];
-            if cand.last() != Some(&"execroot") {
-                return false;
-            }
-            let mut marker = String::from(if target_str.starts_with('/') { "/" } else { "" });
-            marker.push_str(&cand.join("/"));
-            marker.push_str("/DO_NOT_BUILD_HERE");
+            let marker = format!("{cand}/DO_NOT_BUILD_HERE");
             lookup.fs.stat(&PathFragment::create(&marker), true).is_ok()
         };
         let work = execroot.base_name();
