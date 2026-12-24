@@ -3919,8 +3919,10 @@ fn closure_prefetch_batches_levels_without_changing_output_or_errors() {
         let mut cfg = LoaderConfig::new(ws.fs.clone(), Arc::new(repos));
         cfg.package_cache = Some(cache.clone());
         let resolver = PatternResolver::new(PackageLoader::new(cfg), PathFragment::empty());
-        let mut o = QueryOpts::default();
-        o.keep_going = keep_going;
+        let o = QueryOpts {
+            keep_going,
+            ..QueryOpts::default()
+        };
         let prefetched = run_query(&resolver, "deps(//a:a)", &o, &FormatOpts::default());
 
         assert_eq!(plain.exit_code, prefetched.exit_code);
