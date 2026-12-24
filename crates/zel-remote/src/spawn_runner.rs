@@ -1628,6 +1628,12 @@ struct StagedTreeOutput {
     symlinks: Vec<(String, String)>,
 }
 
+/// Where a concurrently downloaded blob goes once it arrives.
+enum DownloadSlot {
+    File(usize),
+    TreeFile(usize, usize),
+}
+
 struct StagedResult {
     stdout: Vec<u8>,
     stderr: Vec<u8>,
@@ -1706,6 +1712,9 @@ impl RemoteSpawnRunner {
         let mut unmaterialized_files: Vec<String> = Vec::new();
         let mut trees: Vec<StagedTreeOutput> = Vec::new();
 
+        // Blobs to download, started concurrently once all outputs are classified
+        // (`RemoteExecutionService.downloadOutputs`).
+        let mut file_jobs: Vec<(DownloadSlot, Digest)> = Vec::new();
         let inline_outputs: HashSet<&str> = spawn
             .execution_info
             .get("internal-inline-outputs")
@@ -1731,12 +1740,10 @@ impl RemoteSpawnRunner {
                     ),
                 );
             } else if dl || digest.size_bytes == 0 {
-                let b = if digest.size_bytes == 0 {
-                    Vec::new()
-                } else {
-                    self.fetch_blob(&digest, meta)?
-                };
-                files.push((f.path.clone(), b, f.is_executable));
+                if digest.size_bytes != 0 {
+                    file_jobs.push((DownloadSlot::File(files.len()), digest));
+                }
+                files.push((f.path.clone(), Vec::new(), f.is_executable));
             } else {
                 all_downloaded = false;
                 unmaterialized_files.push(f.path.clone());
@@ -1751,12 +1758,21 @@ impl RemoteSpawnRunner {
             }
         }
 
+        let mut tree_digests: Vec<Digest> = Vec::new();
         for od in &r.output_directories {
-            let td = od
-                .tree_digest
-                .clone()
-                .ok_or_else(|| RemoteError::Other("output directory without tree digest".into()))?;
-            let tree_bytes = self.fetch_blob(&td, meta)?;
+            tree_digests.push(od.tree_digest.clone().ok_or_else(|| {
+                RemoteError::Other("output directory without tree digest".into())
+            })?);
+        }
+        let transfer_limit = crate::reapi_client::transfer_parallelism(
+            self.opts.max_connections,
+            self.opts.max_concurrency_per_connection,
+        );
+        let tree_blobs = crate::reapi_client::run_transfers(&tree_digests, transfer_limit, |td| {
+            self.fetch_blob(td, meta)
+        })?;
+
+        for (od, tree_bytes) in r.output_directories.iter().zip(tree_blobs) {
             let tree = Tree::decode(&tree_bytes)?;
             let entries = flatten_tree(&tree, self.opts.digest_fn).map_err(RemoteError::Other)?;
             let mut subdirs = Vec::new();
@@ -1793,12 +1809,13 @@ impl RemoteSpawnRunner {
                                 ),
                             ));
                         } else if dl || digest.size_bytes == 0 {
-                            let b = if digest.size_bytes == 0 {
-                                Vec::new()
-                            } else {
-                                self.fetch_blob(&digest, meta)?
-                            };
-                            tree_files.push((path, b, executable));
+                            if digest.size_bytes != 0 {
+                                file_jobs.push((
+                                    DownloadSlot::TreeFile(trees.len(), tree_files.len()),
+                                    digest,
+                                ));
+                            }
+                            tree_files.push((path, Vec::new(), executable));
                         } else {
                             all_downloaded = false;
                             lazy_updates.push((
@@ -1819,6 +1836,27 @@ impl RemoteSpawnRunner {
                 files: tree_files,
                 symlinks: tree_symlinks,
             });
+        }
+
+        // Download every file concurrently, bounded by `--remote_max_connections`; all failures
+        // are aggregated (`BulkTransferException`). Identical digests are fetched once.
+        let mut unique: Vec<Digest> = Vec::new();
+        let mut index_of: HashMap<Digest, usize> = HashMap::new();
+        for (_, d) in &file_jobs {
+            index_of.entry(d.clone()).or_insert_with(|| {
+                unique.push(d.clone());
+                unique.len() - 1
+            });
+        }
+        let blobs = crate::reapi_client::run_transfers(&unique, transfer_limit, |d| {
+            self.fetch_blob(d, meta)
+        })?;
+        for (slot, d) in file_jobs {
+            let b = blobs[index_of[&d]].clone();
+            match slot {
+                DownloadSlot::File(i) => files[i].1 = b,
+                DownloadSlot::TreeFile(t, i) => trees[t].files[i].1 = b,
+            }
         }
 
         Ok(StagedResult {

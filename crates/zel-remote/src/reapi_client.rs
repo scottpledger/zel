@@ -496,6 +496,85 @@ pub struct ReapiConfig {
     pub verify_downloads: bool,
     pub execution_priority: i32,
     pub result_cache_priority: i32,
+    /// `--remote_max_connections` (`0` = unlimited).
+    pub max_connections: usize,
+    /// `--remote_max_concurrency_per_connection` (`0` = unlimited).
+    pub max_concurrency_per_connection: usize,
+}
+
+/// Upper bound on worker threads used for concurrent blob transfers. Bazel multiplexes up to
+/// `--remote_max_connections * --remote_max_concurrency_per_connection` requests over async
+/// channels; Zel uses one thread per in-flight transfer, so the product is capped.
+pub const MAX_TRANSFER_THREADS: usize = 256;
+
+/// Number of concurrent blob transfers allowed by `--remote_max_connections` and
+/// `--remote_max_concurrency_per_connection` (`0` = unlimited for either), capped at
+/// [`MAX_TRANSFER_THREADS`].
+pub fn transfer_parallelism(
+    max_connections: usize,
+    max_concurrency_per_connection: usize,
+) -> usize {
+    let conns = if max_connections == 0 {
+        usize::MAX
+    } else {
+        max_connections
+    };
+    let per = if max_concurrency_per_connection == 0 {
+        usize::MAX
+    } else {
+        max_concurrency_per_connection
+    };
+    conns.saturating_mul(per).clamp(1, MAX_TRANSFER_THREADS)
+}
+
+/// Runs `f` on every item with at most `limit` transfers in flight and returns the results in
+/// item order. Every item is attempted; failures are aggregated like `BulkTransferException`.
+pub fn run_transfers<T: Sync, R: Send>(
+    items: &[T],
+    limit: usize,
+    f: impl Fn(&T) -> Result<R> + Sync,
+) -> Result<Vec<R>> {
+    if items.len() <= 1 || limit <= 1 {
+        let mut out = Vec::with_capacity(items.len());
+        let mut errors = Vec::new();
+        for it in items {
+            match f(it) {
+                Ok(r) => out.push(r),
+                Err(e) => errors.push(e),
+            }
+        }
+        return match RemoteError::aggregate(errors) {
+            Some(e) => Err(e),
+            None => Ok(out),
+        };
+    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let results: Mutex<Vec<Option<Result<R>>>> =
+        Mutex::new((0..items.len()).map(|_| None).collect());
+    std::thread::scope(|s| {
+        for _ in 0..limit.min(items.len()) {
+            s.spawn(|| loop {
+                let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if i >= items.len() {
+                    break;
+                }
+                let r = f(&items[i]);
+                results.lock().unwrap()[i] = Some(r);
+            });
+        }
+    });
+    let mut out = Vec::with_capacity(items.len());
+    let mut errors = Vec::new();
+    for r in results.into_inner().unwrap() {
+        match r.expect("every item is processed") {
+            Ok(v) => out.push(v),
+            Err(e) => errors.push(e),
+        }
+    }
+    match RemoteError::aggregate(errors) {
+        Some(e) => Err(e),
+        None => Ok(out),
+    }
 }
 
 impl Default for ReapiConfig {
@@ -516,6 +595,8 @@ impl Default for ReapiConfig {
             verify_downloads: true,
             execution_priority: 0,
             result_cache_priority: 0,
+            max_connections: 100,
+            max_concurrency_per_connection: 100,
         }
     }
 }
@@ -1728,23 +1809,14 @@ impl ReapiClient {
         self.batch_update_blobs(&batch, meta)?;
         // Every large upload is attempted; failures are aggregated (`BulkTransferException`)
         // instead of stopping at the first one.
-        let errors: Mutex<Vec<RemoteError>> = Mutex::new(Vec::new());
-        for group in large.chunks(4) {
-            std::thread::scope(|s| {
-                for (d, src) in group {
-                    let errors = &errors;
-                    s.spawn(move || {
-                        if let Err(e) = self.write_source_bytestream(d, src, meta) {
-                            errors.lock().unwrap().push(e);
-                        }
-                    });
-                }
-            });
-        }
-        match RemoteError::aggregate(errors.into_inner().unwrap()) {
-            Some(e) => Err(e),
-            None => Ok(()),
-        }
+        let limit = transfer_parallelism(
+            self.cfg.max_connections,
+            self.cfg.max_concurrency_per_connection,
+        );
+        run_transfers(&large, limit, |(d, src)| {
+            self.write_source_bytestream(d, src, meta)
+        })
+        .map(|_| ())
     }
 
     /// `GetTree` server-streaming RPC with pagination. Returns a `Tree` whose root is the
@@ -2115,6 +2187,45 @@ mod tests {
             ..Default::default()
         };
         ReapiClient::new(ch.clone(), if exec { Some(ch) } else { None }, cfg)
+    }
+
+    #[test]
+    fn transfer_parallelism_follows_flags_and_is_capped() {
+        assert_eq!(transfer_parallelism(1, 1), 1);
+        assert_eq!(transfer_parallelism(2, 3), 6);
+        assert_eq!(transfer_parallelism(100, 100), MAX_TRANSFER_THREADS);
+        assert_eq!(transfer_parallelism(0, 0), MAX_TRANSFER_THREADS);
+        assert_eq!(transfer_parallelism(0, 5), MAX_TRANSFER_THREADS);
+    }
+
+    #[test]
+    fn run_transfers_is_concurrent_bounded_ordered_and_aggregates_errors() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let (cur, peak) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let items: Vec<usize> = (0..12).collect();
+        let out = run_transfers(&items, 3, |i| {
+            let n = cur.fetch_add(1, Ordering::SeqCst) + 1;
+            peak.fetch_max(n, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(20));
+            cur.fetch_sub(1, Ordering::SeqCst);
+            Ok(*i * 2)
+        })
+        .unwrap();
+        assert_eq!(out, (0..12).map(|i| i * 2).collect::<Vec<_>>());
+        assert!(peak.load(Ordering::SeqCst) > 1 && peak.load(Ordering::SeqCst) <= 3);
+
+        let attempted = AtomicUsize::new(0);
+        let err = run_transfers(&items, 4, |i| {
+            attempted.fetch_add(1, Ordering::SeqCst);
+            if i % 5 == 0 {
+                Err(RemoteError::Other(format!("boom {i}")))
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap_err();
+        assert_eq!(attempted.load(Ordering::SeqCst), 12);
+        assert!(matches!(err, RemoteError::BulkTransfer(ref es) if es.len() == 3));
     }
 
     #[test]

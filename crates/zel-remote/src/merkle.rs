@@ -157,6 +157,37 @@ impl MerkleTreeComputer {
         Ok(d)
     }
 
+    /// Digests local file inputs on a CPU-sized pool so the (sequential) tree assembly only hits
+    /// the digest cache; Bazel's `MerkleTreeComputer` hashes subtrees on a pool of
+    /// `availableProcessors()` threads. Errors are left for the sequential pass to report.
+    fn prime_file_digests(&self, inputs: &[MerkleInput]) {
+        const MIN_PARALLEL_FILES: usize = 8;
+        let files: Vec<&PathBuf> = inputs
+            .iter()
+            .filter_map(|i| match &i.kind {
+                InputKind::File { local, .. } => Some(local),
+                _ => None,
+            })
+            .collect();
+        let threads = std::thread::available_parallelism()
+            .map(std::num::NonZero::get)
+            .unwrap_or(1)
+            .min(files.len());
+        if files.len() < MIN_PARALLEL_FILES || threads <= 1 {
+            return;
+        }
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            for _ in 0..threads {
+                s.spawn(|| loop {
+                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(path) = files.get(i) else { break };
+                    let _ = self.file_digest(path);
+                });
+            }
+        });
+    }
+
     pub fn build(&self, inputs: &[MerkleInput]) -> io::Result<MerkleTree> {
         if inputs.is_empty() {
             return Ok(MerkleTree {
@@ -167,6 +198,7 @@ impl MerkleTreeComputer {
                 input_bytes: 0,
             });
         }
+        self.prime_file_digests(inputs);
         let mut root = DirBuilder::default();
         let mut blobs: BTreeMap<Digest, BlobSource> = BTreeMap::new();
         let mut input_files = 0usize;
