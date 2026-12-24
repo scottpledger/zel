@@ -5602,11 +5602,9 @@ impl PackageLoader {
             if s.targets.contains_key(l.name()) {
                 continue;
             }
-            if self.cfg.lookup.label_crossing_subpackage_error(&l).is_some() {
-                if let Some(msg) = self.cfg.lookup.label_crossing_subpackage_error(&l) {
-                    if reported.insert(msg.clone()) {
-                        s.error(Some(rloc), msg);
-                    }
+            if let Some(msg) = self.cfg.lookup.label_crossing_subpackage_error(&l) {
+                if reported.insert(msg.clone()) {
+                    s.error(Some(rloc), msg);
                 }
                 continue;
             }
