@@ -1433,6 +1433,9 @@ impl TargetResolver {
         label: &Label,
         cfg: &BuildConfigurationKey,
     ) -> Result<Arc<ConfiguredTarget>, String> {
+        // Everything up to the cache lookup runs on every call, including cache hits; its count
+        // is the number of dependency lookups and its self time is the cost of the hit path.
+        let mut prologue = Some(zel_util::phase_timing::span("analyze_lookup"));
         let loaded_target = self
             .package(label.package_identifier())
             .ok()
@@ -1643,6 +1646,7 @@ impl TargetResolver {
             st.push(k.clone());
             self.stack_cfg.lock().unwrap().push(cfg.clone());
         }
+        prologue.take();
         let r = {
             let _t = zel_util::phase_timing::span("analyze_target");
             self.analyze_uncached(label, cfg)
@@ -2198,12 +2202,20 @@ impl TargetResolver {
                 label.canonical_form(), macro_name
             ));
         }
-        let mut ct = analyze_target_with(
-            &target,
-            cfg,
-            self.me() as Arc<dyn DepResolver>,
-            &self.config,
-        )?;
+        let mut ct = {
+            let _t = zel_util::phase_timing::span(match &target {
+                Target::Rule(_) => "analyze_with:rule",
+                Target::InputFile { .. } => "analyze_with:input_file",
+                Target::OutputFile { .. } => "analyze_with:output_file",
+                _ => "analyze_with:other",
+            });
+            analyze_target_with(
+                &target,
+                cfg,
+                self.me() as Arc<dyn DepResolver>,
+                &self.config,
+            )?
+        };
         match &target {
             Target::Rule(_) => self.attach_transitive_visibility(label, cfg, &pkg, &mut ct)?,
             // A generated file carries its generating rule's requirement.
