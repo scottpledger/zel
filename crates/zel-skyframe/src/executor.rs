@@ -491,14 +491,10 @@ impl PackageCache for SkyframePackageCache {
             threads: self.exec.package_load_threads.load(Ordering::SeqCst),
             cancel: None,
         };
-        let res = self.exec.evaluator.evaluate_with(&keys, &opts);
-        for key in &keys {
-            // Same rule as `load`: fetch failures depend on state outside the recording FS.
-            if matches!(res.get::<PackageLoadValue>(key), Some(v) if matches!(&v.0, Err(e) if e.repo_fetch_error.is_some()))
-            {
-                self.exec.evaluator.invalidate(std::slice::from_ref(key));
-            }
-        }
+        // A repository fetch failure stays in the graph on purpose: the `load` that actually
+        // needs the package reads that first result (and invalidates it, as it does for any fetch
+        // failure) instead of fetching a second time and reporting a different attempt.
+        self.exec.evaluator.evaluate_with(&keys, &opts);
     }
 
     fn load_piece(
