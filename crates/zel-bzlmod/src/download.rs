@@ -1331,7 +1331,8 @@ pub struct DownloadTuning {
     pub repo_contents_cache_gc_max_age: Duration,
     /// `--repo_contents_cache_gc_idle_delay`.
     pub repo_contents_cache_gc_idle_delay: Duration,
-    /// `--http_max_parallel_downloads` (`HttpDownloader` fair semaphore size).
+    /// `--http_max_parallel_downloads` (`HttpDownloader` fair semaphore size; also bounds concurrent
+    /// registry requests during module discovery).
     pub http_max_parallel_downloads: usize,
 }
 

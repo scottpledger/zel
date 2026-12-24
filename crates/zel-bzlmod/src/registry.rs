@@ -116,7 +116,7 @@ pub fn file_url_to_path(url: &str) -> Result<PathBuf, String> {
 }
 
 #[derive(Clone, Default)]
-struct RegistryAuthCtx {
+pub(crate) struct RegistryAuthCtx {
     helpers: Vec<(String, std::path::PathBuf)>,
     client_env: std::collections::BTreeMap<String, String>,
     // Reuse trust roots only within one resolution so later commands reload system trust.
@@ -135,6 +135,17 @@ impl Drop for RegistryAuthGuard {
     fn drop(&mut self) {
         REGISTRY_AUTH.with(|c| *c.borrow_mut() = std::mem::take(&mut self.0));
     }
+}
+
+/// The auth context of the calling thread, for handing to worker threads (the context is thread-local).
+pub(crate) fn current_auth_context() -> RegistryAuthCtx {
+    REGISTRY_AUTH.with(|c| c.borrow().clone())
+}
+
+/// Installs `ctx` (from [`current_auth_context`]) on the calling thread until the guard drops.
+pub(crate) fn install_auth_context(ctx: RegistryAuthCtx) -> RegistryAuthGuard {
+    let prev = REGISTRY_AUTH.with(|c| std::mem::replace(&mut *c.borrow_mut(), ctx));
+    RegistryAuthGuard(prev)
 }
 
 pub(crate) fn push_auth_context(
