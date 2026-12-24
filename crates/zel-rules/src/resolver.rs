@@ -2389,7 +2389,8 @@ impl TargetResolver {
             }
             _ => {}
         }
-        if std::env::var_os("ZEL_PHASE_TRACE").is_some() {
+        static PHASE_TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *PHASE_TRACE.get_or_init(|| std::env::var_os("ZEL_PHASE_TRACE").is_some()) {
             eprintln!(
                 "ANALYZE_UNCACHED exit {} ({})",
                 label.canonical_form(),

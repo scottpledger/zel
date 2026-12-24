@@ -94,12 +94,22 @@ pub const TEST_OPTIONS: &str =
 
 /// `option name -> (class, schema)`.
 pub fn find_option(name: &str) -> Option<(&'static str, &'static ConfigOption)> {
-    for (cls, opts) in CONFIG_OPTION_CLASSES {
-        if let Ok(i) = opts.binary_search_by(|o| o.name.cmp(name)) {
-            return Some((cls, &opts[i]));
+    // Called for nearly every configuration option read during analysis, so index all classes
+    // once instead of binary-searching each of them per call. The first class that declares a
+    // name wins, as in the sequential search.
+    static INDEX: std::sync::OnceLock<
+        std::collections::HashMap<&'static str, (&'static str, &'static ConfigOption)>,
+    > = std::sync::OnceLock::new();
+    let index = INDEX.get_or_init(|| {
+        let mut m = std::collections::HashMap::new();
+        for (cls, opts) in CONFIG_OPTION_CLASSES {
+            for o in *opts {
+                m.entry(o.name).or_insert((*cls, o));
+            }
         }
-    }
-    None
+        m
+    });
+    index.get(name).copied()
 }
 
 /// Unit separator encoding multiple raw occurrences of a non-comma-separated list option in
