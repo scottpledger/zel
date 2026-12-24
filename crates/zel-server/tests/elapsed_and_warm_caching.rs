@@ -2100,68 +2100,75 @@ emit(name = "app", src = "@scan//:names.txt")
 #[test]
 fn editing_a_build_file_reanalyzes_only_dependent_targets() {
     let w = Ws::new("build-edit-partial");
-    w.write(
-        "p1/BUILD",
-        r#"genrule(name = "a", visibility = ["//visibility:public"], outs = ["a.txt"], cmd = "echo one > $@")
-"#,
-    );
-    w.write(
-        "p2/BUILD",
-        r#"genrule(name = "b", srcs = ["//p1:a"], outs = ["b.txt"], cmd = "cat $(SRCS) > $@")
-genrule(name = "c", outs = ["c.txt"], cmd = "echo c > $@")
-"#,
-    );
-    let read_out = |rel: &str| std::fs::read_to_string(w.bin_dir().join(rel)).unwrap();
+    let p1 = |cmd: &str| {
+        format!(
+            "genrule(name = \"a\", visibility = [\"//visibility:public\"], outs = [\"a.txt\"], cmd = \"echo {cmd} > $@\")\n"
+        )
+    };
+    let p2 = |cmd: &str| {
+        format!(
+            "genrule(name = \"b\", srcs = [\"//p1:a\"], outs = [\"b.txt\"], cmd = \"echo b > $@\")\ngenrule(name = \"c\", outs = [\"c.txt\"], cmd = \"echo {cmd} > $@\")\n"
+        )
+    };
+    w.write("p1/BUILD", &p1("one"));
+    w.write("p2/BUILD", &p2("c"));
+    // Analysis only: executing genrules needs a POSIX toolbox on Windows.
+    let argv = ["build", "--nobuild", "//p2:b", "//p2:c"];
+    let named = |r: &Arc<zel_rules::TargetResolver>, name: &str| {
+        r.analyzed_targets()
+            .into_iter()
+            .filter(|ct| ct.label.name() == name)
+            .collect::<Vec<_>>()
+    };
+    let same = |a: &[Arc<zel_analysis::ConfiguredTarget>],
+                b: &[Arc<zel_analysis::ConfiguredTarget>]| {
+        !a.is_empty() && a.len() == b.len() && a.iter().all(|x| b.iter().any(|y| Arc::ptr_eq(x, y)))
+    };
+    let disjoint = |a: &[Arc<zel_analysis::ConfiguredTarget>],
+                    b: &[Arc<zel_analysis::ConfiguredTarget>]| {
+        !b.is_empty() && a.iter().all(|x| !b.iter().any(|y| Arc::ptr_eq(x, y)))
+    };
 
-    let (code, _, err) = w.run(&["build", "//p2:b", "//p2:c"]);
+    let (code, _, err) = w.run(&argv);
     assert_eq!(code, 0, "{err}");
-    assert_eq!(read_out("p2/b.txt").trim(), "one");
     let r1 = w.rt.last_resolver.lock().unwrap().clone().unwrap();
-    let analyzed_before = r1.analyzed_count();
+    let (a1, b1, c1) = (named(&r1, "a"), named(&r1, "b"), named(&r1, "c"));
+    assert!(format!("{:?}", a1[0].actions).contains("echo one"));
 
-    // Changing p1's action re-analyzes //p1:a and its dependent //p2:b, but keeps the resolver.
-    w.write(
-        "p1/BUILD",
-        r#"genrule(name = "a", visibility = ["//visibility:public"], outs = ["a.txt"], cmd = "echo two > $@")
-"#,
-    );
-    let (code, _, err) = w.run(&["build", "//p2:b", "//p2:c"]);
+    // Changing p1's action re-analyzes //p1:a and its dependent //p2:b, but keeps the resolver
+    // and the unrelated //p2:c.
+    w.write("p1/BUILD", &p1("two"));
+    let (code, _, err) = w.run(&argv);
     assert_eq!(code, 0, "{err}");
-    assert_eq!(
-        read_out("p2/b.txt").trim(),
-        "two",
-        "dependent must see the edit"
-    );
     let r2 = w.rt.last_resolver.lock().unwrap().clone().unwrap();
     assert!(
         Arc::ptr_eq(&r1, &r2),
         "a BUILD-only edit must keep the resolver"
     );
-    assert_eq!(r2.analyzed_count(), analyzed_before);
+    let (a2, b2, c2) = (named(&r2, "a"), named(&r2, "b"), named(&r2, "c"));
+    assert!(disjoint(&a1, &a2), "edited target must be re-analyzed");
+    assert!(disjoint(&b1, &b2), "dependent must be re-analyzed");
+    assert!(same(&c1, &c2), "unrelated target must stay cached");
+    assert!(format!("{:?}", a2[0].actions).contains("echo two"));
 
     // Editing a package nothing else depends on leaves //p1 alone.
-    w.write(
-        "p2/BUILD",
-        r#"genrule(name = "b", srcs = ["//p1:a"], outs = ["b.txt"], cmd = "cat $(SRCS) > $@")
-genrule(name = "c", outs = ["c.txt"], cmd = "echo c2 > $@")
-"#,
-    );
-    let (code, _, err) = w.run(&["build", "//p2:b", "//p2:c"]);
+    w.write("p2/BUILD", &p2("c2"));
+    let (code, _, err) = w.run(&argv);
     assert_eq!(code, 0, "{err}");
-    assert_eq!(read_out("p2/c.txt").trim(), "c2");
     let r3 = w.rt.last_resolver.lock().unwrap().clone().unwrap();
     assert!(Arc::ptr_eq(&r1, &r3));
+    let (a3, c3) = (named(&r3, "a"), named(&r3, "c"));
+    assert!(same(&a2, &a3), "//p1:a must stay cached");
+    assert!(disjoint(&c2, &c3));
+    assert!(format!("{:?}", c3[0].actions).contains("echo c2"));
 
     // A package that gains something consumed without a dependency edge (toolchain machinery,
     // aliases, environments, package groups) is never invalidated precisely.
     w.write(
         "p2/BUILD",
-        r#"genrule(name = "b", srcs = ["//p1:a"], outs = ["b.txt"], cmd = "cat $(SRCS) > $@")
-genrule(name = "c", outs = ["c.txt"], cmd = "echo c2 > $@")
-toolchain_type(name = "tt")
-"#,
+        &format!("{}toolchain_type(name = \"tt\")\n", p2("c2")),
     );
-    let (code, _, err) = w.run(&["build", "//p2:b", "//p2:c"]);
+    let (code, _, err) = w.run(&argv);
     assert_eq!(code, 0, "{err}");
     let r4 = w.rt.last_resolver.lock().unwrap().clone().unwrap();
     assert!(
