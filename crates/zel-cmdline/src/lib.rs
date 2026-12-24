@@ -392,9 +392,11 @@ pub fn did_you_mean_repo<'a>(input: &str, words: impl IntoIterator<Item = &'a st
 /// Maps apparent repository names (`@foo`) to canonical repository names (`@@foo+1.0`).
 #[derive(Debug, Clone, Default)]
 pub struct RepositoryMapping {
-    entries: HashMap<String, RepositoryName>,
+    /// Shared so cloning a mapping (analysis asks for the same owner's mapping per dependency
+    /// edge) is a reference-count bump, not a copy of every entry.
+    entries: Arc<HashMap<String, RepositoryName>>,
     /// Apparent names in `ImmutableMap` insertion order when known (sorted when unordered).
-    order: Vec<String>,
+    order: Arc<Vec<String>>,
     owner_repo: RepositoryName,
     fallback: bool,
 }
@@ -411,8 +413,8 @@ impl Eq for RepositoryMapping {}
 impl RepositoryMapping {
     pub fn always_fallback() -> Self {
         Self {
-            entries: HashMap::new(),
-            order: Vec::new(),
+            entries: Arc::default(),
+            order: Arc::default(),
             owner_repo: RepositoryName::main(),
             fallback: true,
         }
@@ -422,8 +424,8 @@ impl RepositoryMapping {
         let mut order: Vec<String> = entries.keys().cloned().collect();
         order.sort();
         Self {
-            entries,
-            order,
+            entries: Arc::new(entries),
+            order: Arc::new(order),
             owner_repo,
             fallback: false,
         }
@@ -440,8 +442,8 @@ impl RepositoryMapping {
             entries.insert(apparent, canonical);
         }
         Self {
-            entries,
-            order,
+            entries: Arc::new(entries),
+            order: Arc::new(order),
             owner_repo,
             fallback: false,
         }

@@ -65,13 +65,7 @@ impl RepoResolver for BzlmodRepoResolver {
     }
 
     fn mapping(&self, owner: &RepositoryName) -> RepositoryMapping {
-        let entries: Vec<(String, RepositoryName)> = self
-            .rt
-            .repo_mapping_ordered_of(owner.name())
-            .into_iter()
-            .map(|(a, c)| (a, RepositoryName::create_unvalidated(c)))
-            .collect();
-        RepositoryMapping::new_ordered(entries, owner.clone())
+        self.rt.repo_mapping_for_owner(owner)
     }
 
     fn module_name_and_version(&self, repo: &RepositoryName) -> Option<(String, String)> {
@@ -307,12 +301,7 @@ impl RepoResolver for LazyBzlmodResolver {
         let Some(s) = self.session() else {
             return RepositoryMapping::always_fallback();
         };
-        let entries: Vec<(String, RepositoryName)> =
-            s.rt.repo_mapping_ordered_of(owner.name())
-                .into_iter()
-                .map(|(a, c)| (a, RepositoryName::create_unvalidated(c)))
-                .collect();
-        RepositoryMapping::new_ordered(entries, owner.clone())
+        s.rt.repo_mapping_for_owner(owner)
     }
 
     fn module_name_and_version(&self, repo: &RepositoryName) -> Option<(String, String)> {

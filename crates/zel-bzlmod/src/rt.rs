@@ -427,6 +427,9 @@ pub(crate) struct TagMeta {
 
 #[derive(Default)]
 pub(crate) struct RtState {
+    /// Repository mappings by owner (canonical name), see [`Rt::repo_mapping_for_owner`].
+    /// Cleared whenever `ext_results` changes.
+    pub mapping_cache: HashMap<String, zel_cmdline::RepositoryMapping>,
     pub rule_defs: Vec<RuleDef>,
     pub ext_defs: Vec<ExtensionDef>,
     pub ext_metadatas: Vec<ExtensionMetadata>,
@@ -826,6 +829,46 @@ impl Rt {
 
     /// The repo mapping in `ImmutableMap` insertion order (module repos: extension imports, own
     /// names, then deps; extension-generated repos: the host repo's mapping plus siblings).
+    /// The repository mapping of `owner` (a canonical repo name, `""` for the main repository),
+    /// memoized: analysis asks for the same owner's mapping once per dependency edge, and
+    /// rebuilding it walks the whole module graph each time. Mappings that depend on a module
+    /// extension still being evaluated are not remembered, and the memo is dropped whenever an
+    /// extension result changes.
+    pub fn repo_mapping_for_owner(
+        &self,
+        owner: &zel_cmdline::RepositoryName,
+    ) -> zel_cmdline::RepositoryMapping {
+        let canonical = owner.name();
+        if let Some(m) = self.state.lock().unwrap().mapping_cache.get(canonical) {
+            return m.clone();
+        }
+        let entries: Vec<(String, zel_cmdline::RepositoryName)> = self
+            .repo_mapping_ordered_of(canonical)
+            .into_iter()
+            .map(|(a, c)| (a, zel_cmdline::RepositoryName::create_unvalidated(c)))
+            .collect();
+        let mapping = zel_cmdline::RepositoryMapping::new_ordered(entries, owner.clone());
+        let stable = canonical.is_empty()
+            || self
+                .resolution
+                .canonical_repo_names
+                .contains_key(&canonical.to_string())
+            || self
+                .owning_extension_for_canonical(canonical)
+                .is_some_and(|(id, _)| {
+                    let st = self.state.lock().unwrap();
+                    st.ext_results.contains_key(&id) && !st.evaluating_exts.contains(&id)
+                });
+        if stable {
+            self.state
+                .lock()
+                .unwrap()
+                .mapping_cache
+                .insert(canonical.to_string(), mapping.clone());
+        }
+        mapping
+    }
+
     pub fn repo_mapping_ordered_of(&self, canonical: &str) -> Vec<(String, String)> {
         let res = &self.resolution;
         if canonical.is_empty() {
@@ -1027,18 +1070,6 @@ impl Rt {
     }
 
     // ---------------------------------------------------------------- bzl loading
-
-    fn repo_mapping_for_owner(
-        &self,
-        owner: &zel_cmdline::RepositoryName,
-    ) -> zel_cmdline::RepositoryMapping {
-        let entries: Vec<(String, zel_cmdline::RepositoryName)> = self
-            .repo_mapping_ordered_of(owner.name())
-            .into_iter()
-            .map(|(a, c)| (a, zel_cmdline::RepositoryName::create_unvalidated(c)))
-            .collect();
-        zel_cmdline::RepositoryMapping::new_ordered(entries, owner.clone())
-    }
 
     fn new_context(
         self: &Arc<Self>,
@@ -2703,6 +2734,7 @@ impl Rt {
             let mut st = self.state.lock().unwrap();
             for id in &stale_exts {
                 st.ext_results.remove(id);
+                st.mapping_cache.clear();
             }
             for canonical in &stale_repos {
                 st.fetched.remove(canonical);

@@ -1461,11 +1461,11 @@ impl Rt {
                 .evaluating_exts
                 .retain(|x| x != id);
             let computed = r?;
-            self.state
-                .lock()
-                .unwrap()
-                .ext_results
-                .insert(id.clone(), computed.clone());
+            {
+                let mut st = self.state.lock().unwrap();
+                st.ext_results.insert(id.clone(), computed.clone());
+                st.mapping_cache.clear();
+            }
             computed
         };
         if let Some(meta) = &result.metadata {
