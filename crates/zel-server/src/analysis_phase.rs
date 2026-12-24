@@ -1265,8 +1265,10 @@ impl ServerRuntime {
             }
         };
         // A new resolver is only referenced by this command until it is stored as `last_resolver`.
+        // Not with a Skymeld hook: its executor may still be running actions of already analyzed
+        // roots (reading the object table) when analysis fails; the next discard frees that state.
         let mut release_on_failure =
-            ReleaseOnFailure(miss_reason.is_some().then(|| resolver.clone()));
+            ReleaseOnFailure((miss_reason.is_some() && hook.is_none()).then(|| resolver.clone()));
         // Always consumed so a later command never reports another command's partial invalidation.
         let partial = std::mem::take(
             &mut *self
