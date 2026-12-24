@@ -283,6 +283,11 @@ pub trait QueryEnv {
     }
 
     /// `TargetUtils.getLocationMaybe` as an error prefix (`"<file>:L:C: "`, or empty).
+    /// Hint that the targets of `nodes` are about to be inspected, so an environment can load
+    /// their packages as one parallel batch (Bazel's query visitors request a whole level of
+    /// package keys per Skyframe evaluation). Must not change results or reported errors.
+    fn prefetch(&mut self, _nodes: &[Node]) {}
+
     fn location_prefix(&mut self, _n: &Node) -> String {
         String::new()
     }
@@ -667,6 +672,7 @@ impl<'a, E: QueryEnv> Engine<'a, E> {
                 }
             }
             let mut next = Vec::new();
+            self.env.prefetch(&frontier);
             for n in &frontier {
                 let deps = self.deps_of(expr, n)?;
                 for d in deps.iter() {
@@ -765,6 +771,7 @@ impl<'a, E: QueryEnv> Engine<'a, E> {
         }
         while !frontier.is_empty() {
             let mut next = Vec::new();
+            self.env.prefetch(&frontier);
             for n in &frontier {
                 let deps = self.unfiltered_deps_of(expr, n)?;
                 for d in deps {

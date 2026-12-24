@@ -1737,6 +1737,45 @@ impl<'a> TargetEnv<'a> {
 
     /// `Package.getTarget` including the implicit BUILD-file target, enforcing `GenQueryScope`
     /// when active (`GenQueryPackageProvider.getTarget`).
+    /// Labels of the direct dependency edges of `info`, before they are resolved to targets.
+    fn raw_direct_deps(&self, info: &TInfo) -> Vec<(Label, Option<Label>)> {
+        let mut raw: Vec<(Label, Option<Label>)> = Vec::new();
+        match &info.target {
+            Target::Rule(r) => {
+                for (l, _) in rule_deps_with_aspect_env(
+                    Some(self),
+                    r,
+                    self.opts.implicit_deps,
+                    self.opts.tool_deps,
+                    self.opts.nodep_deps,
+                    &self.opts.aspect_deps,
+                ) {
+                    raw.push((l, Some(r.label.clone())));
+                }
+            }
+            Target::OutputFile {
+                generating_rule, ..
+            } => raw.push((generating_rule.clone(), None)),
+            Target::InputFile { label } => {
+                if self.opts.nodep_deps {
+                    for l in visibility_group_labels(&self.visibility_labels(info)) {
+                        raw.push((l, Some(label.clone())));
+                    }
+                }
+            }
+            Target::PackageGroup { label, .. } => {
+                if let Some(incl) = info.pkg.group_includes.get(label.name()) {
+                    for l in incl {
+                        raw.push((l.clone(), Some(label.clone())));
+                    }
+                }
+            }
+            // An environment group has no dependency edges (`EnvironmentGroup` is a leaf target).
+            Target::EnvironmentGroup { .. } => {}
+        }
+        raw
+    }
+
     pub fn info(&self, label: &Label) -> Result<Rc<TInfo>, String> {
         if let Some(gs) = &self.genquery_scope {
             if !self.is_in_genquery_universe(label) {
@@ -2463,6 +2502,35 @@ impl QueryEnv for TargetEnv<'_> {
         f
     }
 
+    fn prefetch(&mut self, nodes: &[Node]) {
+        // `--aspect_deps=precise` inspects dependency targets while computing edges, which would
+        // load packages (and report their errors) ahead of the sequential walk.
+        if self.genquery_scope.is_some() || self.opts.aspect_deps.eq_ignore_ascii_case("precise") {
+            return;
+        }
+        // The packages holding the dependencies of this level are what the walk loads next; a
+        // node whose target has not been inspected yet (a pattern-resolved root) is itself about
+        // to be loaded.
+        let mut ids = Vec::new();
+        for n in nodes {
+            let info = match self.cache.borrow().get(&n.label) {
+                Some(Some(i)) => Some(i.clone()),
+                Some(None) => continue,
+                None => None,
+            };
+            let Some(info) = info else {
+                ids.push(n.label.package_identifier().clone());
+                continue;
+            };
+            for (l, _) in self.raw_direct_deps(&info) {
+                if !self.cache.borrow().contains_key(&l) {
+                    ids.push(l.package_identifier().clone());
+                }
+            }
+        }
+        self.resolver.prefetch(&ids);
+    }
+
     fn preload_patterns(&mut self, patterns: &[String], diag: &mut Diag) -> Result<(), QueryError> {
         if self.opts.sky {
             return Ok(());
@@ -2563,40 +2631,7 @@ impl QueryEnv for TargetEnv<'_> {
         let Ok(info) = self.info(&n.label) else {
             return Ok(Vec::new());
         };
-        let mut raw: Vec<(Label, Option<Label>)> = Vec::new();
-        match &info.target {
-            Target::Rule(r) => {
-                for (l, _) in rule_deps_with_aspect_env(
-                    Some(self),
-                    r,
-                    self.opts.implicit_deps,
-                    self.opts.tool_deps,
-                    self.opts.nodep_deps,
-                    &self.opts.aspect_deps,
-                ) {
-                    raw.push((l, Some(r.label.clone())));
-                }
-            }
-            Target::OutputFile {
-                generating_rule, ..
-            } => raw.push((generating_rule.clone(), None)),
-            Target::InputFile { label } => {
-                if self.opts.nodep_deps {
-                    for l in visibility_group_labels(&self.visibility_labels(&info)) {
-                        raw.push((l, Some(label.clone())));
-                    }
-                }
-            }
-            Target::PackageGroup { label, .. } => {
-                if let Some(incl) = info.pkg.group_includes.get(label.name()) {
-                    for l in incl {
-                        raw.push((l.clone(), Some(label.clone())));
-                    }
-                }
-            }
-            // An environment group has no dependency edges (`EnvironmentGroup` is a leaf target).
-            Target::EnvironmentGroup { .. } => {}
-        }
+        let raw = self.raw_direct_deps(&info);
         let mut out = Vec::new();
         for (l, referrer) in raw {
             match self.info(&l) {

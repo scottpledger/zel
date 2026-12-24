@@ -482,6 +482,25 @@ impl PackageCache for SkyframePackageCache {
         }
     }
 
+    fn prefetch(&self, loader: &Arc<PackageLoader>, ids: &[PackageIdentifier]) {
+        *self.exec.pkg_ctx.loader.lock().unwrap() = Some(Arc::downgrade(loader));
+        let keys: Vec<SkyKey> = ids.iter().cloned().map(SkyKey::PackageLoad).collect();
+        let opts = EvaluationOptions {
+            // Errors surface later, from the `load` of the package that is actually needed.
+            keep_going: true,
+            threads: self.exec.package_load_threads.load(Ordering::SeqCst),
+            cancel: None,
+        };
+        let res = self.exec.evaluator.evaluate_with(&keys, &opts);
+        for key in &keys {
+            // Same rule as `load`: fetch failures depend on state outside the recording FS.
+            if matches!(res.get::<PackageLoadValue>(key), Some(v) if matches!(&v.0, Err(e) if e.repo_fetch_error.is_some()))
+            {
+                self.exec.evaluator.invalidate(std::slice::from_ref(key));
+            }
+        }
+    }
+
     fn load_piece(
         &self,
         loader: &Arc<PackageLoader>,
