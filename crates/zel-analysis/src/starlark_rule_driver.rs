@@ -1067,7 +1067,7 @@ pub fn make_analysis_failure_target(
         "OutputGroupInfo".to_string(),
         Value::ProviderInstance {
             provider_name: "OutputGroupInfo".to_string(),
-            fields: BTreeMap::new(),
+            fields: BTreeMap::new().into(),
         },
     );
     ct.providers.insert(
@@ -1712,7 +1712,7 @@ fn finish_target(
             }
             fields.clone()
         }
-        _ => BTreeMap::new(),
+        _ => BTreeMap::new().into(),
     };
     let is_exec_rule = rc.is_executable || rc.is_test;
     let rule_warnings: Vec<String> = Vec::new();
@@ -2014,7 +2014,7 @@ fn finish_target(
         "OutputGroupInfo".to_string(),
         Value::ProviderInstance {
             provider_name: "OutputGroupInfo".to_string(),
-            fields: normalized_og_fields,
+            fields: normalized_og_fields.into(),
         },
     );
 

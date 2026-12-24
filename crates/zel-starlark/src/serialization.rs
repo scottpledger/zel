@@ -407,7 +407,7 @@ impl Decode for Value {
             },
             tag::PROVIDER_INSTANCE => Value::ProviderInstance {
                 provider_name: r.read_string()?,
-                fields: BTreeMap::decode(r)?,
+                fields: BTreeMap::decode(r)?.into(),
             },
             tag::RULE_CALLABLE => Value::RuleCallable {
                 rule_class: r.read_string()?,
