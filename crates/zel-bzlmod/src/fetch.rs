@@ -1136,10 +1136,23 @@ impl Rt {
         if let Some(ib) = crate::session::install_base() {
             let shared = ib.join("embedded_tools");
             let shared_marker = ib.join("embedded_tools.digest");
-            let shared_fresh = !self.opts.force
-                && shared.join("MODULE.bazel").exists()
-                && shared.join("BUILD.bazel").exists()
-                && std::fs::read_to_string(&shared_marker).is_ok_and(|m| m.trim() == digest);
+            let is_fresh = || {
+                shared.join("MODULE.bazel").exists()
+                    && shared.join("BUILD.bazel").exists()
+                    && std::fs::read_to_string(&shared_marker).is_ok_and(|m| m.trim() == digest)
+            };
+            let mut shared_fresh = !self.opts.force && is_fresh();
+            if !shared_fresh && !self.opts.force && shared.exists() && !shared_marker.exists() {
+                // Another server of this install base may be writing the tree right now (the
+                // marker lands last). Give it a moment instead of rewriting files under it.
+                for _ in 0..100 {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                    if is_fresh() {
+                        shared_fresh = true;
+                        break;
+                    }
+                }
+            }
             let linked = std::fs::read_link(dir).is_ok_and(|t| t == shared);
             if shared_fresh
                 && linked
