@@ -1015,6 +1015,17 @@ fn analyze_rule_inner(
             }
         }
     }
+    // Legacy (toolchain-less) tests have no analysis-time exec properties: resolve them for the
+    // test exec group's platform chosen above.
+    if rule.rule_class == "rust_test" && ct.is_test {
+        let platform = ct
+            .exec_group_platforms
+            .get("test")
+            .cloned()
+            .unwrap_or_else(|| acfg.default_exec_platform());
+        ct.test_exec_properties =
+            resolver.execution_properties(rule, config, Some(&platform), Some("test"))?;
+    }
     if ct.incompatible.is_none()
         && !is_plat
         && rule.rule_class != "alias"

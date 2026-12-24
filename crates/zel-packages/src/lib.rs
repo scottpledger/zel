@@ -450,7 +450,7 @@ impl PackageArgs {
 pub struct Package {
     pub id: PackageIdentifier,
     pub build_file: PathFragment,
-    pub targets: BTreeMap<String, Target>,
+    pub targets: zel_util::shared_map::SharedMap<String, Target>,
     pub loads: Vec<LoadStatement>,
     pub default_visibility: Vec<String>,
     pub args: PackageArgs,

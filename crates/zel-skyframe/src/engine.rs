@@ -926,6 +926,54 @@ impl InMemoryMemoizingEvaluator {
             .collect()
     }
 
+    /// Keys of clean nodes computed by `names` for which `is_modified(key, value)` holds, evaluated
+    /// on up to `threads` threads.
+    ///
+    /// Unlike [`snapshot_values`](Self::snapshot_values) this borrows the entries instead of cloning
+    /// every key and value, and clones only the matching keys. The graph lock is held for the
+    /// duration, so `is_modified` must not call back into the evaluator.
+    pub fn par_filter_keys<F>(
+        &self,
+        names: &[SkyFunctionName],
+        threads: usize,
+        is_modified: F,
+    ) -> Vec<SkyKey>
+    where
+        F: Fn(&SkyKey, &dyn SkyValue) -> bool + Sync,
+    {
+        let core = self.core.lock().unwrap();
+        let nodes: Vec<(&SkyKey, &Arc<dyn SkyValue>)> = core
+            .graph
+            .nodes
+            .iter()
+            .filter(|(k, n)| names.contains(&k.function_name()) && n.is_done())
+            .filter_map(|(k, n)| match n.value.as_ref()? {
+                NodeValue::Value(v) => Some((k, v)),
+                _ => None,
+            })
+            .collect();
+        if nodes.is_empty() {
+            return Vec::new();
+        }
+        let threads = threads.clamp(1, nodes.len());
+        let chunk = nodes.len().div_ceil(threads);
+        let out: Mutex<Vec<SkyKey>> = Mutex::new(Vec::new());
+        std::thread::scope(|s| {
+            for part in nodes.chunks(chunk) {
+                let (out, is_modified) = (&out, &is_modified);
+                s.spawn(move || {
+                    let local: Vec<SkyKey> = part
+                        .iter()
+                        .filter(|(k, v)| is_modified(k, v.as_ref()))
+                        .map(|(k, _)| (*k).clone())
+                        .collect();
+                    out.lock().unwrap().extend(local);
+                });
+            }
+        });
+        out.into_inner().unwrap()
+    }
+
     /// Captures successful clean entries and their edges under a single graph lock.
     ///
     /// Edges can refer to entries omitted from the snapshot, such as failed or dirty nodes.

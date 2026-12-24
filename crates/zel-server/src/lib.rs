@@ -293,6 +293,9 @@ pub struct ServerRuntime {
     /// invalidated by per-command file-system diffs (see `loading.rs`).
     pub skyframe: Arc<SkyframeExecutor>,
     watchfs_enabled: AtomicBool,
+    /// Thread count of the installed `StatDiffAwareness` (`--experimental_fsvc_threads`); 0
+    /// until the first command resolves the flag.
+    fsvc_threads: std::sync::atomic::AtomicUsize,
     /// Monotonic command counter (one `sync` of the graph per command).
     pub command_seq: std::sync::atomic::AtomicU64,
     pub(crate) synced_command: Mutex<Option<(u64, String)>>,
@@ -332,6 +335,9 @@ pub struct ServerRuntime {
     /// `last_resolver_gen` matches `state_generation`.
     pub(crate) state_generation: std::sync::atomic::AtomicU64,
     pub(crate) last_resolver_gen: std::sync::atomic::AtomicU64,
+    /// Why `invalidate_analysis_cache`/`bump_state_generation` ran since the last resolver reuse
+    /// decision, reported by `ZEL_EXPLAIN_ANALYSIS_REUSE` (#825).
+    pub(crate) analysis_invalidation_reasons: Mutex<Vec<String>>,
     /// The previous analysis' top-level `BuildOptions` (`SkyframeBuildView.originalConfigurationOptions`)
     /// and whether it asked to discard the analysis cache (`skyframeAnalysisWasDiscarded`).
     pub last_build_options: Mutex<Option<analysis_phase::AnalysisCacheState>>,
@@ -637,6 +643,7 @@ impl ServerRuntime {
             fs,
             skyframe,
             watchfs_enabled: AtomicBool::new(false),
+            fsvc_threads: std::sync::atomic::AtomicUsize::new(0),
             command_seq: std::sync::atomic::AtomicU64::new(0),
             synced_command: Mutex::new(None),
             last_sync_option_parts: Mutex::new(None),
@@ -657,6 +664,7 @@ impl ServerRuntime {
             top_level_output_dirs: Mutex::new(BTreeMap::new()),
             state_generation: std::sync::atomic::AtomicU64::new(1),
             last_resolver_gen: std::sync::atomic::AtomicU64::new(0),
+            analysis_invalidation_reasons: Mutex::new(Vec::new()),
             last_build_options: Mutex::new(None),
             focus_state: Mutex::new(introspection::FocusState::default()),
             thread_dumper: introspection::ThreadDumper::new(),
@@ -690,8 +698,35 @@ impl ServerRuntime {
         )
     }
 
-    pub(crate) fn bump_state_generation(&self) {
+    /// `ZEL_EXPLAIN_ANALYSIS_REUSE=1` (client or server environment) makes every analysis report
+    /// whether the previous resolver was reused and, if not, why.
+    pub(crate) fn explain_analysis_reuse(&self) -> bool {
+        let on = |v: &str| !v.is_empty() && v != "0";
+        self.client_env()
+            .get("ZEL_EXPLAIN_ANALYSIS_REUSE")
+            .is_some_and(|v| on(v))
+            || std::env::var("ZEL_EXPLAIN_ANALYSIS_REUSE").is_ok_and(|v| on(&v))
+    }
+
+    /// Records that `last_resolver` reflects the current state generation, which also absorbs
+    /// the invalidation reasons recorded so far.
+    pub(crate) fn mark_resolver_current(&self) {
+        self.last_resolver_gen.store(
+            self.state_generation.load(Ordering::SeqCst),
+            Ordering::SeqCst,
+        );
+        self.analysis_invalidation_reasons
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+    }
+
+    pub(crate) fn bump_state_generation(&self, reason: impl Into<String>) {
         self.state_generation.fetch_add(1, Ordering::SeqCst);
+        self.analysis_invalidation_reasons
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(reason.into());
     }
 
     /// `--experimental_skylark_debug`: opens the Starlark debug server (once per server process),
@@ -728,13 +763,13 @@ impl ServerRuntime {
         }
         if debug_opts.reset_analysis {
             self.skyframe.discard_analysis_cache();
-            self.invalidate_analysis_cache();
+            self.invalidate_analysis_cache("Starlark debugger reset_analysis");
         }
         Ok(())
     }
 
-    pub(crate) fn invalidate_analysis_cache(&self) {
-        self.bump_state_generation();
+    pub(crate) fn invalidate_analysis_cache(&self, reason: impl Into<String>) {
+        self.bump_state_generation(reason);
         *self.last_resolver.lock().unwrap() = None;
         self.rule_action_counts
             .lock()
@@ -757,7 +792,11 @@ impl ServerRuntime {
     pub(crate) fn configure_watchfs(&self, parsed: &ParsedCommandOptions) {
         let want_watchfs = parsed.get_bool("watchfs").unwrap_or(false);
         let prev = self.watchfs_enabled.swap(want_watchfs, Ordering::SeqCst);
-        if want_watchfs == prev {
+        // `--experimental_fsvc_threads` sizes the file-system value checker pool, which is the
+        // stat sweep here. The watcher does not sweep, so it only matters in stat mode.
+        let fsvc = crate::loading::resolve_thread_flag(parsed, "experimental_fsvc_threads", "200");
+        let prev_fsvc = self.fsvc_threads.swap(fsvc, Ordering::SeqCst);
+        if want_watchfs == prev && (want_watchfs || fsvc == prev_fsvc) {
             return;
         }
         if want_watchfs {
@@ -773,7 +812,9 @@ impl ServerRuntime {
             ));
         } else {
             self.skyframe
-                .set_diff_awareness(zel_skyframe::diff::default_awareness());
+                .set_diff_awareness(Arc::new(zel_skyframe::diff::StatDiffAwareness {
+                    threads: fsvc,
+                }));
         }
     }
 
@@ -1163,7 +1204,7 @@ impl ServerRuntime {
                 zel_exec::invalidate_computed_digests_under_prefix(
                     self.dirs.output_base.path_string(),
                 );
-                self.invalidate_analysis_cache();
+                self.invalidate_analysis_cache("repository invalidated this command");
             }
         } else {
             *self
@@ -1380,7 +1421,9 @@ impl ServerRuntime {
             self.skyframe.evaluator.clear();
             self.skyframe.reset_diff_awareness();
             self.repo_resolver.invalidate_cache();
-            self.invalidate_analysis_cache();
+            self.invalidate_analysis_cache(
+                "server state not kept after command (keep_state_after_build off)",
+            );
             *self.last_build_options.lock().unwrap() = None;
             *self.eval_memo.lock().unwrap() = (String::new(), Default::default(), false);
         }
@@ -1604,7 +1647,7 @@ impl ServerRuntime {
         let ws = std::path::PathBuf::from(self.dirs.workspace_dir.path_string());
         let ob = std::path::PathBuf::from(self.dirs.output_base.path_string());
         self.repo_resolver.invalidate_cache();
-        self.invalidate_analysis_cache();
+        self.invalidate_analysis_cache("mod/fetch/vendor command");
         crate::query_cmd::emit_deprecation_warnings(command, args, stderr);
         let out = zel_bzlmod::commands::run_bzlmod_command_with_env(
             command,
@@ -2226,7 +2269,7 @@ impl ServerRuntime {
             fn drop(&mut self) {
                 if self.1 {
                     self.0.skyframe.discard_analysis_cache();
-                    self.0.invalidate_analysis_cache();
+                    self.0.invalidate_analysis_cache("--discard_analysis_cache");
                 }
             }
         }
@@ -2935,10 +2978,7 @@ impl ServerRuntime {
             }
         };
         *self.last_resolver.lock().unwrap() = Some(analysis.resolver.clone());
-        self.last_resolver_gen.store(
-            self.state_generation.load(Ordering::SeqCst),
-            Ordering::SeqCst,
-        );
+        self.mark_resolver_current();
         if analysis.dump_frontier_manifest_only {
             for line in &analysis.frontier_manifest {
                 writeln_bytes(stdout, line);
@@ -6506,6 +6546,14 @@ fn handle_client_stream(
     }
 
     Ok(())
+}
+
+/// Unpacks the bundled `@_builtins` Starlark tree into `install_base` (as Bazel does with its
+/// embedded files) instead of the system temp directory. Called by the real server entry points
+/// only (not by `create_default_runtime`, which tests also use): it is process-wide, so tests that build many runtimes with short-lived install bases
+/// must not register one.
+pub fn register_builtins_install_base(install_base: &PathFragment) {
+    zel_packages::builtins::set_install_base(std::path::Path::new(install_base.path_string()));
 }
 
 pub fn create_default_runtime(

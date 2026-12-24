@@ -22,16 +22,7 @@ use zel_util::serialization::{Decode, Encode, Reader, Result, SerializationError
 /// configuration's cache key (mnemonic, checksum, semantics and transition baselines). Baselines
 /// affect downstream PROJECT scope resets but not Bazel's option checksum.
 pub fn analysis_node_key(label: &Label, cfg: &BuildConfigurationKey) -> (String, String) {
-    (
-        label.canonical_form(),
-        format!(
-            "{}#{}{}#{:?}",
-            cfg.mnemonic(),
-            cfg.checksum(),
-            cfg.semantics_cache_key(),
-            cfg.flag_transition_baseline
-        ),
-    )
+    (label.canonical_form(), cfg.node_cache_key().to_string())
 }
 
 /// Makes sure the host-object codec is installed before values that may contain host handles
@@ -99,7 +90,7 @@ impl Decode for ArtifactRoot {
     }
 }
 
-zel_util::auto_codec!(Artifact {
+zel_util::auto_codec!(crate::ArtifactData {
     is_source,
     is_tree_artifact,
     root,
@@ -109,6 +100,18 @@ zel_util::auto_codec!(Artifact {
     root_relative_path,
     owner_label
 });
+
+impl Encode for Artifact {
+    fn encode(&self, w: &mut Writer) -> Result<()> {
+        (**self).encode(w)
+    }
+}
+
+impl Decode for Artifact {
+    fn decode(r: &mut Reader<'_>) -> Result<Self> {
+        Ok(crate::ArtifactData::decode(r)?.into())
+    }
+}
 
 impl Encode for ConfigValue {
     fn encode(&self, w: &mut Writer) -> Result<()> {
@@ -516,6 +519,7 @@ impl Encode for ConfiguredTarget {
         self.incompatible.encode(w)?;
         self.test_exec_group.encode(w)?;
         self.test_execution_platform.encode(w)?;
+        self.test_exec_properties.encode(w)?;
         self.exec_platform.encode(w)?;
         self.exec_group_platforms.encode(w)?;
         self.toolchains.encode(w)?;
@@ -625,6 +629,7 @@ impl Decode for ConfiguredTarget {
             incompatible: Decode::decode(r)?,
             test_exec_group: Decode::decode(r)?,
             test_execution_platform: Decode::decode(r)?,
+            test_exec_properties: Decode::decode(r)?,
             exec_platform: Decode::decode(r)?,
             exec_group_platforms: Decode::decode(r)?,
             toolchains: Decode::decode(r)?,
@@ -844,6 +849,7 @@ mod tests {
         });
         ct.test_exec_group = Some("test".into());
         ct.test_execution_platform = Some("//p:exec".into());
+        ct.test_exec_properties.insert("k".into(), "v".into());
         ct.exec_platform = Some("//p:exec".into());
         ct.exec_group_platforms
             .insert("g".into(), "//p:exec".into());

@@ -47,6 +47,9 @@ pub struct SyncReport {
     pub dirtied_nodes: usize,
     /// The loading options changed since the previous command.
     pub loading_options_changed: bool,
+    /// Why `sync_and_detect_changes` reported a change (diagnostics for #825): the first few
+    /// keys whose re-evaluated value actually differed, or a description of the broader cause.
+    pub change_causes: Vec<String>,
 }
 
 pub struct SkyframeExecutor {
@@ -260,6 +263,16 @@ impl SkyframeExecutor {
             .store(threads.max(1), Ordering::SeqCst);
     }
 
+    /// `--loading_phase_threads`: evaluator threads used for each package load.
+    pub fn set_package_load_threads(&self, threads: usize) {
+        self.package_load_threads
+            .store(threads.max(1), Ordering::SeqCst);
+    }
+
+    pub fn package_load_threads(&self) -> usize {
+        self.package_load_threads.load(Ordering::SeqCst)
+    }
+
     /// Updates the deleted-package option and invalidates cached package lookups.
     pub fn set_deleted_packages(&self, deleted: std::collections::BTreeSet<PackageIdentifier>) {
         let mut current = self.deleted_packages.write().unwrap();
@@ -339,12 +352,28 @@ impl SkyframeExecutor {
                 || report.loading_options_changed;
             return (report, any_changed);
         }
+        if state_reset {
+            report
+                .change_causes
+                .push("incremental state reset".to_string());
+        }
+        if report.loading_options_changed {
+            report
+                .change_causes
+                .push("loading options (MODULE/WORKSPACE/lockfile/.bazelignore contents or loading flags) changed".to_string());
+        }
         let any_changed = if state_reset || report.loading_options_changed {
             true
         } else {
             match &modified {
                 ModifiedFileSet::Nothing => false,
-                ModifiedFileSet::EverythingModified | ModifiedFileSet::EverythingDeleted => true,
+                ModifiedFileSet::EverythingModified | ModifiedFileSet::EverythingDeleted => {
+                    report.change_causes.push(format!(
+                        "diff awareness ({}) reported everything modified",
+                        report.diff
+                    ));
+                    true
+                }
                 ModifiedFileSet::Keys(keys) if keys.is_empty() => false,
                 ModifiedFileSet::Keys(keys) => {
                     let res = self.evaluator.evaluate_with(
@@ -356,11 +385,24 @@ impl SkyframeExecutor {
                         },
                     );
                     if !res.errors.is_empty() || !res.cycles.is_empty() {
+                        report
+                            .change_causes
+                            .push("re-evaluating modified keys failed".to_string());
                         true
                     } else {
                         let pruned: std::collections::HashSet<&SkyKey> =
                             res.stats.pruned.iter().collect();
-                        !keys.iter().all(|k| pruned.contains(k))
+                        let changed: Vec<&SkyKey> =
+                            keys.iter().filter(|k| !pruned.contains(*k)).collect();
+                        report
+                            .change_causes
+                            .extend(changed.iter().take(5).map(|k| format!("{k:?}")));
+                        if changed.len() > 5 {
+                            report
+                                .change_causes
+                                .push(format!("... and {} more changed keys", changed.len() - 5));
+                        }
+                        !changed.is_empty()
                     }
                 }
             }

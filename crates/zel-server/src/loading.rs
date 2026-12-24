@@ -32,6 +32,24 @@ struct SlotRepoResolver {
     workspace_dir: PathFragment,
 }
 
+/// Resolves a `ThreadConverter`-style flag (`--loading_phase_threads`,
+/// `--experimental_fsvc_threads`: an integer of at least 1, or `auto`/`HOST_CPUS`/`HOST_RAM`
+/// with an optional `[-|*]<float>`) against the host. The options parser already rejected
+/// invalid values, so a failure here falls back to `default`.
+pub(crate) fn resolve_thread_flag(
+    parsed: &ParsedCommandOptions,
+    name: &str,
+    default: &str,
+) -> usize {
+    use zel_util::resource_converter::IntegerSpec;
+    let spec = IntegerSpec::THREADS_MIN1;
+    let raw = crate::exec_phase::opt_last(parsed, name);
+    raw.as_deref()
+        .and_then(|v| spec.convert_detected(v).ok())
+        .or_else(|| spec.convert_detected(default).ok())
+        .map_or(1, |n| n.max(1) as usize)
+}
+
 impl RepoResolver for SlotRepoResolver {
     fn repo_root(&self, repo: &RepositoryName) -> Option<PathFragment> {
         if let Some(r) = self.slot.get() {
@@ -254,6 +272,11 @@ impl ServerRuntime {
         cfg.semantics.max_computation_steps = u64::try_from(max_steps).unwrap_or(0);
         cfg.semantics.nested_set_depth_limit =
             parsed.get_int("nested_set_depth_limit").unwrap_or(3500);
+        // `BuildLanguageOptions`: `--internal_starlark_flag_test_canary` sets
+        // `StarlarkSemantics.PRINT_TEST_MARKER`.
+        cfg.semantics.print_test_marker = parsed
+            .get_bool("internal_starlark_flag_test_canary")
+            .unwrap_or(false);
         let builtins_path = parsed
             .get_str("experimental_builtins_bzl_path")
             .unwrap_or("%bundled%");
@@ -350,6 +373,7 @@ impl ServerRuntime {
             ),
             format!("max_steps={}", cfg.semantics.max_computation_steps),
             format!("depset_depth={}", cfg.semantics.nested_set_depth_limit),
+            format!("print_test_marker={}", cfg.semantics.print_test_marker),
             format!(
                 "builtins_path={}",
                 cfg.semantics.experimental_builtins_bzl_path
@@ -423,6 +447,11 @@ impl ServerRuntime {
                 .map(|o| format!("override={o}")),
         );
         self.configure_watchfs(parsed);
+        self.skyframe.set_package_load_threads(resolve_thread_flag(
+            parsed,
+            "loading_phase_threads",
+            "auto",
+        ));
         self.sync_skyframe(&sig_parts);
         PackageLoader::new(cfg)
     }
@@ -440,9 +469,14 @@ impl ServerRuntime {
         if synced.as_ref() == Some(&(seq, sig.clone())) {
             return;
         }
-        let (_report, any_changed) = self.skyframe.sync_and_detect_changes(&sig);
+        let (report, any_changed) = self.skyframe.sync_and_detect_changes(&sig);
         if any_changed {
-            self.invalidate_analysis_cache();
+            self.invalidate_analysis_cache(format!(
+                "changes detected during loading ({} modified keys via {}; {})",
+                report.modified_keys,
+                report.diff,
+                report.change_causes.join(", ")
+            ));
         }
         *self.last_sync_option_parts.lock().unwrap() = Some(option_parts.to_vec());
         *synced = Some((seq, sig));
@@ -969,6 +1003,61 @@ mod tests {
             stdout: String::from_utf8_lossy(&r.standard_output).to_string(),
             stderr: String::from_utf8_lossy(&r.standard_error).to_string(),
         }
+    }
+
+    #[test]
+    fn parallelism_flags_set_effective_thread_counts() {
+        let rt = tree();
+        let host =
+            zel_util::resource_converter::HostResources::detect_cached().host_cpus() as usize;
+        // Bazel's default (`--loading_phase_threads=auto`) is the host CPU count, not Zel's old 4.
+        let o = run(&rt, &["build", "--nobuild", "//lib:l"]);
+        assert_eq!(o.code, 0, "{}{}", o.stdout, o.stderr);
+        assert_eq!(rt.skyframe.package_load_threads(), host.max(1));
+        let o = run(
+            &rt,
+            &["build", "--nobuild", "--loading_phase_threads=3", "//lib:l"],
+        );
+        assert_eq!(o.code, 0, "{}{}", o.stdout, o.stderr);
+        assert_eq!(rt.skyframe.package_load_threads(), 3);
+        let o = run(
+            &rt,
+            &[
+                "build",
+                "--nobuild",
+                "--loading_phase_threads=HOST_CPUS*.5",
+                "//lib:l",
+            ],
+        );
+        assert_eq!(o.code, 0, "{}{}", o.stdout, o.stderr);
+        // `IntegerSpec` rounds like Java's `Math.round`, so odd CPU counts round the half up.
+        let half = (host as f64 * 0.5).round() as usize;
+        assert_eq!(rt.skyframe.package_load_threads(), half.max(1));
+    }
+
+    #[test]
+    fn resolve_thread_flag_uses_default_and_explicit_values() {
+        let host =
+            zel_util::resource_converter::HostResources::detect_cached().host_cpus() as usize;
+        let parse = |args: &[&str]| {
+            let args: Vec<String> = args.iter().map(std::string::ToString::to_string).collect();
+            ParsedCommandOptions::parse_for_command("build", &args).unwrap()
+        };
+        let p = parse(&[]);
+        assert_eq!(
+            resolve_thread_flag(&p, "loading_phase_threads", "auto"),
+            host.max(1)
+        );
+        assert_eq!(
+            resolve_thread_flag(&p, "experimental_fsvc_threads", "200"),
+            200
+        );
+        let p = parse(&["--experimental_fsvc_threads=7", "--loading_phase_threads=2"]);
+        assert_eq!(
+            resolve_thread_flag(&p, "experimental_fsvc_threads", "200"),
+            7
+        );
+        assert_eq!(resolve_thread_flag(&p, "loading_phase_threads", "auto"), 2);
     }
 
     fn tree() -> ServerRuntime {
