@@ -1026,7 +1026,7 @@ mod java_native_tests {
         // Cross-compiling to a Linux target platform on a macOS host (default/unresolved host exec
         // platform) must emit `en_US.UTF-8`, never `C.UTF-8`.
         let mut cfg_linux_target = BuildConfigurationKey::target("k8", "fastbuild");
-        cfg_linux_target.platforms = vec!["@@_main//pkg:linux_target".into()];
+        cfg_linux_target.platforms = vec!["@@_main//pkg:linux_target".into()].into();
         let mut inputs_default = AnalysisInputs::new(resolver.clone());
         inputs_default.exec_platform = Some("@@platforms//host:host".into());
         assert_eq!(
@@ -1040,7 +1040,7 @@ mod java_native_tests {
 
         // Cross-compiling to a macOS target platform on a Linux host must emit `C.UTF-8`.
         let mut cfg_macos_target = BuildConfigurationKey::target("darwin_arm64", "fastbuild");
-        cfg_macos_target.platforms = vec!["@@_main//pkg:macos_target".into()];
+        cfg_macos_target.platforms = vec!["@@_main//pkg:macos_target".into()].into();
         assert_eq!(
             utf8_env_for_inputs(&cfg_macos_target, &inputs_default, false)["LC_CTYPE"],
             "C.UTF-8"

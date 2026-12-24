@@ -3556,7 +3556,7 @@ mod tests {
     fn platform_name_follows_bep_cpu_from_platform() {
         let mut cfg = BuildConfigurationKey::target("k8", "fastbuild");
         assert_eq!(cfg.platform_name(), "k8");
-        cfg.platforms = vec!["//plat:linux_arm".to_string()];
+        cfg.platforms = vec!["//plat:linux_arm".to_string()].into();
         assert_eq!(cfg.platform_name(), "k8");
         cfg.options
             .insert("incompatible_bep_cpu_from_platform".into(), "true".into());
@@ -3760,7 +3760,7 @@ mod tests {
                 value: build_options::ConfigValue::Scalar("YES".into()),
             },
         );
-        cfg.platforms = vec!["//p:linux_x86".into()];
+        cfg.platforms = vec!["//p:linux_x86".into()].into();
         assert_eq!(cfg.base_mnemonic(), "linux_x86-fastbuild");
         cfg.options.insert(
             "experimental_use_platforms_in_output_dir_legacy_heuristic".into(),
@@ -3773,7 +3773,7 @@ mod tests {
             h = h.wrapping_mul(31).wrapping_add(u as i32);
         }
         assert_eq!(hashed, format!("platform-{:X}-fastbuild", h as u32));
-        cfg.platforms = vec!["//p:a".into(), "//p:b".into()];
+        cfg.platforms = vec!["//p:a".into(), "//p:b".into()].into();
         assert_eq!(cfg.base_mnemonic(), "multi-platform-fastbuild");
     }
 

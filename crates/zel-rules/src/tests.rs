@@ -785,7 +785,7 @@ r = rule(implementation = _impl, output_to_genfiles = True)
         ),
     ]);
     let mut cfg = BuildConfigurationKey::target("k8", "fastbuild");
-    cfg.platforms = vec!["//:target".into()];
+    cfg.platforms = vec!["//:target".into()].into();
     cfg.options.insert(
         "incompatible_merge_genfiles_directory".into(),
         "false".into(),
@@ -3580,7 +3580,7 @@ r(name = "wants_blue", cv = ":blue")
     ]);
     let run = |target: &str| {
         let mut cfg = BuildConfigurationKey::target("k8", "fastbuild");
-        cfg.platforms = vec!["//:p_red".to_string()];
+        cfg.platforms = vec!["//:p_red".to_string()].into();
         let (r, cfg) = ws.resolver_with(cfg, AnalysisConfig::new());
         let ct = r
             .analyze(&Label::parse_canonical(target).unwrap(), &cfg)
@@ -9006,7 +9006,7 @@ override_test(name = "t_override")
     //    `//:target_matching_exec` via `@bazel_tools//tools/test:default_test_toolchain`.
     let r = make_resolver();
     let mut cfg = BuildConfigurationKey::target("k8", "fastbuild");
-    cfg.platforms = vec!["//:target_matching_exec".to_string()];
+    cfg.platforms = vec!["//:target_matching_exec".to_string()].into();
     let ct = r
         .analyze(&Label::parse_canonical("//:t").unwrap(), &cfg)
         .unwrap();
@@ -9085,7 +9085,7 @@ override_test(name = "t_override")
     //    still allows building the test target by falling back to the first compatible platform.
     let r2 = make_resolver();
     let mut unmatched_cfg = BuildConfigurationKey::target("k8", "fastbuild");
-    unmatched_cfg.platforms = vec!["//:unmatched_target".to_string()];
+    unmatched_cfg.platforms = vec!["//:unmatched_target".to_string()].into();
     let ct_unmatched = r2
         .analyze(&Label::parse_canonical("//:t").unwrap(), &unmatched_cfg)
         .unwrap();

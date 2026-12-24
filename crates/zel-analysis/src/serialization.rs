@@ -724,7 +724,7 @@ mod tests {
         config
             .flag_list_values
             .insert("//f:flag".into(), vec!["x".into()]);
-        config.platforms = vec!["//p:linux".into()];
+        config.platforms = vec!["//p:linux".into()].into();
         let mut ct = ConfiguredTarget::new(l.clone(), config, "cc_library".into());
         let src = artifact(&l, "pkg/a.cc");
         ct.default_info = DefaultInfo {
@@ -815,7 +815,7 @@ mod tests {
                         )
                         .unwrap(),
                     )),
-                )]),
+                )]).into(),
             },
         );
         ct.is_test = true;
