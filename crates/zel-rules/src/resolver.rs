@@ -793,18 +793,36 @@ impl LoaderExpander {
 
 impl PatternExpander for LoaderExpander {
     fn prefetch_toolchain_patterns(&self, patterns: &[String]) {
-        // `pkg:name` and `pkg:all` style patterns name exactly one package; `/...` and
-        // exclusion patterns are left to the normal expansion.
+        // Parsed exactly as the expansion parses them (main repository mapping applied), so a
+        // mapped `@apparent//pkg` prefetches the repository the expansion will load. Only patterns
+        // naming one package are batched; `/...` and exclusion patterns are left to the normal
+        // expansion.
+        let mapping = self
+            .loader
+            .config()
+            .lookup
+            .resolver
+            .mapping(&zel_cmdline::RepositoryName::main());
         let mut ids: Vec<PackageIdentifier> = Vec::new();
         for p in patterns {
-            if p.starts_with('-') || p.ends_with("/...") {
+            let Ok(parsed) = zel_cmdline::SignedTargetPattern::parse_with(
+                p,
+                &zel_vfs::PathFragment::empty(),
+                &zel_cmdline::RepositoryName::main(),
+                &mapping,
+            ) else {
+                continue;
+            };
+            if parsed.sign != zel_cmdline::PatternSign::Positive {
                 continue;
             }
-            if let Ok(l) = Label::parse_canonical(p) {
-                let id = l.package_identifier().clone();
-                if !ids.contains(&id) {
-                    ids.push(id);
-                }
+            let id = match parsed.pattern {
+                zel_cmdline::TargetPattern::SingleTarget(l) => l.package_identifier().clone(),
+                zel_cmdline::TargetPattern::TargetsInPackage { package, .. } => package,
+                _ => continue,
+            };
+            if !ids.contains(&id) {
+                ids.push(id);
             }
         }
         self.loader.prefetch_packages(&ids);
