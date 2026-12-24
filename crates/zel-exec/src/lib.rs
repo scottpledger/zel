@@ -5468,11 +5468,9 @@ fn validate_and_chmod_tree_artifact(
                         return Err("Too many levels of symbolic links".to_string());
                     }
                     Err(_) => {
-                        let rel = child
-                            .strip_prefix(root)
-                            .unwrap_or(&child)
-                            .to_string_lossy()
-                            .replace('\\', "/");
+                        let rel = zel_vfs::path_encoding::slash_separated(
+                            child.strip_prefix(root).unwrap_or(&child),
+                        );
                         return Err(format!("child {rel} is a dangling symbolic link"));
                     }
                 }
