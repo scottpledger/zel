@@ -10601,6 +10601,7 @@ fn graph_memo_is_dropped_when_the_graph_changes() {
     assert_eq!(r.graph_memo_get::<u32>("t", &fp).as_deref(), Some(&9));
 }
 
+#[test]
 fn toolchain_patterns_prefetch_their_packages_together() {
     struct Recording(std::sync::Mutex<Vec<Vec<String>>>);
     impl zel_packages::loader::PackageCache for Recording {
