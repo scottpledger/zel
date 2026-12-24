@@ -124,8 +124,18 @@ pub fn stage_source_artifacts(
     source_artifacts: &[Artifact],
     package_roots: &[PathFragment],
 ) -> io::Result<()> {
+    // Many actions share the same source inputs (toolchain files in particular: a repeat build of
+    // a mid-sized Rust target lists ~800k of them for a few thousand distinct paths), so stage
+    // each (exec path, workspace path) pair once.
+    let mut seen: std::collections::HashSet<(&str, &str)> =
+        std::collections::HashSet::with_capacity(source_artifacts.len().min(1 << 16));
     for art in source_artifacts {
-        if art.is_source {
+        if art.is_source
+            && seen.insert((
+                art.exec_path.path_string(),
+                art.root_relative_path.path_string(),
+            ))
+        {
             let ws_file = workspace_dir.get_relative(&art.root_relative_path);
             let exec_file = execroot.get_relative(&art.exec_path);
             if package_roots.len() <= 1
@@ -2046,6 +2056,7 @@ fn canonicalize_in_execroot(
                 if hops > 32 {
                     return None;
                 }
+                record_dep(&acc);
                 let target = fs.read_symbolic_link(&acc).ok()?;
                 let resolved_head = if target.is_absolute() {
                     target
@@ -2250,14 +2261,22 @@ fn hybrid_path_digest(
     store: Option<&artifact_metadata::ArtifactMetadataStore>,
 ) -> Option<String> {
     let abs_path = execroot.get_relative_str(rel);
+    // The digest of what is on disk at `path`, memoized per build when a store is given.
+    let local_digest = |path: &PathFragment| match store {
+        Some(st) => st.get_or_compute_with_deps(rel, || {
+            let (d, deps) = with_recorded_deps(|| {
+                // The entry is keyed by `rel` but may be computed from the canonical path, so
+                // it also depends on `rel` itself and on every symlink resolved to get there.
+                record_dep(&abs_path);
+                let _ = canonicalize_in_execroot(fs, execroot, &abs_path);
+                path_digest(digest, fs, path)
+            });
+            d.map(|d| (d, deps))
+        }),
+        None => path_digest(digest, fs, path),
+    };
     let Some(r) = remote else {
-        return match store {
-            Some(st) => st.get_or_compute_with_deps(rel, || {
-                let (d, deps) = with_recorded_deps(|| path_digest(digest, fs, &abs_path));
-                d.map(|d| (d, deps))
-            }),
-            None => path_digest(digest, fs, &abs_path),
-        };
+        return local_digest(&abs_path);
     };
 
     let (canon_rel, canon_abs) = match canonicalize_in_execroot(fs, execroot, &abs_path) {
@@ -2277,7 +2296,7 @@ fn hybrid_path_digest(
             // unmaterialized remote artifact elsewhere in `execroot`, so keep consulting
             // `walk_hybrid_dir` whenever any unmaterialized remote outputs exist.
             if remote_children.is_empty() && r.pending_remote_outputs() == 0 {
-                return path_digest(digest, fs, &canon_abs);
+                return local_digest(&canon_abs);
             }
             let rtree = RemoteTreeNode::from_entries(remote_children);
             let mut expired = false;
@@ -2297,7 +2316,7 @@ fn hybrid_path_digest(
             );
             (!expired).then(|| digest.hex(&buf))
         }
-        Ok(_) => path_digest(digest, fs, &canon_abs),
+        Ok(_) => local_digest(&canon_abs),
         Err(_) => {
             if !remote_children.is_empty() {
                 let rtree = RemoteTreeNode::from_entries(remote_children);
@@ -5850,6 +5869,62 @@ fn execute_builtin_ijar(
 mod tests {
     fn digest_entry(n: u64) -> DigestEntry {
         (n, 1, 1, 1, vec![n as u8])
+    }
+
+    #[test]
+    fn hybrid_path_digest_memoizes_local_inputs_when_a_remote_runner_is_configured() {
+        use zel_remote::options::{options_from_args, RemoteOptions};
+        use zel_remote::spawn_runner::{LocalSpawnRunner, RemoteSpawnRunner};
+        let root = std::env::temp_dir().join(format!("zel-hybrid-memo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("tree/sub")).unwrap();
+        std::fs::write(root.join("tree/sub/a.h"), "a").unwrap();
+        std::fs::write(root.join("f.h"), "f").unwrap();
+        let root = std::fs::canonicalize(&root).unwrap();
+        let execroot = PathFragment::create(root.to_str().unwrap());
+        let remote = RemoteSpawnRunner::new(
+            RemoteOptions::from_source(&options_from_args(&[])).unwrap(),
+            None,
+            std::sync::Arc::new(LocalSpawnRunner),
+        )
+        .unwrap();
+        let fs = zel_vfs::LocalFileSystem::default();
+        let store = artifact_metadata::ArtifactMetadataStore::new();
+        let digest = |rel: &str| {
+            super::hybrid_path_digest(
+                DigestFunction::Sha256,
+                &fs,
+                &execroot,
+                rel,
+                Some(&remote),
+                true,
+                Some(&store),
+            )
+        };
+        let (tree1, file1) = (digest("tree"), digest("f.h"));
+        assert!(tree1.is_some() && file1.is_some());
+        assert_eq!(store.computes(), 2, "both inputs go through the store");
+        let before = store.computes();
+        // Repeated lookups, as for every action sharing these inputs, hit the store.
+        assert_eq!((digest("tree"), digest("f.h")), (tree1, file1));
+        assert_eq!(store.computes() - before, 0);
+        #[cfg(unix)]
+        {
+            // An entry reached through a symlink depends on the link itself, not just its target.
+            std::os::unix::fs::symlink(root.join("f.h"), root.join("lnk")).unwrap();
+            assert!(digest("lnk").is_some());
+            let before = store.computes();
+            assert!(digest("lnk").is_some());
+            assert_eq!(store.computes() - before, 0);
+            store.invalidate_outputs(&[root.join("lnk").to_str().unwrap().to_string()]);
+            assert!(digest("lnk").is_some());
+            assert_eq!(
+                store.computes() - before,
+                1,
+                "rewriting the link drops the entry"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
