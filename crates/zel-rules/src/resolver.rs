@@ -92,6 +92,10 @@ pub trait PatternExpander: Send + Sync + std::fmt::Debug {
     /// Targets of rule class `rule_class` matched by `patterns`, in order.
     fn expand(&self, patterns: &[String], rule_class: &str) -> Result<Vec<Label>, String>;
 
+    /// Hint that `patterns` are about to be expanded one by one: lets an implementation load the
+    /// packages they name together instead of one after the other.
+    fn prefetch_toolchain_patterns(&self, _patterns: &[String]) {}
+
     /// Expands a single `toolchain` pattern, also returning each matched `toolchain()` rule's
     /// statically-known `toolchain_type` label attribute when available.
     fn expand_toolchain_pattern(&self, pattern: &str) -> Result<Vec<RegisteredToolchain>, String> {
@@ -139,6 +143,23 @@ impl AnalysisConfig {
             "_main"
         } else {
             &self.workspace_name
+        }
+    }
+
+    /// Loads the packages of all registered toolchain patterns together, ahead of expanding them
+    /// one at a time (memoized expansions are skipped).
+    pub fn prefetch_toolchain_patterns(&self) {
+        let Some(e) = &self.expander else { return };
+        let pending: Vec<String> = {
+            let cache = self.expansion_cache.lock().unwrap();
+            self.toolchain_patterns
+                .iter()
+                .filter(|p| !cache.toolchain_patterns.contains_key(p.as_str()))
+                .cloned()
+                .collect()
+        };
+        if pending.len() > 1 {
+            e.prefetch_toolchain_patterns(&pending);
         }
     }
 
@@ -920,6 +941,24 @@ impl LoaderExpander {
 }
 
 impl PatternExpander for LoaderExpander {
+    fn prefetch_toolchain_patterns(&self, patterns: &[String]) {
+        // `pkg:name` and `pkg:all` style patterns name exactly one package; `/...` and
+        // exclusion patterns are left to the normal expansion.
+        let mut ids: Vec<PackageIdentifier> = Vec::new();
+        for p in patterns {
+            if p.starts_with('-') || p.ends_with("/...") {
+                continue;
+            }
+            if let Ok(l) = Label::parse_canonical(p) {
+                let id = l.package_identifier().clone();
+                if !ids.contains(&id) {
+                    ids.push(id);
+                }
+            }
+        }
+        self.loader.prefetch_packages(&ids);
+    }
+
     fn expand(&self, patterns: &[String], rule_class: &str) -> Result<Vec<Label>, String> {
         if rule_class == "toolchain" && patterns.iter().any(|p| p.starts_with('-')) {
             let mut labels = Vec::new();
