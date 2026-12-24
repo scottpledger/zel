@@ -1085,27 +1085,35 @@ impl ServerRuntime {
             && opt_list(parsed, "exec_aspects").is_empty()
             && self.last_resolver_gen.load(Ordering::SeqCst)
                 == self.state_generation.load(Ordering::SeqCst);
-        let resolver = if can_reuse_resolver {
+        let reusable = if can_reuse_resolver {
             let prev = self.last_resolver.lock().unwrap().clone();
-            if let Some(r) =
-                prev.filter(|r| !r.has_cli_aspects() && r.config.matches_for_reuse(&acfg))
-            {
-                match r.project_inputs_changed() {
+            match prev.filter(|r| !r.has_cli_aspects() && r.config.matches_for_reuse(&acfg)) {
+                Some(r) => match r.project_inputs_changed() {
                     Ok(false) => {
                         r.prepare_for_reuse();
-                        r
+                        Some(r)
                     }
-                    Ok(true) => TargetResolver::new(loader.clone(), acfg),
+                    Ok(true) => None,
                     Err(e) => {
                         writeln_bytes(stderr, &format!("ERROR: {e}"));
                         return Err(ExitCode::BUILD_FAILURE);
                     }
-                }
-            } else {
-                TargetResolver::new(loader.clone(), acfg)
+                },
+                None => None,
             }
         } else {
-            TargetResolver::new(loader.clone(), acfg)
+            None
+        };
+        let resolver = match reusable {
+            Some(r) => r,
+            None => {
+                // The previous command's analysis state (every configured target, edge map and
+                // Starlark value) is garbage now. Free it *before* the replacement is built,
+                // otherwise a warm server holds two analysis states at the same time and its
+                // peak memory doubles.
+                self.discard_last_resolver();
+                TargetResolver::new(loader.clone(), acfg)
+            }
         };
         let cache_session = match self.remote_analysis_cache_session(parsed, &resolver.config, key)
         {
