@@ -1391,64 +1391,64 @@ fn describe_command(
 type DigestKey = (DigestFunction, String);
 type DigestEntry = (u64, u64, u64, u64, Vec<u8>);
 
-/// Bounded approximation of Bazel's Caffeine LRU digest cache: two generations, `young` and
-/// `old`. Inserts go to `young`; once `young` holds half the capacity it becomes `old` and the
-/// previous `old` is dropped. A hit in `old` is promoted back into `young`, so recently used
-/// entries survive while cold ones are evicted. The total never exceeds the capacity.
+/// Digests of files whose metadata is unchanged, kept for the working set of the last builds.
+///
+/// Bazel keeps each file's digest with its metadata in the Skyframe graph, validated once per
+/// build by a stat and shared by every action that uses the file; only digests of files it
+/// reads outside the graph go through a size-limited (`--cache_computed_file_digests`) cache.
+/// Zel mirrors that with two generations: `current` holds every digest used since the build
+/// started, `previous` those of the build before. A lookup in `previous` promotes the entry,
+/// and `begin_build` drops what the last build did not use. The capacity only bounds how many
+/// *unused* entries survive (none), so a build touching more files than the capacity keeps
+/// its digests instead of evicting them in a cycle.
 #[derive(Default)]
 struct DigestCache {
-    young: std::collections::HashMap<DigestKey, DigestEntry>,
-    old: std::collections::HashMap<DigestKey, DigestEntry>,
+    current: std::collections::HashMap<DigestKey, DigestEntry>,
+    previous: std::collections::HashMap<DigestKey, DigestEntry>,
 }
 
 impl DigestCache {
-    fn get(&mut self, key: &DigestKey, capacity: usize) -> Option<&DigestEntry> {
-        if !self.young.contains_key(key) {
-            let e = self.old.remove(key)?;
-            self.insert(key.clone(), e, capacity);
+    fn get(&mut self, key: &DigestKey) -> Option<&DigestEntry> {
+        if !self.current.contains_key(key) {
+            let e = self.previous.remove(key)?;
+            self.current.insert(key.clone(), e);
         }
-        self.young.get(key)
+        self.current.get(key)
     }
 
-    fn insert(&mut self, key: DigestKey, entry: DigestEntry, capacity: usize) {
-        let half = (capacity / 2).max(1);
-        self.old.remove(&key);
-        if !self.young.contains_key(&key) && self.young.len() >= half {
-            self.old = std::mem::take(&mut self.young);
-        }
-        self.young.insert(key, entry);
-        // Capacity may have been lowered since entries were added.
-        if self.young.len() + self.old.len() > capacity {
-            self.old.clear();
-            if self.young.len() > capacity {
-                self.young.clear();
-            }
-        }
+    fn insert(&mut self, key: DigestKey, entry: DigestEntry) {
+        self.previous.remove(&key);
+        self.current.insert(key, entry);
     }
 
-    /// Enforces a lowered capacity immediately.
-    fn shrink(&mut self, capacity: usize) {
-        if self.young.len() + self.old.len() > capacity {
-            self.old.clear();
+    /// Starts a build: digests the previous build did not use are dropped.
+    fn begin_build(&mut self) {
+        // A start without any digest used since the previous one (execution set up twice, or a
+        // command that never reached the file cache) must not discard the last real build.
+        if self.current.is_empty() {
+            return;
         }
-        if self.young.len() > capacity {
-            self.young.clear();
-        }
+        self.previous = std::mem::take(&mut self.current);
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.current.len() + self.previous.len()
     }
 
     fn clear(&mut self) {
-        self.young.clear();
-        self.old.clear();
+        self.current.clear();
+        self.previous.clear();
     }
 
     fn remove(&mut self, key: &DigestKey) {
-        self.young.remove(key);
-        self.old.remove(key);
+        self.current.remove(key);
+        self.previous.remove(key);
     }
 
     fn retain(&mut self, mut f: impl FnMut(&DigestKey) -> bool) {
-        self.young.retain(|k, _| f(k));
-        self.old.retain(|k, _| f(k));
+        self.current.retain(|k, _| f(k));
+        self.previous.retain(|k, _| f(k));
     }
 }
 
@@ -1467,8 +1467,14 @@ pub fn set_computed_digest_cache_capacity(max_entries: usize) {
     COMPUTED_DIGEST_CACHE_CAPACITY.store(max_entries, std::sync::atomic::Ordering::Relaxed);
     if max_entries == 0 {
         clear_computed_digests();
-    } else if let Ok(mut w) = COMPUTED_DIGEST_CACHE.write() {
-        w.shrink(max_entries);
+    }
+}
+
+/// Marks the start of a build for the computed digest cache: digests that the previous build did
+/// not use are released.
+pub fn begin_computed_digest_cache_build() {
+    if let Ok(mut w) = COMPUTED_DIGEST_CACHE.write() {
+        w.begin_build();
     }
 }
 
@@ -1537,7 +1543,7 @@ pub(crate) fn cached_file_digest_bytes(
         // A write lock is needed because a hit refreshes the entry's recency.
         if let Ok(mut r) = COMPUTED_DIGEST_CACHE.write() {
             if let Some((nid, sz, mt, ct, cached)) =
-                r.get(&(digest, path.path_string().to_string()), max_entries)
+                r.get(&(digest, path.path_string().to_string()))
             {
                 if *nid == st.node_id
                     && *sz == st.size
@@ -1562,7 +1568,6 @@ pub(crate) fn cached_file_digest_bytes(
                     st.last_change_time_ms,
                     sum.clone(),
                 ),
-                max_entries,
             );
         }
     }
@@ -1644,6 +1649,33 @@ fn delete_path_recursive(fs: &dyn FileSystem, path: &PathFragment) {
     let _ = fs.delete(path);
 }
 
+thread_local! {
+    /// Paths read by the digest or listing currently being computed for the per-build
+    /// [`artifact_metadata::ArtifactMetadataStore`] (see [`record_dep`]).
+    static DIGEST_DEPS: std::cell::RefCell<Option<Vec<String>>> = const { std::cell::RefCell::new(None) };
+}
+
+fn record_dep(path: &PathFragment) {
+    DIGEST_DEPS.with(|d| {
+        if let Some(v) = d.borrow_mut().as_mut() {
+            v.push(path.path_string().to_string());
+        }
+    });
+}
+
+/// Runs `f` collecting every path it records through [`record_dep`] (nested calls share the
+/// outermost collection).
+fn with_recorded_deps<T>(f: impl FnOnce() -> T) -> (T, Option<Vec<String>>) {
+    let outer = DIGEST_DEPS.with(|d| d.borrow().is_some());
+    if outer {
+        return (f(), None);
+    }
+    DIGEST_DEPS.with(|d| *d.borrow_mut() = Some(Vec::new()));
+    let r = f();
+    let deps = DIGEST_DEPS.with(|d| d.borrow_mut().take());
+    (r, deps)
+}
+
 /// Resolves all symbolic links along `path`, returning `io::ErrorKind::InvalidData` (`ELOOP`) if
 /// more than 40 symlink indirections are encountered (`Path.resolveSymbolicLinks`).
 fn resolve_symlink_path(fs: &dyn FileSystem, path: &PathFragment) -> io::Result<PathFragment> {
@@ -1668,6 +1700,8 @@ fn resolve_symlink_path(fs: &dyn FileSystem, path: &PathFragment) -> io::Result<
                 if !st.is_symlink {
                     break;
                 }
+                // The link itself is a dependency: rewriting it redirects everything below.
+                record_dep(&acc);
                 *depth += 1;
                 if *depth > 40 {
                     return Err(io::Error::new(
@@ -1734,6 +1768,7 @@ where
             let lst = fs.stat(&child_abs, false)?;
             if e.dirent_type == zel_vfs::DirentType::Symlink || lst.is_symlink {
                 let real_target = resolve_symlink_path(fs, &child_abs)?;
+                record_dep(&real_target);
                 let Some(target_st) = fs.stat_if_found(&real_target, false)? else {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
@@ -1772,6 +1807,7 @@ where
                 ));
             } else if lst.is_directory {
                 let real_dir = resolve_symlink_path(fs, &child_abs)?;
+                record_dep(&real_dir);
                 let inserted = active_dirs.insert(real_dir.clone());
                 on_entry(&rel, TreeVisitEvent::EnterDir)?;
                 let res = walk(fs, real_base, &rel, &child_abs, active_dirs, on_entry);
@@ -1788,6 +1824,8 @@ where
     }
 
     let real_base = resolve_symlink_path(fs, base_abs)?;
+    record_dep(base_abs);
+    record_dep(&real_base);
     let mut active_dirs = BTreeSet::new();
     active_dirs.insert(real_base.clone());
     walk(
@@ -1878,6 +1916,12 @@ pub fn path_digest(
     }
     if !st.is_file {
         return None;
+    }
+    record_dep(path);
+    match resolve_symlink_path(fs, path) {
+        Ok(real) => record_dep(&real),
+        // Unknown real location: make the entry depend on everything.
+        Err(_) => DIGEST_DEPS.with(|d| *d.borrow_mut() = None),
     }
     cached_file_digest_bytes(digest, fs, path, &st, cache_capacity)
         .ok()
@@ -2208,7 +2252,10 @@ fn hybrid_path_digest(
     let abs_path = execroot.get_relative_str(rel);
     let Some(r) = remote else {
         return match store {
-            Some(st) => st.get_or_compute(rel, || path_digest(digest, fs, &abs_path)),
+            Some(st) => st.get_or_compute_with_deps(rel, || {
+                let (d, deps) = with_recorded_deps(|| path_digest(digest, fs, &abs_path));
+                d.map(|d| (d, deps))
+            }),
             None => path_digest(digest, fs, &abs_path),
         };
     };
@@ -2792,6 +2839,11 @@ fn expand_tree_dir_via_fs(
     let remote_entries = remote
         .map(|r| r.remote_tree_entries(&dir_norm))
         .unwrap_or_default();
+    record_dep(&root);
+    match resolve_symlink_path(fs, &root) {
+        Ok(real) => record_dep(&real),
+        Err(_) => DIGEST_DEPS.with(|d| *d.borrow_mut() = None),
+    }
     let mut files = std::collections::BTreeSet::new();
     let mut stack: Vec<(PathFragment, String)> = if fs.exists(&root, true) {
         vec![(root.clone(), dir_norm.clone())]
@@ -2821,6 +2873,13 @@ fn expand_tree_dir_via_fs(
                     .unwrap_or(false),
                 zel_vfs::DirentType::File => false,
             };
+            if is_dir && entry.dirent_type != zel_vfs::DirentType::Directory {
+                // A symlinked directory: its target may live anywhere.
+                match resolve_symlink_path(fs, &child_abs) {
+                    Ok(real) => record_dep(&real),
+                    Err(_) => DIGEST_DEPS.with(|d| *d.borrow_mut() = None),
+                }
+            }
             if is_dir {
                 stack.push((child_abs, child_rel));
             } else {
@@ -2885,6 +2944,11 @@ pub(crate) fn execute_action_with_rewind(
     force_rewind: bool,
     implicit_generated_input: Option<&PathFragment>,
 ) -> io::Result<ActionExecutionOutcome> {
+    let resolved_before = if opts.output_metadata.is_some() {
+        store_invalidation_paths(action, execroot, fs, opts)
+    } else {
+        Vec::new()
+    };
     let result = execute_action_inner(
         action,
         execroot,
@@ -2897,10 +2961,73 @@ pub(crate) fn execute_action_with_rewind(
     );
     if let Some(store) = opts.output_metadata.as_deref() {
         if !matches!(&result, Ok(o) if o.cache_hit) {
-            store.invalidate_all();
+            invalidate_store_for_action(store, action, execroot, fs, opts, &resolved_before);
         }
     }
     result
+}
+
+/// Drops the memoized digests an action that ran (or failed) may have invalidated: those derived
+/// from paths overlapping its declared outputs. A `MapDirectoryAction` also runs sub-actions with
+/// outputs of their own, so it drops everything.
+fn invalidate_store_for_action(
+    store: &artifact_metadata::ArtifactMetadataStore,
+    action: &ActionAnalysisMetadata,
+    execroot: &PathFragment,
+    fs: &dyn FileSystem,
+    opts: &ExecOptions,
+    resolved_before: &[String],
+) {
+    if matches!(action, ActionAnalysisMetadata::MapDirectoryAction(_)) {
+        store.invalidate_all();
+        return;
+    }
+    let mut paths = store_invalidation_paths(action, execroot, fs, opts);
+    // A write-through symlink may be gone after the action (it failed, or replaced the link), so
+    // the locations resolved before it ran count too.
+    paths.extend(resolved_before.iter().cloned());
+    store.invalidate_outputs(&paths);
+}
+
+/// The paths an action may change: its declared outputs, the tool runfiles trees that running
+/// it rebuilds (not declared outputs), and where each of those currently resolves to, because
+/// an action can write through a symlink left at (or above) such a path.
+fn store_invalidation_paths(
+    action: &ActionAnalysisMetadata,
+    execroot: &PathFragment,
+    fs: &dyn FileSystem,
+    opts: &ExecOptions,
+) -> Vec<String> {
+    let mut raw: Vec<PathFragment> = action
+        .outputs()
+        .iter()
+        .map(|o| execroot.get_relative_str(o.exec_path.path_string()))
+        .collect();
+    if let ActionAnalysisMetadata::SpawnAction { tools, .. } = action {
+        for tp in tools {
+            if opts.tool_runfiles.get(tp.exec_path.path_string()).is_some() {
+                let abs = execroot.get_relative_str(tp.exec_path.path_string());
+                raw.push(PathFragment::create(&format!(
+                    "{}.runfiles",
+                    abs.path_string()
+                )));
+                raw.push(PathFragment::create(&format!(
+                    "{}.runfiles_manifest",
+                    abs.path_string()
+                )));
+            }
+        }
+    }
+    let mut paths = Vec::with_capacity(raw.len());
+    for abs in raw {
+        if let Ok(real) = resolve_symlink_path(fs, &abs) {
+            if real != abs {
+                paths.push(real.path_string().to_string());
+            }
+        }
+        paths.push(abs.path_string().to_string());
+    }
+    paths
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2982,7 +3109,11 @@ fn execute_action_inner(
         ) {
             // Every consumer of a tree artifact expands it; list it once per build.
             (Some(store), None) => store
-                .get_or_compute_listing(dir, || expand_tree_dir_via_fs(fs, execroot, dir, None))
+                .get_or_compute_listing_with_deps(dir, || {
+                    let (r, deps) =
+                        with_recorded_deps(|| expand_tree_dir_via_fs(fs, execroot, dir, None));
+                    r.map(|l| (l, deps))
+                })
                 .map(|l| l.as_ref().clone()),
             _ => expand_tree_dir_via_fs(fs, execroot, dir, remote),
         }) {
@@ -3460,9 +3591,14 @@ fn execute_action_inner(
     // The action will (re)write outputs: drop memoized digests and stop memoizing for the rest of
     // this execution (sub-actions, discovered inputs) until the wrapper clears the store again.
     if let Some(store) = opts.output_metadata.as_deref() {
-        store.invalidate_all();
+        invalidate_store_for_action(store, action, execroot, fs, opts, &[]);
     }
-    memoize_inputs.set(false);
+    // Entries overlapping this action's outputs were just dropped, so later lookups (the input
+    // digests recorded after execution, discovered inputs) stay sound. Only a map-directory action
+    // runs sub-actions that write outputs of their own; those must observe the filesystem.
+    if matches!(action, ActionAnalysisMetadata::MapDirectoryAction(_)) {
+        memoize_inputs.set(false);
+    }
 
     let owner = action.owner();
     let loc = build_file_location(opts.workspace_dir.as_ref(), owner);
@@ -3758,6 +3894,9 @@ fn execute_action_inner(
                 },
             );
             let final_bytes = crate::runfiles_tree::encode_source_manifest_iso_8859_1(&resolved);
+            // The previous build left the manifest read-only (`0555`); remove it first, as Bazel
+            // does for every action output before the action runs, so it can be rewritten.
+            clean_stale_output(fs, &out_path);
             let host_parent_exists = out_path
                 .parent_directory()
                 .is_some_and(|pd| std::path::Path::new(pd.path_string()).is_dir());
@@ -5264,10 +5403,12 @@ fn execute_action_inner(
                     ));
                 }
             }
-        } else if !pending
-            && !out_art.is_unresolved_symlink
-            && matches!(action, ActionAnalysisMetadata::SpawnAction { .. })
-        {
+        } else if !pending && !out_art.is_unresolved_symlink {
+            // Bazel's `ActionMetadataHandler` makes every regular-file action output read-only and
+            // executable (`0555`, or `0755` with `--experimental_writable_outputs`) once its
+            // metadata is read, whatever kind of action produced it. Write, template-expansion and
+            // copy actions therefore end up with the same mode as spawn outputs, which is part of a
+            // file's entry in a remote action's input tree and so of the action cache key.
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
@@ -5712,42 +5853,60 @@ mod tests {
     }
 
     #[test]
-    fn digest_cache_evicts_oldest_and_never_exceeds_capacity() {
+    fn digest_cache_keeps_the_whole_working_set_of_a_build() {
         let mut c = DigestCache::default();
         let key = |i: u64| (DigestFunction::Sha256, format!("f{i}"));
-        for i in 0..100 {
-            c.insert(key(i), digest_entry(i), 10);
-            assert!(c.young.len() + c.old.len() <= 10);
+        // Far more files than any LRU capacity: all of them are served within the build and
+        // survive into the next one while they are used.
+        for i in 0..1000 {
+            c.insert(key(i), digest_entry(i));
         }
-        // Newest entries are retained (inserting keeps working past the limit) and old ones go.
-        assert!(c.get(&key(99), 10).is_some());
-        assert!(c.get(&key(0), 10).is_none());
+        c.begin_build();
+        for round in 0..3 {
+            for i in 0..1000 {
+                assert!(c.get(&key(i)).is_some(), "f{i} evicted in round {round}");
+            }
+            c.begin_build();
+        }
     }
 
     #[test]
-    fn digest_cache_odd_capacity_keeps_full_capacity_and_shrink_applies() {
+    fn digest_cache_drops_files_a_whole_build_did_not_use() {
         let mut c = DigestCache::default();
         let key = |i: u64| (DigestFunction::Sha256, format!("f{i}"));
-        for i in 0..7 {
-            c.insert(key(i), digest_entry(i), 7);
-        }
-        assert!(c.young.len() + c.old.len() >= 4);
-        c.shrink(2);
-        assert!(c.young.len() + c.old.len() <= 2);
+        c.insert(key(0), digest_entry(0));
+        c.insert(key(1), digest_entry(1));
+        c.begin_build();
+        assert!(c.get(&key(0)).is_some());
+        c.begin_build();
+        assert!(c.get(&key(0)).is_some());
+        assert!(c.get(&key(1)).is_none());
+        assert_eq!(c.len(), 1);
     }
 
     #[test]
-    fn digest_cache_hit_refreshes_recency() {
+    fn digest_cache_repeated_build_start_keeps_the_last_working_set() {
         let mut c = DigestCache::default();
         let key = |i: u64| (DigestFunction::Sha256, format!("f{i}"));
-        for i in 0..10 {
-            c.insert(key(i), digest_entry(i), 10);
-        }
-        // Keep touching f0 while inserting many others; it must survive.
-        for i in 10..40 {
-            assert!(c.get(&key(0), 10).is_some(), "f0 evicted at {i}");
-            c.insert(key(i), digest_entry(i), 10);
-        }
+        c.insert(key(0), digest_entry(0));
+        c.begin_build();
+        c.begin_build();
+        c.begin_build();
+        assert!(c.get(&key(0)).is_some());
+    }
+
+    #[test]
+    fn digest_cache_remove_and_retain_cover_both_generations() {
+        let mut c = DigestCache::default();
+        let key = |i: u64| (DigestFunction::Sha256, format!("f{i}"));
+        c.insert(key(0), digest_entry(0));
+        c.begin_build();
+        c.insert(key(1), digest_entry(1));
+        c.remove(&key(0));
+        assert!(c.get(&key(0)).is_none());
+        c.begin_build();
+        c.retain(|(_, p)| p != "f1");
+        assert!(c.get(&key(1)).is_none());
     }
 
     #[test]
@@ -5927,7 +6086,7 @@ mod tests {
     }
 
     #[test]
-    fn file_write_preserves_raw_bytes_and_ors_executable_bits() {
+    fn file_write_preserves_raw_bytes_and_makes_outputs_read_only_executable() {
         let d = std::env::temp_dir().join(format!("zel-fw-raw-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
@@ -5959,7 +6118,8 @@ mod tests {
             raw
         );
 
-        // Make-executable ORs 0111 onto existing mode (preserving group-write / umask bits).
+        // The action ORs 0111 onto the written file's mode, and the post-action step then makes
+        // every regular-file output read-only and executable like Bazel's `ActionMetadataHandler`.
         let exe_art = Artifact::derived(
             "k8-fastbuild",
             PathFragment::create("pkg/script.sh"),
@@ -5983,9 +6143,86 @@ mod tests {
                 .permissions()
                 .mode()
                 & 0o777;
-            assert_ne!(mode & 0o111, 0);
-            assert_eq!(mode & 0o600, 0o600);
+            assert_eq!(mode, 0o555);
         }
+
+        // Non-executable write outputs get the same mode (this is what Bazel's execroot has for
+        // params, json and other generated files, and it is part of the remote input tree).
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(d.join(out_art.exec_path.path_string()))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o555);
+        }
+    }
+
+    /// A read-only manifest left by the previous build (every output is made `0555`) is replaced
+    /// when the `SourceSymlinkManifestAction` runs again with different content.
+    #[cfg(unix)]
+    #[test]
+    fn source_symlink_manifest_is_rewritten_over_read_only_output() {
+        let d = std::env::temp_dir().join(format!("zel-ssm-ro-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("pkg")).unwrap();
+        std::fs::write(d.join("pkg/a.txt"), b"a").unwrap();
+        std::fs::write(d.join("pkg/b.txt"), b"b").unwrap();
+        let execroot = PathFragment::create(d.to_str().unwrap());
+        let fs = zel_vfs::LocalFileSystem::default();
+        let cache = CompactPersistentActionCache::new();
+        let reporter = Reporter::new();
+        let lbl = Label::parse_canonical("//pkg:m").unwrap();
+        let out = Artifact::derived(
+            "k8-fastbuild",
+            PathFragment::create("pkg/m_manifest"),
+            lbl.clone(),
+        );
+        let make = |names: &[&str]| ActionAnalysisMetadata::SourceSymlinkManifestAction {
+            owner: lbl.clone(),
+            output: out.clone(),
+            spec: zel_analysis::SourceSymlinkManifestSpec {
+                entries: names
+                    .iter()
+                    .map(|n| (format!("_main/pkg/{n}"), format!("pkg/{n}")))
+                    .collect(),
+                workspace_name: "_main".into(),
+                legacy_external_runfiles: false,
+            },
+            inputs: Vec::new(),
+        };
+        let path = d.join(out.exec_path.path_string());
+        let first =
+            execute_action(&make(&["a.txt"]), &execroot, &fs, &cache, &reporter, false).unwrap();
+        assert!(first.succeeded());
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o555);
+        }
+        // Keep the old file alive through a hard link: it only keeps its content if the action
+        // deletes the output instead of truncating it in place.
+        let old_copy = d.join("old_manifest");
+        std::fs::hard_link(&path, &old_copy).unwrap();
+        let second = execute_action(
+            &make(&["a.txt", "b.txt"]),
+            &execroot,
+            &fs,
+            &cache,
+            &reporter,
+            false,
+        )
+        .unwrap();
+        assert!(second.succeeded(), "{:?}", second.failure);
+        assert!(std::fs::read_to_string(&path).unwrap().contains("b.txt"));
+        // Truncating the read-only file in place would fail for an ordinary user, and as root
+        // (where the open succeeds) it would also change the hard-linked copy.
+        assert!(!std::fs::read_to_string(&old_copy)
+            .unwrap()
+            .contains("b.txt"));
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

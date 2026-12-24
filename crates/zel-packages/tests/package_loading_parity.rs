@@ -284,6 +284,7 @@ fn glob_respects_bazelignore_and_repo_ignore_directories() {
         resolver: Arc::new(SimpleRepoResolver::new(root.clone())),
         deleted_packages: Default::default(),
         package_roots: Vec::new(),
+        execroot: None,
         subpackage_memo: Default::default(),
     };
     let gctx = GlobContext {
@@ -1146,6 +1147,34 @@ fn recursive_traversal_sentinel_external_execroot_and_bazelignore_warning() {
     fs.create_symbolic_link(&root.get_relative_str("d/c"), &exec_out)
         .unwrap();
 
+    // A custom `--symlink_prefix` link is recognized by its `-bin` suffix and a target inside
+    // an execroot marked with DO_NOT_BUILD_HERE, even when it is outside this execroot.
+    let other_bin = PathFragment::create("/tmp/ob2/execroot/_main/bazel-out/k8-fastbuild/bin");
+    fs.create_directory_and_parents(&other_bin).unwrap();
+    fs.write_file(
+        &other_bin.get_relative_str("BUILD"),
+        b"filegroup(name = 'from_bin')\n",
+    )
+    .unwrap();
+    fs.write_file(
+        &PathFragment::create("/tmp/ob2/execroot/DO_NOT_BUILD_HERE"),
+        b"",
+    )
+    .unwrap();
+    fs.create_symbolic_link(&root.get_relative_str("out-bin"), &other_bin)
+        .unwrap();
+    // Bazel does not decide by the `bazel-` name: a user symlink with that name to an ordinary
+    // directory is traversed.
+    let user_dir = PathFragment::create("/user_dir");
+    fs.create_directory_and_parents(&user_dir).unwrap();
+    fs.write_file(
+        &user_dir.get_relative_str("BUILD"),
+        b"filegroup(name = 'user_fg')\n",
+    )
+    .unwrap();
+    fs.create_symbolic_link(&root.get_relative_str("bazel-user"), &user_dir)
+        .unwrap();
+
     // `DONT_FOLLOW_SYMLINKS_WHEN_TRAVERSING_THIS_DIRECTORY_VIA_A_RECURSIVE_TARGET_PATTERN`
     let real_target = PathFragment::create("/real_ext_dir");
     fs.create_directory_and_parents(&real_target).unwrap();
@@ -1173,10 +1202,11 @@ fn recursive_traversal_sentinel_external_execroot_and_bazelignore_warning() {
     fs.create_symbolic_link(&root.get_relative_str("a/c/symlink"), &real_target)
         .unwrap();
 
-    let cfg = LoaderConfig::new(
+    let mut cfg = LoaderConfig::new(
         Arc::clone(&fs) as Arc<dyn FileSystem>,
         Arc::new(SimpleRepoResolver::new(root)),
     );
+    cfg.lookup.execroot = Some(PathFragment::create("/tmp/ob/execroot/_main"));
     let loader = PackageLoader::new(cfg);
     let pr = PatternResolver::new(loader, PathFragment::empty());
 
@@ -1204,6 +1234,14 @@ fn recursive_traversal_sentinel_external_execroot_and_bazelignore_warning() {
     );
     assert!(
         !all_labels.contains(&"//d/c:from_execroot".to_string()),
+        "{all_labels:?}"
+    );
+    assert!(
+        !all_labels.contains(&"//out-bin:from_bin".to_string()),
+        "{all_labels:?}"
+    );
+    assert!(
+        all_labels.contains(&"//bazel-user:user_fg".to_string()),
         "{all_labels:?}"
     );
 
