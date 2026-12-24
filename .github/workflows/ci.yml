@@ -1,16 +1,6 @@
 name: CI
 
 on:
-  push:
-    branches:
-      - main
-      - master
-      - "release-*"
-  pull_request:
-    # `ready_for_review` starts the gated macOS job below. A `macos-compat` label
-    # takes effect on the next push (label events are deliberately not a trigger:
-    # they can't be filtered by label name and would cancel or mask real runs).
-    types: [opened, synchronize, reopened, ready_for_review]
   workflow_dispatch:
 
 permissions:

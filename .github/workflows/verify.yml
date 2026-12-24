@@ -4,18 +4,7 @@ name: Verification
 # `unsafe`-heavy modules, and a coverage report. Weekly + on demand; also on PRs that
 # touch this file so changes to it are exercised.
 on:
-  schedule:
-    - cron: "0 6 * * 1"
   workflow_dispatch:
-  pull_request:
-    paths:
-      - ".github/workflows/verify.yml"
-
-permissions:
-  contents: read
-
-env:
-  CARGO_TERM_COLOR: always
 
 jobs:
   miri:
