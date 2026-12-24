@@ -884,6 +884,11 @@ impl PackageLoader {
         self.load_package_uncached(id)
     }
 
+    /// Whether a package cache (the Skyframe graph) is installed, so prefetching can pay off.
+    pub fn has_package_cache(&self) -> bool {
+        self.cfg.package_cache.is_some()
+    }
+
     /// Loads `ids` as one batch through the package cache, so independent packages are evaluated
     /// in parallel (Bazel evaluates package keys in batches, `SkyframeExecutor.targetPatternPhase`
     /// and `PrepareDepsOfTargetsUnderDirectory`). Packages that use lazy macro expansion are

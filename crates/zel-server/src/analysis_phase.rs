@@ -1525,6 +1525,7 @@ impl ServerRuntime {
                 .collect();
             h.begin(&labels);
         }
+        resolver.prefetch_package_closure(&root_labels);
         for label in &root_labels {
             if let Ok(pkg) = loader.load_package(label.package_identifier()) {
                 if pkg.contains_errors && parsed.keep_going {

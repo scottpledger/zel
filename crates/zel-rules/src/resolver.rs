@@ -409,8 +409,6 @@ pub struct TargetResolver {
     loader: Arc<PackageLoader>,
     pub config: AnalysisConfig,
     packages: Mutex<HashMap<PackageIdentifier, Arc<Package>>>,
-    /// Packages already submitted to `PackageLoader::prefetch_packages`.
-    prefetched_packages: Mutex<std::collections::HashSet<PackageIdentifier>>,
     project_inputs: Mutex<HashMap<zel_vfs::PathFragment, ProjectInput>>,
     project_directories: Mutex<HashMap<Label, Option<Vec<String>>>>,
     package_pieces: Mutex<HashMap<(PackageIdentifier, String), Arc<Package>>>,
@@ -874,7 +872,6 @@ impl TargetResolver {
             loader,
             config,
             packages: Mutex::new(HashMap::new()),
-            prefetched_packages: Mutex::new(Default::default()),
             project_inputs: Mutex::new(HashMap::new()),
             project_directories: Mutex::new(HashMap::new()),
             package_pieces: Mutex::new(HashMap::new()),
@@ -940,25 +937,48 @@ impl TargetResolver {
         Ok(pkg)
     }
 
-    /// Starts loading, as one batch, the packages `rule`'s dependencies live in, so the
-    /// dependency walk that follows finds them loaded instead of loading them one at a time.
-    fn prefetch_dependency_packages(&self, rule: &RuleInstance) {
+    /// Loads the packages reachable from `roots` through unconditional dependency labels, one
+    /// breadth-first level at a time, each level as a single batch. This is the package-loading
+    /// half of what Bazel's Skyframe gets by requesting every dependency key of a node at once:
+    /// the whole closure fans out over the evaluator's threads before the (sequential) analysis
+    /// walk asks for the packages one by one. `select()` branch values and toolchain candidates
+    /// are not followed, so no package is loaded that analysis would not load anyway. Errors are
+    /// ignored here and reported by the later `package()` call that really needs the package.
+    pub fn prefetch_package_closure(&self, roots: &[Label]) {
+        if !self.loader.has_package_cache() {
+            return;
+        }
         let _t = zel_util::phase_timing::span("package_prefetch");
-        let mut ids: Vec<PackageIdentifier> = Vec::new();
-        {
-            let known = self.packages.lock().unwrap();
-            let mut done = self.prefetched_packages.lock().unwrap();
-            for l in rule.unconditional_dependency_labels() {
-                let id = l.package_identifier();
-                if id != rule.label.package_identifier()
-                    && !known.contains_key(id)
-                    && done.insert(id.clone())
-                {
-                    ids.push(id.clone());
-                }
+        let mut seen: std::collections::HashSet<PackageIdentifier> = Default::default();
+        let mut level: Vec<PackageIdentifier> = Vec::new();
+        for l in roots {
+            let id = l.package_identifier();
+            if seen.insert(id.clone()) {
+                level.push(id.clone());
             }
         }
-        self.loader.prefetch_packages(&ids);
+        while !level.is_empty() {
+            self.loader.prefetch_packages(&level);
+            let mut next: Vec<PackageIdentifier> = Vec::new();
+            for id in &level {
+                if self.loader.lazy_macro_expansion_enabled(id) {
+                    continue;
+                }
+                let Ok(pkg) = self.loader.load_package(id) else {
+                    continue;
+                };
+                for target in pkg.targets.values() {
+                    let Target::Rule(rule) = target else { continue };
+                    for dep in rule.unconditional_dependency_labels() {
+                        let dep_pkg = dep.package_identifier();
+                        if seen.insert(dep_pkg.clone()) {
+                            next.push(dep_pkg.clone());
+                        }
+                    }
+                }
+            }
+            level = next;
+        }
     }
 
     fn package_for_target(&self, label: &Label) -> Result<Arc<Package>, String> {
@@ -2225,9 +2245,6 @@ impl TargetResolver {
                 }
             }
         };
-        if let Target::Rule(r) = &target {
-            self.prefetch_dependency_packages(r);
-        }
         if let Some(macro_name) = pkg.macro_namespace_violating_targets.get(label.name()) {
             return Err(format!(
                 "Target {} declared in symbolic macro '{}' violates macro naming rules and cannot be built. Name must be the same as the macro's name, or the macro's name followed by '_' (recommended), '-', or '.', and a non-empty string.",
