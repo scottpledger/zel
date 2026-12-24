@@ -18,7 +18,7 @@
 
 use crate::analyze_target_with;
 use crate::per_thread::PerThread;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::sync::{Arc, Mutex, Weak};
 use zel_analysis::starlark_rule::DepResolver;
@@ -582,6 +582,41 @@ pub struct TargetResolver {
     /// remotely restored analysis replays them.
     edge_warnings: Mutex<HashMap<(String, String), Vec<String>>>,
     me: Weak<TargetResolver>,
+    spec: SpeculativeAnalysis,
+}
+
+thread_local! {
+    /// Set on the speculative analysis worker threads.
+    static SPECULATIVE_WORKER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+type AnalysisJob = (Label, BuildConfigurationKey);
+
+/// Spike: worker threads that analyze a target's dependencies ahead of the analysis thread
+/// (`ZEL_SPECULATIVE_ANALYSIS=<threads>`). Results go through the normal memo (`cache`), so the
+/// analysis thread finds them already done; errors are dropped and recomputed by the owner.
+struct SpeculativeAnalysis {
+    threads: usize,
+    jobs: Mutex<Option<std::sync::mpsc::Sender<AnalysisJob>>>,
+    seen: Mutex<HashSet<(String, String)>>,
+    inflight: Mutex<HashSet<(String, String)>>,
+    done: std::sync::Condvar,
+}
+
+impl SpeculativeAnalysis {
+    fn from_env() -> Self {
+        let threads = std::env::var("ZEL_SPECULATIVE_ANALYSIS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(0);
+        Self {
+            threads,
+            jobs: Mutex::new(None),
+            seen: Mutex::new(HashSet::new()),
+            inflight: Mutex::new(HashSet::new()),
+            done: std::sync::Condvar::new(),
+        }
+    }
 }
 
 /// What a file read while scoping configuration (`PROJECT.scl`, `BUILD` probes, observed
@@ -1033,7 +1068,63 @@ impl TargetResolver {
             warnings: Mutex::new(Vec::new()),
             edge_warnings: Mutex::new(HashMap::new()),
             me: me.clone(),
+            spec: SpeculativeAnalysis::from_env(),
         })
+    }
+
+    fn is_speculative_worker() -> bool {
+        SPECULATIVE_WORKER.with(std::cell::Cell::get)
+    }
+
+    /// Queues `deps` (analyzed in `cfg`) for the worker threads, starting them on first use.
+    fn speculate(&self, deps: Vec<Label>, cfg: &BuildConfigurationKey) {
+        let mut jobs = self.spec.jobs.lock().unwrap();
+        if jobs.is_none() {
+            let (tx, rx) = std::sync::mpsc::channel::<AnalysisJob>();
+            let rx = Arc::new(Mutex::new(rx));
+            for i in 0..self.spec.threads {
+                let me = self.me.clone();
+                let rx = rx.clone();
+                let _ = std::thread::Builder::new()
+                    .name(format!("zel-analysis-{i}"))
+                    .stack_size(256 << 20)
+                    .spawn(move || {
+                        SPECULATIVE_WORKER.with(|w| w.set(true));
+                        loop {
+                            let job = rx.lock().unwrap().recv();
+                            let Ok((label, cfg)) = job else { break };
+                            if let Some(resolver) = me.upgrade() {
+                                let _ = resolver.analyze(&label, &cfg);
+                            }
+                        }
+                    });
+            }
+            *jobs = Some(tx);
+        }
+        let tx = jobs.as_ref().unwrap();
+        let mut seen = self.spec.seen.lock().unwrap();
+        for dep in deps {
+            let k = key(&dep, cfg);
+            if seen.insert(k.clone()) && !self.cache.lock().unwrap().contains_key(&k) {
+                let _ = tx.send((dep, cfg.clone()));
+            }
+        }
+    }
+
+    /// Waits (bounded) while another thread is analyzing `k`, so the same target is not
+    /// analyzed twice at once. A timeout just falls back to analyzing it here.
+    fn wait_for_inflight(&self, k: &(String, String)) {
+        let mut inflight = self.spec.inflight.lock().unwrap();
+        let mut waited = 0;
+        while inflight.contains(k) && waited < 500 {
+            let (g, _) = self
+                .spec
+                .done
+                .wait_timeout(inflight, std::time::Duration::from_millis(10))
+                .unwrap();
+            inflight = g;
+            waited += 1;
+        }
     }
 
     pub fn package(&self, id: &PackageIdentifier) -> Result<Arc<Package>, String> {
@@ -1680,9 +1771,20 @@ impl TargetResolver {
         if let Some(restored) = self.try_restore(&k) {
             return Ok(restored);
         }
+        if self.spec.threads > 0 {
+            self.wait_for_inflight(&k);
+            if let Some(c) = self.cache.lock().unwrap().get(&k) {
+                return Ok(c.clone());
+            }
+        }
         {
             let mut st = self.stack.lock().unwrap();
             if let Some(pos) = st.iter().position(|x| *x == k) {
+                if Self::is_speculative_worker() {
+                    // A speculative walk that meets a cycle is dropped; the analysis thread
+                    // reports the cycle itself.
+                    return Err("cycle (speculative)".to_string());
+                }
                 let cfgs = self.stack_cfg.lock().unwrap().clone();
                 let cycle_labels: Vec<String> = st[pos..].iter().map(|x| x.0.clone()).collect();
                 let is_pkg_group = |lbl: &str| {
@@ -1792,6 +1894,14 @@ impl TargetResolver {
             self.stack_cfg.lock().unwrap().push(cfg.clone());
         }
         prologue.take();
+        if self.spec.threads > 0 {
+            self.spec.inflight.lock().unwrap().insert(k.clone());
+            if !Self::is_speculative_worker() {
+                if let Some(Target::Rule(r)) = loaded_target {
+                    self.speculate(r.unconditional_dependency_labels(), cfg);
+                }
+            }
+        }
         let r = {
             let _t = zel_util::phase_timing::span("analyze_target");
             self.analyze_uncached(label, cfg)
@@ -1800,7 +1910,14 @@ impl TargetResolver {
         self.edge_warnings.lock().unwrap().remove(&k);
         self.stack.lock().unwrap().pop();
         self.stack_cfg.lock().unwrap().pop();
-        let ct = Arc::new(r?);
+        let ct = r.map(Arc::new);
+        let ct = match ct {
+            Ok(ct) => ct,
+            Err(e) => {
+                self.finish_inflight(&k);
+                return Err(e);
+            }
+        };
         let actual_k = key(&ct.label, &ct.configuration);
         if actual_k != k {
             // Incoming rule-level transitions (e.g. `process_wrapper` in `rules_rust`) change
@@ -1819,10 +1936,25 @@ impl TargetResolver {
                 self.bump_reach_epoch();
             }
         }
-        self.cache.lock().unwrap().insert(k, ct.clone());
-        self.order.lock().unwrap().push(ct.clone());
+        let fresh = self
+            .cache
+            .lock()
+            .unwrap()
+            .insert(k.clone(), ct.clone())
+            .is_none();
+        if fresh {
+            self.order.lock().unwrap().push(ct.clone());
+        }
+        self.finish_inflight(&k);
         self.bump_reach_epoch();
         Ok(ct)
+    }
+
+    fn finish_inflight(&self, k: &(String, String)) {
+        if self.spec.threads > 0 {
+            self.spec.inflight.lock().unwrap().remove(k);
+            self.spec.done.notify_all();
+        }
     }
 
     /// Every configured target analysed so far, dependencies before dependents (the transitive

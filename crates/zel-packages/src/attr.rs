@@ -1183,6 +1183,33 @@ impl AttrValue {
         }
     }
 
+    /// Labels that are needed whatever the configuration: everything except the values of
+    /// `select()` branches (the condition keys are always needed). Used to prefetch packages
+    /// without loading ones only a non-matching branch refers to.
+    pub fn unconditional_labels(&self) -> Vec<Label> {
+        match self {
+            Self::Select(parts) => {
+                let mut out = Vec::new();
+                for p in parts {
+                    match p {
+                        SelectPart::Plain(v) => out.extend(v.unconditional_labels()),
+                        SelectPart::Select { entries, .. } => {
+                            out.extend(
+                                entries
+                                    .iter()
+                                    .map(|(k, _)| k)
+                                    .filter(|k| k.canonical_form() != "//conditions:default")
+                                    .cloned(),
+                            );
+                        }
+                    }
+                }
+                out
+            }
+            other => other.labels(),
+        }
+    }
+
     pub fn is_select(&self) -> bool {
         matches!(self, Self::Select(_))
     }
