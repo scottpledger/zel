@@ -5893,19 +5893,22 @@ mod tests {
         // Repeated lookups, as for every action sharing these inputs, hit the store.
         assert_eq!((digest("tree"), digest("f.h")), (tree1, file1));
         assert_eq!(store.computes() - before, 0);
-        // An entry reached through a symlink depends on the link itself, not just its target.
-        std::os::unix::fs::symlink(root.join("f.h"), root.join("lnk")).unwrap();
-        assert!(digest("lnk").is_some());
-        let before = store.computes();
-        assert!(digest("lnk").is_some());
-        assert_eq!(store.computes() - before, 0);
-        store.invalidate_outputs(&[root.join("lnk").to_str().unwrap().to_string()]);
-        assert!(digest("lnk").is_some());
-        assert_eq!(
-            store.computes() - before,
-            1,
-            "rewriting the link drops the entry"
-        );
+        #[cfg(unix)]
+        {
+            // An entry reached through a symlink depends on the link itself, not just its target.
+            std::os::unix::fs::symlink(root.join("f.h"), root.join("lnk")).unwrap();
+            assert!(digest("lnk").is_some());
+            let before = store.computes();
+            assert!(digest("lnk").is_some());
+            assert_eq!(store.computes() - before, 0);
+            store.invalidate_outputs(&[root.join("lnk").to_str().unwrap().to_string()]);
+            assert!(digest("lnk").is_some());
+            assert_eq!(
+                store.computes() - before,
+                1,
+                "rewriting the link drops the entry"
+            );
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 
