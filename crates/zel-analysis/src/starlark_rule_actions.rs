@@ -2047,6 +2047,13 @@ thread_local! {
         std::cell::RefCell::new(std::collections::HashSet::new());
 }
 
+thread_local! {
+    /// Number of times a digest on this thread was cut short at a depset that was already being
+    /// digested. Digests computed while it changed depend on where the walk started, so they are
+    /// not cached.
+    static DEPSET_CYCLE_CUTS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 struct DepsetDigestingGuard(DepsetDigestKey);
 
 impl Drop for DepsetDigestingGuard {
@@ -2070,8 +2077,10 @@ fn depset_digest(root: &Arc<zel_starlark::Depset>) -> Arc<str> {
     // digest the back edge as a cycle instead of recursing forever.
     let root_key = depset_digest_key(root);
     if !DEPSETS_DIGESTING.with(|d| d.borrow_mut().insert(root_key)) {
+        DEPSET_CYCLE_CUTS.with(|c| c.set(c.get() + 1));
         return Arc::from("Cycle");
     }
+    let cuts_before = DEPSET_CYCLE_CUTS.with(std::cell::Cell::get);
     let _guard = DepsetDigestingGuard(root_key);
     // Post-order over the DAG without recursion: depset chains can be thousands of nodes deep.
     let mut computed: std::collections::HashMap<DepsetDigestKey, Arc<str>> =
@@ -2117,6 +2126,9 @@ fn depset_digest(root: &Arc<zel_starlark::Depset>) -> Arc<str> {
         .get(&depset_digest_key(root))
         .cloned()
         .expect("the root was digested");
+    if DEPSET_CYCLE_CUTS.with(std::cell::Cell::get) != cuts_before {
+        return digest;
+    }
     let mut shared = DEPSET_DIGESTS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -2170,15 +2182,10 @@ fn fingerprint_shared_node<T>(
         return None;
     }
     if !DIGESTING.with(|d| d.borrow_mut().insert((kind, ptr))) {
-        // Reached again from its own digest. Within the same walk the ordinary cycle handling
-        // applies; from another walk (through a depset, which digests its elements separately)
-        // the node is not on this walk's stack, so record the back edge.
-        if state.active.iter().any(|&(k, p)| k == kind && p == ptr) {
-            return state.enter_node(fp, kind, tag, ptr, build);
-        }
-        fp.add_str("Cycle").add_str(tag);
-        return None;
+        // Reached again from its own digest: the ordinary cycle handling applies.
+        return state.enter_node(fp, kind, tag, ptr, build);
     }
+    let cuts_before = DEPSET_CYCLE_CUTS.with(std::cell::Cell::get);
     let mut fresh = StarlarkFingerprintState::default();
     let mut scratch = zel_util::Fingerprint::new();
     fresh.enter_node(&mut scratch, kind, tag, ptr, build);
@@ -2187,7 +2194,7 @@ fn fingerprint_shared_node<T>(
         Some(d) => Arc::from(d),
         None => Arc::from(scratch.hex_digest_and_reset()),
     };
-    {
+    if DEPSET_CYCLE_CUTS.with(std::cell::Cell::get) == cuts_before {
         let mut shared = cache
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
