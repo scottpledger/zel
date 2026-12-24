@@ -1677,15 +1677,15 @@ impl TargetResolver {
             let st = self.stack.lock().unwrap();
             let ao = self.aspect_owners.lock().unwrap();
             match ao.last() {
-                Some((aspect_owner, depth)) if st.len() == *depth => Some(aspect_owner.clone()),
-                _ => st.last().cloned(),
+                Some((aspect_owner, depth)) if st.len() == *depth => Some(*aspect_owner),
+                _ => st.last().copied(),
             }
         };
         if let Some(owner) = owner {
             let mut deps = self.all_deps.lock().unwrap();
             let entry = deps.entry(owner).or_default();
             if !entry.contains(&k) {
-                entry.push(k.clone());
+                entry.push(k);
                 self.bump_reach_epoch();
             }
         }
@@ -1810,7 +1810,7 @@ impl TargetResolver {
                 }
                 return Err(lines.join("\n"));
             }
-            st.push(k.clone());
+            st.push(k);
             self.stack_cfg.lock().unwrap().push(cfg.clone());
         }
         prologue.take();
@@ -1830,14 +1830,14 @@ impl TargetResolver {
             // directions so `reachable_keys` reaches `actual_k` when this target is a dependency
             // (reached via `k`) and reaches its child deps (recorded under `k`) when it is a root.
             let mut deps = self.all_deps.lock().unwrap();
-            let fwd = deps.entry(k.clone()).or_default();
+            let fwd = deps.entry(k).or_default();
             if !fwd.contains(&actual_k) {
-                fwd.push(actual_k.clone());
+                fwd.push(actual_k);
                 self.bump_reach_epoch();
             }
             let rev = deps.entry(actual_k).or_default();
             if !rev.contains(&k) {
-                rev.push(k.clone());
+                rev.push(k);
                 self.bump_reach_epoch();
             }
         }
@@ -1877,15 +1877,15 @@ impl TargetResolver {
         let mut work: Vec<NodeKey> = Vec::with_capacity(roots.len());
         for r in roots {
             let k = key(&r.label, &r.configuration);
-            if visited.insert(k.clone()) {
+            if visited.insert(k) {
                 work.push(k);
             }
         }
         while let Some(cur) = work.pop() {
             if let Some(children) = deps.get(&cur) {
                 for ch in children {
-                    if visited.insert(ch.clone()) {
-                        work.push(ch.clone());
+                    if visited.insert(*ch) {
+                        work.push(*ch);
                     }
                 }
             }
@@ -2227,7 +2227,7 @@ impl TargetResolver {
         if visiting.contains(&k) {
             return NSet::build(STABLE_ORDER, vec![own], vec![]);
         }
-        visiting.push(k.clone());
+        visiting.push(k);
         let mut deps = self.direct_deps(label, cfg);
         // Platform, constraint and toolchain-type targets are looked up by the platform/toolchain
         // resolution functions, not configured as prerequisites: they add no packages.
@@ -2287,18 +2287,18 @@ impl TargetResolver {
             if (ct.configuration.is_exec && ct.configuration.short_hash() == "04bf134")
                 || ct.configuration.core_only
             {
-                cache.insert(k.clone(), ct.clone());
+                cache.insert(*k, ct.clone());
                 order.push(ct.clone());
                 if let Some(e) = other.edges.lock().unwrap().get(k) {
-                    edges.insert(k.clone(), e.clone());
+                    edges.insert(*k, e.clone());
                 }
                 if let Some(e) = other.constraint_edges.lock().unwrap().get(k) {
-                    constraint_edges.insert(k.clone(), e.clone());
+                    constraint_edges.insert(*k, e.clone());
                 }
                 let actual_k = key(&ct.label, &ct.configuration);
                 let other_all_deps = other.all_deps.lock().unwrap();
                 if let Some(d) = other_all_deps.get(k) {
-                    all_deps.insert(k.clone(), d.clone());
+                    all_deps.insert(*k, d.clone());
                 }
                 if actual_k != *k {
                     if let Some(d) = other_all_deps.get(&actual_k) {
@@ -2307,7 +2307,7 @@ impl TargetResolver {
                 }
                 drop(other_all_deps);
                 if let Some(p) = other.pkg_sets.lock().unwrap().get(k) {
-                    pkg_sets.insert(k.clone(), p.clone());
+                    pkg_sets.insert(*k, p.clone());
                 }
             }
         }
@@ -2317,7 +2317,7 @@ impl TargetResolver {
     pub fn clear_exec(&self) {
         let mut cache = self.cache.lock().unwrap();
         cache.retain(|_, ct| ct.configuration.core_only);
-        let mut kept_keys: std::collections::HashSet<NodeKey> = cache.keys().cloned().collect();
+        let mut kept_keys: std::collections::HashSet<NodeKey> = cache.keys().copied().collect();
         for ct in cache.values() {
             kept_keys.insert(key(&ct.label, &ct.configuration));
         }
@@ -2355,7 +2355,7 @@ impl TargetResolver {
             (ct.configuration.is_exec && ct.configuration.short_hash() == "04bf134")
                 || ct.configuration.core_only
         });
-        let mut kept_keys: std::collections::HashSet<NodeKey> = cache.keys().cloned().collect();
+        let mut kept_keys: std::collections::HashSet<NodeKey> = cache.keys().copied().collect();
         for ct in cache.values() {
             kept_keys.insert(key(&ct.label, &ct.configuration));
         }
@@ -2593,7 +2593,7 @@ impl TargetResolver {
                 // `config_setting` configures its `constraint_values` (`NoConfigTransition`
                 // prerequisites): they are dependency edges of the configured target.
                 if let Some(AttrValue::LabelList(cvs)) = r.attr_or_default("constraint_values") {
-                    if let Some(owner) = self.stack.lock().unwrap().last().cloned() {
+                    if let Some(owner) = self.stack.lock().unwrap().last().copied() {
                         let mut e = self.edges.lock().unwrap();
                         let v = e.entry(owner).or_default();
                         for l in cvs {
@@ -3163,7 +3163,7 @@ impl TargetResolver {
         };
         // Keyed by the configured target under analysis (the top of the stack), so nested
         // analyses of the same label in another configuration keep their own warnings.
-        let Some(owner) = self.stack.lock().unwrap().last().cloned() else {
+        let Some(owner) = self.stack.lock().unwrap().last().copied() else {
             return;
         };
         let mut edge_warnings = self.edge_warnings.lock().unwrap();
@@ -3312,7 +3312,7 @@ impl DepResolver for TargetResolver {
             lookup_keys
                 .entry(key(&ct.label, &ct.configuration))
                 .or_default()
-                .push(k.clone());
+                .push(*k);
         }
         let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut visited: std::collections::HashSet<NodeKey> = std::collections::HashSet::new();
@@ -3320,7 +3320,7 @@ impl DepResolver for TargetResolver {
         let mut work = vec![(label.clone(), cfg.clone(), false)];
         while let Some((l, c, inherited)) = work.pop() {
             let k = key(&l, &c);
-            if !visited.insert(k.clone()) {
+            if !visited.insert(k) {
                 continue;
             }
             let mut keys = lookup_keys.get(&k).cloned().unwrap_or_default();
@@ -3383,7 +3383,7 @@ impl DepResolver for TargetResolver {
         // key at the top of the analysis stack. Incoming rule-level transitions change the
         // configuration after that key was recorded, so `cfg` may not match it; an entry under
         // `cfg` could then belong to another (possibly unfinished) analysis of the same label.
-        let top = self.stack.lock().unwrap().last().cloned();
+        let top = self.stack.lock().unwrap().last().copied();
         let top_cfg = self.stack_cfg.lock().unwrap().last().cloned();
         // Only a transitioned configuration (differing from the one the stack entry was pushed
         // with) needs the stack lookup; otherwise `cfg` is the recorded key.
@@ -3637,7 +3637,7 @@ impl DepResolver for TargetResolver {
     ) -> Result<(), String> {
         let (stack_owner, stack_depth) = {
             let st = self.stack.lock().unwrap();
-            (st.last().cloned(), st.len())
+            (st.last().copied(), st.len())
         };
         // `RuleContext.Builder.forAspect()`: edges requested by an aspect never warn about
         // deprecation (the base target already did).
@@ -3645,7 +3645,7 @@ impl DepResolver for TargetResolver {
         if let Some(owner) = stack_owner {
             {
                 let mut e = self.edges.lock().unwrap();
-                let v = e.entry(owner.clone()).or_default();
+                let v = e.entry(owner).or_default();
                 v.push_unique(
                     &dep.label,
                     (dep.label.clone(), dep.configuration.clone()),
@@ -3659,7 +3659,7 @@ impl DepResolver for TargetResolver {
             for_aspect = in_aspect;
             if !in_aspect && !attr.starts_with('[') && !attr.starts_with('$') {
                 let mut pe = self.prerequisite_edges.lock().unwrap();
-                let v = pe.entry(owner.clone()).or_default();
+                let v = pe.entry(owner).or_default();
                 v.push_unique(
                     &dep.label,
                     (dep.label.clone(), dep.configuration.clone()),
