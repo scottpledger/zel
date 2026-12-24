@@ -1182,11 +1182,16 @@ impl Rt {
                     let mut old = None;
                     if shared.exists() {
                         let aside = ib.join(format!("embedded_tools.old-{}", unique()));
-                        if let Err(e) = std::fs::rename(&shared, &aside) {
-                            let _ = remove_any(&tmp);
-                            return Err(format!("cannot replace {}: {e}", shared.display()));
+                        match std::fs::rename(&shared, &aside) {
+                            Ok(()) => old = Some(aside),
+                            // Another server moved it aside first: go on to publish, which
+                            // accepts whatever fresh tree it put there.
+                            Err(_) if !shared.exists() => {}
+                            Err(e) => {
+                                let _ = remove_any(&tmp);
+                                return Err(format!("cannot replace {}: {e}", shared.display()));
+                            }
                         }
-                        old = Some(aside);
                     }
                     if let Err(e) = std::fs::rename(&tmp, &shared) {
                         let _ = remove_any(&tmp);
