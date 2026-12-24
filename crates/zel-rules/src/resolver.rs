@@ -3014,6 +3014,10 @@ impl DepResolver for TargetResolver {
         Some(seen.len())
     }
 
+    fn root_module_repo_name(&self) -> Option<String> {
+        self.loader.config().lookup.resolver.root_module_repo_name()
+    }
+
     fn repo_mapping_entries(&self, repo: &str) -> Vec<(String, String)> {
         let owner = if repo.is_empty() {
             zel_cmdline::RepositoryName::main()
@@ -3593,7 +3597,10 @@ impl DepResolver for TargetResolver {
         if dep_is_testonly
             && output_file_testonly_enabled
             && !consumer.testonly
-            && consumer.rule_class != "alias"
+            && !matches!(
+                consumer.rule_class.as_str(),
+                "alias" | "label_flag" | "label_setting"
+            )
         {
             let head = if attr.starts_with('$') {
                 let loc = consumer

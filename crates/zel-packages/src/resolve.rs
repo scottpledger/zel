@@ -279,19 +279,33 @@ pub fn parsing_error_message(message: &str, original_pattern: Option<&str>) -> S
     }
 }
 
+/// Why a target pattern's directory prefix is rejected (`TargetPatternResolverUtil.getPathFragment`).
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum PathPrefixError {
+    #[error("up-level references are not permitted: '{0}'")]
+    UpLevelReference(String),
+    #[error("'{0}' is not a valid package name")]
+    InvalidPackageName(String),
+}
+
+impl From<PathPrefixError> for String {
+    fn from(e: PathPrefixError) -> String {
+        e.to_string()
+    }
+}
+
 /// `TargetPatternResolverUtil.getPathFragment`.
-pub fn path_fragment(path_prefix: &str) -> Result<PathFragment, String> {
+pub fn path_fragment(path_prefix: &str) -> Result<PathFragment, PathPrefixError> {
     let directory = PathFragment::create(path_prefix);
     if directory.contains_uplevel_references() {
-        return Err(format!(
-            "up-level references are not permitted: '{}'",
-            directory.path_string()
+        return Err(PathPrefixError::UpLevelReference(
+            directory.path_string().to_string(),
         ));
     }
     if !path_prefix.is_empty()
         && zel_cmdline::validator::validate_package_name(path_prefix).is_err()
     {
-        return Err(format!("'{path_prefix}' is not a valid package name"));
+        return Err(PathPrefixError::InvalidPackageName(path_prefix.to_string()));
     }
     Ok(directory)
 }
@@ -1320,5 +1334,23 @@ impl PatternResolver {
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod path_prefix_error_tests {
+    use super::*;
+
+    #[test]
+    fn path_prefix_error_messages_are_unchanged() {
+        assert_eq!(
+            path_fragment("a/../..").unwrap_err().to_string(),
+            "up-level references are not permitted: '..'"
+        );
+        assert_eq!(
+            path_fragment("a b:c").unwrap_err().to_string(),
+            "'a b:c' is not a valid package name"
+        );
+        assert_eq!(path_fragment("").unwrap().path_string(), "");
     }
 }

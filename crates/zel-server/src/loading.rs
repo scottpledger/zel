@@ -65,6 +65,10 @@ impl RepoResolver for SlotRepoResolver {
         self.slot.get()?.module_name_and_version(repo)
     }
 
+    fn root_module_repo_name(&self) -> Option<String> {
+        self.slot.get()?.root_module_repo_name()
+    }
+
     fn autoload_module_repo(&self, module_name: &str, repo_name: &str) -> Option<RepositoryName> {
         if let Some(r) = self.slot.get() {
             return r.autoload_module_repo(module_name, repo_name);

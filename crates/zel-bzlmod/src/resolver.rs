@@ -78,6 +78,10 @@ impl RepoResolver for BzlmodRepoResolver {
         self.rt.module_name_and_version_of(repo.name())
     }
 
+    fn root_module_repo_name(&self) -> Option<String> {
+        self.rt.root_module_repo_name()
+    }
+
     fn autoload_module_repo(&self, module_name: &str, repo_name: &str) -> Option<RepositoryName> {
         autoload_module_repo_for_resolution(self, &self.rt.resolution, module_name, repo_name)
     }
@@ -316,6 +320,13 @@ impl RepoResolver for LazyBzlmodResolver {
             return None;
         }
         self.session()?.rt.module_name_and_version_of(repo.name())
+    }
+
+    fn root_module_repo_name(&self) -> Option<String> {
+        if !self.cfg.workspace.join("MODULE.bazel").exists() {
+            return None;
+        }
+        self.session()?.rt.root_module_repo_name()
     }
 
     fn autoload_module_repo(&self, module_name: &str, repo_name: &str) -> Option<RepositoryName> {
@@ -1090,6 +1101,8 @@ mod tests {
                 r.module_name_and_version(&RepositoryName::main()),
                 Some(("root".to_string(), "1.0".to_string()))
             );
+            // The root module's `repo_name` defaults to its name.
+            assert_eq!(r.root_module_repo_name(), Some("root".to_string()));
         }
     }
 }

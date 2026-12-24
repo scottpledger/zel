@@ -1341,6 +1341,8 @@ fn streamed_test_output_emits_live_chunks_before_child_exits_and_posts_progress(
                 cache_results: false,
                 exclusive: false,
                 xml_generator: None,
+                rule_class: String::new(),
+                execution_platform: None,
                 streamed_out: Some(Arc::new(move |chunk: &[u8]| {
                     live_buf_sink.lock().unwrap().extend_from_slice(chunk);
                 })),
@@ -1472,6 +1474,8 @@ fn streamed_test_output_emits_full_trailers_after_setup_line_cleaning() {
         cache_results: false,
         exclusive: false,
         xml_generator: None,
+        rule_class: String::new(),
+        execution_platform: None,
         streamed_out: Some(Arc::new(move |chunk: &[u8]| {
             streamed1_sink.lock().unwrap().extend_from_slice(chunk);
         })),
@@ -1505,6 +1509,8 @@ fn streamed_test_output_emits_full_trailers_after_setup_line_cleaning() {
         cache_results: false,
         exclusive: false,
         xml_generator: None,
+        rule_class: String::new(),
+        execution_platform: None,
         streamed_out: Some(Arc::new(move |chunk: &[u8]| {
             streamed2_sink.lock().unwrap().extend_from_slice(chunk);
         })),
@@ -1595,6 +1601,8 @@ fn shards_of_one_test_run_concurrently() {
         cache_results: false,
         exclusive: false,
         xml_generator: None,
+        rule_class: String::new(),
+        execution_platform: None,
         streamed_out: None,
     };
     let res = run_test_in(&spec, Some(&te)).unwrap();
@@ -1688,6 +1696,8 @@ exit 0
         cache_results: false,
         exclusive: false,
         xml_generator: Some(gen),
+        rule_class: String::new(),
+        execution_platform: None,
         streamed_out: None,
     };
     let res = run_test_in(&spec, Some(&te)).unwrap();
@@ -1902,6 +1912,8 @@ fn sandboxed_flaky_retry_cleans_failed_attempt_extras() {
         cache_results: false,
         exclusive: false,
         xml_generator: None,
+        rule_class: String::new(),
+        execution_platform: None,
         streamed_out: None,
     };
     let res = run_test_in(&spec, Some(&te)).unwrap();
