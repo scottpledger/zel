@@ -10,6 +10,7 @@
 //! at a time, never while calling analysis or loader code.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use zel_cmdline::PackageIdentifier;
 
@@ -77,6 +78,15 @@ impl TargetResolver {
             || c.execution_platform_patterns.iter().any(|p| covers(p))
     }
 
+    /// Whether any configured target of package `id` is cached.
+    fn has_cached_nodes_in(&self, id: &PackageIdentifier) -> bool {
+        self.cache
+            .lock()
+            .unwrap()
+            .values()
+            .any(|ct| ct.label.package_identifier() == id)
+    }
+
     /// Forgets `pkgs` and every configured target depending on one of their targets. Returns
     /// `None` (leaving the resolver untouched) when that cannot be done soundly, in which case
     /// the caller must drop the whole resolver.
@@ -106,21 +116,33 @@ impl TargetResolver {
         for id in candidates {
             let old = self.packages.lock().unwrap().get(id).cloned();
             let new = self.loader.load_package(id);
+            // Load-order dependent messages (`print()` output is recorded only for the first
+            // importer of a `.bzl`) are not part of the analyzed contents.
+            let same = |old: &Arc<zel_packages::Package>, new: &zel_packages::Package| {
+                let mut new = new.clone();
+                new.events.clone_from(&old.events);
+                **old == new
+            };
             match (&old, &new) {
-                (Some(old), Ok(new)) if **old == *new => {
+                (Some(old), Ok(new)) if same(old, new) => {
                     unchanged += 1;
                     continue;
                 }
                 (Some(old), _) if consumed_implicitly(old) => return None,
                 (Some(_), Err(_)) => return None,
                 (_, Ok(new)) if consumed_implicitly(new) => return None,
-                (None, Err(_)) => continue,
                 _ => {}
             }
-            // The old contents of a package this resolver never analyzed are unknown; it may
-            // have been read only while expanding registered toolchain/platform patterns.
-            if old.is_none() && self.registration_may_cover(id) {
-                return None;
+            if old.is_none() {
+                // The old contents of a package this resolver never analyzed are unknown; it may
+                // have been read only while expanding registered toolchain/platform patterns.
+                if self.registration_may_cover(id) {
+                    return None;
+                }
+                // A directory that is not a package (and was never analyzed) has nothing cached.
+                if new.is_err() && !self.has_cached_nodes_in(id) {
+                    continue;
+                }
             }
             pkgs.insert(id.clone());
         }
