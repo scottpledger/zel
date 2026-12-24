@@ -1391,64 +1391,64 @@ fn describe_command(
 type DigestKey = (DigestFunction, String);
 type DigestEntry = (u64, u64, u64, u64, Vec<u8>);
 
-/// Bounded approximation of Bazel's Caffeine LRU digest cache: two generations, `young` and
-/// `old`. Inserts go to `young`; once `young` holds half the capacity it becomes `old` and the
-/// previous `old` is dropped. A hit in `old` is promoted back into `young`, so recently used
-/// entries survive while cold ones are evicted. The total never exceeds the capacity.
+/// Digests of files whose metadata is unchanged, kept for the working set of the last builds.
+///
+/// Bazel keeps each file's digest with its metadata in the Skyframe graph, validated once per
+/// build by a stat and shared by every action that uses the file; only digests of files it
+/// reads outside the graph go through a size-limited (`--cache_computed_file_digests`) cache.
+/// Zel mirrors that with two generations: `current` holds every digest used since the build
+/// started, `previous` those of the build before. A lookup in `previous` promotes the entry,
+/// and `begin_build` drops what the last build did not use. The capacity only bounds how many
+/// *unused* entries survive (none), so a build touching more files than the capacity keeps
+/// its digests instead of evicting them in a cycle.
 #[derive(Default)]
 struct DigestCache {
-    young: std::collections::HashMap<DigestKey, DigestEntry>,
-    old: std::collections::HashMap<DigestKey, DigestEntry>,
+    current: std::collections::HashMap<DigestKey, DigestEntry>,
+    previous: std::collections::HashMap<DigestKey, DigestEntry>,
 }
 
 impl DigestCache {
-    fn get(&mut self, key: &DigestKey, capacity: usize) -> Option<&DigestEntry> {
-        if !self.young.contains_key(key) {
-            let e = self.old.remove(key)?;
-            self.insert(key.clone(), e, capacity);
+    fn get(&mut self, key: &DigestKey) -> Option<&DigestEntry> {
+        if !self.current.contains_key(key) {
+            let e = self.previous.remove(key)?;
+            self.current.insert(key.clone(), e);
         }
-        self.young.get(key)
+        self.current.get(key)
     }
 
-    fn insert(&mut self, key: DigestKey, entry: DigestEntry, capacity: usize) {
-        let half = (capacity / 2).max(1);
-        self.old.remove(&key);
-        if !self.young.contains_key(&key) && self.young.len() >= half {
-            self.old = std::mem::take(&mut self.young);
-        }
-        self.young.insert(key, entry);
-        // Capacity may have been lowered since entries were added.
-        if self.young.len() + self.old.len() > capacity {
-            self.old.clear();
-            if self.young.len() > capacity {
-                self.young.clear();
-            }
-        }
+    fn insert(&mut self, key: DigestKey, entry: DigestEntry) {
+        self.previous.remove(&key);
+        self.current.insert(key, entry);
     }
 
-    /// Enforces a lowered capacity immediately.
-    fn shrink(&mut self, capacity: usize) {
-        if self.young.len() + self.old.len() > capacity {
-            self.old.clear();
+    /// Starts a build: digests the previous build did not use are dropped.
+    fn begin_build(&mut self) {
+        // A start without any digest used since the previous one (execution set up twice, or a
+        // command that never reached the file cache) must not discard the last real build.
+        if self.current.is_empty() {
+            return;
         }
-        if self.young.len() > capacity {
-            self.young.clear();
-        }
+        self.previous = std::mem::take(&mut self.current);
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.current.len() + self.previous.len()
     }
 
     fn clear(&mut self) {
-        self.young.clear();
-        self.old.clear();
+        self.current.clear();
+        self.previous.clear();
     }
 
     fn remove(&mut self, key: &DigestKey) {
-        self.young.remove(key);
-        self.old.remove(key);
+        self.current.remove(key);
+        self.previous.remove(key);
     }
 
     fn retain(&mut self, mut f: impl FnMut(&DigestKey) -> bool) {
-        self.young.retain(|k, _| f(k));
-        self.old.retain(|k, _| f(k));
+        self.current.retain(|k, _| f(k));
+        self.previous.retain(|k, _| f(k));
     }
 }
 
@@ -1467,8 +1467,14 @@ pub fn set_computed_digest_cache_capacity(max_entries: usize) {
     COMPUTED_DIGEST_CACHE_CAPACITY.store(max_entries, std::sync::atomic::Ordering::Relaxed);
     if max_entries == 0 {
         clear_computed_digests();
-    } else if let Ok(mut w) = COMPUTED_DIGEST_CACHE.write() {
-        w.shrink(max_entries);
+    }
+}
+
+/// Marks the start of a build for the computed digest cache: digests that the previous build did
+/// not use are released.
+pub fn begin_computed_digest_cache_build() {
+    if let Ok(mut w) = COMPUTED_DIGEST_CACHE.write() {
+        w.begin_build();
     }
 }
 
@@ -1537,7 +1543,7 @@ pub(crate) fn cached_file_digest_bytes(
         // A write lock is needed because a hit refreshes the entry's recency.
         if let Ok(mut r) = COMPUTED_DIGEST_CACHE.write() {
             if let Some((nid, sz, mt, ct, cached)) =
-                r.get(&(digest, path.path_string().to_string()), max_entries)
+                r.get(&(digest, path.path_string().to_string()))
             {
                 if *nid == st.node_id
                     && *sz == st.size
@@ -1562,7 +1568,6 @@ pub(crate) fn cached_file_digest_bytes(
                     st.last_change_time_ms,
                     sum.clone(),
                 ),
-                max_entries,
             );
         }
     }
@@ -5843,42 +5848,60 @@ mod tests {
     }
 
     #[test]
-    fn digest_cache_evicts_oldest_and_never_exceeds_capacity() {
+    fn digest_cache_keeps_the_whole_working_set_of_a_build() {
         let mut c = DigestCache::default();
         let key = |i: u64| (DigestFunction::Sha256, format!("f{i}"));
-        for i in 0..100 {
-            c.insert(key(i), digest_entry(i), 10);
-            assert!(c.young.len() + c.old.len() <= 10);
+        // Far more files than any LRU capacity: all of them are served within the build and
+        // survive into the next one while they are used.
+        for i in 0..1000 {
+            c.insert(key(i), digest_entry(i));
         }
-        // Newest entries are retained (inserting keeps working past the limit) and old ones go.
-        assert!(c.get(&key(99), 10).is_some());
-        assert!(c.get(&key(0), 10).is_none());
+        c.begin_build();
+        for round in 0..3 {
+            for i in 0..1000 {
+                assert!(c.get(&key(i)).is_some(), "f{i} evicted in round {round}");
+            }
+            c.begin_build();
+        }
     }
 
     #[test]
-    fn digest_cache_odd_capacity_keeps_full_capacity_and_shrink_applies() {
+    fn digest_cache_drops_files_a_whole_build_did_not_use() {
         let mut c = DigestCache::default();
         let key = |i: u64| (DigestFunction::Sha256, format!("f{i}"));
-        for i in 0..7 {
-            c.insert(key(i), digest_entry(i), 7);
-        }
-        assert!(c.young.len() + c.old.len() >= 4);
-        c.shrink(2);
-        assert!(c.young.len() + c.old.len() <= 2);
+        c.insert(key(0), digest_entry(0));
+        c.insert(key(1), digest_entry(1));
+        c.begin_build();
+        assert!(c.get(&key(0)).is_some());
+        c.begin_build();
+        assert!(c.get(&key(0)).is_some());
+        assert!(c.get(&key(1)).is_none());
+        assert_eq!(c.len(), 1);
     }
 
     #[test]
-    fn digest_cache_hit_refreshes_recency() {
+    fn digest_cache_repeated_build_start_keeps_the_last_working_set() {
         let mut c = DigestCache::default();
         let key = |i: u64| (DigestFunction::Sha256, format!("f{i}"));
-        for i in 0..10 {
-            c.insert(key(i), digest_entry(i), 10);
-        }
-        // Keep touching f0 while inserting many others; it must survive.
-        for i in 10..40 {
-            assert!(c.get(&key(0), 10).is_some(), "f0 evicted at {i}");
-            c.insert(key(i), digest_entry(i), 10);
-        }
+        c.insert(key(0), digest_entry(0));
+        c.begin_build();
+        c.begin_build();
+        c.begin_build();
+        assert!(c.get(&key(0)).is_some());
+    }
+
+    #[test]
+    fn digest_cache_remove_and_retain_cover_both_generations() {
+        let mut c = DigestCache::default();
+        let key = |i: u64| (DigestFunction::Sha256, format!("f{i}"));
+        c.insert(key(0), digest_entry(0));
+        c.begin_build();
+        c.insert(key(1), digest_entry(1));
+        c.remove(&key(0));
+        assert!(c.get(&key(0)).is_none());
+        c.begin_build();
+        c.retain(|(_, p)| p != "f1");
+        assert!(c.get(&key(1)).is_none());
     }
 
     #[test]

@@ -113,6 +113,11 @@ fn builtin_function_repr(name: &str) -> String {
         }
     }
     if let Some((recv, method)) = h.split_once('.') {
+        // A native rule (`native.filegroup`) prints as Bazel's `<built-in rule NAME>`;
+        // rules_cc/with_cfg.bzl-style code dispatches on that prefix.
+        if recv == "rule" {
+            return format!("<built-in rule {method}>");
+        }
         return format!("<built-in method {method} of {recv} value>");
     }
     format!("<built-in function {h}>")
@@ -1275,6 +1280,18 @@ impl fmt::Display for Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_rule_repr_matches_bazel() {
+        assert_eq!(
+            Value::BuiltinFunction("host:rule.filegroup".into()).repr(),
+            "<built-in rule filegroup>"
+        );
+        assert_eq!(
+            Value::BuiltinFunction("host:ctx.path".into()).repr(),
+            "<built-in method path of ctx value>"
+        );
+    }
 
     #[test]
     fn freeze_cyclic_containers_without_deadlock_or_overflow() {
