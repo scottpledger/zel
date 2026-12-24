@@ -814,6 +814,13 @@ impl PackageLoader {
         caches
             .bzl_epoch
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        // A builtins failure of an earlier loader is retried by this one.
+        if builtins_materialize_error.is_none() {
+            let mut st = caches.builtin_toplevels.lock().unwrap();
+            if matches!(&*st, BuiltinToplevels::Failed(_)) {
+                *st = BuiltinToplevels::Unloaded;
+            }
+        }
         // `print()` output is reported by the first importer within a loader, as a fresh loader
         // would do for a module it evaluates itself.
         for module in caches.bzl_cache.lock().unwrap().values().flatten() {
@@ -893,6 +900,7 @@ impl PackageLoader {
     pub fn invalidate_bzl_cache(&self) {
         self.caches.bzl_cache.lock().unwrap().clear();
         self.caches.bzl_validated.lock().unwrap().clear();
+        self.caches.closure_memo.lock().unwrap().clear();
     }
 
     /// Starts a new validation epoch: cached `.bzl` modules are re-checked against the file
@@ -2172,7 +2180,9 @@ impl PackageLoader {
                     return r;
                 }
             }
-            if self.bzl_entry_fresh(&r) && self.bzl_locations_valid(label, &r) {
+            // Cached errors do not record the loads they got to, so they are only trusted within
+            // the epoch that produced them.
+            if r.is_ok() && self.bzl_entry_fresh(&r) && self.bzl_locations_valid(label, &r) {
                 self.caches.bzl_validated.lock().unwrap().insert(key, epoch);
                 return r;
             }
@@ -2207,6 +2217,8 @@ impl PackageLoader {
             .unwrap()
             .insert(key.clone(), result.clone());
         self.caches.bzl_validated.lock().unwrap().insert(key, epoch);
+        // Closure results of other modules may name the module that was just replaced.
+        self.caches.closure_memo.lock().unwrap().clear();
         result
     }
 
@@ -2272,8 +2284,15 @@ impl PackageLoader {
 
     /// Whether the package of `.bzl` label `l` exists and no subpackage splits the file off.
     fn check_bzl_location(&self, l: &Label) -> bool {
-        if self.cfg.bzl_override.is_some()
-            || l.package_identifier().repository().name() == "_builtins"
+        if l.package_identifier().repository().name() == "_builtins" {
+            return true;
+        }
+        // Files the override serves itself do not live in a package on disk.
+        if self
+            .cfg
+            .bzl_override
+            .as_ref()
+            .is_some_and(|h| h(l).is_some())
         {
             return true;
         }
@@ -2435,7 +2454,10 @@ impl PackageLoader {
             return;
         }
         if let Some(e) = &self.builtins_materialize_error {
-            *self.caches.builtin_toplevels.lock().unwrap() = BuiltinToplevels::Failed(e.clone());
+            let mut st = self.caches.builtin_toplevels.lock().unwrap();
+            if !matches!(&*st, BuiltinToplevels::Ready(_)) {
+                *st = BuiltinToplevels::Failed(e.clone());
+            }
             return;
         }
         {
