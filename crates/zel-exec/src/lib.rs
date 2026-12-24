@@ -5264,10 +5264,12 @@ fn execute_action_inner(
                     ));
                 }
             }
-        } else if !pending
-            && !out_art.is_unresolved_symlink
-            && matches!(action, ActionAnalysisMetadata::SpawnAction { .. })
-        {
+        } else if !pending && !out_art.is_unresolved_symlink {
+            // Bazel's `ActionMetadataHandler` makes every regular-file action output read-only and
+            // executable (`0555`, or `0755` with `--experimental_writable_outputs`) once its
+            // metadata is read, whatever kind of action produced it. Write, template-expansion and
+            // copy actions therefore end up with the same mode as spawn outputs, which is part of a
+            // file's entry in a remote action's input tree and so of the action cache key.
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
@@ -5927,7 +5929,7 @@ mod tests {
     }
 
     #[test]
-    fn file_write_preserves_raw_bytes_and_ors_executable_bits() {
+    fn file_write_preserves_raw_bytes_and_makes_outputs_read_only_executable() {
         let d = std::env::temp_dir().join(format!("zel-fw-raw-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
@@ -5959,7 +5961,8 @@ mod tests {
             raw
         );
 
-        // Make-executable ORs 0111 onto existing mode (preserving group-write / umask bits).
+        // The action ORs 0111 onto the written file's mode, and the post-action step then makes
+        // every regular-file output read-only and executable like Bazel's `ActionMetadataHandler`.
         let exe_art = Artifact::derived(
             "k8-fastbuild",
             PathFragment::create("pkg/script.sh"),
@@ -5983,8 +5986,20 @@ mod tests {
                 .permissions()
                 .mode()
                 & 0o777;
-            assert_ne!(mode & 0o111, 0);
-            assert_eq!(mode & 0o600, 0o600);
+            assert_eq!(mode, 0o555);
+        }
+
+        // Non-executable write outputs get the same mode (this is what Bazel's execroot has for
+        // params, json and other generated files, and it is part of the remote input tree).
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(d.join(out_art.exec_path.path_string()))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o555);
         }
     }
 
