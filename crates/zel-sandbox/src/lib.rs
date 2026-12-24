@@ -34,6 +34,7 @@ use std::time::Duration;
 use zel_proto::worker_protocol::{Input as WorkerInput, WorkRequest, WorkResponse};
 use zel_util::spawn_status::SpawnFailureStatus;
 use zel_util::{Clock, JavaClock};
+use zel_vfs::typed_paths::ExecPath;
 use zel_vfs::{FileSystem, PathFragment};
 
 pub use process_wrapper::ResourceUsage;
@@ -895,10 +896,10 @@ pub struct Spawn {
     pub argv: Vec<String>,
     pub env: BTreeMap<String, String>,
     pub inputs: Vec<PathFragment>,
-    pub outputs: Vec<PathFragment>,
+    pub outputs: Vec<ExecPath>,
     /// The subset of `outputs` that are directories (tree artifacts): created before the spawn
     /// runs (an empty directory is a valid tree) like `SandboxOutputs.dirs()`.
-    pub output_dirs: Vec<PathFragment>,
+    pub output_dirs: Vec<ExecPath>,
     pub execution_info: BTreeMap<String, String>,
     /// `--local_sigkill_grace_seconds`; `None` = Bazel's default of 15s.
     pub kill_delay: Option<Duration>,
@@ -908,7 +909,7 @@ pub struct Spawn {
     /// Outputs that may legitimately be absent after a successful run
     /// (`Spawn.isMandatoryOutput` is false: e.g. the jar of a `JavaCompileAction` attempt with a
     /// reduced classpath that asked for the full-classpath fallback).
-    pub optional_outputs: Vec<PathFragment>,
+    pub optional_outputs: Vec<ExecPath>,
     /// Path mapper applied to inputs/outputs (`Spawn.getPathMapper`).
     pub path_mapper: PathMapper,
     /// Virtual inputs (`VirtualActionInput`, e.g. embedded `BinTools`) materialized lazily.
@@ -936,7 +937,7 @@ pub struct Spawn {
 
 impl Spawn {
     /// Declared outputs that must exist after a successful run.
-    pub fn mandatory_outputs(&self) -> impl Iterator<Item = &PathFragment> {
+    pub fn mandatory_outputs(&self) -> impl Iterator<Item = &ExecPath> {
         self.outputs
             .iter()
             .filter(move |o| !self.optional_outputs.contains(o))
@@ -1624,7 +1625,10 @@ mod tests {
             argv: vec!["/bin/sh".into(), "-c".into(), script.into()],
             env: BTreeMap::new(),
             inputs: inputs.iter().map(|s| PathFragment::create(s)).collect(),
-            outputs: outputs.iter().map(|s| PathFragment::create(s)).collect(),
+            outputs: outputs
+                .iter()
+                .map(|s| ExecPath::from_fragment(PathFragment::create(s)))
+                .collect(),
             execution_info: BTreeMap::new(),
             ..Default::default()
         }
@@ -1746,7 +1750,7 @@ mod tests {
             mnemonic: "Gen".into(),
             owner_label: "//:x".into(),
             argv: vec!["tools/run.sh".into()],
-            outputs: vec![PathFragment::create("out.txt")],
+            outputs: vec![ExecPath::from_fragment(PathFragment::create("out.txt"))],
             virtual_inputs: vec![VirtualInput::Bytes {
                 exec_path: PathFragment::create("_bin/helper"),
                 content: b"#!/bin/sh\necho ok\n".to_vec(),
