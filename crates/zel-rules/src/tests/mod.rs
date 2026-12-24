@@ -10643,8 +10643,12 @@ fn analysis_scaling_benchmark() {
         r.package(id.package_identifier()).unwrap();
     }
     eprintln!("BENCH loaded {PACKAGES} packages in {:?}", t.elapsed());
+    let cpu0 = zel_util::phase_timing::process_cpu_time();
     let t = std::time::Instant::now();
     r.analyze(&label, &cfg).unwrap();
+    let cpu = zel_util::phase_timing::process_cpu_time()
+        .zip(cpu0)
+        .map(|(a, b)| a.saturating_sub(b));
     eprintln!(
         "BENCH analyzed {} targets in {:?} (ZEL_SPECULATIVE_ANALYSIS={:?})",
         r.analyzed_count(),
@@ -10654,7 +10658,7 @@ fn analysis_scaling_benchmark() {
     if zel_util::phase_timing::enabled() {
         eprintln!(
             "{}",
-            zel_util::phase_timing::render(&zel_util::phase_timing::take(), t.elapsed())
+            zel_util::phase_timing::render(&zel_util::phase_timing::take(), t.elapsed(), cpu)
         );
     }
 }
