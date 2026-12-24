@@ -2396,15 +2396,26 @@ struct AgentKey {
     connect_timeout: Duration,
     io_timeout: Duration,
     global_timeout: Option<Duration>,
-    tls: usize,
 }
 
-static SHARED_AGENTS: std::sync::LazyLock<
-    std::sync::Mutex<std::collections::HashMap<AgentKey, ureq::Agent>>,
-> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+/// The TLS configuration of one registry context plus the HTTP agents built on it. The agents
+/// live and die with the trust roots they were built from, so keep-alive connections are shared
+/// within a resolution but never across contexts with different roots.
+#[derive(Default)]
+pub struct TlsCache {
+    tls: OnceLock<ureq::tls::TlsConfig>,
+    agents: std::sync::Mutex<std::collections::HashMap<AgentKey, ureq::Agent>>,
+}
+
+impl TlsCache {
+    #[cfg(test)]
+    pub(crate) fn is_initialized(&self) -> bool {
+        self.tls.get().is_some()
+    }
+}
 
 struct UreqTlsOptions<'a> {
-    cache: Option<&'a OnceLock<ureq::tls::TlsConfig>>,
+    cache: Option<&'a TlsCache>,
     #[cfg(test)]
     extra_root_certs: Option<&'a [Vec<u8>]>,
 }
@@ -2451,6 +2462,7 @@ fn native_ureq_single_hop(
     let tls_cache = tls.cache;
     let tls_config = match tls_cache {
         Some(cache) => cache
+            .tls
             .get_or_init(|| {
                 build_ureq_tls_config(
                     #[cfg(test)]
@@ -2495,9 +2507,8 @@ fn native_ureq_single_hop(
                 connect_timeout,
                 io_timeout,
                 global_timeout,
-                tls: std::ptr::from_ref(cache) as usize,
             };
-            let mut agents = SHARED_AGENTS.lock().unwrap();
+            let mut agents = cache.agents.lock().unwrap();
             agents
                 .entry(key)
                 .or_insert_with(|| ureq::Agent::new_with_config(cfg.build()))
@@ -2765,7 +2776,7 @@ pub(crate) fn native_http_get_single_hop(
     connect_timeout: Duration,
     io_timeout: Duration,
     global_timeout: Option<Duration>,
-    tls_cache: Option<&OnceLock<ureq::tls::TlsConfig>>,
+    tls_cache: Option<&TlsCache>,
 ) -> Result<SingleHopResponse, FetchError> {
     if url.scheme == "http" {
         let proxy = resolve_http_proxy(&url.host, client_env);
@@ -5438,7 +5449,7 @@ mod tests {
         let (ca_der, server_config) = make_test_https_cert_and_server_cfg();
         let (port, _) = serve_https(5, server_config, |_, _| ok(b"cached"));
         let url = str::parse::<Url>(&format!("https://127.0.0.1:{port}/")).unwrap();
-        let cache = OnceLock::new();
+        let cache = TlsCache::default();
         let response = native_ureq_single_hop(
             &url,
             &[],
@@ -5453,8 +5464,11 @@ mod tests {
         )
         .unwrap();
         assert_eq!(response.body, b"cached");
-        assert!(cache.get().is_none());
-        assert!(cache.set(build_ureq_tls_config(Some(&[ca_der]))).is_ok());
+        assert!(!cache.is_initialized());
+        assert!(cache
+            .tls
+            .set(build_ureq_tls_config(Some(&[ca_der])))
+            .is_ok());
         for _ in 0..2 {
             let response = native_http_get_single_hop(
                 &url,
@@ -5468,7 +5482,7 @@ mod tests {
             .unwrap();
             assert_eq!(response.body, b"cached");
         }
-        let fresh_cache = OnceLock::new();
+        let fresh_cache = TlsCache::default();
         for tls_cache in [Some(&fresh_cache), None] {
             let Err(error) = native_http_get_single_hop(
                 &url,
@@ -5483,7 +5497,7 @@ mod tests {
             };
             assert!(error.msg.contains("TLS error"), "{}", error.msg);
         }
-        assert!(fresh_cache.get().is_some());
+        assert!(fresh_cache.is_initialized());
     }
 
     #[test]

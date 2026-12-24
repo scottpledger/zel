@@ -120,7 +120,7 @@ pub(crate) struct RegistryAuthCtx {
     helpers: Vec<(String, std::path::PathBuf)>,
     client_env: std::collections::BTreeMap<String, String>,
     // Reuse trust roots only within one resolution so later commands reload system trust.
-    tls_config: Option<std::sync::Arc<std::sync::OnceLock<ureq::tls::TlsConfig>>>,
+    tls_config: Option<std::sync::Arc<crate::download::TlsCache>>,
     /// `--http_timeout_scaling` / `--http_connector_retry_max_timeout`.
     tuning: crate::download::DownloadTuning,
 }
@@ -159,7 +159,7 @@ pub(crate) fn push_auth_context(
         *r = RegistryAuthCtx {
             helpers,
             client_env,
-            tls_config: Some(std::sync::Arc::new(std::sync::OnceLock::new())),
+            tls_config: Some(std::sync::Arc::new(crate::download::TlsCache::default())),
             tuning,
         };
         prev
@@ -801,7 +801,10 @@ impl Registry {
     }
 
     fn bazel_registry_json(&self, hashes: &mut FileHashes) -> Result<Option<Json>, String> {
-        if let Some(c) = self.registry_json.lock().unwrap().clone() {
+        // Hold the lock across the fetch so that concurrent lookups (parallel repo-spec prefetch)
+        // share one request, exactly as sequential lookups share the cached result.
+        let mut cached = self.registry_json.lock().unwrap();
+        if let Some(c) = cached.clone() {
             return Ok(c);
         }
         let url = join_url(&self.url, &["bazel_registry.json"]);
@@ -813,7 +816,7 @@ impl Registry {
             ),
             _ => None,
         };
-        *self.registry_json.lock().unwrap() = Some(parsed.clone());
+        *cached = Some(parsed.clone());
         Ok(parsed)
     }
 
