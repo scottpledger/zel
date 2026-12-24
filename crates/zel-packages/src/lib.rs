@@ -139,6 +139,8 @@ impl RuleInstance {
             "aspect_hints",
         ];
         let mut out: Vec<Label> = Vec::new();
+        // First-seen order with O(1) membership: targets can have tens of thousands of deps.
+        let mut seen: std::collections::HashSet<Label> = std::collections::HashSet::new();
         for (name, v) in &self.extra.attr_values {
             if NON_DEPS.contains(&name.as_str()) {
                 continue;
@@ -154,7 +156,7 @@ impl RuleInstance {
                 continue;
             }
             for l in v.labels() {
-                if !out.contains(&l) {
+                if seen.insert(l.clone()) {
                     out.push(l);
                 }
             }
@@ -162,7 +164,7 @@ impl RuleInstance {
         for values in self.extra.computed_defaults.values() {
             for (_, value) in values {
                 for label in value.labels() {
-                    if !out.contains(&label) {
+                    if seen.insert(label.clone()) {
                         out.push(label);
                     }
                 }
