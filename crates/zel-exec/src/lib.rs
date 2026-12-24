@@ -2789,6 +2789,7 @@ fn expand_tree_dir_via_fs(
     dir: &str,
     remote: Option<&RemoteSpawnRunner>,
 ) -> Result<Vec<String>, String> {
+    let _timing = zel_util::phase_timing::span("exec.tree_listing");
     let dir_norm = dir.replace('\\', "/").trim_end_matches('/').to_string();
     let root = execroot.get_relative(&PathFragment::create(&dir_norm));
     let remote_entries = remote
@@ -2897,6 +2898,7 @@ pub(crate) fn execute_action_with_rewind(
         force_rewind,
         implicit_generated_input,
     );
+    let _store_span = zel_util::phase_timing::span("exec.invalidate_store");
     if let Some(store) = opts.output_metadata.as_deref() {
         if !matches!(&result, Ok(o) if o.cache_hit) {
             store.invalidate_all();
@@ -2919,12 +2921,14 @@ fn execute_action_inner(
     let digest = opts.digest;
     let outputs = action.outputs();
     let started = std::time::Instant::now();
+    let deferred_span = zel_util::phase_timing::span("exec.deferred_command_line");
     if let ActionAnalysisMetadata::SpawnAction {
         deferred_command_line: Some(original),
         ..
     } = action
     {
         let remote = opts.runtime.as_ref().and_then(|rt| rt.remote.as_deref());
+        let tree_check_span = zel_util::phase_timing::span("exec.deferred_tree_inputs");
         let missing: Vec<String> = original
             .inputs
             .iter()
@@ -2941,6 +2945,7 @@ fn execute_action_inner(
             })
             .map(|input| input.exec_path.path_string().to_string())
             .collect();
+        drop(tree_check_span);
         if !missing.is_empty() {
             for output in &outputs {
                 delete_path_recursive(fs, &execroot.get_relative(&output.exec_path));
@@ -2978,6 +2983,7 @@ fn execute_action_inner(
                 executor_hostname: None,
             });
         }
+        let expand_span = zel_util::phase_timing::span("exec.deferred_expand");
         let expanded = match original.expand_command_line(&|dir| match (
             opts.output_metadata.as_deref(),
             remote,
@@ -3018,6 +3024,7 @@ fn execute_action_inner(
                 });
             }
         };
+        drop(expand_span);
         let mut outcome = ActionExecutionOutcome::ok(false);
         for lowered in expanded.lower() {
             outcome = execute_action_with(&lowered, execroot, fs, action_cache, reporter, opts)?;
@@ -3027,6 +3034,7 @@ fn execute_action_inner(
         }
         return Ok(outcome);
     }
+    drop(deferred_span);
     let ac_check = zel_util::phase_timing::span("exec.cache_check");
     let abs = |p: &PathFragment| execroot.get_relative(p);
 
