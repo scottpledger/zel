@@ -560,8 +560,26 @@ impl WorkerBudget {
         }
     }
 
-    pub(crate) fn release(&self, n: usize) {
-        self.0.fetch_add(n, std::sync::atomic::Ordering::SeqCst);
+    /// Like [`Self::acquire_up_to`], but the slots return to the budget when the grant drops,
+    /// including during a panic unwind.
+    pub(crate) fn grant_up_to(&self, want: usize) -> WorkerGrant<'_> {
+        WorkerGrant {
+            budget: self,
+            helpers: self.acquire_up_to(want),
+        }
+    }
+}
+
+pub(crate) struct WorkerGrant<'a> {
+    budget: &'a WorkerBudget,
+    pub(crate) helpers: usize,
+}
+
+impl Drop for WorkerGrant<'_> {
+    fn drop(&mut self) {
+        self.budget
+            .0
+            .fetch_add(self.helpers, std::sync::atomic::Ordering::SeqCst);
     }
 }
 
@@ -575,11 +593,12 @@ pub fn run_transfers<T: Sync, R: Send>(
     limit: usize,
     f: impl Fn(&T) -> Result<R> + Sync,
 ) -> Result<Vec<R>> {
-    let helpers = if items.len() <= 1 || limit <= 1 {
+    let grant = TRANSFER_BUDGET.grant_up_to(if items.len() <= 1 || limit <= 1 {
         0
     } else {
-        TRANSFER_BUDGET.acquire_up_to(limit.min(items.len()) - 1)
-    };
+        limit.min(items.len()) - 1
+    });
+    let helpers = grant.helpers;
     let next = std::sync::atomic::AtomicUsize::new(0);
     let results: Mutex<Vec<Option<Result<R>>>> =
         Mutex::new((0..items.len()).map(|_| None).collect());
@@ -598,7 +617,7 @@ pub fn run_transfers<T: Sync, R: Send>(
         }
         work();
     });
-    TRANSFER_BUDGET.release(helpers);
+    drop(grant);
     let mut out = Vec::with_capacity(items.len());
     let mut errors = Vec::new();
     for r in results.into_inner().unwrap() {

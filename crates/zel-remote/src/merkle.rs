@@ -181,7 +181,8 @@ impl MerkleTreeComputer {
                 std::thread::available_parallelism().map_or(1, std::num::NonZero::get),
             )
         });
-        let helpers = budget.acquire_up_to(files.len() - 1);
+        let grant = budget.grant_up_to(files.len() - 1);
+        let helpers = grant.helpers;
         if helpers == 0 {
             return;
         }
@@ -197,7 +198,6 @@ impl MerkleTreeComputer {
             }
             work();
         });
-        budget.release(helpers);
     }
 
     pub fn build(&self, inputs: &[MerkleInput]) -> io::Result<MerkleTree> {
