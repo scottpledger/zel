@@ -501,6 +501,13 @@ impl PackageCache for SkyframePackageCache {
             threads: self.exec.package_load_threads.load(Ordering::SeqCst),
             cancel: None,
         };
+        {
+            // A fresh evaluation supersedes any failure remembered from an earlier prefetch.
+            let mut kept = self.prefetched_fetch_failures.lock().unwrap();
+            for id in ids {
+                kept.remove(id);
+            }
+        }
         let res = self.exec.evaluator.evaluate_with(&keys, &opts);
         for (id, key) in ids.iter().zip(&keys) {
             // Same rule as `load`: fetch failures depend on state outside the recording FS.
