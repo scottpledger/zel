@@ -10645,6 +10645,12 @@ fn analysis_scaling_benchmark() {
         t.elapsed(),
         std::env::var("ZEL_SPECULATIVE_ANALYSIS").ok()
     );
+    if zel_util::phase_timing::enabled() {
+        eprintln!(
+            "{}",
+            zel_util::phase_timing::render(&zel_util::phase_timing::take(), t.elapsed())
+        );
+    }
 }
 
 #[test]
