@@ -1052,7 +1052,7 @@ impl TargetResolver {
     }
 
     pub fn package(&self, id: &PackageIdentifier) -> Result<Arc<Package>, String> {
-        if let Some(p) = self.packages.lock().unwrap().get(id) {
+        if let Some(p) = zel_util::phase_timing::locked(&self.packages, "lock:packages").get(id) {
             return Ok(p.clone());
         }
         let load = {
@@ -1084,18 +1084,13 @@ impl TargetResolver {
             ));
         }
         let pkg = Arc::new(pkg);
-        self.packages
-            .lock()
-            .unwrap()
+        zel_util::phase_timing::locked(&self.packages, "lock:packages")
             .insert(id.clone(), pkg.clone());
         Ok(pkg)
     }
 
     fn package_for_target(&self, label: &Label) -> Result<Arc<Package>, String> {
-        if let Some(package) = self
-            .packages
-            .lock()
-            .unwrap()
+        if let Some(package) = zel_util::phase_timing::locked(&self.packages, "lock:packages")
             .get(label.package_identifier())
         {
             return Ok(package.clone());
@@ -1682,14 +1677,14 @@ impl TargetResolver {
             }
         };
         if let Some(owner) = owner {
-            let mut deps = self.all_deps.lock().unwrap();
+            let mut deps = zel_util::phase_timing::locked(&self.all_deps, "lock:all_deps");
             let entry = deps.entry(owner).or_default();
             if !entry.contains(&k) {
                 entry.push(k.clone());
                 self.bump_reach_epoch();
             }
         }
-        if let Some(c) = self.cache.lock().unwrap().get(&k) {
+        if let Some(c) = zel_util::phase_timing::locked(&self.cache, "lock:cache").get(&k) {
             return Ok(c.clone());
         }
         if let Some(restored) = self.try_restore(&k) {
@@ -1822,7 +1817,7 @@ impl TargetResolver {
             // `ct.configuration` relative to the lookup key `k`. Link `k <-> actual_k` in both
             // directions so `reachable_keys` reaches `actual_k` when this target is a dependency
             // (reached via `k`) and reaches its child deps (recorded under `k`) when it is a root.
-            let mut deps = self.all_deps.lock().unwrap();
+            let mut deps = zel_util::phase_timing::locked(&self.all_deps, "lock:all_deps");
             let fwd = deps.entry(k.clone()).or_default();
             if !fwd.contains(&actual_k) {
                 fwd.push(actual_k.clone());
@@ -1834,7 +1829,7 @@ impl TargetResolver {
                 self.bump_reach_epoch();
             }
         }
-        self.cache.lock().unwrap().insert(k, ct.clone());
+        zel_util::phase_timing::locked(&self.cache, "lock:cache").insert(k, ct.clone());
         self.order.lock().unwrap().push(ct.clone());
         self.bump_reach_epoch();
         Ok(ct)
@@ -1857,7 +1852,7 @@ impl TargetResolver {
 
     /// Number of configured targets cached in this resolver.
     pub fn analyzed_count(&self) -> usize {
-        self.cache.lock().unwrap().len()
+        zel_util::phase_timing::locked(&self.cache, "lock:cache").len()
     }
 
     /// Collects the set of `(label, cfg)` keys transitively reachable from `roots`.
@@ -1865,7 +1860,7 @@ impl TargetResolver {
         &self,
         roots: &[Arc<ConfiguredTarget>],
     ) -> std::collections::HashSet<(String, String)> {
-        let deps = self.all_deps.lock().unwrap();
+        let deps = zel_util::phase_timing::locked(&self.all_deps, "lock:all_deps");
         let mut visited: std::collections::HashSet<(String, String)> =
             std::collections::HashSet::new();
         let mut work: Vec<(String, String)> = Vec::with_capacity(roots.len());
@@ -1925,7 +1920,7 @@ impl TargetResolver {
             .collect();
         let shape = (
             self.order.lock().unwrap().len(),
-            self.all_deps.lock().unwrap().len(),
+            zel_util::phase_timing::locked(&self.all_deps, "lock:all_deps").len(),
             self.aspects.lock().unwrap().len(),
         );
         if let Some(c) = self.reach_cache.lock().unwrap().as_ref() {
@@ -1991,7 +1986,7 @@ impl TargetResolver {
     fn graph_shape(&self) -> (usize, usize, usize) {
         (
             self.order.lock().unwrap().len(),
-            self.all_deps.lock().unwrap().len(),
+            zel_util::phase_timing::locked(&self.all_deps, "lock:all_deps").len(),
             self.aspects.lock().unwrap().len(),
         )
     }
@@ -2295,13 +2290,13 @@ impl TargetResolver {
     }
 
     pub fn copy_exec_from(&self, other: &TargetResolver) {
-        let mut cache = self.cache.lock().unwrap();
+        let mut cache = zel_util::phase_timing::locked(&self.cache, "lock:cache");
         let mut order = self.order.lock().unwrap();
         let mut edges = self.edges.lock().unwrap();
         let mut constraint_edges = self.constraint_edges.lock().unwrap();
-        let mut all_deps = self.all_deps.lock().unwrap();
+        let mut all_deps = zel_util::phase_timing::locked(&self.all_deps, "lock:all_deps");
         let mut pkg_sets = self.pkg_sets.lock().unwrap();
-        for (k, ct) in other.cache.lock().unwrap().iter() {
+        for (k, ct) in zel_util::phase_timing::locked(&other.cache, "lock:cache").iter() {
             if (ct.configuration.is_exec && ct.configuration.short_hash() == "04bf134")
                 || ct.configuration.core_only
             {
@@ -2314,7 +2309,8 @@ impl TargetResolver {
                     constraint_edges.insert(k.clone(), e.clone());
                 }
                 let actual_k = key(&ct.label, &ct.configuration);
-                let other_all_deps = other.all_deps.lock().unwrap();
+                let other_all_deps =
+                    zel_util::phase_timing::locked(&other.all_deps, "lock:all_deps");
                 if let Some(d) = other_all_deps.get(k) {
                     all_deps.insert(k.clone(), d.clone());
                 }
@@ -2333,7 +2329,7 @@ impl TargetResolver {
     }
 
     pub fn clear_exec(&self) {
-        let mut cache = self.cache.lock().unwrap();
+        let mut cache = zel_util::phase_timing::locked(&self.cache, "lock:cache");
         cache.retain(|_, ct| ct.configuration.core_only);
         let mut kept_keys: std::collections::HashSet<(String, String)> =
             cache.keys().cloned().collect();
@@ -2357,9 +2353,7 @@ impl TargetResolver {
             .lock()
             .unwrap()
             .retain(|k, _| kept_keys.contains(k));
-        self.all_deps
-            .lock()
-            .unwrap()
+        zel_util::phase_timing::locked(&self.all_deps, "lock:all_deps")
             .retain(|k, _| kept_keys.contains(k));
         self.pkg_sets
             .lock()
@@ -2369,7 +2363,7 @@ impl TargetResolver {
     }
 
     pub fn retain_exec_only(&self) {
-        let mut cache = self.cache.lock().unwrap();
+        let mut cache = zel_util::phase_timing::locked(&self.cache, "lock:cache");
         cache.retain(|_, ct| {
             (ct.configuration.is_exec && ct.configuration.short_hash() == "04bf134")
                 || ct.configuration.core_only
@@ -2396,9 +2390,7 @@ impl TargetResolver {
             .lock()
             .unwrap()
             .retain(|k, _| kept_keys.contains(k));
-        self.all_deps
-            .lock()
-            .unwrap()
+        zel_util::phase_timing::locked(&self.all_deps, "lock:all_deps")
             .retain(|k, _| kept_keys.contains(k));
         self.pkg_sets
             .lock()
@@ -2575,7 +2567,7 @@ impl TargetResolver {
                         .get(&key(label, cfg))
                         .cloned()
                         .unwrap_or_default();
-                    let cache_guard = self.cache.lock().unwrap();
+                    let cache_guard = zel_util::phase_timing::locked(&self.cache, "lock:cache");
                     for (dl, dc) in dep_edges {
                         if let Some(dct) = cache_guard.get(&key(&dl, &dc)) {
                             if let Some(inc) = &dct.incompatible {
@@ -2891,7 +2883,7 @@ impl TargetResolver {
             .cloned()
             .unwrap_or_default();
         {
-            let cache = self.cache.lock().unwrap();
+            let cache = zel_util::phase_timing::locked(&self.cache, "lock:cache");
             for (dl, dc) in dep_edges {
                 if let Some(dct) = cache.get(&key(&dl, &dc)) {
                     for g in transitive_visibility_groups(dct) {
@@ -3132,10 +3124,7 @@ impl TargetResolver {
         // The resolver's memo skips a clone of the package for the common case; a package that is
         // not memoized (including one with errors, whose targets are still readable here) goes
         // through the loader as before.
-        let memoized = self
-            .packages
-            .lock()
-            .unwrap()
+        let memoized = zel_util::phase_timing::locked(&self.packages, "lock:packages")
             .get(target_label.package_identifier())
             .cloned();
         let pkg = match memoized {
@@ -3303,7 +3292,7 @@ impl DepResolver for TargetResolver {
             .get(&key(label, cfg))
             .cloned()
             .unwrap_or_default();
-        let cache = self.cache.lock().unwrap();
+        let cache = zel_util::phase_timing::locked(&self.cache, "lock:cache");
         dependencies
             .iter()
             .filter_map(|(attr, dep_label, dep_cfg)| {
@@ -3328,7 +3317,7 @@ impl DepResolver for TargetResolver {
         // the edges to it carry the transitioned configuration: index lookup keys by the
         // configured target they produced.
         let mut lookup_keys: HashMap<(String, String), Vec<(String, String)>> = HashMap::new();
-        for (k, ct) in self.cache.lock().unwrap().iter() {
+        for (k, ct) in zel_util::phase_timing::locked(&self.cache, "lock:cache").iter() {
             lookup_keys
                 .entry(key(&ct.label, &ct.configuration))
                 .or_default()

@@ -951,9 +951,14 @@ impl ServerRuntime {
         // call) are dropped, and the table is printed on every exit path, failures included.
         let _ = zel_util::phase_timing::take();
         let start = std::time::Instant::now();
+        let cpu_start = zel_util::phase_timing::process_cpu_time();
         let result = self.analyze_roots_impl(parsed, loader, roots, key, stderr, hook);
+        let wall = start.elapsed();
+        let cpu = zel_util::phase_timing::process_cpu_time()
+            .zip(cpu_start)
+            .map(|(end, begin)| end.saturating_sub(begin));
         let stats = zel_util::phase_timing::take();
-        let mut table = zel_util::phase_timing::render(&stats, start.elapsed())
+        let mut table = zel_util::phase_timing::render(&stats, wall, cpu)
             .trim_end()
             .to_string();
         table.push('\n');

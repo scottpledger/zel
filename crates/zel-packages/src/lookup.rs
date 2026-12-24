@@ -416,6 +416,10 @@ pub struct PackageLookupConfig {
     pub deleted_packages: BTreeSet<PackageIdentifier>,
     /// Ordered roots of main-repository packages; empty uses the repository root.
     pub package_roots: Vec<PathFragment>,
+    /// The main repository's execroot (`<output_base>/execroot/<workspace>`), used to recognize
+    /// convenience symlinks (`ProcessPackageDirectory.isConvenienceSymlink`). `None` disables
+    /// the recognition.
+    pub execroot: Option<PathFragment>,
     /// Memo of "is this directory a package" for the subpackage-crossing check, which probes the
     /// same ancestor directories for every label under them. Bazel answers these from
     /// Skyframe's per-build `PackageLookupValue` cache; this config lives for one command's
@@ -809,6 +813,7 @@ mod tests {
             }),
             deleted_packages: BTreeSet::new(),
             package_roots: Vec::new(),
+            execroot: None,
             subpackage_memo: Default::default(),
         };
 
@@ -896,6 +901,7 @@ mod tests {
             resolver: Arc::new(TwoRepoResolver),
             deleted_packages: BTreeSet::new(),
             package_roots: Vec::new(),
+            execroot: None,
             subpackage_memo: Default::default(),
         };
         let label = Label::parse_canonical("@@//a:sub/f.txt").unwrap();
@@ -951,6 +957,7 @@ mod tests {
             resolver: Arc::new(TwoRepoResolver),
             deleted_packages: BTreeSet::new(),
             package_roots: Vec::new(),
+            execroot: None,
             subpackage_memo: Default::default(),
         };
         let repo = RepositoryName::create_unvalidated("ext+");
