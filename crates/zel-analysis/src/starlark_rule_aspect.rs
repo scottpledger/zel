@@ -1035,6 +1035,11 @@ fn apply_aspect_path(
             .map(|loader| loader.config().incompatible_enable_deprecated_label_apis)
             .unwrap_or(true);
         ectx.semantics.incompatible_enable_deprecated_label_apis = deprecated_label_apis;
+        let print_test_marker = st.inputs.resolver.package_loader()
+            .map(|loader| loader.config().semantics.print_test_marker)
+            .unwrap_or(false);
+        ectx.semantics.print_test_marker = print_test_marker;
+        ectx.thread.semantics.print_test_marker = print_test_marker;
         ectx.thread.semantics.incompatible_enable_deprecated_label_apis = deprecated_label_apis;
         let stop_build_file_path = st
             .cfg
