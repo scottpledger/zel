@@ -269,6 +269,16 @@ impl SkyframeExecutor {
             .store(threads.max(1), Ordering::SeqCst);
     }
 
+    /// `--loading_phase_threads`: evaluator threads used for each package load.
+    pub fn set_package_load_threads(&self, threads: usize) {
+        self.package_load_threads
+            .store(threads.max(1), Ordering::SeqCst);
+    }
+
+    pub fn package_load_threads(&self) -> usize {
+        self.package_load_threads.load(Ordering::SeqCst)
+    }
+
     /// Updates the deleted-package option and invalidates cached package lookups.
     pub fn set_deleted_packages(&self, deleted: std::collections::BTreeSet<PackageIdentifier>) {
         let mut current = self.deleted_packages.write().unwrap();
