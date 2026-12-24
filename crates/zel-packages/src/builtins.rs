@@ -284,6 +284,13 @@ fn ensure_unpacked(
                 continue;
             }
             if let Some(parent) = dest.parent() {
+                // A stray file or (dangling) symlink where a directory belongs blocks
+                // `create_dir_all`; remove it so the directory can be created.
+                for anc in parent.ancestors().take_while(|a| a.starts_with(dir)) {
+                    if std::fs::symlink_metadata(anc).is_ok_and(|m| !m.is_dir()) {
+                        let _ = std::fs::remove_file(anc);
+                    }
+                }
                 if let Err(e) = std::fs::create_dir_all(parent) {
                     last_err = format!("cannot create {}: {e}", parent.display());
                     break;
@@ -531,6 +538,25 @@ mod unpack_tests {
         ensure_unpacked(&dir, ENTRIES, &write_all).unwrap();
         assert_eq!(std::fs::read(dir.join("a/d.bzl")).unwrap(), b"d");
         assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn replaces_files_and_dangling_symlinks_where_directories_belong() {
+        let root = scratch("blocked-parent");
+        let dir = root.join("tree");
+        std::fs::create_dir_all(dir.join("a")).unwrap();
+        std::fs::write(dir.join("a/b"), b"not a directory").unwrap();
+        std::fs::write(dir.join("exports.bzl"), b"exports").unwrap();
+        ensure_unpacked(&dir, ENTRIES, &write_all).unwrap();
+        assert!(is_complete(&dir, ENTRIES));
+        #[cfg(unix)]
+        {
+            std::fs::remove_dir_all(dir.join("a/b")).unwrap();
+            std::os::unix::fs::symlink(root.join("nowhere"), dir.join("a/b")).unwrap();
+            assert!(!is_complete(&dir, ENTRIES));
+            ensure_unpacked(&dir, ENTRIES, &write_all).unwrap();
+            assert!(is_complete(&dir, ENTRIES));
+        }
     }
 
     #[test]
