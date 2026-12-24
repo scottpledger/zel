@@ -247,6 +247,31 @@ pub fn setup_std_streams() {
     }
 }
 
+/// User name from `getpwuid(geteuid())` on Unix, the fallback Bazel's `GetUserName` uses when
+/// `USER` is unset.
+pub fn passwd_user_name() -> Option<String> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    // SAFETY: `getpwuid` returns null or a pointer to libc-owned static storage; both are null-checked before dereferencing and the string is copied out immediately.
+    unsafe {
+        let pw = getpwuid(geteuid());
+        if pw.is_null() || (*pw).pw_name.is_null() {
+            return None;
+        }
+        let s = std::ffi::CStr::from_ptr((*pw).pw_name)
+            .to_string_lossy()
+            .into_owned();
+        if s.is_empty() {
+            None
+        } else {
+            Some(s)
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        None
+    }
+}
+
 /// Home directory fallback via `getpwuid(geteuid())` on Unix when `HOME` is unset.
 pub fn passwd_home_dir() -> Option<String> {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -1632,5 +1657,11 @@ utun0      1380  <Link#9>                           5     0          7        6 
         assert_eq!(v.get("io-some"), Some(&2.25));
         assert_eq!(v.get("io-full"), Some(&0.75));
         assert_eq!(v.len(), 3);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn passwd_user_name_resolves_the_current_user() {
+        assert!(passwd_user_name().is_some_and(|u| !u.is_empty()));
     }
 }
