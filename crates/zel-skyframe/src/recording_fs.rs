@@ -21,7 +21,9 @@ use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::io;
 use std::sync::Arc;
-use zel_vfs::{DigestHashFunction, Dirent, FileStatus, FileSystem, PathFragment, RootedPath};
+use zel_vfs::{
+    DigestHashFunction, Dirent, FileStatus, FileSystem, Observations, PathFragment, RootedPath,
+};
 
 use crate::SkyKey;
 
@@ -36,6 +38,8 @@ pub struct Recorded {
 
 thread_local! {
     static RECORDER: RefCell<Option<Recorded>> = const { RefCell::new(None) };
+    /// Open observation captures (innermost last); see `FileSystem::begin_observation_capture`.
+    static CAPTURES: RefCell<Vec<Recorded>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Starts recording on this thread (nested calls are not supported; the previous recording is
@@ -50,6 +54,11 @@ pub fn finish_recording() -> Recorded {
 }
 
 fn record_file(p: &PathFragment) {
+    CAPTURES.with(|c| {
+        if let Some(rec) = c.borrow_mut().last_mut() {
+            rec.files.insert(p.clone());
+        }
+    });
     RECORDER.with(|r| {
         if let Some(rec) = r.borrow_mut().as_mut() {
             rec.files.insert(p.clone());
@@ -58,6 +67,11 @@ fn record_file(p: &PathFragment) {
 }
 
 fn record_dir(p: &PathFragment) {
+    CAPTURES.with(|c| {
+        if let Some(rec) = c.borrow_mut().last_mut() {
+            rec.dirs.insert(p.clone());
+        }
+    });
     RECORDER.with(|r| {
         if let Some(rec) = r.borrow_mut().as_mut() {
             rec.dirs.insert(p.clone());
@@ -133,6 +147,31 @@ impl RecordingFileSystem {
 impl FileSystem for RecordingFileSystem {
     fn records_dependencies(&self) -> bool {
         true
+    }
+    fn begin_observation_capture(&self) {
+        CAPTURES.with(|c| c.borrow_mut().push(Recorded::default()));
+    }
+    fn end_observation_capture(&self) -> Option<Observations> {
+        let done = CAPTURES.with(|c| c.borrow_mut().pop())?;
+        // An enclosing capture also covers what the inner one saw.
+        CAPTURES.with(|c| {
+            if let Some(outer) = c.borrow_mut().last_mut() {
+                outer.files.extend(done.files.iter().cloned());
+                outer.dirs.extend(done.dirs.iter().cloned());
+            }
+        });
+        Some(Observations {
+            files: done.files.into_iter().collect(),
+            dirs: done.dirs.into_iter().collect(),
+        })
+    }
+    fn replay_observations(&self, observed: &Observations) {
+        for f in &observed.files {
+            record_file(f);
+        }
+        for d in &observed.dirs {
+            record_dir(d);
+        }
     }
     fn digest_hash_function(&self) -> DigestHashFunction {
         self.inner.digest_hash_function()
@@ -229,6 +268,31 @@ mod tests {
         assert_eq!(rec.dirs.len(), 1);
         assert_eq!(dependency_keys(&rec).len(), 3);
         assert!(finish_recording().files.is_empty());
+    }
+
+    #[test]
+    fn captured_observations_can_be_replayed_into_another_recording() {
+        let fs = Arc::new(InMemoryFileSystem::default());
+        fs.create_directory_and_parents(&PathFragment::create("/w/a"))
+            .unwrap();
+        let rfs = RecordingFileSystem::new(fs);
+        start_recording();
+        rfs.begin_observation_capture();
+        let _ = rfs.stat(&PathFragment::create("/w/a/BUILD"), true);
+        let _ = rfs.readdir(&PathFragment::create("/w/a"));
+        let seen = rfs.end_observation_capture().unwrap();
+        // The capture does not hide the reads from the surrounding recording.
+        assert_eq!(finish_recording().files.len(), 1);
+        assert_eq!(seen.files, vec![PathFragment::create("/w/a/BUILD")]);
+        assert_eq!(seen.dirs, vec![PathFragment::create("/w/a")]);
+        // A later recording gets the same dependencies from the replay, with no reads.
+        start_recording();
+        rfs.replay_observations(&seen);
+        let rec = finish_recording();
+        assert!(rec.files.contains(&PathFragment::create("/w/a/BUILD")));
+        assert!(rec.dirs.contains(&PathFragment::create("/w/a")));
+        // Without an open capture there is nothing to end.
+        assert!(rfs.end_observation_capture().is_none());
     }
 
     #[test]
