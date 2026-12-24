@@ -891,10 +891,19 @@ impl ServerRuntime {
         let start = std::time::Instant::now();
         let result = self.analyze_roots_impl(parsed, loader, roots, key, stderr, hook);
         let stats = zel_util::phase_timing::take();
-        writeln_bytes(
-            stderr,
-            zel_util::phase_timing::render(&stats, start.elapsed()).trim_end(),
-        );
+        let mut table = zel_util::phase_timing::render(&stats, start.elapsed())
+            .trim_end()
+            .to_string();
+        table.push('\n');
+        // A failed analysis ends its stderr with `ERROR: Build did NOT complete successfully`,
+        // which callers look for (`test` adds its own trailer after it): keep it the last line.
+        let at = if result.is_err() {
+            let body = stderr.strip_suffix(b"\n").unwrap_or(stderr);
+            body.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1)
+        } else {
+            stderr.len()
+        };
+        stderr.splice(at..at, table.into_bytes());
         result
     }
 
