@@ -785,6 +785,18 @@ impl ServerRuntime {
             zel_analysis::objects::clear_all();
         }
         drop(old);
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        {
+            extern "C" {
+                fn malloc_trim(pad: usize) -> i32;
+            }
+            // The freed analysis state is spread over many allocator arenas (one per analysis
+            // thread) that glibc keeps instead of returning to the OS or reusing for the next
+            // analysis' other threads; without this, a second analysis on a warm server
+            // peaked at about twice the first (746 MB -> 1366 MB on a 5,000-target graph).
+            // SAFETY: `malloc_trim` has no preconditions.
+            unsafe { malloc_trim(0) };
+        }
     }
 
     pub(crate) fn invalidate_analysis_cache(&self, reason: impl Into<String>) {

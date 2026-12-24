@@ -24,3 +24,11 @@ jeprof --base=A.heap B.heap ...                                       # growth b
 
 The profile attributes *live* bytes to allocation call sites, so it shows what an analysis
 retains (not only what it allocates).
+
+## Regression check
+
+`scripts/check_memory_budget.sh <zel>` analyses a 5,000-target synthetic graph of Starlark-rule
+targets in a real daemon, then re-analyses it with `-c opt` on the same server. It fails when the
+first analysis' peak RSS exceeds `BUDGET_MB` or the second analysis' peak exceeds
+`SECOND_FACTOR` (1.25) times the first. Before the previous analysis was freed *and returned to
+the allocator* (`discard_last_resolver`), the second peak was 1,366 MB against 746 MB.
