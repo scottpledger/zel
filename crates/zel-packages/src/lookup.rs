@@ -925,6 +925,7 @@ mod tests {
             resolver: Arc::new(TwoRepoResolver),
             deleted_packages: BTreeSet::new(),
             package_roots: Vec::new(),
+            execroot: None,
             subpackage_memo: Default::default(),
         };
         let a =
