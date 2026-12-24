@@ -1616,7 +1616,7 @@ impl RemoteSpawnRunner {
         let optional: HashSet<&str> = spawn
             .optional_outputs
             .iter()
-            .map(zel_vfs::PathFragment::path_string)
+            .map(|o| o.path_string())
             .collect();
         for o in &spawn.outputs {
             let p = o.path_string();
@@ -3404,9 +3404,7 @@ mod path_mapping_tests {
             output_root: zel_vfs::PathFragment::create("bazel-out"),
         };
         let spawn = Spawn {
-            outputs: vec![zel_vfs::PathFragment::create(
-                "bazel-out/k8-opt/bin/p/o.txt",
-            )],
+            outputs: vec!["bazel-out/k8-opt/bin/p/o.txt".into()],
             path_mapper: mapper.clone(),
             ..Default::default()
         };

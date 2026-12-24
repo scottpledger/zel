@@ -233,7 +233,7 @@ fn add_repo_mapping_key(fp: &mut JFp, info: &zel_analysis::ActionKeyInfo) {
         // `repoMappingFingerprintCache`: size, then (apparent name, canonical name) pairs.
         let mut m = JFp::new();
         m.add_int(p.mapping.len() as i32);
-        for (a, c) in &p.mapping {
+        for (a, c) in p.mapping.iter() {
             m.add_string(a).add_string(c);
         }
         fp.add_string(&p.repo).add_string(&m.hex_digest());

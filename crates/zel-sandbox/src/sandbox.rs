@@ -32,6 +32,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
+use zel_vfs::typed_paths::ExecPath;
 use zel_vfs::PathFragment;
 
 /// `SandboxOptions` (the subset that affects Unix runners).
@@ -1114,7 +1115,7 @@ impl SandboxHelpers {
     pub fn get_outputs(spawn: &Spawn) -> SandboxOutputs {
         let mut files = BTreeMap::new();
         let mut dirs = BTreeMap::new();
-        let is_dir_out = |p: &PathFragment| -> bool {
+        let is_dir_out = |p: &ExecPath| -> bool {
             spawn.output_dirs.contains(p)
                 || (spawn.mnemonic == "TestRunner"
                     && (p.path_string().ends_with("/test.outputs")
@@ -1123,14 +1124,14 @@ impl SandboxHelpers {
         for out in &spawn.outputs {
             let mapped = spawn.path_mapper.map(out);
             if is_dir_out(out) {
-                dirs.insert(out.clone(), mapped);
+                dirs.insert(out.clone().into_fragment(), mapped);
             } else {
-                files.insert(out.clone(), mapped);
+                files.insert(out.clone().into_fragment(), mapped);
             }
         }
         for dir in &spawn.output_dirs {
             let mapped = spawn.path_mapper.map(dir);
-            dirs.entry(dir.clone()).or_insert(mapped);
+            dirs.entry(dir.clone().into_fragment()).or_insert(mapped);
         }
         SandboxOutputs { files, dirs }
     }
@@ -3615,7 +3616,10 @@ mod tests {
             argv: vec!["/bin/sh".into(), "-c".into(), script.into()],
             env: BTreeMap::new(),
             inputs: inputs.iter().map(|s| PathFragment::create(s)).collect(),
-            outputs: outputs.iter().map(|s| PathFragment::create(s)).collect(),
+            outputs: outputs
+                .iter()
+                .map(|s| ExecPath::from_fragment(PathFragment::create(s)))
+                .collect(),
             execution_info: BTreeMap::new(),
             ..Default::default()
         }

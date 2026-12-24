@@ -10,6 +10,7 @@
 //! at a time, never while calling analysis or loader code.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use zel_cmdline::PackageIdentifier;
 
@@ -39,6 +40,8 @@ const IMPLICIT_CONSUMED_RULE_CLASSES: &[&str] = &[
 pub struct PackageInvalidation {
     /// `(label, configuration checksum)`, the `dump --rules` key parts, of every forgotten configured target.
     pub dirtied_targets: Vec<(String, String)>,
+    /// Candidate packages whose reloaded contents were identical to the cached ones.
+    pub unchanged_packages: usize,
 }
 
 impl TargetResolver {
@@ -75,18 +78,25 @@ impl TargetResolver {
             || c.execution_platform_patterns.iter().any(|p| covers(p))
     }
 
+    /// Whether any configured target of package `id` is cached.
+    fn has_cached_nodes_in(&self, id: &PackageIdentifier) -> bool {
+        self.cache
+            .lock()
+            .unwrap()
+            .values()
+            .any(|ct| ct.label.package_identifier() == id)
+    }
+
     /// Forgets `pkgs` and every configured target depending on one of their targets. Returns
     /// `None` (leaving the resolver untouched) when that cannot be done soundly, in which case
     /// the caller must drop the whole resolver.
     pub fn invalidate_packages(
         &self,
-        pkgs: &HashSet<PackageIdentifier>,
+        candidates: &HashSet<PackageIdentifier>,
     ) -> Option<PackageInvalidation> {
         if self.has_cli_aspects() {
             return None;
         }
-        // 1. Refuse when a changed package defines (before or after the edit) something consumed
-        //    without a recorded edge.
         let consumed_implicitly = |pkg: &zel_packages::Package| {
             pkg.targets.values().any(|t| match t {
                 Target::Rule(r) => IMPLICIT_CONSUMED_RULE_CLASSES.contains(&r.rule_class.as_str()),
@@ -94,37 +104,53 @@ impl TargetResolver {
                 Target::InputFile { .. } | Target::OutputFile { .. } => false,
             })
         };
-        {
-            let packages = self.packages.lock().unwrap();
-            for id in pkgs {
-                if packages.get(id).is_some_and(|p| consumed_implicitly(p)) {
+        // 1. Reload every candidate and keep only the packages whose evaluated contents really
+        //    differ (Skyframe's change pruning, at package granularity: a changed directory
+        //    listing or a comment-only edit leaves the package value, and so everything
+        //    analyzed from it, as it was). Refuse when a changed package defines (before or
+        //    after the edit) something consumed without a recorded edge. The caller also passes
+        //    every directory enclosing a changed listing, which may not be packages at all: a
+        //    load failure is only tolerated for packages this resolver never analyzed.
+        let mut pkgs: HashSet<PackageIdentifier> = HashSet::new();
+        let mut unchanged = 0usize;
+        for id in candidates {
+            let old = self.packages.lock().unwrap().get(id).cloned();
+            let new = self.loader.load_package(id);
+            // Load-order dependent messages (`print()` output is recorded only for the first
+            // importer of a `.bzl`) are not part of the analyzed contents.
+            let same = |old: &Arc<zel_packages::Package>, new: &zel_packages::Package| {
+                let mut new = new.clone();
+                new.events.clone_from(&old.events);
+                **old == new
+            };
+            match (&old, &new) {
+                (Some(old), Ok(new)) if same(old, new) => {
+                    unchanged += 1;
+                    continue;
+                }
+                (Some(old), _) if consumed_implicitly(old) => return None,
+                (Some(_), Err(_)) => return None,
+                (_, Ok(new)) if consumed_implicitly(new) => return None,
+                _ => {}
+            }
+            if old.is_none() {
+                // The old contents of a package this resolver never analyzed are unknown; it may
+                // have been read only while expanding registered toolchain/platform patterns.
+                if self.registration_may_cover(id) {
                     return None;
                 }
+                // A directory that is not a package (and was never analyzed) has nothing cached.
+                if new.is_err() && !self.has_cached_nodes_in(id) {
+                    continue;
+                }
             }
+            pkgs.insert(id.clone());
         }
-        // Every changed package's new contents must be free of implicitly consumed rules. The
-        // caller also passes every directory enclosing a changed listing, which may not be
-        // packages at all: a load failure is only tolerated for packages this resolver never
-        // analyzed (nothing cached depends on them).
-        let known: HashSet<PackageIdentifier> = {
-            let packages = self.packages.lock().unwrap();
-            pkgs.iter()
-                .filter(|id| packages.contains_key(*id))
-                .cloned()
-                .collect()
-        };
-        for id in pkgs {
-            match self.loader.load_package(id) {
-                Ok(pkg) if consumed_implicitly(&pkg) => return None,
-                Ok(_) => {}
-                Err(_) if known.contains(id) => return None,
-                Err(_) => {}
-            }
-            // The old contents of a package this resolver never analyzed are unknown; it may
-            // have been read only while expanding registered toolchain/platform patterns.
-            if !known.contains(id) && self.registration_may_cover(id) {
-                return None;
-            }
+        if pkgs.is_empty() {
+            return Some(PackageInvalidation {
+                dirtied_targets: Vec::new(),
+                unchanged_packages: unchanged,
+            });
         }
         // 2. Seeds: every recorded node in a changed package.
         let prefixes: Vec<String> = pkgs
@@ -234,6 +260,7 @@ impl TargetResolver {
             .retain(|id, _| !pkgs.contains(id));
         Some(PackageInvalidation {
             dirtied_targets: dirtied,
+            unchanged_packages: unchanged,
         })
     }
 }

@@ -48,6 +48,7 @@ use zel_analysis::{ActionAnalysisMetadata, Artifact};
 use zel_events::{Event, Reporter};
 use zel_remote::spawn_runner::{ExecMode, RemoteSpawnRunner, SpawnRunner};
 use zel_sandbox::{execute_spawn_local, Spawn, SpawnStatus};
+use zel_vfs::typed_paths::ExecPath;
 use zel_vfs::{FileSystem, PathFragment};
 
 pub use action_cache::{
@@ -1815,8 +1816,12 @@ fn collect_tree_children(
                 root: parent_art.root,
                 is_unresolved_symlink: false,
                 is_constant_metadata: false,
-                exec_path: parent_art.exec_path.get_relative_str(rel),
-                root_relative_path: parent_art.root_relative_path.get_relative_str(rel),
+                exec_path: zel_vfs::typed_paths::ExecPath::from_fragment(
+                    parent_art.exec_path.get_relative_str(rel),
+                ),
+                root_relative_path: zel_vfs::typed_paths::RootRelativePath::from_fragment(
+                    parent_art.root_relative_path.get_relative_str(rel),
+                ),
                 owner_label: owner.clone(),
             });
             out.push((rel.to_string(), child_art));
@@ -2418,7 +2423,7 @@ impl<'a> GrepSpawnRunner<'a> {
             argv: command.to_vec(),
             inputs: vec![PathFragment::create(tool), PathFragment::create(input)],
             tool_inputs: vec![PathFragment::create(tool)],
-            outputs: vec![PathFragment::create(output)],
+            outputs: vec![output.as_str().into()],
             ..Default::default()
         };
         let description = format!("Extracting include lines from {input}");
@@ -2463,8 +2468,14 @@ fn scan_compile_inputs(
     let spawn = zel_sandbox::Spawn {
         mnemonic: mnemonic.to_string(),
         argv: argv.to_vec(),
-        inputs: inputs.iter().map(|input| input.exec_path.clone()).collect(),
-        tool_inputs: tools.iter().map(|tool| tool.exec_path.clone()).collect(),
+        inputs: inputs
+            .iter()
+            .map(|input| input.exec_path.clone().into_fragment())
+            .collect(),
+        tool_inputs: tools
+            .iter()
+            .map(|tool| tool.exec_path.clone().into_fragment())
+            .collect(),
         execution_info: execution_info.clone(),
         ..Default::default()
     };
@@ -4167,7 +4178,7 @@ fn execute_action_inner(
                 .collect();
             let mut java_fallback = false;
             loop {
-                let (attempt_inputs, optional_outputs): (Vec<PathFragment>, Vec<PathFragment>) =
+                let (attempt_inputs, optional_outputs): (Vec<PathFragment>, Vec<ExecPath>) =
                     match jc {
                         Some(spec) => {
                             let cp: Vec<String> = if java_fallback {
@@ -4214,12 +4225,17 @@ fn execute_action_inner(
                             (ins, opt)
                         }
                         None => (
-                            inputs.iter().map(|a| a.exec_path.clone()).collect(),
+                            inputs
+                                .iter()
+                                .map(|a| a.exec_path.clone().into_fragment())
+                                .collect(),
                             Vec::new(),
                         ),
                     };
-                let tool_paths: Vec<PathFragment> =
-                    tools.iter().map(|a| a.exec_path.clone()).collect();
+                let tool_paths: Vec<PathFragment> = tools
+                    .iter()
+                    .map(|a| a.exec_path.clone().into_fragment())
+                    .collect();
                 for tp in &tool_paths {
                     if let Some(spec) = opts.tool_runfiles.get(tp.path_string()) {
                         let er_path = std::path::Path::new(execroot.path_string());
@@ -4256,7 +4272,7 @@ fn execute_action_inner(
                 let symlink_inputs: Vec<PathFragment> = inputs
                     .iter()
                     .filter(|a| a.is_unresolved_symlink)
-                    .map(|a| a.exec_path.clone())
+                    .map(|a| a.exec_path.clone().into_fragment())
                     .collect();
                 let mut spawn_execution_info = execution_info.clone();
                 if force_rewind {
@@ -5807,8 +5823,11 @@ mod tests {
         let mut spawn = Spawn {
             argv,
             mnemonic: "CppCompile".into(),
-            inputs: inputs.iter().map(|input| input.exec_path.clone()).collect(),
-            tool_inputs: vec![tool.exec_path.clone()],
+            inputs: inputs
+                .iter()
+                .map(|input| input.exec_path.clone().into_fragment())
+                .collect(),
+            tool_inputs: vec![tool.exec_path.clone().into_fragment()],
             ..Default::default()
         };
         prune_scanned_include_inputs(&mut spawn, Some(&reachable));
@@ -6410,11 +6429,12 @@ mod tests {
                         root: self.out_dir.root,
                         is_unresolved_symlink: false,
                         is_constant_metadata: false,
-                        exec_path: self.out_dir.exec_path.get_relative_str(&out_rel),
-                        root_relative_path: self
-                            .out_dir
-                            .root_relative_path
-                            .get_relative_str(&out_rel),
+                        exec_path: zel_vfs::typed_paths::ExecPath::from_fragment(
+                            self.out_dir.exec_path.get_relative_str(&out_rel),
+                        ),
+                        root_relative_path: zel_vfs::typed_paths::RootRelativePath::from_fragment(
+                            self.out_dir.root_relative_path.get_relative_str(&out_rel),
+                        ),
                         owner_label: self.owner.clone(),
                     });
                     let env = BTreeMap::from([

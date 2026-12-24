@@ -13,11 +13,10 @@ path = "src/main.rs"
 
 [features]
 # Heap profiling build: jemalloc with sampling enabled (see docs/memory-profiling.md).
-heap-profile = ["dep:tikv-jemallocator", "dep:tikv-jemalloc-ctl"]
+# Linux only.
+heap-profile = ["tikv-jemallocator/profiling", "tikv-jemallocator/unprefixed_malloc_on_supported_platforms", "dep:tikv-jemalloc-ctl"]
 
 [dependencies]
-tikv-jemallocator = { version = "0.6", optional = true, features = ["profiling", "unprefixed_malloc_on_supported_platforms"] }
-tikv-jemalloc-ctl = { version = "0.6", optional = true, features = ["use_std"] }
 zel-cmdline = { workspace = true }
 zel-options = { workspace = true }
 zel-proto = { workspace = true }
@@ -29,3 +28,9 @@ zel-vfs = { workspace = true }
 rustls-native-certs = { workspace = true }
 ureq = { workspace = true }
 
+# jemalloc is the global allocator on Linux: analysis allocates and frees tens of millions of small
+# objects across many threads, and glibc malloc is both slower and fragments across per-thread
+# arenas. macOS (no measurable difference over the system allocator) and Windows keep theirs.
+[target.'cfg(target_os = "linux")'.dependencies]
+tikv-jemallocator = "0.6"
+tikv-jemalloc-ctl = { version = "0.6", optional = true, features = ["use_std"] }

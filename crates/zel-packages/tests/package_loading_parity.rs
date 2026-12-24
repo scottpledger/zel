@@ -284,6 +284,7 @@ fn glob_respects_bazelignore_and_repo_ignore_directories() {
         resolver: Arc::new(SimpleRepoResolver::new(root.clone())),
         deleted_packages: Default::default(),
         package_roots: Vec::new(),
+        subpackage_memo: Default::default(),
     };
     let gctx = GlobContext {
         cost: None,

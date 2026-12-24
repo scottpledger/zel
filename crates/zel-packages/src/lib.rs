@@ -457,17 +457,17 @@ pub struct Package {
     pub default_visibility: Vec<String>,
     pub args: PackageArgs,
     /// Visibility declared through `exports_files(..., visibility = ...)`, by file name.
-    pub exported_files: BTreeMap<String, Vec<Label>>,
+    pub exported_files: zel_util::shared_map::SharedMap<String, Vec<Label>>,
     /// `package_group` includes, by group name.
-    pub group_includes: BTreeMap<String, Vec<Label>>,
+    pub group_includes: zel_util::shared_map::SharedMap<String, Vec<Label>>,
     /// `/path/BUILD:line:col` of the call that declared each target, by target name (for
     /// package groups, files declared by `exports_files` and generated files).
-    pub target_locations: BTreeMap<String, String>,
+    pub target_locations: zel_util::shared_map::SharedMap<String, String>,
     /// `environment_group()` declarations: name → (environments, defaults).
-    pub environment_groups: BTreeMap<String, (Vec<Label>, Vec<Label>)>,
+    pub environment_groups: zel_util::shared_map::SharedMap<String, (Vec<Label>, Vec<Label>)>,
     /// Targets declared by a symbolic macro outside that macro's namespace
     /// (`target name → macro instance name`); enforced at analysis time.
-    pub macro_namespace_violating_targets: BTreeMap<String, String>,
+    pub macro_namespace_violating_targets: zel_util::shared_map::SharedMap<String, String>,
     /// Source files originally declared by symbolic macros.
     pub macro_created_sources: std::collections::BTreeSet<String>,
     /// Messages produced while loading (errors, warnings, `print()` output).

@@ -78,7 +78,7 @@ fn spawn(script: &str, inputs: &[&str], outputs: &[&str], info: &[(&str, &str)])
         owner_label: "//t:t".into(),
         argv: vec!["/bin/sh".into(), "-c".into(), script.into()],
         inputs: inputs.iter().map(|s| PathFragment::create(s)).collect(),
-        outputs: outputs.iter().map(|s| PathFragment::create(s)).collect(),
+        outputs: outputs.iter().map(|s| (*s).into()).collect(),
         execution_info: info
             .iter()
             .map(|(k, v)| (k.to_string(), v.to_string()))
@@ -215,7 +215,7 @@ fn rewinds_evicted_remote_executable_symlink_target() {
     };
     let symlink = ActionAnalysisMetadata::SymlinkAction {
         owner,
-        input_path: target.exec_path.clone(),
+        input_path: target.exec_path.clone().into_fragment(),
         output: link.clone(),
         is_executable: true,
         progress_message: None,
@@ -1167,7 +1167,7 @@ fn dynamic_lockfree_local_loser_cleans_partial_outputs_before_remote_publishes_a
         &["out/a.txt", "out/extra.txt"],
         &[],
     );
-    s.optional_outputs = vec![PathFragment::create("out/extra.txt")];
+    s.optional_outputs = vec!["out/extra.txt".into()];
     let r = run(&rt, &root, &s).unwrap();
     assert_eq!(r.runner_name, "remote");
     assert_eq!(read(&root, "out/a.txt"), "clean-from-remote");
@@ -1182,7 +1182,7 @@ fn dynamic_lockfree_local_loser_cleans_partial_outputs_before_remote_publishes_a
     let keep_file = er_path.join("out/keep.txt");
     std::fs::write(&keep_file, "preexisting").unwrap();
     let mut neg_sp = spawn("true", &[], &["out/keep.txt"], &[("timeout", "-1")]);
-    neg_sp.outputs = vec![PathFragment::create("out/keep.txt")];
+    neg_sp.outputs = vec!["out/keep.txt".into()];
     let reject_hooks = zel_sandbox::ExecHooks {
         local_lockfree_output: true,
         lock_outputs: Some(Arc::new(|_| false)),

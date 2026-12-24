@@ -426,6 +426,52 @@ fn loader_for(exec: &Arc<SkyframeExecutor>, ws: &PathFragment) -> Arc<PackageLoa
 }
 
 #[test]
+fn prefetch_loads_a_batch_once_and_later_loads_hit_the_graph() {
+    let dir = tmpdir("prefetch");
+    let names = ["a", "b", "c", "d"];
+    for p in names {
+        std::fs::create_dir_all(dir.join(p)).unwrap();
+        std::fs::write(
+            dir.join(p).join("BUILD"),
+            format!("filegroup(name = \"{p}\", srcs = [])\n"),
+        )
+        .unwrap();
+    }
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+    for p in names {
+        std::fs::File::options()
+            .write(true)
+            .open(dir.join(p).join("BUILD"))
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+    }
+    let (exec, ws) = local_exec(&dir);
+    exec.sync("opts-v1");
+    let loader = loader_for(&exec, &ws);
+    let ids: Vec<_> = names.iter().map(|p| pkg(p)).collect();
+    loader.prefetch_packages(&ids);
+    assert_eq!(
+        exec.package_loads(),
+        4,
+        "one load per package, in one batch"
+    );
+    for id in &ids {
+        assert!(loader.load_package(id).is_ok());
+    }
+    assert_eq!(
+        exec.package_loads(),
+        4,
+        "later loads reuse the prefetched nodes"
+    );
+    // A missing package is an error for its own `load_package`, not for the prefetch.
+    let loader2 = loader_for(&exec, &ws);
+    loader2.prefetch_packages(&[pkg("a"), pkg("missing")]);
+    assert!(loader2.load_package(&pkg("missing")).is_err());
+    assert!(loader2.load_package(&pkg("a")).is_ok());
+}
+
+#[test]
 fn packages_are_cached_across_commands_and_invalidated_by_file_changes() {
     let dir = tmpdir("exec");
     for p in ["a", "b"] {

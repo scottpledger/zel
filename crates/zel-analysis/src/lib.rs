@@ -22,6 +22,7 @@ use std::fmt::Write as _;
 use std::sync::Arc;
 use zel_cmdline::Label;
 use zel_util::Fingerprint;
+use zel_vfs::typed_paths::{ExecPath, RootRelativePath};
 use zel_vfs::PathFragment;
 
 pub mod action;
@@ -1740,12 +1741,26 @@ impl BuildConfigurationKey {
             return hit;
         }
         let checksum = self.build_options().checksum();
+        // A baseline entry of `None` for a setting that is unset here reverts nothing in
+        // `top_level_baseline`, so two configurations that differ only in such entries (a
+        // transition that touched a setting without leaving a value behind) are the same node.
+        let baseline: std::collections::BTreeMap<_, _> = self
+            .flag_transition_baseline
+            .iter()
+            .filter(|(label, base)| {
+                base.is_some()
+                    || self.flag_values.contains_key(*label)
+                    || self.flag_list_values.contains_key(*label)
+                    || self.flag_types.contains_key(*label)
+                    || self.flag_scopes.contains_key(*label)
+            })
+            .collect();
         let node_key: Arc<str> = format!(
             "{}#{}{}#{:?}",
             self.mnemonic(),
             checksum,
             self.semantics_cache_key(),
-            self.flag_transition_baseline
+            baseline
         )
         .into();
         let data = Arc::new(DerivedConfigData {
@@ -1923,9 +1938,9 @@ pub struct ArtifactData {
     /// invalidate downstream actions.
     pub is_constant_metadata: bool,
     /// Path relative to `$EXECROOT/_main` (e.g. `src/main.rs` or `bazel-out/darwin_arm64-fastbuild/bin/src/app`).
-    pub exec_path: PathFragment,
+    pub exec_path: ExecPath,
     /// Path relative to the owning root (`src/main.rs` or `src/app`).
-    pub root_relative_path: PathFragment,
+    pub root_relative_path: RootRelativePath,
     pub owner_label: Label,
 }
 
@@ -1977,8 +1992,8 @@ impl Artifact {
             root: ArtifactRoot::Source,
             is_unresolved_symlink: false,
             is_constant_metadata: false,
-            exec_path,
-            root_relative_path,
+            exec_path: ExecPath::from_fragment(exec_path),
+            root_relative_path: RootRelativePath::from_fragment(root_relative_path),
             owner_label,
         })
     }
@@ -2053,8 +2068,8 @@ impl Artifact {
             root,
             is_unresolved_symlink: false,
             is_constant_metadata: false,
-            exec_path,
-            root_relative_path,
+            exec_path: ExecPath::from_fragment(exec_path),
+            root_relative_path: RootRelativePath::from_fragment(root_relative_path),
             owner_label,
         })
     }
@@ -2136,8 +2151,8 @@ impl Artifact {
             root,
             is_unresolved_symlink: false,
             is_constant_metadata: false,
-            exec_path,
-            root_relative_path,
+            exec_path: ExecPath::from_fragment(exec_path),
+            root_relative_path: RootRelativePath::from_fragment(root_relative_path),
             owner_label,
         })
     }
@@ -2170,7 +2185,7 @@ impl Artifact {
     pub fn repository_relative_path(&self) -> PathFragment {
         let repo = self.owner_label.repository();
         if repo.is_main() {
-            return self.root_relative_path.clone();
+            return self.root_relative_path.clone().into_fragment();
         }
         let rel = self.root_relative_path.path_string();
         let legacy_exact = format!("external/{}", repo.name());
@@ -2184,7 +2199,7 @@ impl Artifact {
         } else if let Some(s) = rel.strip_prefix(sib_prefix.as_str()) {
             PathFragment::create(s)
         } else {
-            self.root_relative_path.clone()
+            self.root_relative_path.clone().into_fragment()
         }
     }
 
@@ -2195,10 +2210,10 @@ impl Artifact {
             if sibling_repository_layout {
                 self.repository_relative_path()
             } else {
-                self.exec_path.clone()
+                self.exec_path.clone().into_fragment()
             }
         } else {
-            self.root_relative_path.clone()
+            self.root_relative_path.clone().into_fragment()
         }
     }
 
@@ -2277,7 +2292,7 @@ impl From<&Artifact> for OwnerlessArtifactWrapper {
             is_tree_artifact: a.is_tree_artifact,
             is_unresolved_symlink: a.is_unresolved_symlink,
             root: a.root,
-            exec_path: a.exec_path.clone(),
+            exec_path: a.exec_path.clone().into_fragment(),
         }
     }
 }
@@ -3631,6 +3646,36 @@ pub fn constraint_collection_settings(cc: &ConstraintCollectionData) -> Vec<zel_
 #[cfg(test)]
 mod tests {
     #[test]
+    fn node_key_ignores_baseline_entries_for_unset_settings() {
+        let plain = BuildConfigurationKey::target("k8", "fastbuild");
+        let mut touched = plain.clone();
+        touched
+            .flag_transition_baseline
+            .insert("//:unset".into(), None);
+        assert_eq!(plain.checksum(), touched.checksum());
+        assert_eq!(plain.node_cache_key(), touched.node_cache_key());
+        // An entry that restores a value, or one for a setting that is still set, stays.
+        let mut restoring = plain.clone();
+        restoring.flag_transition_baseline.insert(
+            "//:set".into(),
+            Some((
+                "a".into(),
+                build_setting_type::BuildSettingType::default(),
+                None,
+            )),
+        );
+        assert_ne!(plain.node_cache_key(), restoring.node_cache_key());
+        // Once the setting is set, the entry matters and stays in the key.
+        let mut still_set = touched.clone();
+        still_set.flag_values.insert("//:unset".into(), "x".into());
+        let mut without_entry = plain;
+        without_entry
+            .flag_values
+            .insert("//:unset".into(), "x".into());
+        assert_ne!(still_set.node_cache_key(), without_entry.node_cache_key());
+    }
+
+    #[test]
     fn mnemonic_includes_fragment_output_path_components() {
         let mut cfg = BuildConfigurationKey::target("ios_arm64", "fastbuild");
         assert_eq!(cfg.base_mnemonic(), "ios_arm64-fastbuild");
@@ -3671,12 +3716,12 @@ mod tests {
             (".bashrc", ".".to_string(), "")
         );
         // Bazel's extension search considers the full exec path, not just its basename.
-        a.exec_path = PathFragment::create("dir/.bashrc");
+        a.exec_path = ExecPath::from_fragment(PathFragment::create("dir/.bashrc"));
         assert_eq!(
             (a.basename(), a.dirname(), a.extension()),
             (".bashrc", "dir".to_string(), "bashrc")
         );
-        a.exec_path = PathFragment::create("/file.txt");
+        a.exec_path = ExecPath::from_fragment(PathFragment::create("/file.txt"));
         assert_eq!(
             (a.basename(), a.dirname(), a.extension()),
             ("file.txt", "/".to_string(), "txt")

@@ -131,6 +131,7 @@ impl LoaderConfig {
                 resolver,
                 deleted_packages: BTreeSet::new(),
                 package_roots: Vec::new(),
+                subpackage_memo: Default::default(),
             },
             package_cache: None,
             semantics,
@@ -179,6 +180,12 @@ pub trait PackageCache: Send + Sync {
     ) -> Result<Package, PackageLoadError> {
         loader.load_package_piece_uncached(id, target_name)
     }
+
+    /// Evaluates every package in `ids` in one batch so independent loads can run in parallel
+    /// (`SkyframeExecutor` evaluates all keys in a single `ParallelEvaluator` run). Results stay
+    /// in the cache for later [`PackageCache::load`] calls; errors are not reported here. The
+    /// default does nothing, since without a graph there is nowhere to keep the results.
+    fn prefetch(&self, _loader: &Arc<PackageLoader>, _ids: &[PackageIdentifier]) {}
 }
 
 /// A package that could not be loaded at all (as opposed to one containing errors).
@@ -973,6 +980,27 @@ impl PackageLoader {
         self.load_package_uncached(id)
     }
 
+    /// Loads `ids` as one batch through the package cache, so independent packages are evaluated
+    /// in parallel (Bazel evaluates package keys in batches, `SkyframeExecutor.targetPatternPhase`
+    /// and `PrepareDepsOfTargetsUnderDirectory`). Packages that use lazy macro expansion are
+    /// skipped because they are loaded piecewise. Errors are left for the later `load_package`.
+    pub fn prefetch_packages(self: &Arc<Self>, ids: &[PackageIdentifier]) {
+        let Some(cache) = &self.cfg.package_cache else {
+            return;
+        };
+        if ids.len() < 2 || zel_util::cancel::global_cancel_requested() {
+            return;
+        }
+        let ids: Vec<PackageIdentifier> = ids
+            .iter()
+            .filter(|id| !self.lazy_macro_expansion_enabled(id))
+            .cloned()
+            .collect();
+        if ids.len() >= 2 {
+            cache.prefetch(self, &ids);
+        }
+    }
+
     /// Looks up and evaluates the package `id`, bypassing the package cache.
     pub fn load_package_uncached(
         self: &Arc<Self>,
@@ -1177,16 +1205,16 @@ impl PackageLoader {
             mapping,
             targets: BTreeMap::new(),
             rule_order: Vec::new(),
-            target_locations: BTreeMap::new(),
+            target_locations: Default::default(),
             macro_names: BTreeMap::new(),
             output_prefixes: BTreeMap::new(),
             args: PackageArgs::default(),
             package_called: false,
             any_target_declared: false,
-            exported_files: BTreeMap::new(),
+            exported_files: Default::default(),
             exported_licenses: BTreeMap::new(),
-            group_includes: BTreeMap::new(),
-            environment_groups: BTreeMap::new(),
+            group_includes: Default::default(),
+            environment_groups: Default::default(),
             events: Vec::new(),
             contains_errors: false,
             lazy_target: lazy_target.map(str::to_string),
@@ -1222,11 +1250,11 @@ impl PackageLoader {
                     loads: Vec::new(),
                     default_visibility: Vec::new(),
                     args: st.args,
-                    exported_files: BTreeMap::new(),
-                    group_includes: BTreeMap::new(),
-                    target_locations: BTreeMap::new(),
-                    environment_groups: BTreeMap::new(),
-                    macro_namespace_violating_targets: BTreeMap::new(),
+                    exported_files: Default::default(),
+                    group_includes: Default::default(),
+                    target_locations: Default::default(),
+                    environment_groups: Default::default(),
+                    macro_namespace_violating_targets: Default::default(),
                     macro_created_sources: Default::default(),
                     events: Vec::new(),
                     contains_errors: true,
@@ -1264,11 +1292,11 @@ impl PackageLoader {
                     loads: Vec::new(),
                     default_visibility: Vec::new(),
                     args: st.args,
-                    exported_files: BTreeMap::new(),
-                    group_includes: BTreeMap::new(),
-                    target_locations: BTreeMap::new(),
-                    environment_groups: BTreeMap::new(),
-                    macro_namespace_violating_targets: BTreeMap::new(),
+                    exported_files: Default::default(),
+                    group_includes: Default::default(),
+                    target_locations: Default::default(),
+                    environment_groups: Default::default(),
+                    macro_namespace_violating_targets: Default::default(),
                     macro_created_sources: Default::default(),
                     events: vec![PackageEvent::error(None, msg.clone())],
                     contains_errors: true,
@@ -1322,11 +1350,11 @@ impl PackageLoader {
                 loads: Vec::new(),
                 default_visibility: Vec::new(),
                 args: s.args.clone(),
-                exported_files: BTreeMap::new(),
-                group_includes: BTreeMap::new(),
-                target_locations: BTreeMap::new(),
-                environment_groups: BTreeMap::new(),
-                macro_namespace_violating_targets: BTreeMap::new(),
+                exported_files: Default::default(),
+                group_includes: Default::default(),
+                target_locations: Default::default(),
+                environment_groups: Default::default(),
+                macro_namespace_violating_targets: Default::default(),
                 macro_created_sources: Default::default(),
                 events: std::mem::take(&mut s.events),
                 contains_errors: true,
@@ -1524,11 +1552,11 @@ impl PackageLoader {
                 .collect(),
             default_visibility: default_vis,
             args: s.args.clone(),
-            exported_files: std::mem::take(&mut s.exported_files),
-            group_includes: std::mem::take(&mut s.group_includes),
-            target_locations: std::mem::take(&mut s.target_locations),
-            environment_groups: std::mem::take(&mut s.environment_groups),
-            macro_namespace_violating_targets: std::mem::take(&mut s.macro_violations),
+            exported_files: std::mem::take(&mut s.exported_files).into(),
+            group_includes: std::mem::take(&mut s.group_includes).into(),
+            target_locations: std::mem::take(&mut s.target_locations).into(),
+            environment_groups: std::mem::take(&mut s.environment_groups).into(),
+            macro_namespace_violating_targets: std::mem::take(&mut s.macro_violations).into(),
             macro_created_sources: std::mem::take(&mut s.macro_created_sources),
             events: std::mem::take(&mut s.events),
             contains_errors: s.contains_errors,
