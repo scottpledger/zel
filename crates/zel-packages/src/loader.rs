@@ -360,6 +360,9 @@ impl LoaderCaches {
     }
 }
 
+/// `(epoch, valid, BUILD file(s) that located the module)`.
+type LocationMemo<T> = (u64, bool, T);
+
 /// The loader state that is valid across loaders built from the same configuration: the rule /
 /// macro registry that exported host ids index into, evaluated `.bzl` modules, memoized file
 /// digests, and the builtins / autoload toplevels. Bazel keeps the equivalent `BzlLoadValue`s in
@@ -369,6 +372,11 @@ impl LoaderCaches {
 /// validation epoch (every loader built over shared caches starts one).
 #[derive(Default)]
 pub struct LoaderCaches {
+    /// Per epoch memo of [`PackageLoader::bzl_locations_valid`]: whether a `.bzl` label's package
+    /// still exists without a subpackage split, and the `BUILD` file that located it.
+    location_memo: Mutex<HashMap<String, LocationMemo<Option<PathFragment>>>>,
+    /// Same, for a module together with its transitive loads (distinct `BUILD` files).
+    closure_memo: Mutex<HashMap<String, LocationMemo<Vec<PathFragment>>>>,
     /// Number of cached modules that turned out stale and were evaluated again.
     stale_reloads: std::sync::atomic::AtomicU64,
     registry: Mutex<Registry>,
@@ -2158,21 +2166,86 @@ impl PackageLoader {
         let Ok(m) = entry else {
             return true;
         };
+        let epoch = self
+            .caches
+            .bzl_epoch
+            .load(std::sync::atomic::Ordering::SeqCst);
         let location_ok = |l: &Label| {
             if self.cfg.bzl_override.is_some()
                 || l.package_identifier().repository().name() == "_builtins"
             {
                 return true;
             }
-            matches!(
-                self.cfg.lookup.lookup(l.package_identifier()),
-                PackageLookup::Found { .. }
-            ) && self.cfg.lookup.label_crossing_subpackage_error(l).is_none()
+            let key = l.canonical_form();
+            let memo = self.caches.location_memo.lock().unwrap().get(&key).cloned();
+            if let Some((e, ok, build_file)) = memo {
+                if e == epoch {
+                    // Still touch the `BUILD` file: a recording file system turns this into a
+                    // dependency of whatever is being loaded now.
+                    if let Some(b) = build_file {
+                        let _ = self.fs().stat(&b, true);
+                    }
+                    return ok;
+                }
+            }
+            let lookup = self.cfg.lookup.lookup(l.package_identifier());
+            let build_file = match &lookup {
+                PackageLookup::Found { build_file } => Some(build_file.clone()),
+                _ => None,
+            };
+            let ok = build_file.is_some()
+                && self.cfg.lookup.label_crossing_subpackage_error(l).is_none();
+            self.caches
+                .location_memo
+                .lock()
+                .unwrap()
+                .insert(key, (epoch, ok, build_file));
+            ok
         };
-        location_ok(label)
-            && m.transitive_loads
-                .iter()
-                .all(|k| Label::parse_canonical(k).map_or(true, |l| location_ok(&l)))
+        let closure_key = label.canonical_form();
+        let memo = self
+            .caches
+            .closure_memo
+            .lock()
+            .unwrap()
+            .get(&closure_key)
+            .cloned();
+        if let Some((e, ok, build_files)) = memo {
+            if e == epoch {
+                for b in &build_files {
+                    let _ = self.fs().stat(b, true);
+                }
+                return ok;
+            }
+        }
+        let mut ok = location_ok(label);
+        let mut build_files: Vec<PathFragment> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for k in m.transitive_loads.iter() {
+            if !ok {
+                break;
+            }
+            if let Ok(l) = Label::parse_canonical(k) {
+                ok = location_ok(&l);
+            }
+        }
+        if ok {
+            // The `BUILD` files that located the module and its loads, for the fast path.
+            let memo = self.caches.location_memo.lock().unwrap();
+            for k in std::iter::once(&closure_key).chain(m.transitive_loads.iter()) {
+                if let Some((_, _, Some(b))) = memo.get(k) {
+                    if seen.insert(b.clone()) {
+                        build_files.push(b.clone());
+                    }
+                }
+            }
+        }
+        self.caches
+            .closure_memo
+            .lock()
+            .unwrap()
+            .insert(closure_key, (epoch, ok, build_files));
+        ok
     }
 
     fn load_bzl_uncached(self: &Arc<Self>, label: &Label, chain: &[String]) -> BzlResult {
