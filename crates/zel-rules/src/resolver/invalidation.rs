@@ -42,6 +42,39 @@ pub struct PackageInvalidation {
 }
 
 impl TargetResolver {
+    /// Whether a registered toolchain or execution platform (label or target pattern) of the
+    /// main repository could name something in `id`.
+    fn registration_may_cover(&self, id: &PackageIdentifier) -> bool {
+        let pkg = id.package_fragment().path_string();
+        let covers = |raw: &str| -> bool {
+            let raw = raw
+                .strip_prefix("@@")
+                .or_else(|| raw.strip_prefix('@'))
+                .unwrap_or(raw);
+            let Some(body) = raw.strip_prefix("//") else {
+                // `@repo//...` or a relative pattern: an external repository (or malformed);
+                // only the main repository can contain the changed package.
+                return !raw.starts_with('/') && !raw.contains("//");
+            };
+            if let Some(i) = body.find("...") {
+                let prefix = body[..i].trim_end_matches('/');
+                prefix.is_empty() || pkg == prefix || pkg.starts_with(&format!("{prefix}/"))
+            } else {
+                let target_pkg = body.split(':').next().unwrap_or(body);
+                pkg == target_pkg
+            }
+        };
+        let c = &self.config;
+        c.registered_toolchains
+            .iter()
+            .any(|l| covers(&l.to_string()))
+            || c.extra_execution_platforms
+                .iter()
+                .any(|l| covers(&l.to_string()))
+            || c.toolchain_patterns.iter().any(|p| covers(p))
+            || c.execution_platform_patterns.iter().any(|p| covers(p))
+    }
+
     /// Forgets `pkgs` and every configured target depending on one of their targets. Returns
     /// `None` (leaving the resolver untouched) when that cannot be done soundly, in which case
     /// the caller must drop the whole resolver.
@@ -55,9 +88,10 @@ impl TargetResolver {
         // 1. Refuse when a changed package defines (before or after the edit) something consumed
         //    without a recorded edge.
         let consumed_implicitly = |pkg: &zel_packages::Package| {
-            pkg.targets.values().any(|t| {
-                matches!(t, Target::Rule(r)
-                    if IMPLICIT_CONSUMED_RULE_CLASSES.contains(&r.rule_class.as_str()))
+            pkg.targets.values().any(|t| match t {
+                Target::Rule(r) => IMPLICIT_CONSUMED_RULE_CLASSES.contains(&r.rule_class.as_str()),
+                Target::PackageGroup { .. } | Target::EnvironmentGroup { .. } => true,
+                Target::InputFile { .. } | Target::OutputFile { .. } => false,
             })
         };
         {
@@ -68,19 +102,28 @@ impl TargetResolver {
                 }
             }
         }
-        // Packages never analyzed by this resolver have nothing cached to protect (they may not
-        // even exist: the caller passes every directory enclosing a changed listing).
-        let known: Vec<PackageIdentifier> = {
+        // Every changed package's new contents must be free of implicitly consumed rules. The
+        // caller also passes every directory enclosing a changed listing, which may not be
+        // packages at all: a load failure is only tolerated for packages this resolver never
+        // analyzed (nothing cached depends on them).
+        let known: HashSet<PackageIdentifier> = {
             let packages = self.packages.lock().unwrap();
             pkgs.iter()
                 .filter(|id| packages.contains_key(*id))
                 .cloned()
                 .collect()
         };
-        for id in &known {
+        for id in pkgs {
             match self.loader.load_package(id) {
-                Ok(pkg) if !consumed_implicitly(&pkg) => {}
-                _ => return None,
+                Ok(pkg) if consumed_implicitly(&pkg) => return None,
+                Ok(_) => {}
+                Err(_) if known.contains(id) => return None,
+                Err(_) => {}
+            }
+            // The old contents of a package this resolver never analyzed are unknown; it may
+            // have been read only while expanding registered toolchain/platform patterns.
+            if !known.contains(id) && self.registration_may_cover(id) {
+                return None;
             }
         }
         // 2. Seeds: every recorded node in a changed package.

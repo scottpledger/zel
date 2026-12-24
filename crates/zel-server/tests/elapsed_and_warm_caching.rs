@@ -2166,6 +2166,21 @@ fn editing_a_build_file_reanalyzes_only_dependent_targets() {
     // aliases, environments, package groups) is never invalidated precisely.
     w.write(
         "p2/BUILD",
+        &format!(
+            "{}package_group(name = \"pg\", packages = [\"//...\"])\n",
+            p2("c2")
+        ),
+    );
+    let (code, _, err) = w.run(&argv);
+    assert_eq!(code, 0, "{err}");
+    let r5 = w.rt.last_resolver.lock().unwrap().clone().unwrap();
+    assert!(
+        !Arc::ptr_eq(&r1, &r5),
+        "adding a package_group must drop the whole resolver"
+    );
+    let r1 = r5;
+    w.write(
+        "p2/BUILD",
         &format!("{}toolchain_type(name = \"tt\")\n", p2("c2")),
     );
     let (code, _, err) = w.run(&argv);
