@@ -724,10 +724,12 @@ impl Rt {
                     return Err(circular_error(&chain, &repeated));
                 }
                 st.fetch_waiting.insert(me, canonical.to_string());
+                let _wait_span = zel_util::phase_timing::span("repo_wait_other_fetch");
                 st = self
                     .fetch_done
                     .wait(st)
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
+                drop(_wait_span);
                 st.fetch_waiting.remove(&me);
             }
             st.fetching.insert(canonical.to_string(), me);
@@ -768,6 +770,7 @@ impl Rt {
         canonical: &str,
         dir: &Path,
     ) -> Result<(), FetchRepoError> {
+        let _fetch_span = zel_util::phase_timing::span("repo_fetch");
         let _ = std::fs::create_dir_all(self.external_dir());
         let marker = self.marker_path(canonical);
         let spec: Option<RepoSpec>;
@@ -821,6 +824,7 @@ impl Rt {
         } else if canonical == "bazel_tools" {
             return self.make_bazel_tools(dir).map_err(FetchRepoError::RepoRule);
         } else {
+            let _spec_span = zel_util::phase_timing::span("repo_spec");
             spec = self.repo_spec_for_detailed(canonical)?;
         }
         let scope = NestedExtErrorScope::enter();
@@ -1559,6 +1563,7 @@ impl Rt {
                 }
             };
             let _evaluating = EvaluatingExt::enter(id);
+            let _ext_span = zel_util::phase_timing::span("module_extension_eval");
             let r = if id.is_innate() {
                 self.eval_innate_with_lockfile(id, &usages)
             } else {

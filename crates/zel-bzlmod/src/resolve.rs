@@ -1215,6 +1215,7 @@ struct Discovered {
 }
 
 fn discover(ctx: &mut Ctx, root: &InterimModule) -> Result<Discovered, ResolveError> {
+    let _span = zel_util::phase_timing::span("bzlmod_discover");
     let mut prev_names: HashSet<String> = HashSet::new();
     prev_names.insert(root.name.clone());
     loop {
