@@ -7,33 +7,35 @@ on:
 jobs:
   debug:
     runs-on: [self-hosted, Windows, zel-windows-vm]
-    timeout-minutes: 20
+    timeout-minutes: 25
     steps:
-      - name: Spawn cmd.exe the way a detached Bazel server does
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup-deps
+      - name: Bazel winsdk_configure in an empty workspace, with a watcher on get_env.bat
         shell: pwsh
         run: |
-          Add-Type -TypeDefinition @"
-          using System; using System.Runtime.InteropServices;
-          public static class Spawn {
-            [StructLayout(LayoutKind.Sequential, CharSet=CharSet.Unicode)] public struct SI { public int cb; public string r,d,t; public int x,y,xs,ys,xc,yc,fa,fl; public short sw,cr; public IntPtr r2,i,o,e; }
-            [StructLayout(LayoutKind.Sequential)] public struct PI { public IntPtr h,t; public int pid,tid; }
-            [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)] public static extern bool CreateProcess(string app, string cmd, IntPtr pa, IntPtr ta, bool inh, uint flags, IntPtr env, string cwd, ref SI si, out PI pi);
-            [DllImport("kernel32.dll")] public static extern uint WaitForSingleObject(IntPtr h, uint ms);
-            [DllImport("kernel32.dll")] public static extern bool GetExitCodeProcess(IntPtr h, out uint code);
-            public static string Run(string cmd, uint flags) {
-              SI si = new SI(); si.cb = Marshal.SizeOf(si); PI pi;
-              if (!CreateProcess(null, cmd, IntPtr.Zero, IntPtr.Zero, false, flags, IntPtr.Zero, null, ref si, out pi)) return "CreateProcess failed " + Marshal.GetLastWin32Error();
-              uint w = WaitForSingleObject(pi.h, 30000); uint code; GetExitCodeProcess(pi.h, out code);
-              return w == 0 ? "exit " + code : "TIMED OUT (30s)";
-            }
+          $ws = Join-Path $env:RUNNER_TEMP 'ws'; New-Item -ItemType Directory $ws -Force | Out-Null
+          Set-Content "$ws\MODULE.bazel" 'module(name = "t")'
+          Set-Content "$ws\BUILD.bazel" ''
+          $bo = Join-Path $env:RUNNER_TEMP 'bo'
+          $p = Start-Process bazel -ArgumentList "--output_base=$bo","query","@@bazel_tools+winsdk_configure+local_config_winsdk//:all" -WorkingDirectory $ws -PassThru -NoNewWindow -RedirectStandardOutput "$ws\out.txt" -RedirectStandardError "$ws\err.txt"
+          $t0 = Get-Date
+          while (-not $p.HasExited -and ((Get-Date) - $t0).TotalSeconds -lt 150) {
+            Start-Sleep 5
+            $g = Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -match 'get_env\.bat' -and $_.Name -eq 'cmd.exe' }
+            if ($g -and ((Get-Date) - $t0).TotalSeconds -gt 40) { break }
           }
-          "@
-          "session: $((Get-Process -Id $PID).SessionId); user: $env:USERNAME"
-          "DETACHED_PROCESS (0x8):        " + [Spawn]::Run('cmd.exe /c echo hi > C:\detached.txt', 0x8)
-          "CREATE_NO_WINDOW (0x08000000): " + [Spawn]::Run('cmd.exe /c echo hi > C:\nowin.txt', 0x08000000)
-          "CREATE_NEW_CONSOLE (0x10):     " + [Spawn]::Run('cmd.exe /c echo hi > C:\newcons.txt', 0x10)
-          "inherit console (0):           " + [Spawn]::Run('cmd.exe /c echo hi > C:\inherit.txt', 0)
-          "reg AutoRun/Command Processor:"
-          Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Command Processor','HKCU:\SOFTWARE\Microsoft\Command Processor' -ErrorAction SilentlyContinue | Format-List
-          "ConsoleAllocationPolicy etc:"
-          reg query "HKCU\Console" 2>&1
+          "exited=$($p.HasExited) after $([int]((Get-Date)-$t0).TotalSeconds)s"
+          $g = Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -match 'get_env\.bat' -and $_.Name -eq 'cmd.exe' }
+          foreach ($x in $g) {
+            "--- hung cmd pid $($x.ProcessId) started $($x.CreationDate)"
+            $pr = Get-Process -Id $x.ProcessId
+            "cpu=$($pr.CPU) threads=$($pr.Threads.Count) handles=$($pr.HandleCount)"
+            $pr.Threads | ForEach-Object { "  tid=$($_.Id) state=$($_.ThreadState) wait=$($_.WaitReason) cpu=$($_.TotalProcessorTime)" }
+            Get-CimInstance Win32_Process | Where-Object { $_.ParentProcessId -eq $x.ProcessId } | Select-Object ProcessId,Name,CommandLine | Format-List
+            $bat = ($x.CommandLine -replace '^.*?"+([^"]*get_env\.bat)"+.*$','$1')
+            "bat: $bat"; Get-Content $bat -ErrorAction SilentlyContinue
+          }
+          "--- stdout"; Get-Content "$ws\out.txt" -ErrorAction SilentlyContinue | Select-Object -Last 20
+          "--- stderr"; Get-Content "$ws\err.txt" -ErrorAction SilentlyContinue | Select-Object -Last 20
+          Get-Process bazel,java -ErrorAction SilentlyContinue | Stop-Process -Force
