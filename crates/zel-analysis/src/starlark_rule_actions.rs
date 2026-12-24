@@ -2041,6 +2041,20 @@ fn depset_digest_key(d: &zel_starlark::Depset) -> DepsetDigestKey {
     (d.id, d.order.as_str(), d.node_order().as_str())
 }
 
+thread_local! {
+    /// Depsets being digested on this thread.
+    static DEPSETS_DIGESTING: std::cell::RefCell<std::collections::HashSet<DepsetDigestKey>> =
+        std::cell::RefCell::new(std::collections::HashSet::new());
+}
+
+struct DepsetDigestingGuard(DepsetDigestKey);
+
+impl Drop for DepsetDigestingGuard {
+    fn drop(&mut self) {
+        DEPSETS_DIGESTING.with(|d| d.borrow_mut().remove(&self.0));
+    }
+}
+
 fn depset_digest(root: &Arc<zel_starlark::Depset>) -> Arc<str> {
     let cached = |key: &DepsetDigestKey| {
         DEPSET_DIGESTS
@@ -2052,6 +2066,13 @@ fn depset_digest(root: &Arc<zel_starlark::Depset>) -> Arc<str> {
     if let Some(digest) = cached(&depset_digest_key(root)) {
         return digest;
     }
+    // A depset reached again from its own elements (through a function's closure or globals):
+    // digest the back edge as a cycle instead of recursing forever.
+    let root_key = depset_digest_key(root);
+    if !DEPSETS_DIGESTING.with(|d| d.borrow_mut().insert(root_key)) {
+        return Arc::from("Cycle");
+    }
+    let _guard = DepsetDigestingGuard(root_key);
     // Post-order over the DAG without recursion: depset chains can be thousands of nodes deep.
     let mut computed: std::collections::HashMap<DepsetDigestKey, Arc<str>> =
         std::collections::HashMap::new();
@@ -2149,8 +2170,14 @@ fn fingerprint_shared_node<T>(
         return None;
     }
     if !DIGESTING.with(|d| d.borrow_mut().insert((kind, ptr))) {
-        // Reached again from its own digest: the ordinary cycle handling applies.
-        return state.enter_node(fp, kind, tag, ptr, build);
+        // Reached again from its own digest. Within the same walk the ordinary cycle handling
+        // applies; from another walk (through a depset, which digests its elements separately)
+        // the node is not on this walk's stack, so record the back edge.
+        if state.active.iter().any(|&(k, p)| k == kind && p == ptr) {
+            return state.enter_node(fp, kind, tag, ptr, build);
+        }
+        fp.add_str("Cycle").add_str(tag);
+        return None;
     }
     let mut fresh = StarlarkFingerprintState::default();
     let mut scratch = zel_util::Fingerprint::new();
@@ -2256,7 +2283,11 @@ fn fingerprint_starlark_value(
             .add_str(art.exec_path.path_string())
             .add_bool(art.is_source)
             .add_bool(art.is_tree_artifact)
-            .add_bool(art.is_unresolved_symlink);
+            .add_bool(art.is_unresolved_symlink)
+            // `map_each` can read `owner` and `short_path`, which the execution path alone
+            // does not determine.
+            .add_str(&format!("{:?}", art.owner_label))
+            .add_str(art.root_relative_path.path_string());
         return None;
     }
     if let Some(rf) = runfiles_of(val) {
@@ -2814,6 +2845,22 @@ impl ArgsExecutionContext {
             globals: ctx.globals.clone(),
             main_repo_mapping: ctx.main_repo_mapping.clone(),
             file_name: ctx.file_name.clone(),
+        }
+    }
+
+    /// What the context contributes to the strings an expansion produces.
+    pub(crate) fn add_identity(&self, fp: &mut zel_util::Fingerprint) {
+        fp.add_str(&self.file_name);
+        match &self.main_repo_mapping {
+            Some(mapping) => {
+                fp.add_u64(mapping.len() as u64 + 1);
+                for (k, v) in mapping.iter() {
+                    fp.add_str(k).add_str(v);
+                }
+            }
+            None => {
+                fp.add_u64(0);
+            }
         }
     }
 

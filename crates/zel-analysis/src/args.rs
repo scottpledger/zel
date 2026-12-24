@@ -275,11 +275,14 @@ impl DeferredArgs {
                 .add_str(&op.method)
                 .add_str(&digest);
             pins.extend(op_pins);
+            op.context.add_identity(&mut identity);
         }
         for input in inputs.iter().filter(|i| i.is_tree_artifact) {
             let path = input.exec_path.path_string();
             let listing = list_dir(path)?;
-            identity.add_str(path).add_u64(listing.len() as u64);
+            identity
+                .add_str(&format!("{input:?}"))
+                .add_u64(listing.len() as u64);
             identity.add_strings(listing.iter());
         }
         let key = identity.hex_digest_and_reset();

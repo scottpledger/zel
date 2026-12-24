@@ -2965,12 +2965,17 @@ fn deferred_expansion_key(
     {
         let _key = zel_util::phase_timing::span("exec.deferred_action_key");
         fp.add_str(&original.key());
+        // Expansion copies the action's owner onto the files of its trees, where `map_each`
+        // can read it; `key()` does not cover it.
+        fp.add_str(&format!("{:?}", original.owner));
     }
     for input in original.inputs.iter().filter(|i| i.is_tree_artifact) {
         let path = input.exec_path.path_string();
         let listing = list_tree(path).ok()?;
         let _hash = zel_util::phase_timing::span("exec.deferred_listing_hash");
-        fp.add_str(path).add_u64(listing.len() as u64);
+        // The whole tree artifact (owner, root, path) is read by `map_each`, not only its path.
+        fp.add_str(&format!("{input:?}"))
+            .add_u64(listing.len() as u64);
         fp.add_strings(listing.iter());
     }
     Some(fp.hex_digest_and_reset())
