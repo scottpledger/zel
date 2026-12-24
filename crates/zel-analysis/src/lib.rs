@@ -1741,12 +1741,26 @@ impl BuildConfigurationKey {
             return hit;
         }
         let checksum = self.build_options().checksum();
+        // A baseline entry of `None` for a setting that is unset here reverts nothing in
+        // `top_level_baseline`, so two configurations that differ only in such entries (a
+        // transition that touched a setting without leaving a value behind) are the same node.
+        let baseline: std::collections::BTreeMap<_, _> = self
+            .flag_transition_baseline
+            .iter()
+            .filter(|(label, base)| {
+                base.is_some()
+                    || self.flag_values.contains_key(*label)
+                    || self.flag_list_values.contains_key(*label)
+                    || self.flag_types.contains_key(*label)
+                    || self.flag_scopes.contains_key(*label)
+            })
+            .collect();
         let node_key: Arc<str> = format!(
             "{}#{}{}#{:?}",
             self.mnemonic(),
             checksum,
             self.semantics_cache_key(),
-            self.flag_transition_baseline
+            baseline
         )
         .into();
         let data = Arc::new(DerivedConfigData {
@@ -3631,6 +3645,36 @@ pub fn constraint_collection_settings(cc: &ConstraintCollectionData) -> Vec<zel_
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn node_key_ignores_baseline_entries_for_unset_settings() {
+        let plain = BuildConfigurationKey::target("k8", "fastbuild");
+        let mut touched = plain.clone();
+        touched
+            .flag_transition_baseline
+            .insert("//:unset".into(), None);
+        assert_eq!(plain.checksum(), touched.checksum());
+        assert_eq!(plain.node_cache_key(), touched.node_cache_key());
+        // An entry that restores a value, or one for a setting that is still set, stays.
+        let mut restoring = plain.clone();
+        restoring.flag_transition_baseline.insert(
+            "//:set".into(),
+            Some((
+                "a".into(),
+                build_setting_type::BuildSettingType::default(),
+                None,
+            )),
+        );
+        assert_ne!(plain.node_cache_key(), restoring.node_cache_key());
+        // Once the setting is set, the entry matters and stays in the key.
+        let mut still_set = touched.clone();
+        still_set.flag_values.insert("//:unset".into(), "x".into());
+        let mut without_entry = plain;
+        without_entry
+            .flag_values
+            .insert("//:unset".into(), "x".into());
+        assert_ne!(still_set.node_cache_key(), without_entry.node_cache_key());
+    }
+
     #[test]
     fn mnemonic_includes_fragment_output_path_components() {
         let mut cfg = BuildConfigurationKey::target("ios_arm64", "fastbuild");
