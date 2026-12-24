@@ -41,8 +41,8 @@ use zel_vfs::{FileSystem, PathFragment};
 pub use attr::{AttrType, AttrValue, Attribute};
 pub use autoload::AutoloadSymbols;
 pub use loader::{
-    lookup_attr_descriptor, register_attr_descriptor, BzlOverride, LoaderConfig, PackageCache,
-    PackageLoadError, PackageLoader,
+    lookup_attr_descriptor, register_attr_descriptor, BzlOverride, LoaderCaches, LoaderConfig,
+    PackageCache, PackageLoadError, PackageLoader,
 };
 pub use lookup::{PackageEvent, PackageLookupConfig, RepoResolver, SimpleRepoResolver};
 pub use resolve::{PackageErrors, PatternError, PatternResolver, ResolveOutcome};
@@ -106,7 +106,7 @@ pub struct RuleExtra {
 pub struct RuleInstance {
     pub label: Label,
     pub rule_class: String,
-    pub attrs: BTreeMap<String, Value>,
+    pub attrs: zel_util::shared_map::SharedMap<String, Value>,
     pub srcs: Vec<String>,
     pub deps: Vec<String>,
     pub outs: Vec<String>,
@@ -167,6 +167,8 @@ impl RuleInstance {
             "aspect_hints",
         ];
         let mut out: Vec<Label> = Vec::new();
+        // First-seen order with O(1) membership: targets can have tens of thousands of deps.
+        let mut seen: std::collections::HashSet<Label> = std::collections::HashSet::new();
         for (name, v) in &self.extra.attr_values {
             if NON_DEPS.contains(&name.as_str()) {
                 continue;
@@ -182,7 +184,7 @@ impl RuleInstance {
                 continue;
             }
             for l in v.labels() {
-                if !out.contains(&l) {
+                if seen.insert(l.clone()) {
                     out.push(l);
                 }
             }
@@ -190,7 +192,7 @@ impl RuleInstance {
         for values in self.extra.computed_defaults.values() {
             for (_, value) in values {
                 for label in value.labels() {
-                    if !out.contains(&label) {
+                    if seen.insert(label.clone()) {
                         out.push(label);
                     }
                 }

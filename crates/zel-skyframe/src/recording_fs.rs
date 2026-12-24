@@ -131,6 +131,9 @@ impl RecordingFileSystem {
 }
 
 impl FileSystem for RecordingFileSystem {
+    fn records_dependencies(&self) -> bool {
+        true
+    }
     fn digest_hash_function(&self) -> DigestHashFunction {
         self.inner.digest_hash_function()
     }

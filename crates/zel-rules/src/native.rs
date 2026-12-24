@@ -312,6 +312,9 @@ pub(crate) fn filegroup(n: &Nctx) -> Result<ConfiguredTarget, String> {
     };
     // Each `data` dep contributes its files (when `always_include_files_in_data`) *before* its data
     // runfiles; the `srcs` runfiles follow.
+    // Collected first and merged in one batch each: folding the runfiles of thousands of srcs
+    // one `merge` at a time re-deduplicated the whole accumulator on every step (quadratic).
+    let mut data_parts: Vec<Runfiles> = Vec::with_capacity(data.len());
     for d in &data {
         let mut r = Runfiles::default();
         if always_files {
@@ -321,15 +324,17 @@ pub(crate) fn filegroup(n: &Nctx) -> Result<ConfiguredTarget, String> {
             };
         }
         r.merge_in_place(&target_runfiles_with(d, true, false));
-        default_rf.merge_in_place(&r);
-        data_rf.merge_in_place(&r);
+        data_parts.push(r);
     }
-    for s in &srcs {
-        default_rf.merge_in_place(&target_runfiles(s, false));
-        // `--noincompatible_filegroup_runfiles_for_data`: the data runfiles are built from the
-        // srcs' default runfiles, as for non-data attributes.
-        data_rf.merge_in_place(&target_runfiles(s, rf_for_data));
-    }
+    let src_default: Vec<Runfiles> = srcs.iter().map(|s| target_runfiles(s, false)).collect();
+    // `--noincompatible_filegroup_runfiles_for_data`: the data runfiles are built from the
+    // srcs' default runfiles, as for non-data attributes.
+    let src_data: Vec<Runfiles> = srcs
+        .iter()
+        .map(|s| target_runfiles(s, rf_for_data))
+        .collect();
+    default_rf.merge_many(data_parts.iter().chain(src_default.iter()));
+    data_rf.merge_many(data_parts.iter().chain(src_data.iter()));
     // `Filegroup.getExecutable`: the single file of the group, if there is exactly one.
     let exe = if files.len() == 1 {
         Some(files[0].clone())

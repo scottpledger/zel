@@ -1211,7 +1211,7 @@ def _bad_kwargs_impl(ctx):
         let make_rule = |label_str: &str, func: Value| -> RuleInstance {
             let rc = Arc::new(RuleClass {
                 name: "probe".into(),
-                attrs: BTreeMap::new(),
+                attrs: Default::default(),
                 attr_order: vec!["name".into()],
                 implicit: BTreeMap::new(),
                 is_test: false,
@@ -1237,7 +1237,7 @@ def _bad_kwargs_impl(ctx):
             RuleInstance {
                 label: Label::parse_canonical(label_str).unwrap(),
                 rule_class: "probe".into(),
-                attrs: BTreeMap::new(),
+                attrs: Default::default(),
                 srcs: Vec::new(),
                 deps: Vec::new(),
                 outs: Vec::new(),
@@ -1425,7 +1425,7 @@ def _cross_sib(ctx):
                 RuleInstance {
                     label: Label::parse_canonical(canon_label).unwrap(),
                     rule_class: "ext_decl".into(),
-                    attrs: BTreeMap::new(),
+                    attrs: Default::default(),
                     srcs: Vec::new(),
                     deps: Vec::new(),
                     outs: Vec::new(),
@@ -1593,7 +1593,7 @@ def _rule_impl(ctx):
         let make_rule = |label_str: &str| -> RuleInstance {
             let rc = Arc::new(RuleClass {
                 name: "mapper".into(),
-                attrs: BTreeMap::new(),
+                attrs: Default::default(),
                 attr_order: vec!["name".into()],
                 implicit: BTreeMap::new(),
                 is_test: false,
@@ -1619,7 +1619,7 @@ def _rule_impl(ctx):
             RuleInstance {
                 label: Label::parse_canonical(label_str).unwrap(),
                 rule_class: "mapper".into(),
-                attrs: BTreeMap::new(),
+                attrs: Default::default(),
                 srcs: Vec::new(),
                 deps: Vec::new(),
                 outs: Vec::new(),
@@ -1852,7 +1852,7 @@ mod transition_attr_wrapping_tests {
         let mut rule = RuleInstance {
             label: Label::parse_canonical("//:probe").unwrap(),
             rule_class: "probe".into(),
-            attrs: BTreeMap::new(),
+            attrs: Default::default(),
             srcs: Vec::new(),
             deps: Vec::new(),
             outs: Vec::new(),

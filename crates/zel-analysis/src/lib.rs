@@ -78,7 +78,40 @@ impl From<bool> for SourceTrimming {
 struct DerivedConfigData {
     checksum: String,
     node_key: Arc<str>,
+    /// [`REGISTRY_EPOCH`] this configuration was last recorded in the registry at, so
+    /// `short_hash()` takes the registry lock once per configuration, not once per call.
+    registered_epoch: std::sync::atomic::AtomicU64,
 }
+
+/// Hashes a `u64` that is already a hash.
+#[derive(Default)]
+struct PreHashed(u64);
+
+impl std::hash::Hasher for PreHashed {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for b in bytes {
+            self.0 = self.0.rotate_left(8) ^ u64::from(*b);
+        }
+    }
+    fn write_u64(&mut self, n: u64) {
+        self.0 = n;
+    }
+}
+
+type DerivedBucket = Vec<(BuildConfigurationKey, Arc<DerivedConfigData>)>;
+type DerivedShard = std::sync::RwLock<
+    std::collections::HashMap<u64, DerivedBucket, std::hash::BuildHasherDefault<PreHashed>>,
+>;
+
+const DERIVED_SHARDS: usize = 32;
+/// Entries per shard before it is cleared (2048 configurations overall, as before).
+const DERIVED_SHARD_CAPACITY: usize = 64;
+
+/// Bumped by [`reset_registered_configurations`]; see `DerivedConfigData::registered_epoch`.
+static REGISTRY_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 /// Key identifying a `BuildConfigurationValue` in Skyframe.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -1688,15 +1721,23 @@ impl BuildConfigurationKey {
         self.derived().node_key.clone()
     }
 
+    /// Memoized checksum and node key. The key is hashed once; that hash picks one of
+    /// [`DERIVED_SHARDS`] independent locks, so concurrent analysis threads rarely contend, and
+    /// nothing is computed while a lock is held.
     fn derived(&self) -> Arc<DerivedConfigData> {
-        static CACHE: std::sync::OnceLock<
-            std::sync::RwLock<
-                std::collections::HashMap<BuildConfigurationKey, Arc<DerivedConfigData>>,
-            >,
-        > = std::sync::OnceLock::new();
-        let cache = CACHE.get_or_init(|| std::sync::RwLock::new(std::collections::HashMap::new()));
-        if let Some(hit) = cache.read().unwrap().get(self) {
-            return hit.clone();
+        use std::hash::{Hash, Hasher};
+        static SHARDS: std::sync::OnceLock<Vec<DerivedShard>> = std::sync::OnceLock::new();
+        let shards =
+            SHARDS.get_or_init(|| (0..DERIVED_SHARDS).map(|_| Default::default()).collect());
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        self.hash(&mut hasher);
+        let h = hasher.finish();
+        let shard = &shards[(h as usize) % DERIVED_SHARDS];
+        let find = |bucket: Option<&DerivedBucket>| {
+            bucket.and_then(|b| b.iter().find(|(k, _)| k == self).map(|(_, d)| d.clone()))
+        };
+        if let Some(hit) = find(shard.read().unwrap().get(&h)) {
+            return hit;
         }
         let checksum = self.build_options().checksum();
         let node_key: Arc<str> = format!(
@@ -1707,20 +1748,38 @@ impl BuildConfigurationKey {
             self.flag_transition_baseline
         )
         .into();
-        let data = Arc::new(DerivedConfigData { checksum, node_key });
-        let mut guard = cache.write().unwrap();
-        if guard.len() >= 2048 {
+        let data = Arc::new(DerivedConfigData {
+            checksum,
+            node_key,
+            registered_epoch: std::sync::atomic::AtomicU64::new(0),
+        });
+        let mut guard = shard.write().unwrap();
+        if let Some(raced) = find(guard.get(&h)) {
+            return raced;
+        }
+        if guard.values().map(Vec::len).sum::<usize>() >= DERIVED_SHARD_CAPACITY {
             guard.clear();
         }
-        guard.insert(self.clone(), data.clone());
+        guard
+            .entry(h)
+            .or_default()
+            .push((self.clone(), data.clone()));
         data
     }
 
     pub fn short_hash(&self) -> String {
-        let full = self.checksum();
+        let data = self.derived();
+        let full = &data.checksum;
         let hash = full[..7].to_string();
-        record_configuration(&hash, self);
-        record_configuration(&full, self);
+        let epoch = REGISTRY_EPOCH.load(std::sync::atomic::Ordering::Acquire);
+        if data
+            .registered_epoch
+            .swap(epoch, std::sync::atomic::Ordering::AcqRel)
+            != epoch
+        {
+            record_configuration(&hash, self);
+            record_configuration(full, self);
+        }
         hash
     }
 
@@ -1779,6 +1838,9 @@ pub fn reset_registered_configurations() {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .retain(|h, c| (c.is_exec && h == "04bf134") || c.core_only);
+    // After the retain, so a configuration recorded concurrently is never marked as registered
+    // and then dropped: `short_hash()` records it again under the new epoch.
+    REGISTRY_EPOCH.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
 }
 
 pub fn clear_exec_configurations() {
@@ -4383,6 +4445,35 @@ mod tests {
         assert!(!disabled_cfg
             .to_exec()
             .bool_option("incompatible_stop_exporting_build_file_path", false));
+    }
+
+    #[test]
+    fn derived_cache_is_sound_across_threads_and_registry_reset() {
+        let cfgs: Vec<BuildConfigurationKey> = (0..40)
+            .map(|i| {
+                let mut c = BuildConfigurationKey::target("k8", "fastbuild");
+                c.user_defines.insert("N".to_string(), i.to_string());
+                c
+            })
+            .collect();
+        let expected: Vec<String> = cfgs.iter().map(|c| c.build_options().checksum()).collect();
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                s.spawn(|| {
+                    for (c, e) in cfgs.iter().zip(&expected) {
+                        assert_eq!(&c.checksum(), e);
+                        assert_eq!(c.short_hash(), e[..7]);
+                    }
+                });
+            }
+        });
+        let c = &cfgs[0];
+        let hash = c.short_hash();
+        reset_registered_configurations();
+        assert!(!registered_configurations().contains_key(&hash));
+        // Recorded again although its memo entry survived the reset.
+        assert_eq!(c.short_hash(), hash);
+        assert!(registered_configurations().contains_key(&hash));
     }
 
     #[test]

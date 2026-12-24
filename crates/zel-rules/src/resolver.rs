@@ -546,6 +546,7 @@ pub struct TargetResolver {
     /// [`reachable_targets`](Self::reachable_targets) can reuse its last answer.
     reach_epoch: std::sync::atomic::AtomicU64,
     reach_cache: Mutex<Option<ReachCache>>,
+    graph_memo: Mutex<HashMap<&'static str, GraphMemoEntry>>,
     /// Memoized aspect applications (see `DepResolver::aspect_cache_get`).
     aspects: Mutex<HashMap<String, Arc<ConfiguredTarget>>>,
     exec_aspects: Mutex<(Vec<zel_starlark::Value>, BTreeMap<String, String>)>,
@@ -597,6 +598,9 @@ type AnalysisJob = (Label, BuildConfigurationKey);
 /// analysis thread finds them already done; errors are dropped and recomputed by the owner.
 struct SpeculativeAnalysis {
     threads: usize,
+    /// Only the analysis thread's first `max_depth` call-stack levels hand dependencies to workers;
+    /// below that a worker walks whole subtrees itself, which keeps the unit of work coarse.
+    max_depth: usize,
     jobs: Mutex<Option<std::sync::mpsc::Sender<AnalysisJob>>>,
     seen: Mutex<HashSet<(String, String)>>,
     inflight: Mutex<HashSet<(String, String)>>,
@@ -611,8 +615,13 @@ impl SpeculativeAnalysis {
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
             .unwrap_or(0);
+        let max_depth = std::env::var("ZEL_SPECULATIVE_DEPTH")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(6);
         Self {
             threads,
+            max_depth,
             jobs: Mutex::new(None),
             seen: Mutex::new(HashSet::new()),
             inflight: Mutex::new(HashSet::new()),
@@ -677,6 +686,14 @@ fn transitive_visibility_groups(ct: &ConfiguredTarget) -> Vec<String> {
             .collect(),
         _ => Vec::new(),
     }
+}
+
+/// A derived value cached by [`TargetResolver::graph_memo_put`].
+struct GraphMemoEntry {
+    epoch: u64,
+    shape: (usize, usize, usize),
+    fingerprint: Vec<usize>,
+    value: Arc<dyn std::any::Any + Send + Sync>,
 }
 
 /// The last [`TargetResolver::reachable_targets`] answer, valid while `epoch` is current.
@@ -1059,6 +1076,7 @@ impl TargetResolver {
             order: Mutex::new(Vec::new()),
             reach_epoch: std::sync::atomic::AtomicU64::new(0),
             reach_cache: Mutex::new(None),
+            graph_memo: Mutex::new(HashMap::new()),
             aspects: Mutex::new(HashMap::new()),
             exec_aspects: Mutex::new((Vec::new(), BTreeMap::new())),
             active_exec_aspects: PerThread::default(),
@@ -1908,7 +1926,9 @@ impl TargetResolver {
         prologue.take();
         if self.spec.threads > 0 {
             self.spec.inflight.lock().unwrap().insert(k.clone());
-            if !Self::is_speculative_worker() {
+            if !Self::is_speculative_worker()
+                && self.stack.lock().unwrap().len() <= self.spec.max_depth
+            {
                 if let Some(Target::Rule(r)) = loaded_target {
                     self.speculate(r.unconditional_dependency_labels(), cfg);
                 }
@@ -2064,6 +2084,86 @@ impl TargetResolver {
             });
         }
         v
+    }
+
+    /// Identity of a slice of configured targets for [`graph_memo_get`](Self::graph_memo_get):
+    /// its length and a content hash of every target's label, configuration, action outputs and
+    /// extra-action artifacts. Content (not `Arc` addresses) because callers rebuild targets as
+    /// temporary copies (top-level aspects, extra-action shadows) whose addresses may be reused.
+    pub fn slice_fingerprint(targets: &[Arc<ConfiguredTarget>]) -> [usize; 3] {
+        use std::hash::{Hash, Hasher};
+        let mut h1 = std::collections::hash_map::DefaultHasher::new();
+        let mut h2 = std::collections::hash_map::DefaultHasher::new();
+        for ct in targets {
+            ct.label.canonical_form().hash(&mut h1);
+            ct.configuration.checksum().hash(&mut h1);
+            ct.typed_actions.len().hash(&mut h2);
+            for action in &ct.typed_actions {
+                action.outputs.len().hash(&mut h2);
+                for out in &action.outputs {
+                    out.exec_path.path_string().hash(&mut h2);
+                }
+            }
+            ct.extra_action_artifacts.is_some().hash(&mut h2);
+        }
+        [targets.len(), h1.finish() as usize, h2.finish() as usize]
+    }
+
+    /// Current analysis-graph epoch; pass it to [`graph_memo_put`](Self::graph_memo_put) so a value
+    /// computed while the graph changed is not stored.
+    pub fn graph_epoch(&self) -> u64 {
+        self.reach_epoch.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn graph_shape(&self) -> (usize, usize, usize) {
+        (
+            self.order.lock().unwrap().len(),
+            self.all_deps.lock().unwrap().len(),
+            self.aspects.lock().unwrap().len(),
+        )
+    }
+
+    /// A value derived from the whole analysis graph (post-analysis checks that walk every
+    /// reachable target), cached under `name` while the graph is unchanged and `fingerprint`
+    /// matches. Bazel keeps such results in the graph node of each configured target, so a
+    /// no-change build does not redo them.
+    pub fn graph_memo_get<T: std::any::Any + Send + Sync>(
+        &self,
+        name: &'static str,
+        fingerprint: &[usize],
+    ) -> Option<Arc<T>> {
+        let epoch = self.graph_epoch();
+        let shape = self.graph_shape();
+        let memo = self.graph_memo.lock().unwrap();
+        let e = memo.get(name)?;
+        if e.epoch != epoch || e.shape != shape || e.fingerprint != fingerprint {
+            return None;
+        }
+        e.value.clone().downcast::<T>().ok()
+    }
+
+    /// Stores `value` for [`graph_memo_get`](Self::graph_memo_get) unless the graph changed since
+    /// `epoch_at_start`.
+    pub fn graph_memo_put<T: std::any::Any + Send + Sync>(
+        &self,
+        name: &'static str,
+        fingerprint: &[usize],
+        epoch_at_start: u64,
+        value: Arc<T>,
+    ) {
+        if self.graph_epoch() != epoch_at_start {
+            return;
+        }
+        let shape = self.graph_shape();
+        self.graph_memo.lock().unwrap().insert(
+            name,
+            GraphMemoEntry {
+                epoch: epoch_at_start,
+                shape,
+                fingerprint: fingerprint.to_vec(),
+                value,
+            },
+        );
     }
 
     fn bump_reach_epoch(&self) {
