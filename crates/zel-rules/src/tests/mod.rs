@@ -2732,6 +2732,43 @@ p = rule(implementation = _p)
 }
 
 #[test]
+fn aspect_sees_private_attributes_of_the_rule_it_decorates() {
+    // rules_go's `_go_proto_aspect` fails unless `ctx.rule.attr._go_context_data` exists on a
+    // go_proto_library dependency, although the aspect only propagates along `deps`. Bazel puts
+    // every attribute of the rule, private ones included, into the aspect's `ctx.rule.attr`.
+    let ws = Ws::new(&[
+        (
+            "defs.bzl",
+            r#"
+def _a(target, ctx):
+    if not hasattr(ctx.rule.attr, "_tool"):
+        fail("missing _tool on " + str(target.label))
+    if ctx.rule.attr._tool.label.name != "tool":
+        fail("unexpected _tool " + str(ctx.rule.attr._tool.label))
+    out = ctx.actions.declare_file(ctx.label.name + ".seen")
+    ctx.actions.write(out, "seen")
+    return [OutputGroupInfo(seen = depset([out]))]
+a = aspect(implementation = _a, attr_aspects = ["deps"])
+def _r(ctx):
+    return []
+r = rule(implementation = _r, attrs = {
+    "deps": attr.label_list(aspects = [a]),
+    "_tool": attr.label(default = "//:tool"),
+})
+def _t(ctx):
+    return []
+t = rule(implementation = _t)
+"#,
+        ),
+        (
+            "BUILD",
+            "load(':defs.bzl', 'r', 't')\nt(name = 'tool')\nr(name = 'leaf')\nr(name = 'top', deps = [':leaf'])\n",
+        ),
+    ]);
+    ws.analyze("//:top").unwrap();
+}
+
+#[test]
 fn validate_target_promotes_validation_outputs() {
     let ws = Ws::new(&[
         (
