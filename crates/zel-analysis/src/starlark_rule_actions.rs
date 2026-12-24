@@ -1161,10 +1161,17 @@ fn actions_method(
                     ));
                 }
             }
-            let mut a = match wrapped_cfg {
-                Some(cfg) => st.derived_in(cfg, PathFragment::create(&path)),
-                None => st.derived(PathFragment::create(&path)),
-            };
+            // A root-relative path may not leave the root (`Artifact` rejects uplevel references
+            // and absolute paths), now that no `external/<repo>/` prefix is prepended to it.
+            let frag = PathFragment::create(&path);
+            let fs = path_of_frag(&frag);
+            if fs == ".." || fs.starts_with("../") || frag.is_absolute() {
+                return err(format!(
+                    "the output artifact '{fs}' contains uplevel references or is absolute for target '{}'",
+                    st.label.canonical_form()
+                ));
+            }
+            let mut a = st.shareable(wrapped_cfg, frag);
             if method == "declare_shareable_directory" {
                 a.is_tree_artifact = true;
                 st.declared_trees.lock().unwrap().insert(a.exec_path.path_string().to_string());

@@ -70,6 +70,7 @@ fn main() {
     }
 
     let listener = TcpListener::bind(("127.0.0.1", port)).expect("Failed to bind CommandServer");
+    zel_server::register_builtins_install_base(&install_base);
     let runtime =
         create_default_runtime(workspace_dir, output_base, install_base, output_user_root);
     if let Err(e) = serve_command_server(listener, runtime, request_cookie, response_cookie) {
