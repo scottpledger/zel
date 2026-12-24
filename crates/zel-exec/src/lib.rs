@@ -1695,6 +1695,8 @@ fn resolve_symlink_path(fs: &dyn FileSystem, path: &PathFragment) -> io::Result<
                 if !st.is_symlink {
                     break;
                 }
+                // The link itself is a dependency: rewriting it redirects everything below.
+                record_dep(&acc);
                 *depth += 1;
                 if *depth > 40 {
                     return Err(io::Error::new(
@@ -2949,7 +2951,7 @@ pub(crate) fn execute_action_with_rewind(
     );
     if let Some(store) = opts.output_metadata.as_deref() {
         if !matches!(&result, Ok(o) if o.cache_hit) {
-            invalidate_store_for_action(store, action, execroot);
+            invalidate_store_for_action(store, action, execroot, fs, opts);
         }
     }
     result
@@ -2962,21 +2964,35 @@ fn invalidate_store_for_action(
     store: &artifact_metadata::ArtifactMetadataStore,
     action: &ActionAnalysisMetadata,
     execroot: &PathFragment,
+    fs: &dyn FileSystem,
+    opts: &ExecOptions,
 ) {
     if matches!(action, ActionAnalysisMetadata::MapDirectoryAction(_)) {
         store.invalidate_all();
         return;
     }
-    let outputs: Vec<String> = action
-        .outputs()
-        .iter()
-        .map(|o| {
-            execroot
-                .get_relative_str(o.exec_path.path_string())
-                .path_string()
-                .to_string()
-        })
-        .collect();
+    let mut outputs: Vec<String> = Vec::new();
+    for o in action.outputs() {
+        let abs = execroot.get_relative_str(o.exec_path.path_string());
+        outputs.push(abs.path_string().to_string());
+        // An action can write through a symlink left at its output path (or below a replaced
+        // symlinked parent), changing the file the link points to.
+        if let Ok(real) = resolve_symlink_path(fs, &abs) {
+            if real != abs {
+                outputs.push(real.path_string().to_string());
+            }
+        }
+    }
+    // Running a tool rebuilds its runfiles tree, which is not a declared output.
+    if let ActionAnalysisMetadata::SpawnAction { tools, .. } = action {
+        for tp in tools {
+            if opts.tool_runfiles.get(tp.exec_path.path_string()).is_some() {
+                let abs = execroot.get_relative_str(tp.exec_path.path_string());
+                outputs.push(format!("{}.runfiles", abs.path_string()));
+                outputs.push(format!("{}.runfiles_manifest", abs.path_string()));
+            }
+        }
+    }
     store.invalidate_outputs(&outputs);
 }
 
@@ -3541,7 +3557,7 @@ fn execute_action_inner(
     // The action will (re)write outputs: drop memoized digests and stop memoizing for the rest of
     // this execution (sub-actions, discovered inputs) until the wrapper clears the store again.
     if let Some(store) = opts.output_metadata.as_deref() {
-        invalidate_store_for_action(store, action, execroot);
+        invalidate_store_for_action(store, action, execroot, fs, opts);
     }
     // Entries overlapping this action's outputs were just dropped, so later lookups (the input
     // digests recorded after execution, discovered inputs) stay sound. Only a map-directory action

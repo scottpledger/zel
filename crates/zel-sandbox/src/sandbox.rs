@@ -2928,7 +2928,7 @@ impl SandboxRunner {
                     // external repositories; inputs of the sandbox symlink through them via
                     // absolute paths. When those targets live under /tmp they must stay
                     // visible despite the hermetic /tmp (otherwise `sh_test` fails with 127).
-                    collect_execroot_symlink_targets(&self.exec_root, 0, &mut tmp_roots);
+                    tmp_roots.extend(cached_execroot_symlink_targets(&self.exec_root));
                     for p in &tmp_roots {
                         if let Ok(rel) = p.strip_prefix("/tmp") {
                             if let Some(first) = rel.components().next() {
@@ -4759,10 +4759,62 @@ mod windows_sandbox_tests {
     }
 }
 
+/// Memoizes `collect_execroot_symlink_targets` per execroot. The walk reads every directory of
+/// the execroot and canonicalizes every symlink in it (hundreds of `external/<repo>` links), and
+/// was repeated for each sandboxed action. The result is reused while no directory the walk
+/// visited has changed (a symlink is added, removed or replaced through its directory, which
+/// bumps that directory's mtime); directories modified within the last couple of seconds are
+/// never trusted, since a second change could share their timestamp.
+fn cached_execroot_symlink_targets(exec_root: &Path) -> Vec<PathBuf> {
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, SystemTime};
+    type Entry = (SystemTime, Vec<(PathBuf, SystemTime)>, Vec<PathBuf>);
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, Entry>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let unchanged = |dirs: &[(PathBuf, SystemTime)]| {
+        dirs.iter().all(|(d, m)| {
+            std::fs::symlink_metadata(d)
+                .and_then(|md| md.modified())
+                .is_ok_and(|now| now == *m)
+        })
+    };
+    if let Some((_, dirs, targets)) = cache.lock().unwrap().get(exec_root) {
+        if unchanged(dirs) {
+            return targets.clone();
+        }
+    }
+    let started = SystemTime::now();
+    let mut dirs = Vec::new();
+    let mut targets = Vec::new();
+    collect_execroot_symlink_targets_in(exec_root, 0, &mut targets, &mut dirs);
+    let trusted = dirs.iter().all(|(_, m)| {
+        started
+            .duration_since(*m)
+            .is_ok_and(|age| age > Duration::from_secs(2))
+    });
+    if trusted {
+        cache
+            .lock()
+            .unwrap()
+            .insert(exec_root.to_path_buf(), (started, dirs, targets.clone()));
+    }
+    targets
+}
+
 /// Collects the targets (both as named and canonicalized) of symlinks found in the execroot, so
 /// that those living under `/tmp` can be kept visible inside the hermetic `/tmp`. The walk does
 /// not follow symlinks (so it cannot loop), has no depth bound and skips `bazel-out` (outputs hold no workspace links).
-fn collect_execroot_symlink_targets(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+fn collect_execroot_symlink_targets_in(
+    dir: &Path,
+    depth: usize,
+    out: &mut Vec<PathBuf>,
+    dirs: &mut Vec<(PathBuf, std::time::SystemTime)>,
+) {
+    // Record the mtime before listing, so a change made during the walk invalidates the entry.
+    match std::fs::symlink_metadata(dir).and_then(|m| m.modified()) {
+        Ok(m) => dirs.push((dir.to_path_buf(), m)),
+        Err(_) => dirs.push((dir.to_path_buf(), std::time::SystemTime::now())),
+    }
     let Ok(rd) = std::fs::read_dir(dir) else {
         return;
     };
@@ -4782,8 +4834,37 @@ fn collect_execroot_symlink_targets(dir: &Path, depth: usize, out: &mut Vec<Path
                 out.push(real);
             }
         } else if ft.is_dir() && !(depth == 0 && ent.file_name() == "bazel-out") {
-            collect_execroot_symlink_targets(&path, depth + 1, out);
+            collect_execroot_symlink_targets_in(&path, depth + 1, out, dirs);
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod execroot_symlink_target_cache_tests {
+    use super::*;
+
+    #[test]
+    fn cached_targets_follow_symlink_changes_in_the_execroot() {
+        let root = std::env::temp_dir().join(format!("zel-exec-targets-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let ext = root.join("external");
+        std::fs::create_dir_all(&ext).unwrap();
+        let (a, b) = (root.join("a"), root.join("b"));
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        std::os::unix::fs::symlink(&a, ext.join("repo")).unwrap();
+        let canon = |p: &Path| std::fs::canonicalize(p).unwrap();
+        assert!(cached_execroot_symlink_targets(&root).contains(&canon(&a)));
+        // Wait until the directories are old enough for the cache to trust them, then repeat.
+        std::thread::sleep(std::time::Duration::from_millis(2200));
+        assert!(cached_execroot_symlink_targets(&root).contains(&canon(&a)));
+        assert!(cached_execroot_symlink_targets(&root).contains(&canon(&a)));
+        std::fs::remove_file(ext.join("repo")).unwrap();
+        std::os::unix::fs::symlink(&b, ext.join("repo")).unwrap();
+        let after = cached_execroot_symlink_targets(&root);
+        assert!(after.contains(&canon(&b)));
+        assert!(!after.contains(&canon(&a)));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
 
