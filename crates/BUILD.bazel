@@ -591,7 +591,11 @@ rust_binary(
         ":zel_server",
         ":zel_util",
         ":zel_vfs",
-    ],
+    ] + select({
+        # jemalloc is the global allocator everywhere but Windows (see zel-client/Cargo.toml).
+        "@platforms//os:windows": [],
+        "//conditions:default": ["@crates//:tikv-jemallocator"],
+    }),
 )
 
 # `zel.exe` on every platform. On Windows `rust_binary(name = "zel")` already produces
