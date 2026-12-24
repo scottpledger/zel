@@ -1671,9 +1671,20 @@ fn with_recorded_deps<T>(f: impl FnOnce() -> T) -> (T, Option<Vec<String>>) {
         return (f(), None);
     }
     DIGEST_DEPS.with(|d| *d.borrow_mut() = Some(Vec::new()));
+    PLAIN_DIRS.with(|d| d.borrow_mut().clear());
     let r = f();
     let deps = DIGEST_DEPS.with(|d| d.borrow_mut().take());
+    PLAIN_DIRS.with(|d| d.borrow_mut().clear());
     (r, deps)
+}
+
+thread_local! {
+    /// Directories already seen to be plain (not symlinks) during the digest computation being
+    /// recorded, so resolving the thousands of entries of a tree does not stat every ancestor
+    /// again for each one. Only used while [`with_recorded_deps`] is active, i.e. for the
+    /// duration of one digest computation, which already assumes a stable filesystem.
+    static PLAIN_DIRS: std::cell::RefCell<std::collections::HashSet<String>> =
+        std::cell::RefCell::new(std::collections::HashSet::new());
 }
 
 /// Resolves all symbolic links along `path`, returning `io::ErrorKind::InvalidData` (`ELOOP`) if
@@ -1696,8 +1707,15 @@ fn resolve_symlink_path(fs: &dyn FileSystem, path: &PathFragment) -> io::Result<
         let mut acc = PathFragment::create_already_normalized(prefix);
         for seg in &segs {
             acc = acc.get_relative_str(seg);
+            let recording = DIGEST_DEPS.with(|d| d.borrow().is_some());
+            if recording && PLAIN_DIRS.with(|d| d.borrow().contains(acc.path_string())) {
+                continue;
+            }
             while let Some(st) = fs.stat_if_found(&acc, false)? {
                 if !st.is_symlink {
+                    if recording && st.is_directory {
+                        PLAIN_DIRS.with(|d| d.borrow_mut().insert(acc.path_string().to_string()));
+                    }
                     break;
                 }
                 // The link itself is a dependency: rewriting it redirects everything below.
@@ -5850,6 +5868,49 @@ fn execute_builtin_ijar(
 mod tests {
     fn digest_entry(n: u64) -> DigestEntry {
         (n, 1, 1, 1, vec![n as u8])
+    }
+
+    #[test]
+    fn resolving_many_tree_entries_does_not_restat_their_ancestors() {
+        use crate::file_cache::tests::CountingFs;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let root = std::env::temp_dir().join(format!("zel-ancestors-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("a/b/c/d")).unwrap();
+        for i in 0..50 {
+            std::fs::write(root.join(format!("a/b/c/d/f{i}")), "x").unwrap();
+        }
+        let root = std::fs::canonicalize(&root).unwrap();
+        let fs = CountingFs {
+            inner: zel_vfs::LocalFileSystem::default(),
+            reads: std::sync::Arc::new(AtomicUsize::new(0)),
+            stats: AtomicUsize::new(0),
+        };
+        let resolve_all = |recorded: bool| {
+            let run = || {
+                for i in 0..50 {
+                    let p =
+                        PathFragment::create(root.join(format!("a/b/c/d/f{i}")).to_str().unwrap());
+                    super::resolve_symlink_path(&fs, &p).unwrap();
+                }
+            };
+            fs.stats.store(0, Ordering::SeqCst);
+            if recorded {
+                super::with_recorded_deps(run);
+            } else {
+                run();
+            }
+            fs.stats.load(Ordering::SeqCst)
+        };
+        let plain = resolve_all(false);
+        let recorded = resolve_all(true);
+        // Every entry resolves all its ancestors without the cache; with it, each directory
+        // is looked at once and only the 50 leaves are stat'ed on top.
+        assert!(
+            recorded < plain / 2,
+            "{recorded} stats with the cache, {plain} without"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
