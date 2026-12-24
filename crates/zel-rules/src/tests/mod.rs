@@ -10581,14 +10581,17 @@ fn analysis_scaling_benchmark() {
                         deps.push(format!("'//p{np}:t{}_{nw}'", l + 1));
                     }
                 }
-                b.push_str(&format!(
-                    "filegroup(name = 't{l}_{w}', srcs = [{}])\n",
+                use std::fmt::Write as _;
+                let _ = writeln!(
+                    b,
+                    "filegroup(name = 't{l}_{w}', srcs = [{}])",
                     deps.join(", ")
-                ));
+                );
             }
         }
         for w in 0..WIDTH {
-            root.push_str(&format!("    '//p{p}:t0_{w}',\n"));
+            use std::fmt::Write as _;
+            let _ = writeln!(root, "    '//p{p}:t0_{w}',");
         }
         files.push((format!("p{p}/BUILD"), b));
     }
@@ -10623,10 +10626,7 @@ fn analysis_scaling_benchmark() {
             p
         }
     }
-    let mut lc = LoaderConfig::new(
-        ws.fs.clone(),
-        Arc::new(SimpleRepoResolver::new(ws.root.clone())),
-    );
+    let mut lc = LoaderConfig::new(ws.fs.clone(), Arc::new(SimpleRepoResolver::new(ws.root)));
     lc.package_cache = Some(Arc::new(MemoCache(Default::default())));
     let r = TargetResolver::new(PackageLoader::new(lc), AnalysisConfig::new());
     let cfg = BuildConfigurationKey::target("k8", "fastbuild");
