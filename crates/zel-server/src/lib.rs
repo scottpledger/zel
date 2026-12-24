@@ -900,6 +900,9 @@ impl ServerRuntime {
         )));
         self.command_seq.fetch_add(1, Ordering::SeqCst);
         let _ = failure::take_pending();
+        // `ZEL_ANALYSIS_TIMING`: spans left by an earlier command must not show up in this
+        // command's table.
+        let _ = zel_util::phase_timing::take();
         // Idle repo contents cache GC settings are (re)registered by commands that open a module
         // session; clearing them here keeps a stale cache path from outliving the command that
         // configured it (e.g. `--repo_contents_cache=` on a later command disables the GC).
@@ -3633,6 +3636,7 @@ impl ServerRuntime {
                         stats
                             .get("exec.action")
                             .map_or_else(|| exec_timing_start.elapsed(), |a| a.wall),
+                        None,
                     )
                     .as_bytes(),
                 );

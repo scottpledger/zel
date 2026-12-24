@@ -173,6 +173,51 @@ fn take_where(pick: impl Fn(&str) -> bool) -> BTreeMap<&'static str, SpanStats> 
     out
 }
 
+/// User plus system CPU time of this process so far, where the platform reports it. Divided by
+/// the wall time of a region it gives the number of cores kept busy, which (unlike the summed
+/// self time of the spans) does not count time spent blocked.
+pub fn process_cpu_time() -> Option<Duration> {
+    #[cfg(unix)]
+    {
+        // SAFETY: `getrusage` fills the zeroed `rusage` it is given; nothing else is touched.
+        let ru = unsafe {
+            let mut ru: libc::rusage = std::mem::zeroed();
+            if libc::getrusage(libc::RUSAGE_SELF, &mut ru) != 0 {
+                return None;
+            }
+            ru
+        };
+        let tv = |t: libc::timeval| {
+            Duration::new(
+                u64::try_from(t.tv_sec).unwrap_or(0),
+                u32::try_from(t.tv_usec).unwrap_or(0).saturating_mul(1000),
+            )
+        };
+        Some(tv(ru.ru_utime) + tv(ru.ru_stime))
+    }
+    #[cfg(not(unix))]
+    {
+        None
+    }
+}
+
+/// Locks `m`, and when timing is on records the time spent waiting for it under the span `name`
+/// (so a contended lock shows up as its own row, and its wait is not charged to the caller's
+/// span). Without timing this is a plain lock.
+pub fn locked<'a, T>(
+    m: &'a std::sync::Mutex<T>,
+    name: &'static str,
+) -> std::sync::MutexGuard<'a, T> {
+    if !enabled() {
+        return m.lock().unwrap();
+    }
+    if let Ok(g) = m.try_lock() {
+        return g;
+    }
+    let _wait = span(name);
+    m.lock().unwrap()
+}
+
 /// Returns the totals recorded so far and clears them.
 pub fn take() -> BTreeMap<&'static str, SpanStats> {
     take_where(|_| true)
@@ -189,8 +234,12 @@ pub fn take_execution() -> BTreeMap<&'static str, SpanStats> {
 }
 
 /// Renders `stats` as a table sorted by self time. `wall` is the wall time of the traced region.
-pub fn render(stats: &BTreeMap<&'static str, SpanStats>, wall: Duration) -> String {
-    render_titled("ZEL_ANALYSIS_TIMING", stats, wall)
+pub fn render(
+    stats: &BTreeMap<&'static str, SpanStats>,
+    wall: Duration,
+    cpu: Option<Duration>,
+) -> String {
+    render_titled("ZEL_ANALYSIS_TIMING", stats, wall, cpu)
 }
 
 /// [`render`] with a caller-chosen title (the execution table says `ZEL_EXECUTION_TIMING`).
@@ -198,6 +247,7 @@ pub fn render_titled(
     title: &str,
     stats: &BTreeMap<&'static str, SpanStats>,
     wall: Duration,
+    cpu: Option<Duration>,
 ) -> String {
     let mut rows: Vec<_> = stats.iter().collect();
     rows.sort_by_key(|a| std::cmp::Reverse(a.1.own));
@@ -212,6 +262,14 @@ pub fn render_titled(
             total_own.as_secs_f64() / wall.as_secs_f64()
         },
     );
+    if let Some(cpu) = cpu.filter(|_| !wall.is_zero()) {
+        let _ = writeln!(
+            out,
+            "process CPU time {:.3}s, busy cores {:.2}",
+            cpu.as_secs_f64(),
+            cpu.as_secs_f64() / wall.as_secs_f64()
+        );
+    }
     let _ = writeln!(
         out,
         "{:<28} {:>9} {:>10} {:>10} {:>10}",
@@ -235,8 +293,8 @@ pub fn render_titled(
 mod tests {
     use super::*;
 
-    /// The span totals and the enabled flag are process-wide: tests take turns.
-    static SERIAL: Mutex<()> = Mutex::new(());
+    /// The totals are process-wide, so the tests that read them take turns.
+    static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     fn serial() -> std::sync::MutexGuard<'static, ()> {
         SERIAL
@@ -295,5 +353,60 @@ mod tests {
         assert!(take_execution().contains_key("ac.key_t"));
         let rest = take_analysis();
         assert!(rest.contains_key("analyze_t") && !rest.contains_key("ac.key_t"));
+    }
+
+    #[test]
+    fn contended_lock_wait_is_its_own_row() {
+        let _serial = serial();
+        set_enabled(true);
+        let _ = take();
+        let m = std::sync::Arc::new(std::sync::Mutex::new(0u32));
+        let holder = {
+            let m = m.clone();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let h = std::thread::spawn(move || {
+                let _g = m.lock().unwrap();
+                tx.send(()).unwrap();
+                std::thread::sleep(Duration::from_millis(80));
+            });
+            rx.recv().unwrap();
+            h
+        };
+        {
+            let _outer = span("lock_outer_t");
+            let _g = locked(&m, "lock:test_t");
+        }
+        holder.join().unwrap();
+        let t = take();
+        assert_eq!(t["lock:test_t"].count, 1);
+        assert!(t["lock:test_t"].own >= Duration::from_millis(30));
+        // The wait is not charged to the caller.
+        assert!(t["lock_outer_t"].own < t["lock:test_t"].own);
+    }
+
+    #[test]
+    fn render_reports_busy_cores() {
+        let out = render(
+            &BTreeMap::new(),
+            Duration::from_secs(10),
+            Some(Duration::from_secs(25)),
+        );
+        assert!(
+            out.contains("process CPU time 25.000s, busy cores 2.50"),
+            "{out}"
+        );
+        assert!(!render(&BTreeMap::new(), Duration::from_secs(10), None).contains("busy cores"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn process_cpu_time_grows_with_work() {
+        let a = process_cpu_time().unwrap();
+        let mut x = 0u64;
+        for i in 0..50_000_000u64 {
+            x = x.wrapping_add(std::hint::black_box(i));
+        }
+        std::hint::black_box(x);
+        assert!(process_cpu_time().unwrap() > a);
     }
 }
