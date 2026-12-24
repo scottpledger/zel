@@ -194,11 +194,22 @@ pub struct DeferredArgs {
     args: Vec<String>,
     groups: Vec<(usize, usize)>,
     operations: Vec<DeferredVector>,
-    /// Memoized [`fingerprint`](Self::fingerprint); the fields above never change after construction.
-    fingerprint_cache: std::sync::OnceLock<String>,
+    /// Memoized [`fingerprint`](Self::fingerprint); the fields above never change after
+    /// construction, so clones (every build clones the analyzed actions) share the result.
+    fingerprint_cache: std::sync::Arc<std::sync::OnceLock<String>>,
 }
 
 type ExpandedArgs = (Vec<String>, Vec<(usize, usize)>);
+
+/// Digests of expanded deferred arguments, by what they were built from (see
+/// [`DeferredArgs::expanded_digest`]). The entries keep the `map_each` functions of their key
+/// alive so that an address in a key is never reused; the map is emptied when it grows past
+/// [`EXPANDED_DIGESTS_MAX`].
+type Pins = Vec<std::sync::Arc<dyn std::any::Any + Send + Sync>>;
+static EXPANDED_DIGESTS: std::sync::LazyLock<std::sync::Mutex<BTreeMap<String, (Pins, String)>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(BTreeMap::new()));
+
+const EXPANDED_DIGESTS_MAX: usize = 100_000;
 
 impl std::fmt::Debug for DeferredArgs {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -234,6 +245,67 @@ impl DeferredArgs {
             );
         }
         fp.hex_digest_and_reset()
+    }
+
+    /// Digest of the strings these arguments expand to, for the key of the action that writes or
+    /// runs them.
+    ///
+    /// Bazel keys `map_each` by the strings it produces, never by the function's code or module
+    /// globals (`StarlarkCustomCommandLine.VectorArg.addToFingerprint`, which also caches the
+    /// expansion per (function, nested set)). Expansion needs the contents of tree artifacts, so
+    /// it happens when the action is about to be checked or run. The digest is cached for the
+    /// life of the process under the identity of the arguments (values by content, functions by
+    /// address) and the listings of the trees they read.
+    pub fn expanded_digest(
+        &self,
+        inputs: &[Artifact],
+        list_dir: &dyn Fn(&str) -> Result<Vec<String>, String>,
+    ) -> Result<String, String> {
+        let mut identity = zel_util::Fingerprint::new();
+        let mut pins: Pins = Vec::new();
+        identity.add_strings(self.args.iter());
+        for &(start, end) in &self.groups {
+            identity.add_u64(start as u64).add_u64(end as u64);
+        }
+        for op in &self.operations {
+            let (digest, op_pins) =
+                crate::starlark_rule::fingerprint_args_identity(&op.pos, &op.kw);
+            identity
+                .add_u64(op.index as u64)
+                .add_str(&op.method)
+                .add_str(&digest);
+            pins.extend(op_pins);
+        }
+        for input in inputs.iter().filter(|i| i.is_tree_artifact) {
+            let path = input.exec_path.path_string();
+            let listing = list_dir(path)?;
+            identity.add_str(path).add_u64(listing.len() as u64);
+            identity.add_strings(listing.iter());
+        }
+        let key = identity.hex_digest_and_reset();
+        let cached = EXPANDED_DIGESTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&key)
+            .map(|(_, digest)| digest.clone());
+        if let Some(digest) = cached {
+            return Ok(digest);
+        }
+        let (args, groups) = self.expand(inputs, list_dir)?;
+        let mut fp = zel_util::Fingerprint::new();
+        fp.add_strings(args.iter());
+        for (start, end) in groups {
+            fp.add_u64(start as u64).add_u64(end as u64);
+        }
+        let digest = fp.hex_digest_and_reset();
+        let mut cache = EXPANDED_DIGESTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if cache.len() >= EXPANDED_DIGESTS_MAX {
+            cache.clear();
+        }
+        cache.insert(key, (pins, digest.clone()));
+        Ok(digest)
     }
 
     pub fn expand(
@@ -326,7 +398,7 @@ impl ArgsBuilder {
             args: self.args.clone(),
             groups: self.groups.clone(),
             operations: self.deferred.clone(),
-            fingerprint_cache: std::sync::OnceLock::new(),
+            fingerprint_cache: std::sync::Arc::new(std::sync::OnceLock::new()),
         })
     }
 
@@ -1282,7 +1354,7 @@ mod tests {
             args: vec!["--flag".into()],
             groups: vec![(0, 1)],
             operations: Vec::new(),
-            fingerprint_cache: std::sync::OnceLock::new(),
+            fingerprint_cache: std::sync::Arc::new(std::sync::OnceLock::new()),
         };
         let first = deferred.fingerprint();
         // `Action::key` (and so action-conflict detection on every warm build) asks for this
@@ -1295,7 +1367,7 @@ mod tests {
             args: deferred.args.clone(),
             groups: deferred.groups.clone(),
             operations: Vec::new(),
-            fingerprint_cache: std::sync::OnceLock::new(),
+            fingerprint_cache: std::sync::Arc::new(std::sync::OnceLock::new()),
         };
         assert_ne!(fresh.fingerprint(), first);
     }

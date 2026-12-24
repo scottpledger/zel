@@ -2057,6 +2057,81 @@ r = rule(implementation = _i, attrs = {"srcs": attr.label_list(allow_files = Tru
 }
 
 #[test]
+fn deferred_argument_digest_follows_what_map_each_produces() {
+    // `map_each` over a tree artifact is expanded when the action is checked. Like Bazel, the
+    // key covers the strings the function produces, not its code or its module's globals.
+    let digest_of = |prefix: &str, body: &str, children: &[&str]| -> String {
+        let bzl = format!(
+            r#"
+PREFIX = "{prefix}"
+
+def _unrelated():
+    return "{prefix}"
+
+def _fmt(f):
+    return {body}
+
+def _impl(ctx):
+    tree = ctx.actions.declare_directory(ctx.label.name + "_tree")
+    ctx.actions.run_shell(outputs = [tree], command = "mkdir -p " + tree.path)
+    out = ctx.actions.declare_file(ctx.label.name + ".txt")
+    args = ctx.actions.args()
+    args.add_all([tree], map_each = _fmt)
+    ctx.actions.write(out, args)
+    return [DefaultInfo(files = depset([out]))]
+
+r = rule(implementation = _impl)
+"#
+        );
+        let ws = Ws::new(&[
+            ("defs.bzl", bzl.as_str()),
+            ("BUILD", "load(\":defs.bzl\", \"r\")\nr(name = \"r\")\n"),
+        ]);
+        let ct = ws.analyze("//:r").unwrap();
+        let write = ct
+            .typed_actions
+            .iter()
+            .find(|a| a.mnemonic == "FileWrite")
+            .expect("FileWrite action")
+            .lower()
+            .pop()
+            .unwrap();
+        let zel_analysis::ActionAnalysisMetadata::FileWriteAction {
+            param_file_spec: Some(spec),
+            inputs,
+            ..
+        } = &write
+        else {
+            panic!("expected a FileWrite with a parameter file spec: {write:?}");
+        };
+        let deferred = spec.deferred.as_ref().expect("deferred arguments");
+        let tree = inputs
+            .iter()
+            .find(|i| i.is_tree_artifact)
+            .expect("tree input")
+            .exec_path
+            .path_string()
+            .to_string();
+        let listing: Vec<String> = children.iter().map(|c| format!("{tree}/{c}")).collect();
+        deferred
+            .expanded_digest(inputs, &|dir| {
+                assert_eq!(dir, tree);
+                Ok(listing.clone())
+            })
+            .unwrap()
+    };
+    let base = digest_of("-I", "PREFIX + f.path", &["a", "b"]);
+    assert_eq!(base, digest_of("-I", "PREFIX + f.path", &["a", "b"]));
+    // The same strings from different code, or a different module global, keep the digest.
+    assert_eq!(base, digest_of("-I", "\"\" + PREFIX + f.path", &["a", "b"]));
+    assert_eq!(base, digest_of("-I", "PREFIX + f.path", &["a", "b"]));
+    // Different strings change it: the function, a global it reads, the tree's contents.
+    assert_ne!(base, digest_of("-I", "PREFIX + f.basename", &["a", "b"]));
+    assert_ne!(base, digest_of("-J", "PREFIX + f.path", &["a", "b"]));
+    assert_ne!(base, digest_of("-I", "PREFIX + f.path", &["a", "c"]));
+}
+
+#[test]
 fn int_list_and_string_keyed_label_dict_attrs() {
     let ws = Ws::new(&[
         (

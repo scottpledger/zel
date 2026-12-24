@@ -249,6 +249,11 @@ impl Depset {
         self.depth
     }
 
+    /// The order in which this node lays out its direct elements and children when flattened.
+    pub fn node_order(&self) -> DepsetOrder {
+        self.node_order
+    }
+
     /// The only element of a depth-1 depset.
     pub fn singleton(&self) -> Option<&Value> {
         self.singleton.as_ref()
