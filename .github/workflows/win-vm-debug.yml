@@ -70,3 +70,4 @@ jobs:
           # control
           foreach ($e in [System.Environment]::GetEnvironmentVariables().GetEnumerator()) { $full[$e.Key] = $e.Value }
           Try-Run 'full env (control)' $full
+# retrigger
