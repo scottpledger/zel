@@ -641,6 +641,21 @@ impl CtxState {
             self.inputs.sibling_repository_layout,
         )
     }
+    /// An artifact at an exact root-relative path (`getShareableArtifact`): no `external/<repo>/`
+    /// prefix is added, so the caller's path is what appears below the bin directory.
+    fn shareable(&self, cfg: Option<&BuildConfigurationKey>, rel: PathFragment) -> Artifact {
+        Artifact::derived_in_root_unprefixed(
+            &cfg.unwrap_or(&self.cfg).mnemonic(),
+            if cfg.is_some() {
+                ArtifactRoot::Bin
+            } else {
+                self.root()
+            },
+            rel,
+            self.label.clone(),
+            self.inputs.sibling_repository_layout,
+        )
+    }
     fn bin_dir(&self) -> String {
         Artifact::bin_dir_for_repo(
             &self.cfg.mnemonic(),
