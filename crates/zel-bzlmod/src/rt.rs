@@ -1431,6 +1431,17 @@ impl Rt {
             Arc::new(crate::resolver::BzlmodRepoResolver::new(self.clone())),
         );
         cfg.sibling_repository_layout = self.opts.experimental_sibling_repository_layout;
+        // Recursive patterns must recognize convenience symlinks like the server's loader does.
+        if !self.opts.output_base.as_os_str().is_empty() {
+            cfg.lookup.execroot = Some(zel_vfs::PathFragment::create(
+                &self
+                    .opts
+                    .output_base
+                    .join("execroot")
+                    .join("_main")
+                    .to_string_lossy(),
+            ));
+        }
         cfg.incompatible_enable_deprecated_label_apis =
             self.opts.incompatible_enable_deprecated_label_apis;
         cfg.incompatible_stop_exporting_language_modules =
