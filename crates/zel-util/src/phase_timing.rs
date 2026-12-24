@@ -328,10 +328,14 @@ mod tests {
         let _serial = serial();
         set_enabled(true);
         let _ = take();
+        // All four threads are inside the span together for at least 50 ms, however late a
+        // loaded machine starts them.
+        let barrier = std::sync::Barrier::new(4);
         std::thread::scope(|s| {
             for _ in 0..4 {
                 s.spawn(|| {
                     let _p = span("par_t");
+                    barrier.wait();
                     std::thread::sleep(Duration::from_millis(50));
                 });
             }
@@ -339,8 +343,14 @@ mod tests {
         let p = take()["par_t"];
         assert_eq!(p.count, 4);
         assert!(p.inclusive >= Duration::from_millis(200));
-        assert!(p.wall < Duration::from_millis(150), "{:?}", p.wall);
+        // The 50 ms they spent together is counted four times by `inclusive`, once by `wall`.
         assert!(p.wall >= Duration::from_millis(50));
+        assert!(
+            p.inclusive - p.wall >= Duration::from_millis(140),
+            "{:?} {:?}",
+            p.inclusive,
+            p.wall
+        );
     }
 
     #[test]
