@@ -128,6 +128,34 @@ impl RuleInstance {
         self.rule_class.ends_with("_binary") || self.executable
     }
 
+    /// Like [`Self::dependency_labels`] but without the values of `select()` branches, so it only
+    /// names labels this rule needs in every configuration (condition keys included).
+    pub fn unconditional_dependency_labels(&self) -> Vec<Label> {
+        const NON_DEPS: &[&str] = &[
+            "visibility",
+            "compatible_with",
+            "restricted_to",
+            "package_metadata",
+            "aspect_hints",
+        ];
+        let mut out: Vec<Label> = Vec::new();
+        for (name, v) in &self.extra.attr_values {
+            if NON_DEPS.contains(&name.as_str()) {
+                continue;
+            }
+            let is_output = self
+                .extra
+                .rule_class
+                .as_ref()
+                .and_then(|rc| rc.attr(name))
+                .is_some_and(|a| matches!(a.ty, AttrType::Output | AttrType::OutputList));
+            if !is_output {
+                out.extend(v.unconditional_labels());
+            }
+        }
+        out
+    }
+
     /// Labels this rule depends on: the labels of all label-typed attributes (including every
     /// `select()` branch and key) except visibility/compatibility metadata and outputs.
     pub fn dependency_labels(&self) -> Vec<Label> {
