@@ -768,9 +768,21 @@ impl ServerRuntime {
         Ok(())
     }
 
+    /// Drops the previous command's analysis state, including the process-wide table of
+    /// Starlark-visible analysis objects that would otherwise keep its configured targets alive.
+    pub(crate) fn discard_last_resolver(&self) {
+        let old = self.last_resolver.lock().unwrap().take();
+        if old.is_some() {
+            // The process-wide object table holds `Args` snapshots (and configured targets) that
+            // in turn hold the resolver, so it has to be emptied before the resolver can go.
+            zel_analysis::objects::clear_all();
+        }
+        drop(old);
+    }
+
     pub(crate) fn invalidate_analysis_cache(&self, reason: impl Into<String>) {
         self.bump_state_generation(reason);
-        *self.last_resolver.lock().unwrap() = None;
+        self.discard_last_resolver();
         self.rule_action_counts
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)

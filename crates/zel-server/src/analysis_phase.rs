@@ -1146,17 +1146,32 @@ impl ServerRuntime {
             match prev {
                 None => {
                     miss_reason = Some("no previous resolver".to_string());
-                    TargetResolver::new(loader.clone(), acfg)
+                    {
+                        // Free the previous analysis state before the replacement is built, or a
+                        // warm server holds two analysis states at once.
+                        self.discard_last_resolver();
+                        TargetResolver::new(loader.clone(), acfg)
+                    }
                 }
                 Some(r) if r.has_cli_aspects() => {
                     miss_reason = Some("previous resolver had command-line aspects".to_string());
-                    TargetResolver::new(loader.clone(), acfg)
+                    {
+                        // Free the previous analysis state before the replacement is built, or a
+                        // warm server holds two analysis states at once.
+                        self.discard_last_resolver();
+                        TargetResolver::new(loader.clone(), acfg)
+                    }
                 }
                 Some(r) if !r.config.matches_for_reuse(&acfg) => {
                     miss_reason = Some(
                         "analysis configuration (toolchains/platforms/repo mapping/etc.) differs from the previous resolver".to_string(),
                     );
-                    TargetResolver::new(loader.clone(), acfg)
+                    {
+                        // Free the previous analysis state before the replacement is built, or a
+                        // warm server holds two analysis states at once.
+                        self.discard_last_resolver();
+                        TargetResolver::new(loader.clone(), acfg)
+                    }
                 }
                 Some(r) => match r.project_inputs_changed() {
                     Ok(false) => {
@@ -1165,7 +1180,12 @@ impl ServerRuntime {
                     }
                     Ok(true) => {
                         miss_reason = Some("project inputs changed".to_string());
-                        TargetResolver::new(loader.clone(), acfg)
+                        {
+                            // Free the previous analysis state before the replacement is built, or a
+                            // warm server holds two analysis states at once.
+                            self.discard_last_resolver();
+                            TargetResolver::new(loader.clone(), acfg)
+                        }
                     }
                     Err(e) => {
                         writeln_bytes(stderr, &format!("ERROR: {e}"));
@@ -1206,7 +1226,12 @@ impl ServerRuntime {
                 ));
             }
             miss_reason = Some(reasons.join(", "));
-            TargetResolver::new(loader.clone(), acfg)
+            {
+                // Free the previous analysis state before the replacement is built, or a
+                // warm server holds two analysis states at once.
+                self.discard_last_resolver();
+                TargetResolver::new(loader.clone(), acfg)
+            }
         };
         if self.explain_analysis_reuse() {
             let msg = match &miss_reason {
