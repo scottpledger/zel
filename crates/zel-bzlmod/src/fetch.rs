@@ -1138,23 +1138,10 @@ impl Rt {
             // The digest marker lives inside the tree, so a tree renamed into place is complete and
             // marked in one atomic step.
             let shared_marker = shared.join(".zel_embedded_tools_digest");
-            let is_fresh = || {
-                shared.join("MODULE.bazel").exists()
-                    && shared.join("BUILD.bazel").exists()
-                    && std::fs::read_to_string(&shared_marker).is_ok_and(|m| m.trim() == digest)
-            };
-            let mut shared_fresh = !self.opts.force && is_fresh();
-            if !shared_fresh && !self.opts.force && shared.exists() && !shared_marker.exists() {
-                // Another server of this install base may be writing the tree right now (the
-                // marker lands last). Give it a moment instead of rewriting files under it.
-                for _ in 0..100 {
-                    std::thread::sleep(std::time::Duration::from_millis(50));
-                    if is_fresh() {
-                        shared_fresh = true;
-                        break;
-                    }
-                }
-            }
+            let shared_fresh = !self.opts.force
+                && shared.join("MODULE.bazel").exists()
+                && shared.join("BUILD.bazel").exists()
+                && std::fs::read_to_string(&shared_marker).is_ok_and(|m| m.trim() == digest);
             let linked = std::fs::read_link(dir).is_ok_and(|t| t == shared);
             if shared_fresh
                 && linked
@@ -1164,37 +1151,41 @@ impl Rt {
             }
             if !shared_fresh {
                 // The install base is keyed by the server build, so the tree normally appears
-                // once: build it beside the install base entry under a unique name and rename it
-                // in, so a reader never sees a half-written tree and the loser of a race simply
-                // discards its copy. A tree left by an interrupted or older write is rewritten in
-                // place instead of being deleted under active readers.
-                let _ = std::fs::remove_file(&shared_marker);
-                if shared.exists() {
-                    write_bazel_tools_dir(&shared)?;
-                } else {
-                    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                // once. The tree is never modified in place: it is built beside the install base
+                // entry under a unique name and renamed in, so a reader never sees a half-written
+                // tree and the loser of a race simply discards its copy. A stale or incomplete
+                // tree is moved aside first, not deleted under active readers.
+                static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                let unique = || {
                     let nanos = std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
                         .map_or(0, |d| d.as_nanos());
-                    let tmp = ib.join(format!(
-                        "embedded_tools.tmp-{}-{nanos}-{}",
+                    format!(
+                        "{}-{nanos}-{}",
                         std::process::id(),
                         SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-                    ));
-                    write_bazel_tools_dir(&tmp)?;
-                    std::fs::write(
-                        tmp.join(".zel_embedded_tools_digest"),
-                        format!("{digest}\n"),
                     )
-                    .map_err(|e| e.to_string())?;
-                    if std::fs::rename(&tmp, &shared).is_err() {
-                        let _ = remove_any(&tmp);
-                        if !shared.join("MODULE.bazel").exists() {
-                            write_bazel_tools_dir(&shared)?;
-                        }
+                };
+                let tmp = ib.join(format!("embedded_tools.tmp-{}", unique()));
+                write_bazel_tools_dir(&tmp)?;
+                std::fs::write(
+                    tmp.join(".zel_embedded_tools_digest"),
+                    format!("{digest}\n"),
+                )
+                .map_err(|e| e.to_string())?;
+                if shared.exists() {
+                    let old = ib.join(format!("embedded_tools.old-{}", unique()));
+                    if std::fs::rename(&shared, &old).is_ok() {
+                        let _ = remove_any(&old);
                     }
                 }
-                std::fs::write(&shared_marker, format!("{digest}\n")).map_err(|e| e.to_string())?;
+                if std::fs::rename(&tmp, &shared).is_err() {
+                    // Another server published a tree first.
+                    let _ = remove_any(&tmp);
+                    if !shared.join("MODULE.bazel").exists() {
+                        return Err(format!("cannot publish {}", shared.display()));
+                    }
+                }
             }
             let _ = remove_any(dir);
             let _ = std::fs::remove_file(&marker);
