@@ -134,7 +134,7 @@ impl PlatformMapping {
         } else {
             for (flags, platform) in &self.flags {
                 if flags.matches(cfg) {
-                    out.platforms = vec![platform.clone()];
+                    out.platforms = vec![platform.clone()].into();
                     break;
                 }
             }
@@ -241,7 +241,7 @@ impl MappingFlags {
             )?;
             if name == "platforms" {
                 if let zel_analysis::build_options::ConfigValue::List(platforms) = &setting.value {
-                    cfg.platforms = platforms.clone();
+                    cfg.platforms = platforms.clone().into();
                 }
             }
             let key = format!("//command_line_option:{name}");
