@@ -928,7 +928,8 @@ fn package_interner() -> &'static zel_util::interner::Interner<PackageIdentifier
 }
 
 impl LabelId {
-    /// The interned label. Cheap: `Label` clones share their strings.
+    /// The interned label, always with the display-only `unambiguous_display` flag cleared.
+    /// Cheap: `Label` clones share their strings.
     pub fn label(self) -> Label {
         (*label_interner().get(self.0)).clone()
     }
@@ -949,8 +950,19 @@ impl PackageIdentifier {
 
 impl Label {
     /// Interns this label in the shared table. Thread-safe.
+    ///
+    /// `Label` equality ignores the display-only `unambiguous_display` flag, so the table stores
+    /// the label with the flag cleared; otherwise [`LabelId::label`] would return whichever
+    /// variant happened to be interned first. Callers that need the flag re-apply it with
+    /// [`Label::with_unambiguous_display`].
     pub fn intern(&self) -> LabelId {
-        LabelId(label_interner().intern(self))
+        if self.unambiguous_display {
+            let mut plain = self.clone();
+            plain.unambiguous_display = false;
+            LabelId(label_interner().intern(&plain))
+        } else {
+            LabelId(label_interner().intern(self))
+        }
     }
 
     pub fn create(pkg: PackageIdentifier, name: &str) -> Result<Self, LabelSyntaxError> {
@@ -1470,6 +1482,9 @@ mod tests {
         let c = Label::parse_canonical("//x/y:w").unwrap();
         assert_eq!(a.intern(), b.intern());
         assert_ne!(a.intern(), c.intern());
+        // The display flag never depends on interning order.
+        assert!(!b.intern().label().unambiguous_display);
+        assert!(!a.intern().label().unambiguous_display);
         assert_eq!(c.intern().label(), c);
         assert_eq!(
             a.package_identifier().intern(),
