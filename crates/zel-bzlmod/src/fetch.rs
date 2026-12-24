@@ -638,12 +638,14 @@ impl Rt {
         {
             let mut st = self.state.lock().unwrap();
             loop {
-                if st.fetched.contains(canonical) && dir.exists() {
-                    return Ok(dir);
-                }
                 let Some(&owner) = st.fetching.get(canonical) else {
+                    if st.fetched.contains(canonical) && dir.exists() {
+                        return Ok(dir);
+                    }
                     break;
                 };
+                // A repo with a fetch in flight is never served from the `fetched` cache: its
+                // directory may be half rebuilt.
                 // The chain only holds this thread's own in-progress fetches, so concurrent
                 // fetches on other threads never show up as a false cycle.
                 if owner == me {
