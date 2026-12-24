@@ -111,11 +111,12 @@ pub struct BuildConfigurationKey {
     /// comma-separated options are `,`-joined and repeatable unsplit options are `\x1f`-joined.
     pub options: zel_util::shared_map::SharedMap<String, String>,
     /// `--platforms` (target platform labels).
-    pub platforms: Vec<String>,
+    pub platforms: zel_util::shared_map::Shared<Vec<String>>,
     /// `affected by Starlark transition` (`CoreOptions.affectedByStarlarkTransition`): the sorted
     /// names of options Starlark transitions changed under the `legacy` naming scheme, plus the
     /// exec transition's diff with `--experimental_exec_configuration_distinguisher=diff_to_affected`.
-    pub affected_by_starlark_transition: std::collections::BTreeSet<String>,
+    pub affected_by_starlark_transition:
+        zel_util::shared_map::Shared<std::collections::BTreeSet<String>>,
     /// `platform_suffix` the exec transition fixed for `--experimental_exec_configuration_distinguisher=full_hash`
     /// (`exec-<hash of the configuration at exec time>`); later transitions do not change it.
     pub exec_platform_suffix: Option<String>,
@@ -133,11 +134,11 @@ pub struct BuildConfigurationKey {
     pub transition_baseline: zel_util::shared_map::SharedMap<String, Option<String>>,
     /// Environment-related options (`--action_env`, `--host_action_env`, `--test_env`,
     /// `--incompatible_strict_action_env`, `--enable_runfiles`) in command-line order.
-    pub env: zel_util::action_env::EnvConfig,
+    pub env: zel_util::shared_map::Shared<zel_util::action_env::EnvConfig>,
     /// Every native option set on the command line (post expansion), typed as its Java value
     /// (`build_options::ConfigValue`) together with the raw rendering that was put into
     /// [`options`](Self::options); drives [`build_options`](Self::build_options).
-    pub native: BTreeMap<String, NativeSetting>,
+    pub native: zel_util::shared_map::SharedMap<String, NativeSetting>,
 }
 
 /// A command-line native option: the raw (comma-joined) string mirrored in
@@ -360,14 +361,14 @@ impl BuildConfigurationKey {
             flag_scopes: Default::default(),
             flag_transition_baseline: Default::default(),
             options: Default::default(),
-            platforms: Vec::new(),
+            platforms: Default::default(),
             exec_platform_suffix: None,
-            affected_by_starlark_transition: std::collections::BTreeSet::new(),
+            affected_by_starlark_transition: Default::default(),
             exec_baseline: None,
             transition_changes: Default::default(),
             transition_baseline: Default::default(),
-            env: zel_util::action_env::EnvConfig::default(),
-            native: BTreeMap::new(),
+            env: Default::default(),
+            native: Default::default(),
         }
     }
 
@@ -986,7 +987,7 @@ impl BuildConfigurationKey {
             KEY.to_string(),
             Some(render_list(std::slice::from_ref(&host_platform))),
         );
-        out.platforms = vec![exec_platform.to_string()];
+        out.platforms = vec![exec_platform.to_string()].into();
         let new = render_list(&out.platforms);
         if out.transition_baseline[KEY].as_deref() == Some(new.as_str()) {
             out.transition_changes.remove(KEY);
@@ -1093,8 +1094,8 @@ impl BuildConfigurationKey {
         }
         b.flag_transition_baseline.clear();
         b.platforms = match self.native.get("platforms").map(|n| &n.value) {
-            Some(build_options::ConfigValue::List(l)) => l.clone(),
-            _ => Vec::new(),
+            Some(build_options::ConfigValue::List(l)) => l.clone().into(),
+            _ => Default::default(),
         };
         if let Some(n) = self.native.get("compilation_mode") {
             b.compilation_mode = n.value.display();
@@ -1121,7 +1122,7 @@ impl BuildConfigurationKey {
         if scheme == OutputDirectoryNamingScheme::Legacy {
             // `affected by Starlark transition`: every option a Starlark transition ever touched,
             // hashed with its current value (no explicit-in-output-path exclusions).
-            for k in &self.affected_by_starlark_transition {
+            for k in self.affected_by_starlark_transition.iter() {
                 match k.strip_prefix("//command_line_option:") {
                     Some(name) => chosen_native.push(name.to_string()),
                     None => chosen_starlark.push(k.clone()),
@@ -1466,7 +1467,7 @@ impl BuildConfigurationKey {
         };
         o.set("define", ConfigValue::List(defines));
         if !self.platforms.is_empty() {
-            o.set("platforms", ConfigValue::List(self.platforms.clone()));
+            o.set("platforms", ConfigValue::List((*self.platforms).clone()));
         }
         // Options written by transitions or direct map insertions differ from what the command line set.
         for (name, raw) in &self.options {
@@ -3528,7 +3529,7 @@ mod tests {
     fn platform_name_follows_bep_cpu_from_platform() {
         let mut cfg = BuildConfigurationKey::target("k8", "fastbuild");
         assert_eq!(cfg.platform_name(), "k8");
-        cfg.platforms = vec!["//plat:linux_arm".to_string()];
+        cfg.platforms = vec!["//plat:linux_arm".to_string()].into();
         assert_eq!(cfg.platform_name(), "k8");
         cfg.options
             .insert("incompatible_bep_cpu_from_platform".into(), "true".into());
@@ -3732,7 +3733,7 @@ mod tests {
                 value: build_options::ConfigValue::Scalar("YES".into()),
             },
         );
-        cfg.platforms = vec!["//p:linux_x86".into()];
+        cfg.platforms = vec!["//p:linux_x86".into()].into();
         assert_eq!(cfg.base_mnemonic(), "linux_x86-fastbuild");
         cfg.options.insert(
             "experimental_use_platforms_in_output_dir_legacy_heuristic".into(),
@@ -3745,7 +3746,7 @@ mod tests {
             h = h.wrapping_mul(31).wrapping_add(u as i32);
         }
         assert_eq!(hashed, format!("platform-{:X}-fastbuild", h as u32));
-        cfg.platforms = vec!["//p:a".into(), "//p:b".into()];
+        cfg.platforms = vec!["//p:a".into(), "//p:b".into()].into();
         assert_eq!(cfg.base_mnemonic(), "multi-platform-fastbuild");
     }
 
