@@ -18,8 +18,8 @@
 use std::fmt::Write as _;
 type HostResult = Result<Value, StarlarkError>;
 
-fn herr(ctx: &EvalContext, msg: impl AsRef<str>) -> StarlarkError {
-    StarlarkError(format!("{}: {}", fmt_loc(&ctx.last_call_loc), msg.as_ref()))
+fn herr(ctx: &EvalContext, msg: impl std::fmt::Display) -> StarlarkError {
+    StarlarkError(format!("{}: {msg}", fmt_loc(&ctx.last_call_loc)))
 }
 
 fn type_mismatch(param: &str, v: &Value, want: &str, func: &str) -> String {
@@ -90,6 +90,8 @@ fn default_test_runner_exec_group() -> Value {
     let mut eg_fields: BTreeMap<String, Value> = BTreeMap::new();
     eg_fields.insert("_exec_group".into(), Value::Bool(true));
     eg_fields.insert("_default_test_exec_group".into(), Value::Bool(true));
+    // `StarlarkRuleClassFunctions`: the test exec group copies the rule's constraints and toolchains.
+    eg_fields.insert("copy_from_rule".into(), Value::Bool(true));
     eg_fields.insert("toolchains".into(), mk_list(vec![tt_val]));
     Value::Struct(Arc::new(zel_starlark::StructValue::new_builtin(
         eg_fields,

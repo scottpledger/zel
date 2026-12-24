@@ -241,6 +241,11 @@ struct BzlModule {
     /// Warning events of this module and its transitive loads (e.g. invalid UTF-8), replayed to
     /// every importer, also when the module is served from the cache.
     warnings: Vec<PackageEvent>,
+    /// `print()` output of this module and its transitive loads. Bazel evaluates a `.bzl` file
+    /// once, so the output is reported by the first importer only (it then lives on in that
+    /// package's own events).
+    debug_events: Vec<PackageEvent>,
+    debug_emitted: std::sync::atomic::AtomicBool,
     /// Canonical labels of every module this module loads, directly or transitively.
     transitive_loads: Arc<std::collections::BTreeSet<String>>,
     /// Keeps the module's environment (globals, private functions such as an aspect's
@@ -354,6 +359,8 @@ pub struct PackageLoader {
     bzl_epoch: std::sync::atomic::AtomicU64,
     bzl_validated: Mutex<HashMap<String, u64>>,
     /// `exported_toplevels` of `@_builtins//:exports.bzl` (computed on first use).
+    /// Why the bundled `@_builtins` tree could not be unpacked, if it could not.
+    builtins_materialize_error: Option<String>,
     builtin_toplevels: Mutex<BuiltinToplevels>,
     /// Parsed `--incompatible_autoload_externally` configuration (or validation error).
     autoload_symbols: Result<crate::autoload::AutoloadSymbols, crate::autoload::AutoloadError>,
@@ -684,10 +691,32 @@ fn arg<'a>(
     kw.get(name).or_else(|| pos.get(idx))
 }
 
-fn check_kwargs(func: &str, kw: &BTreeMap<String, Value>, allowed: &[&str]) -> Result<(), String> {
+/// A call to a BUILD/`.bzl` host function with the wrong arguments; `Display` matches Bazel.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub(crate) enum ArgsError {
+    #[error("{func}() got unexpected keyword argument '{keyword}'")]
+    UnexpectedKeyword { func: String, keyword: String },
+    #[error("{func}() accepts no more than {max} positional arguments but got {got}")]
+    TooManyPositional {
+        func: String,
+        max: usize,
+        got: usize,
+    },
+    #[error("{func}() got multiple values for parameter '{param}'")]
+    MultipleValues { func: String, param: String },
+}
+
+fn check_kwargs(
+    func: &str,
+    kw: &BTreeMap<String, Value>,
+    allowed: &[&str],
+) -> Result<(), ArgsError> {
     for k in kw.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(format!("{func}() got unexpected keyword argument '{k}'"));
+            return Err(ArgsError::UnexpectedKeyword {
+                func: func.to_string(),
+                keyword: k.clone(),
+            });
         }
     }
     Ok(())
@@ -698,19 +727,20 @@ fn check_positional_args(
     pos: &[Value],
     kw: &BTreeMap<String, Value>,
     names: &[&str],
-) -> Result<(), String> {
+) -> Result<(), ArgsError> {
     if pos.len() > names.len() {
-        return Err(format!(
-            "{func}() accepts no more than {} positional arguments but got {}",
-            names.len(),
-            pos.len()
-        ));
+        return Err(ArgsError::TooManyPositional {
+            func: func.to_string(),
+            max: names.len(),
+            got: pos.len(),
+        });
     }
     for name in names.iter().take(pos.len()) {
         if kw.contains_key(*name) {
-            return Err(format!(
-                "{func}() got multiple values for parameter '{name}'"
-            ));
+            return Err(ArgsError::MultipleValues {
+                func: func.to_string(),
+                param: (*name).to_string(),
+            });
         }
     }
     Ok(())
@@ -724,9 +754,16 @@ impl PackageLoader {
             cfg.incompatible_disable_autoloads_in_main_repo,
         );
         // Serve `@_builtins` (Bazel's embedded Starlark builtins) next to the configured repos.
+        let mut builtins_materialize_error = None;
         let builtins_root = match cfg.semantics.experimental_builtins_bzl_path.as_str() {
             "" => None,
-            "%bundled%" => crate::builtins::materialize().ok(),
+            "%bundled%" => match crate::builtins::materialize() {
+                Ok(root) => Some(root),
+                Err(e) => {
+                    builtins_materialize_error = Some(e);
+                    None
+                }
+            },
             path => Some(PathFragment::create(path)),
         };
         if let Some(root) = builtins_root {
@@ -737,6 +774,7 @@ impl PackageLoader {
         }
         Arc::new(Self {
             builtin_toplevels: Mutex::new(BuiltinToplevels::Unloaded),
+            builtins_materialize_error,
             autoload_symbols,
             autoload_values: Mutex::new(AutoloadValues::Unloaded),
             autoload_values_cv: std::sync::Condvar::new(),
@@ -1123,7 +1161,7 @@ impl PackageLoader {
                 let pkg = Package {
                     id: id.clone(),
                     build_file: build_file.clone(),
-                    targets: BTreeMap::new(),
+                    targets: Default::default(),
                     loads: Vec::new(),
                     default_visibility: Vec::new(),
                     args: st.args,
@@ -1165,7 +1203,7 @@ impl PackageLoader {
                 let pkg = Package {
                     id: id.clone(),
                     build_file: build_file.clone(),
-                    targets: st.targets,
+                    targets: st.targets.into(),
                     loads: Vec::new(),
                     default_visibility: Vec::new(),
                     args: st.args,
@@ -1208,7 +1246,9 @@ impl PackageLoader {
         ctx.captured_prints = Some(Vec::new());
         self.install_build_globals(&mut ctx);
         self.inject_builtin_toplevels(&mut ctx, true);
-        let injection = if self.cfg.semantics.experimental_builtins_bzl_path != "%bundled%" {
+        let injection = if self.cfg.semantics.experimental_builtins_bzl_path != "%bundled%"
+            || self.builtins_materialize_error.is_some()
+        {
             self.builtins_error().map_or(Ok(()), Err)
         } else {
             Ok(())
@@ -1221,7 +1261,7 @@ impl PackageLoader {
             let pkg = Package {
                 id: id.clone(),
                 build_file: build_file.clone(),
-                targets: std::mem::take(&mut s.targets),
+                targets: std::mem::take(&mut s.targets).into(),
                 loads: Vec::new(),
                 default_visibility: Vec::new(),
                 args: s.args.clone(),
@@ -1419,7 +1459,7 @@ impl PackageLoader {
         let package = Package {
             id: id.clone(),
             build_file: build_file.clone(),
-            targets,
+            targets: targets.into(),
             loads: std::mem::take(&mut s.loads)
                 .into_iter()
                 .chain(ctx.loads.clone())
@@ -1808,6 +1848,12 @@ impl PackageLoader {
                         }
                     }
                     sink.lock().unwrap().extend(m.warnings.iter().cloned());
+                    if !m
+                        .debug_emitted
+                        .swap(true, std::sync::atomic::Ordering::SeqCst)
+                    {
+                        sink.lock().unwrap().extend(m.debug_events.iter().cloned());
+                    }
                     {
                         let mut loaded = loaded_modules.lock().unwrap();
                         loaded.insert(label.canonical_form());
@@ -2113,6 +2159,8 @@ impl PackageLoader {
                             digest: [0u8; 32],
                             observed_files: Vec::new(),
                             warnings: Vec::new(),
+                            debug_events: Vec::new(),
+                            debug_emitted: Default::default(),
                             transitive_loads: Default::default(),
                             _module_env: None,
                         })
@@ -2225,6 +2273,7 @@ impl PackageLoader {
             });
             let template = Arc::new(Self {
                 builtin_toplevels: Mutex::new(BuiltinToplevels::Loading),
+                builtins_materialize_error: None,
                 autoload_symbols: Ok(crate::autoload::AutoloadSymbols::empty()),
                 autoload_values: Mutex::new(AutoloadValues::Unloaded),
                 autoload_values_cv: std::sync::Condvar::new(),
@@ -2254,6 +2303,10 @@ impl PackageLoader {
     /// stay in place; the error is available from [`PackageLoader::builtins_error`].
     fn inject_builtin_toplevels(self: &Arc<Self>, ctx: &mut EvalContext, is_build: bool) {
         if self.cfg.semantics.experimental_builtins_bzl_path.is_empty() {
+            return;
+        }
+        if let Some(e) = &self.builtins_materialize_error {
+            *self.builtin_toplevels.lock().unwrap() = BuiltinToplevels::Failed(e.clone());
             return;
         }
         {
@@ -2831,7 +2884,9 @@ impl PackageLoader {
                     );
                 }
                 self.inject_builtin_toplevels(&mut ctx, false);
-                if self.cfg.semantics.experimental_builtins_bzl_path != "%bundled%" {
+                if self.cfg.semantics.experimental_builtins_bzl_path != "%bundled%"
+                    || self.builtins_materialize_error.is_some()
+                {
                     if let Some(msg) = self.builtins_error() {
                         return Err(BzlError {
                             events: vec![PackageEvent::error(None, msg.clone())],
@@ -3065,6 +3120,12 @@ impl PackageLoader {
                     .filter(|e| e.kind == EventKind::Warning)
                     .cloned()
                     .collect(),
+                debug_events: events
+                    .iter()
+                    .filter(|e| e.kind == EventKind::Debug)
+                    .cloned()
+                    .collect(),
+                debug_emitted: Default::default(),
                 transitive_loads,
                 _module_env: Some(module_env),
             }),
@@ -3505,7 +3566,8 @@ fn eval_repo_file_checked(
                     "'ignored_directories()' can only be called once".into(),
                 ));
             }
-            check_kwargs("ignore_directories", &kw, &["dirs"]).map_err(StarlarkError)?;
+            check_kwargs("ignore_directories", &kw, &["dirs"])
+                .map_err(|e| StarlarkError(e.to_string()))?;
             if pos.len() > 1 {
                 return Err(StarlarkError(format!(
                     "ignore_directories() accepts no more than 1 positional argument but got {}",
@@ -3724,4 +3786,38 @@ fn format_bzl_load_cycle(path_to_cycle: &[String], cycle: &[String]) -> String {
     }
     let _ = write!(msg, "\n`-- {first}");
     msg
+}
+
+#[cfg(test)]
+mod args_error_tests {
+    use super::*;
+
+    #[test]
+    fn args_error_messages_are_unchanged() {
+        let mut kw = BTreeMap::new();
+        kw.insert("bogus".to_string(), Value::Bool(true));
+        assert_eq!(
+            check_kwargs("glob", &kw, &["include"])
+                .unwrap_err()
+                .to_string(),
+            "glob() got unexpected keyword argument 'bogus'"
+        );
+        assert!(check_kwargs("glob", &kw, &["bogus"]).is_ok());
+        let pos = vec![Value::Bool(true), Value::Bool(false)];
+        let empty = BTreeMap::new();
+        assert_eq!(
+            check_positional_args("glob", &pos, &empty, &["include"])
+                .unwrap_err()
+                .to_string(),
+            "glob() accepts no more than 1 positional arguments but got 2"
+        );
+        let mut dup = BTreeMap::new();
+        dup.insert("include".to_string(), Value::Bool(true));
+        assert_eq!(
+            check_positional_args("glob", &pos[..1], &dup, &["include"])
+                .unwrap_err()
+                .to_string(),
+            "glob() got multiple values for parameter 'include'"
+        );
+    }
 }
