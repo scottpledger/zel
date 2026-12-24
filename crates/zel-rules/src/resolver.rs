@@ -825,6 +825,23 @@ impl PatternExpander for LoaderExpander {
                 ids.push(id);
             }
         }
+        // Fetching a repository (module extension evaluation, repo rules) is not safe to run on
+        // several threads at once, so each repository is materialized here, one after another,
+        // exactly as the expansion would; only the packages inside it load together. Patterns
+        // whose repository fails to resolve are left to the expansion to report.
+        let resolver = &self.loader.config().lookup.resolver;
+        let mut resolved: Vec<zel_cmdline::RepositoryName> = Vec::new();
+        ids.retain(|id| {
+            let repo = id.repository();
+            if resolved.contains(repo) {
+                return true;
+            }
+            let ok = resolver.resolve_repo_root(repo).is_ok();
+            if ok {
+                resolved.push(repo.clone());
+            }
+            ok
+        });
         self.loader.prefetch_packages(&ids);
     }
 
