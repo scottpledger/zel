@@ -103,6 +103,26 @@ fn table() -> &'static Mutex<Table> {
     })
 }
 
+/// Commands currently running in this process. See [`clear_all`].
+static ACTIVE_COMMANDS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Marks a command as running for as long as the guard lives, so that [`clear_all`] called by
+/// another command in the same process leaves the object table alone. A server runs one command
+/// at a time, so this only matters for several servers (tests) sharing one process.
+pub fn enter_command() -> CommandGuard {
+    ACTIVE_COMMANDS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    CommandGuard(())
+}
+
+/// See [`enter_command`].
+pub struct CommandGuard(());
+
+impl Drop for CommandGuard {
+    fn drop(&mut self) {
+        ACTIVE_COMMANDS.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 /// Drops every interned object (files, runfiles, configured targets, `Args`, ...).
 ///
 /// The table is append-only and ids are never reused, so a server that analyzes under a new
@@ -110,8 +130,19 @@ fn table() -> &'static Mutex<Table> {
 /// artifact and runfiles of every earlier analysis alive for the lifetime of the daemon, on top
 /// of the next analysis. Call this once the previous analysis state (the `TargetResolver` and
 /// every `ConfiguredTarget` whose providers embed `Host` handles into this table) is gone.
+///
+/// The table is process-wide, so it is only emptied when no command other than the caller's own
+/// is running (see [`enter_command`]): another command's handles would dangle. The check and the
+/// clear happen under the table lock, so a command that starts concurrently can only add its
+/// objects after the clear. A skipped clear is not lost memory: the next call made while the
+/// process is otherwise idle frees everything.
 pub fn clear_all() {
-    let old = std::mem::take(&mut *table().lock().unwrap());
+    let mut t = table().lock().unwrap();
+    if ACTIVE_COMMANDS.load(std::sync::atomic::Ordering::SeqCst) > 1 {
+        return;
+    }
+    let old = std::mem::take(&mut *t);
+    drop(t);
     drop(old);
 }
 
@@ -471,6 +502,21 @@ mod tests {
     use crate::BuildConfigurationKey;
     use std::collections::hash_map::DefaultHasher;
     use std::hash::{Hash, Hasher};
+
+    #[test]
+    fn clear_all_leaves_the_table_alone_while_another_command_runs() {
+        // Two running commands: neither may empty the process-wide table.
+        let _first = enter_command();
+        let _second = enter_command();
+        let ct = Arc::new(ConfiguredTarget::new(
+            Label::parse_canonical("//:kept").unwrap(),
+            BuildConfigurationKey::target("k8", "fastbuild"),
+            "rule".into(),
+        ));
+        let handle = target_value(ct.clone());
+        clear_all();
+        assert!(Arc::ptr_eq(&target_of(&handle).unwrap(), &ct));
+    }
 
     #[test]
     fn target_handles_preserve_configured_target_identity() {
