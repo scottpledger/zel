@@ -382,6 +382,24 @@ impl SkyframeExecutor {
                 }
                 ModifiedFileSet::Keys(keys) if keys.is_empty() => false,
                 ModifiedFileSet::Keys(keys) => {
+                    let mut kinds: std::collections::BTreeMap<String, usize> = Default::default();
+                    for k in keys {
+                        let name = format!("{k:?}");
+                        let kind = name
+                            .split(['(', ' ', '{'])
+                            .next()
+                            .unwrap_or("?")
+                            .to_string();
+                        *kinds.entry(kind).or_default() += 1;
+                    }
+                    report.change_causes.push(format!(
+                        "modified keys by kind: {}",
+                        kinds
+                            .iter()
+                            .map(|(k, n)| format!("{k}={n}"))
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    ));
                     let res = self.evaluator.evaluate_with(
                         keys,
                         &EvaluationOptions {

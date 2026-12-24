@@ -2269,7 +2269,8 @@ fn root_listing_change_after_cold_build_keeps_the_resolver() {
     assert_eq!(code, 0, "{err}");
     let r1 = w.rt.last_resolver.lock().unwrap().clone().unwrap();
     let s1 = named(&r1, "s");
-    // A new file in the workspace root changes its listing (like bazel-* convenience symlinks).
+    // A new file in the workspace root changes its listing (like bazel-* convenience symlinks)
+    // and the glob result.
     w.write("y.txt", "y");
     let (code, _, err) = w.run(&argv);
     assert_eq!(code, 0, "{err}");
@@ -2278,11 +2279,146 @@ fn root_listing_change_after_cold_build_keeps_the_resolver() {
         Arc::ptr_eq(&r1, &r2),
         "a root listing change must not drop the resolver"
     );
+    // A listing change that leaves the package's evaluated contents identical dirties nothing.
     let s2 = named(&r2, "s");
     assert!(
         !s1.is_empty()
             && s1.len() == s2.len()
             && s1.iter().all(|x| s2.iter().any(|y| Arc::ptr_eq(x, y))),
         "//sub:s must stay cached"
+    );
+}
+
+/// #825: a directory listing change that the root package's glob does not observe re-evaluates
+/// the package to identical contents, so nothing is re-analyzed even though the package defines
+/// rules consumed without dependency edges (gvisor's root BUILD defines such rules).
+#[test]
+fn unobserved_root_listing_change_dirties_nothing() {
+    let w = Ws::new("root-listing-pruned");
+    w.write(
+        "BUILD",
+        "package_group(name = \"pg\", packages = [\"//...\"])\nfilegroup(name = \"g\", srcs = [\"a.txt\"] + glob([\"*.nothing\"], allow_empty = True), visibility = [\"//visibility:public\"])\n",
+    );
+    w.write("a.txt", "a");
+    let argv = ["build", "--nobuild", "//:g", "--lockfile_mode=off"];
+    let (code, _, err) = w.run(&argv);
+    assert_eq!(code, 0, "{err}");
+    let r1 = w.rt.last_resolver.lock().unwrap().clone().unwrap();
+    let g1: Vec<_> = r1
+        .analyzed_targets()
+        .into_iter()
+        .filter(|ct| ct.label.name() == "g")
+        .collect();
+    w.write("unrelated.txt", "u");
+    let (code, _, err) = w.run(&argv);
+    assert_eq!(code, 0, "{err}");
+    let r2 = w.rt.last_resolver.lock().unwrap().clone().unwrap();
+    assert!(Arc::ptr_eq(&r1, &r2));
+    let g2: Vec<_> = r2
+        .analyzed_targets()
+        .into_iter()
+        .filter(|ct| ct.label.name() == "g")
+        .collect();
+    assert!(
+        !g1.is_empty()
+            && g1.len() == g2.len()
+            && g1.iter().all(|x| g2.iter().any(|y| Arc::ptr_eq(x, y))),
+        "//:g must stay cached"
+    );
+}
+
+/// #825 (MacBook gvisor): the `MODULE.bazel.lock` a cold build writes into the workspace root
+/// changes the root directory listing; the second, unchanged build must keep the resolver even
+/// though the root package defines rules consumed without dependency edges.
+#[test]
+fn lockfile_written_by_cold_build_does_not_drop_the_analysis() {
+    let w = Ws::new("cold-lockfile");
+    assert!(!w.ws.join("MODULE.bazel.lock").exists());
+    w.write("watched.txt", "v1");
+    w.write(
+        "MODULE.bazel",
+        r#"
+module(name = "w")
+ext = use_extension("//:ext.bzl", "ext")
+use_repo(ext, "local_data")
+"#,
+    );
+    w.write(
+        "ext.bzl",
+        r#"
+def _repo_impl(rctx):
+    rctx.file("BUILD.bazel", 'exports_files(["val.txt"])\n')
+    rctx.file("val.txt", "v\n")
+
+_local_repo = repository_rule(implementation = _repo_impl, local = True)
+
+def _ext_impl(mctx):
+    _local_repo(name = "local_data")
+
+ext = module_extension(implementation = _ext_impl)
+"#,
+    );
+    w.write(
+        "BUILD",
+        "package_group(name = \"pg\", packages = [\"//...\"])\nfilegroup(name = \"g\", srcs = [\"@local_data//:val.txt\"] + glob([\"*.nothing\"], allow_empty = True), visibility = [\"//visibility:public\"])\n",
+    );
+    let argv = ["build", "--nobuild", "//:g"];
+    let (code, _, err) = w.run(&argv);
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        w.ws.join("MODULE.bazel.lock").exists(),
+        "the cold build must write the lockfile: {err}"
+    );
+    let r1 = w.rt.last_resolver.lock().unwrap().clone().unwrap();
+    let (code, _, err) = w.run(&argv);
+    assert_eq!(code, 0, "{err}");
+    let r2 = w.rt.last_resolver.lock().unwrap().clone().unwrap();
+    assert!(
+        Arc::ptr_eq(&r1, &r2),
+        "the lockfile written by the cold build must not drop the analysis"
+    );
+}
+
+/// #825 (MacBook gvisor): the `bazel-*` convenience symlinks a cold build creates in the workspace
+/// root change its listing; the second, unchanged build must keep the resolver even though the
+/// root package defines rules consumed without dependency edges.
+#[test]
+fn convenience_symlinks_created_by_cold_build_do_not_drop_the_analysis() {
+    let w = Ws::new("cold-symlinks");
+    w.write("in.txt", "in");
+    // No shell action: the test must also run on Windows runners without `cat`.
+    w.write(
+        "defs.bzl",
+        r#"
+def _emit_impl(ctx):
+    out = ctx.actions.declare_file(ctx.label.name + ".out")
+    ctx.actions.expand_template(template = ctx.file.src, output = out, substitutions = {})
+    return [DefaultInfo(files = depset([out]))]
+
+emit = rule(implementation = _emit_impl, attrs = {"src": attr.label(allow_single_file = True)})
+"#,
+    );
+    w.write(
+        "BUILD",
+        "load(\"//:defs.bzl\", \"emit\")\npackage_group(name = \"pg\", packages = [\"//...\"])\nemit(name = \"app\", src = \"in.txt\")\n",
+    );
+    let argv = ["build", "//:app", "--lockfile_mode=off"];
+    let (code, _, err) = w.run(&argv);
+    assert_eq!(code, 0, "{err}");
+    let has_link = std::fs::read_dir(&w.ws)
+        .unwrap()
+        .filter_map(std::result::Result::ok)
+        .any(|e| {
+            e.file_name().to_string_lossy().starts_with("bazel-")
+                && e.file_type().map(|t| t.is_symlink()).unwrap_or(false)
+        });
+    assert!(has_link, "cold build must create bazel-* symlinks");
+    let r1 = w.rt.last_resolver.lock().unwrap().clone().unwrap();
+    let (code, _, err) = w.run(&argv);
+    assert_eq!(code, 0, "{err}");
+    let r2 = w.rt.last_resolver.lock().unwrap().clone().unwrap();
+    assert!(
+        Arc::ptr_eq(&r1, &r2),
+        "the bazel-* symlinks created by the cold build must not drop the analysis"
     );
 }
