@@ -323,6 +323,8 @@ pub struct ServerRuntime {
     /// `RunRequest.invocation_policy` of the running command (`GotOptionsEvent.invocationPolicy`).
     invocation_policy: Mutex<String>,
     pub last_resolver: Mutex<Option<Arc<zel_rules::TargetResolver>>>,
+    /// Resolvers of failed overlapped (Skymeld) analyses, released by the next discard.
+    pub(crate) failed_resolvers: Mutex<Vec<Arc<zel_rules::TargetResolver>>>,
     /// `label@config` -> (rule class, action count) of every analyzed configured target, for
     /// `dump --rules`. Cleared whenever the analysis cache is invalidated.
     pub(crate) rule_action_counts: Mutex<BTreeMap<String, (String, usize)>>,
@@ -681,6 +683,7 @@ impl ServerRuntime {
             startup_options: Mutex::new(Vec::new()),
             invocation_policy: Mutex::new(String::new()),
             last_resolver: Mutex::new(None),
+            failed_resolvers: Mutex::new(Vec::new()),
             rule_action_counts: Mutex::new(BTreeMap::new()),
             aspect_action_counts: Mutex::new(BTreeMap::new()),
             top_level_output_dirs: Mutex::new(BTreeMap::new()),
@@ -806,6 +809,14 @@ impl ServerRuntime {
         zel_analysis::objects::clear_all();
         if let Some(old) = &old {
             old.release_analysis_state();
+        }
+        for failed in std::mem::take(
+            &mut *self
+                .failed_resolvers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        ) {
+            failed.release_analysis_state();
         }
         drop(old);
         return_freed_memory_to_os();

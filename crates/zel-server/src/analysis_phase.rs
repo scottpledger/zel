@@ -259,24 +259,39 @@ const CONFIG_OPTIONS: &[&str] = &[
 /// [`TargetResolver::release_analysis_state`]), so simply dropping it would keep every analysed
 /// target alive for the life of the server (about 1.7 GB per failed build of a large gVisor
 /// target).
-struct ReleaseOnFailure(Option<Arc<TargetResolver>>);
+struct ReleaseOnFailure<'a> {
+    resolver: Option<Arc<TargetResolver>>,
+    server: &'a ServerRuntime,
+    /// An overlapped (Skymeld) executor may still be running actions of already analyzed roots
+    /// (reading the object table) when analysis fails, so the release waits for the next discard.
+    defer: bool,
+}
 
-impl ReleaseOnFailure {
+impl ReleaseOnFailure<'_> {
     fn disarm(&mut self) {
-        self.0 = None;
+        self.resolver = None;
     }
 }
 
-impl Drop for ReleaseOnFailure {
+impl Drop for ReleaseOnFailure<'_> {
     fn drop(&mut self) {
-        if let Some(r) = self.0.take() {
-            // The process-wide object table holds this analysis' configured targets and `Args`
-            // snapshots, which in turn hold the resolver.
-            zel_analysis::objects::clear_all();
-            r.release_analysis_state();
-            drop(r);
-            crate::return_freed_memory_to_os();
+        let Some(r) = self.resolver.take() else {
+            return;
+        };
+        if self.defer {
+            self.server
+                .failed_resolvers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(r);
+            return;
         }
+        // The process-wide object table holds this analysis' configured targets and `Args`
+        // snapshots, which in turn hold the resolver.
+        zel_analysis::objects::clear_all();
+        r.release_analysis_state();
+        drop(r);
+        crate::return_freed_memory_to_os();
     }
 }
 
@@ -1265,10 +1280,11 @@ impl ServerRuntime {
             }
         };
         // A new resolver is only referenced by this command until it is stored as `last_resolver`.
-        // Not with a Skymeld hook: its executor may still be running actions of already analyzed
-        // roots (reading the object table) when analysis fails; the next discard frees that state.
-        let mut release_on_failure =
-            ReleaseOnFailure((miss_reason.is_some() && hook.is_none()).then(|| resolver.clone()));
+        let mut release_on_failure = ReleaseOnFailure {
+            resolver: miss_reason.is_some().then(|| resolver.clone()),
+            server: self,
+            defer: hook.is_some(),
+        };
         // Always consumed so a later command never reports another command's partial invalidation.
         let partial = std::mem::take(
             &mut *self
