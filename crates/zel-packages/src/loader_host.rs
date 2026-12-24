@@ -2790,7 +2790,7 @@ impl PackageLoader {
         let rule = RuleInstance {
             label: label.clone(),
             rule_class: rc.name.clone(),
-            attrs,
+            attrs: attrs.into(),
             srcs,
             deps,
             outs,

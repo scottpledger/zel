@@ -106,7 +106,7 @@ pub struct RuleExtra {
 pub struct RuleInstance {
     pub label: Label,
     pub rule_class: String,
-    pub attrs: BTreeMap<String, Value>,
+    pub attrs: zel_util::shared_map::SharedMap<String, Value>,
     pub srcs: Vec<String>,
     pub deps: Vec<String>,
     pub outs: Vec<String>,
