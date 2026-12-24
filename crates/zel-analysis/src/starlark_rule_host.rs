@@ -1483,7 +1483,7 @@ fn ctx_attr(st: &Arc<CtxState>, attr: &str) -> HostResult {
         }
         "bin_dir" => file_root_value(st.bin_dir(), ArtifactRoot::Bin),
         "genfiles_dir" => file_root_value(st.genfiles_dir(), st.cfg.genfiles_root()),
-        "info_file" => file_value(&Artifact {
+        "info_file" => file_value(&Artifact::from(crate::ArtifactData {
             is_source: false,
             is_tree_artifact: false,
             root: ArtifactRoot::Bin,
@@ -1492,8 +1492,8 @@ fn ctx_attr(st: &Arc<CtxState>, attr: &str) -> HostResult {
             exec_path: PathFragment::create("bazel-out/stable-status.txt"),
             root_relative_path: PathFragment::create("stable-status.txt"),
             owner_label: st.label.clone(),
-        }),
-        "version_file" => file_value(&Artifact {
+        })),
+        "version_file" => file_value(&Artifact::from(crate::ArtifactData {
             is_source: false,
             is_tree_artifact: false,
             root: ArtifactRoot::Bin,
@@ -1502,7 +1502,7 @@ fn ctx_attr(st: &Arc<CtxState>, attr: &str) -> HostResult {
             exec_path: PathFragment::create("bazel-out/volatile-status.txt"),
             root_relative_path: PathFragment::create("volatile-status.txt"),
             owner_label: st.label.clone(),
-        }),
+        })),
         "build_file_path" => {
             if st
                 .cfg

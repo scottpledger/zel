@@ -648,7 +648,7 @@ impl ServerRuntime {
         )?;
         self.install_exec_config_hook(parsed, loader)?;
         let mut key = BuildConfigurationKey::target(cpu, &parsed.compilation_mode);
-        key.user_defines = parsed.user_defines.clone();
+        key.user_defines = parsed.user_defines.clone().into();
         // `--define=k=v` (repeatable; later values win).
         for d in opt_list(parsed, "define") {
             if let Some((k, v)) = d.split_once('=') {

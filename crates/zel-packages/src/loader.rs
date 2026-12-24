@@ -1151,7 +1151,7 @@ impl PackageLoader {
                 let pkg = Package {
                     id: id.clone(),
                     build_file: build_file.clone(),
-                    targets: BTreeMap::new(),
+                    targets: Default::default(),
                     loads: Vec::new(),
                     default_visibility: Vec::new(),
                     args: st.args,
@@ -1193,7 +1193,7 @@ impl PackageLoader {
                 let pkg = Package {
                     id: id.clone(),
                     build_file: build_file.clone(),
-                    targets: st.targets,
+                    targets: st.targets.into(),
                     loads: Vec::new(),
                     default_visibility: Vec::new(),
                     args: st.args,
@@ -1249,7 +1249,7 @@ impl PackageLoader {
             let pkg = Package {
                 id: id.clone(),
                 build_file: build_file.clone(),
-                targets: std::mem::take(&mut s.targets),
+                targets: std::mem::take(&mut s.targets).into(),
                 loads: Vec::new(),
                 default_visibility: Vec::new(),
                 args: s.args.clone(),
@@ -1447,7 +1447,7 @@ impl PackageLoader {
         let package = Package {
             id: id.clone(),
             build_file: build_file.clone(),
-            targets,
+            targets: targets.into(),
             loads: std::mem::take(&mut s.loads)
                 .into_iter()
                 .chain(ctx.loads.clone())
