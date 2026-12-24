@@ -810,6 +810,14 @@ impl ServerRuntime {
         if let Some(old) = &old {
             old.release_analysis_state();
         }
+        self.release_failed_resolvers();
+        drop(old);
+        return_freed_memory_to_os();
+    }
+
+    /// Releases the resolvers of failed overlapped analyses (see `ReleaseOnFailure`); call it at
+    /// the start of any command that may install a new `last_resolver`.
+    pub(crate) fn release_failed_resolvers(&self) {
         for failed in std::mem::take(
             &mut *self
                 .failed_resolvers
@@ -818,8 +826,6 @@ impl ServerRuntime {
         ) {
             failed.release_analysis_state();
         }
-        drop(old);
-        return_freed_memory_to_os();
     }
 
     pub(crate) fn invalidate_analysis_cache(&self, reason: impl Into<String>) {
@@ -3031,6 +3037,7 @@ impl ServerRuntime {
                 }
             }
         };
+        self.release_failed_resolvers();
         *self.last_resolver.lock().unwrap() = Some(analysis.resolver.clone());
         self.mark_resolver_current();
         if analysis.dump_frontier_manifest_only {
