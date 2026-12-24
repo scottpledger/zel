@@ -1019,7 +1019,9 @@ mod tests {
             ],
         );
         assert_eq!(o.code, 0, "{}{}", o.stdout, o.stderr);
-        assert_eq!(rt.skyframe.package_load_threads(), (host / 2).max(1));
+        // `IntegerSpec` rounds like Java's `Math.round`, so odd CPU counts round the half up.
+        let half = (host as f64 * 0.5).round() as usize;
+        assert_eq!(rt.skyframe.package_load_threads(), half.max(1));
     }
 
     #[test]
