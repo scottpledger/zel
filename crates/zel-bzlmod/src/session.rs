@@ -639,6 +639,9 @@ impl BzlmodConfig {
                     "repo_contents_cache_gc_idle_delay",
                     t.repo_contents_cache_gc_idle_delay,
                 );
+                if let Some(n) = parsed.get_int("http_max_parallel_downloads") {
+                    t.http_max_parallel_downloads = usize::try_from(n).unwrap_or(0).max(1);
+                }
                 t.repository_cache_hardlinks = parsed
                     .get_bool("experimental_repository_cache_hardlinks")
                     .unwrap_or(false);

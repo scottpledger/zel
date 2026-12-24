@@ -1331,6 +1331,8 @@ pub struct DownloadTuning {
     pub repo_contents_cache_gc_max_age: Duration,
     /// `--repo_contents_cache_gc_idle_delay`.
     pub repo_contents_cache_gc_idle_delay: Duration,
+    /// `--http_max_parallel_downloads`: bounds concurrent registry requests during module discovery.
+    pub http_max_parallel_downloads: usize,
 }
 
 impl Default for DownloadTuning {
@@ -1341,6 +1343,7 @@ impl Default for DownloadTuning {
             repository_cache_hardlinks: false,
             repo_contents_cache_gc_max_age: Duration::from_secs(14 * 86400),
             repo_contents_cache_gc_idle_delay: Duration::from_secs(5 * 60),
+            http_max_parallel_downloads: 8,
         }
     }
 }
