@@ -723,6 +723,9 @@ fn apply_aspect_path(
             };
 
         let mut base_inputs = inputs.clone();
+        // The decorated rule's own attributes are visibility-checked against the rule's definition,
+        // not against the `.bzl` of an outer aspect that reached this target through a private dep.
+        base_inputs.private_attr_visibility_origin = None;
         base_inputs.toolchains = current_ct.toolchains.clone();
         base_inputs.toolchain_targets = current_ct.toolchain_targets.clone();
         base_inputs.extra_make_variables = current_ct.extra_make_variables.clone();
