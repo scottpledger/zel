@@ -293,15 +293,87 @@ fn type_of(v: &Value) -> &'static str {
     v.type_name()
 }
 
-fn mismatch(v: &Value, ty: AttrType, attr: &str, rule_class: &str) -> String {
-    format!(
-        "expected value of type '{}' for attribute '{}' in '{}' rule, but got {} ({})",
-        ty.name(),
-        attr,
-        rule_class,
-        v.repr(),
-        type_of(v)
-    )
+/// Why a Starlark value cannot be converted to an attribute's type (`Attribute.valueToStarlark`
+/// / `BuildType.convert`); `Display` matches Bazel's messages.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum AttrConvertError {
+    #[error("expected value of type '{expected}' for attribute '{attr}' in '{rule_class}' rule, but got {got} ({got_type})")]
+    TypeMismatch {
+        expected: &'static str,
+        attr: String,
+        rule_class: String,
+        got: String,
+        got_type: &'static str,
+    },
+    #[error("expected value of type '{expected}' for element {index} of attribute '{attr}' in '{rule_class}' rule, but got {got} ({got_type})")]
+    ElementTypeMismatch {
+        expected: &'static str,
+        index: usize,
+        attr: String,
+        rule_class: String,
+        got: String,
+        got_type: &'static str,
+    },
+    #[error("integer value '{value}' for attribute '{attr}' in '{rule_class}' rule is out of range for a 32-bit integer")]
+    IntOutOfRange {
+        value: String,
+        attr: String,
+        rule_class: String,
+    },
+    #[error("integer value '{value}' for element {index} of attribute '{attr}' in '{rule_class}' rule is out of range for a 32-bit integer")]
+    ElementIntOutOfRange {
+        value: i64,
+        index: usize,
+        attr: String,
+        rule_class: String,
+    },
+    #[error("TriState values is not one of [-1, 0, 1]")]
+    TriStateOutOfRange,
+    #[error("invalid label '{label}' in attribute '{attr}' in '{rule_class}' rule: {reason}")]
+    InvalidLabel {
+        label: String,
+        attr: String,
+        rule_class: String,
+        reason: String,
+    },
+    #[error("invalid label '{label}' in element {index} of attribute '{attr}' in '{rule_class}' rule: {reason}")]
+    InvalidElementLabel {
+        label: String,
+        index: usize,
+        attr: String,
+        rule_class: String,
+        reason: String,
+    },
+    #[error("label '{0}' is not in the current package")]
+    LabelNotInCurrentPackage(String),
+    #[error("expected value of type 'string' for dict key element, but got {got} ({got_type})")]
+    DictKeyNotString { got: String, got_type: &'static str },
+    #[error(
+        "expected value of type 'list(label)' for dict value element, but got {got} ({got_type})"
+    )]
+    DictValueNotLabelList { got: String, got_type: &'static str },
+    #[error("duplicate labels in attribute '{attr}' of '{rule_class}': {duplicates}")]
+    DuplicateLabels {
+        attr: String,
+        rule_class: String,
+        duplicates: String,
+    },
+}
+
+impl From<AttrConvertError> for String {
+    fn from(e: AttrConvertError) -> String {
+        e.to_string()
+    }
+}
+
+fn mismatch(v: &Value, ty: AttrType, attr: &str, rule_class: &str) -> AttrConvertError {
+    AttrConvertError::TypeMismatch {
+        expected: ty.name(),
+        attr: attr.to_string(),
+        rule_class: rule_class.to_string(),
+        got: v.repr(),
+        got_type: type_of(v),
+    }
 }
 
 fn seq(v: &Value) -> Option<Vec<Value>> {
@@ -338,26 +410,32 @@ fn convert_one_label(
     attr: &str,
     idx: Option<usize>,
     ctx: &ConvertCtx<'_>,
-) -> Result<Label, String> {
+) -> Result<Label, AttrConvertError> {
     match v {
         Value::Label(l) => Ok(l.clone()),
-        Value::String(s) => convert_label(s, ctx).map_err(|e| match idx {
-            Some(i) => format!(
-                "invalid label '{s}' in element {i} of attribute '{attr}' in '{}' rule: {e}",
-                ctx.rule_class
-            ),
-            None => format!(
-                "invalid label '{s}' in attribute '{attr}' in '{}' rule: {e}",
-                ctx.rule_class
-            ),
+        Value::String(s) => convert_label(s, ctx).map_err(|reason| match idx {
+            Some(index) => AttrConvertError::InvalidElementLabel {
+                label: s.clone(),
+                index,
+                attr: attr.to_string(),
+                rule_class: ctx.rule_class.to_string(),
+                reason,
+            },
+            None => AttrConvertError::InvalidLabel {
+                label: s.clone(),
+                attr: attr.to_string(),
+                rule_class: ctx.rule_class.to_string(),
+                reason,
+            },
         }),
-        other => Err(format!(
-            "expected value of type 'string' for element {} of attribute '{attr}' in '{}' rule, but got {} ({})",
-            idx.unwrap_or(0),
-            ctx.rule_class,
-            other.repr(),
-            type_of(other)
-        )),
+        other => Err(AttrConvertError::ElementTypeMismatch {
+            expected: "string",
+            index: idx.unwrap_or(0),
+            attr: attr.to_string(),
+            rule_class: ctx.rule_class.to_string(),
+            got: other.repr(),
+            got_type: type_of(other),
+        }),
     }
 }
 
@@ -366,12 +444,11 @@ fn convert_output_label(
     attr: &str,
     idx: Option<usize>,
     ctx: &ConvertCtx<'_>,
-) -> Result<Label, String> {
+) -> Result<Label, AttrConvertError> {
     let l = convert_one_label(v, attr, idx, ctx)?;
     if l.package_identifier() != ctx.pkg {
-        return Err(format!(
-            "label '{}' is not in the current package",
-            l.canonical_form()
+        return Err(AttrConvertError::LabelNotInCurrentPackage(
+            l.canonical_form(),
         ));
     }
     Ok(l)
@@ -383,7 +460,7 @@ pub fn convert_plain(
     ty: AttrType,
     attr: &str,
     ctx: &ConvertCtx<'_>,
-) -> Result<AttrValue, String> {
+) -> Result<AttrValue, AttrConvertError> {
     let err = || mismatch(v, ty, attr, ctx.rule_class);
     match ty {
         AttrType::Int => match v {
@@ -391,7 +468,11 @@ pub fn convert_plain(
                 .to_i64()
                 .filter(|n| i32::try_from(*n).is_ok())
                 .map(AttrValue::Int)
-                .ok_or_else(|| format!("integer value '{}' for attribute '{attr}' in '{}' rule is out of range for a 32-bit integer", i, ctx.rule_class)),
+                .ok_or_else(|| AttrConvertError::IntOutOfRange {
+                    value: i.to_string(),
+                    attr: attr.to_string(),
+                    rule_class: ctx.rule_class.to_string(),
+                }),
             _ => Err(err()),
         },
         AttrType::String => match v {
@@ -408,7 +489,7 @@ pub fn convert_plain(
             Value::Bool(b) => Ok(AttrValue::Tristate(i32::from(*b))),
             Value::Int(i) => match i.to_i64() {
                 Some(n @ -1..=1) => Ok(AttrValue::Tristate(n as i32)),
-                _ => Err("TriState values is not one of [-1, 0, 1]".to_string()),
+                _ => Err(AttrConvertError::TriStateOutOfRange),
             },
             _ => Err(err()),
         },
@@ -419,12 +500,14 @@ pub fn convert_plain(
                 match it {
                     Value::String(s) => out.push(s.clone()),
                     other => {
-                        return Err(format!(
-                            "expected value of type 'string' for element {i} of attribute '{attr}' in '{}' rule, but got {} ({})",
-                            ctx.rule_class,
-                            other.repr(),
-                            type_of(other)
-                        ))
+                        return Err(AttrConvertError::ElementTypeMismatch {
+                            expected: "string",
+                            index: i,
+                            attr: attr.to_string(),
+                            rule_class: ctx.rule_class.to_string(),
+                            got: other.repr(),
+                            got_type: type_of(other),
+                        })
                     }
                 }
             }
@@ -438,20 +521,24 @@ pub fn convert_plain(
                     Value::Int(n) => match n.to_i64() {
                         Some(n) if i32::try_from(n).is_ok() => out.push(n),
                         Some(n) => {
-                            return Err(format!(
-                                "integer value '{n}' for element {i} of attribute '{attr}' in '{}' rule is out of range for a 32-bit integer",
-                                ctx.rule_class
-                            ))
+                            return Err(AttrConvertError::ElementIntOutOfRange {
+                                value: n,
+                                index: i,
+                                attr: attr.to_string(),
+                                rule_class: ctx.rule_class.to_string(),
+                            })
                         }
                         None => return Err(err()),
                     },
                     other => {
-                        return Err(format!(
-                            "expected value of type 'int' for element {i} of attribute '{attr}' in '{}' rule, but got {} ({})",
-                            ctx.rule_class,
-                            other.repr(),
-                            type_of(other)
-                        ))
+                        return Err(AttrConvertError::ElementTypeMismatch {
+                            expected: "int",
+                            index: i,
+                            attr: attr.to_string(),
+                            rule_class: ctx.rule_class.to_string(),
+                            got: other.repr(),
+                            got_type: type_of(other),
+                        })
                     }
                 }
             }
@@ -461,7 +548,9 @@ pub fn convert_plain(
             let items = dict_items(v).ok_or_else(err)?;
             let mut out = Vec::new();
             for (i, (k, val)) in items.iter().enumerate() {
-                let Value::String(k) = k else { return Err(err()) };
+                let Value::String(k) = k else {
+                    return Err(err());
+                };
                 out.push((k.clone(), convert_one_label(val, attr, Some(i), ctx)?));
             }
             Ok(AttrValue::StrKeyedLabelDict(out))
@@ -483,7 +572,9 @@ pub fn convert_plain(
             let items = dict_items(v).ok_or_else(err)?;
             let mut out = Vec::new();
             for (k, val) in items {
-                let Value::String(k) = k else { return Err(err()) };
+                let Value::String(k) = k else {
+                    return Err(err());
+                };
                 let list = seq(&val).ok_or_else(err)?;
                 let mut strs = Vec::new();
                 for e in list {
@@ -501,18 +592,14 @@ pub fn convert_plain(
             let mut out = Vec::new();
             for (k, val) in items {
                 let Value::String(k) = k else {
-                    return Err(format!(
-                        "expected value of type 'string' for dict key element, but got {} ({})",
-                        k.repr(),
-                        type_of(&k)
-                    ));
+                    return Err(AttrConvertError::DictKeyNotString {
+                        got: k.repr(),
+                        got_type: type_of(&k),
+                    });
                 };
-                let list = seq(&val).ok_or_else(|| {
-                    format!(
-                        "expected value of type 'list(label)' for dict value element, but got {} ({})",
-                        val.repr(),
-                        type_of(&val)
-                    )
+                let list = seq(&val).ok_or_else(|| AttrConvertError::DictValueNotLabelList {
+                    got: val.repr(),
+                    got_type: type_of(&val),
                 })?;
                 let mut labels = Vec::with_capacity(list.len());
                 for (i, e) in list.iter().enumerate() {
@@ -524,7 +611,9 @@ pub fn convert_plain(
         }
         AttrType::Label => match v {
             Value::None => Ok(AttrValue::Label(None)),
-            _ => Ok(AttrValue::Label(Some(convert_one_label(v, attr, None, ctx)?))),
+            _ => Ok(AttrValue::Label(Some(convert_one_label(
+                v, attr, None, ctx,
+            )?))),
         },
         AttrType::LabelList => {
             let items = seq(v).ok_or_else(err)?;
@@ -541,7 +630,9 @@ pub fn convert_plain(
                 std::collections::HashMap::new();
             for (i, (k, val)) in items.iter().enumerate() {
                 let l = convert_one_label(k, attr, Some(i), ctx)?;
-                let Value::String(s) = val else { return Err(err()) };
+                let Value::String(s) = val else {
+                    return Err(err());
+                };
                 seen.entry(l.clone()).or_default().push(k.repr());
                 out.push((l, s.clone()));
             }
@@ -558,17 +649,19 @@ pub fn convert_plain(
                         }
                     }
                 }
-                return Err(format!(
-                    "duplicate labels in attribute '{attr}' of '{}': {}",
-                    ctx.rule_class,
-                    dups.join(", ")
-                ));
+                return Err(AttrConvertError::DuplicateLabels {
+                    attr: attr.to_string(),
+                    rule_class: ctx.rule_class.to_string(),
+                    duplicates: dups.join(", "),
+                });
             }
             Ok(AttrValue::LabelKeyedStrDict(out))
         }
         AttrType::Output => match v {
             Value::None => Ok(AttrValue::Output(None)),
-            _ => Ok(AttrValue::Output(Some(convert_output_label(v, attr, None, ctx)?))),
+            _ => Ok(AttrValue::Output(Some(convert_output_label(
+                v, attr, None, ctx,
+            )?))),
         },
         AttrType::OutputList => {
             let items = seq(v).ok_or_else(err)?;
@@ -876,7 +969,9 @@ pub fn convert_value_opt(
         }
         return Ok(Some(AttrValue::Select(parts)));
     }
-    convert_plain(v, attr.ty, &attr.name, ctx).map(Some)
+    convert_plain(v, attr.ty, &attr.name, ctx)
+        .map(Some)
+        .map_err(String::from)
 }
 
 /// Converts any Starlark value (including `select()` chains) to `ty`.
@@ -1125,4 +1220,93 @@ pub fn infer_attribute(name: &str, v: &Value, rule_class: &str) -> Result<Attrib
         }
     };
     Ok(Attribute::new(name, ty))
+}
+
+#[cfg(test)]
+mod attr_convert_error_tests {
+    use super::*;
+
+    #[test]
+    fn attr_convert_error_messages_are_unchanged() {
+        let a = || "a".to_string();
+        let r = || "cc_library".to_string();
+        let cases: Vec<(AttrConvertError, &str)> = vec![
+            (
+                AttrConvertError::TypeMismatch {
+                    expected: "int",
+                    attr: a(),
+                    rule_class: r(),
+                    got: "\"x\"".into(),
+                    got_type: "string",
+                },
+                "expected value of type 'int' for attribute 'a' in 'cc_library' rule, but got \"x\" (string)",
+            ),
+            (
+                AttrConvertError::ElementTypeMismatch {
+                    expected: "string",
+                    index: 2,
+                    attr: a(),
+                    rule_class: r(),
+                    got: "1".into(),
+                    got_type: "int",
+                },
+                "expected value of type 'string' for element 2 of attribute 'a' in 'cc_library' rule, but got 1 (int)",
+            ),
+            (
+                AttrConvertError::IntOutOfRange {
+                    value: "99999999999".into(),
+                    attr: a(),
+                    rule_class: r(),
+                },
+                "integer value '99999999999' for attribute 'a' in 'cc_library' rule is out of range for a 32-bit integer",
+            ),
+            (
+                AttrConvertError::ElementIntOutOfRange {
+                    value: 99999999999,
+                    index: 1,
+                    attr: a(),
+                    rule_class: r(),
+                },
+                "integer value '99999999999' for element 1 of attribute 'a' in 'cc_library' rule is out of range for a 32-bit integer",
+            ),
+            (
+                AttrConvertError::TriStateOutOfRange,
+                "TriState values is not one of [-1, 0, 1]",
+            ),
+            (
+                AttrConvertError::InvalidLabel {
+                    label: "//:".into(),
+                    attr: a(),
+                    rule_class: r(),
+                    reason: "bad".into(),
+                },
+                "invalid label '//:' in attribute 'a' in 'cc_library' rule: bad",
+            ),
+            (
+                AttrConvertError::InvalidElementLabel {
+                    label: "//:".into(),
+                    index: 3,
+                    attr: a(),
+                    rule_class: r(),
+                    reason: "bad".into(),
+                },
+                "invalid label '//:' in element 3 of attribute 'a' in 'cc_library' rule: bad",
+            ),
+            (
+                AttrConvertError::LabelNotInCurrentPackage("//x:y".into()),
+                "label '//x:y' is not in the current package",
+            ),
+            (
+                AttrConvertError::DuplicateLabels {
+                    attr: a(),
+                    rule_class: r(),
+                    duplicates: "//x:y (as [\"a\", \"b\"])".into(),
+                },
+                "duplicate labels in attribute 'a' of 'cc_library': //x:y (as [\"a\", \"b\"])",
+            ),
+        ];
+        for (e, msg) in cases {
+            assert_eq!(e.to_string(), msg);
+        }
+    }
 }
