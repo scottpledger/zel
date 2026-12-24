@@ -7,28 +7,39 @@ on:
 jobs:
   debug:
     runs-on: [self-hosted, Windows, zel-windows-vm]
-    timeout-minutes: 20
+    timeout-minutes: 60
+    env:
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      CARGO_INCREMENTAL: "0"
     steps:
-      - name: vcvarsall with a minimal environment (what a Bazel repository rule sees)
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup-deps
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@v2
+        with:
+          tool: nextest
+      - name: Run the hanging test and dump the process tree while it hangs
         shell: pwsh
         run: |
-          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products '*' -property installationPath
-          $bat = Join-Path $vs 'VC\Auxiliary\Build\vcvarsall.bat'
-          function Try-Run($label, $extraEnv) {
-            $psi = [System.Diagnostics.ProcessStartInfo]::new('cmd.exe', "/c `"`"$bat`" x64 >nul && echo ok`"")
-            $psi.UseShellExecute = $false
-            $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true; $psi.RedirectStandardInput = $true
-            $psi.Environment.Clear()
-            $psi.Environment['SystemRoot'] = 'C:\Windows'
-            $psi.Environment['PATH'] = 'C:\Windows\system32;C:\Windows'
-            $psi.Environment['TEMP'] = $env:TEMP; $psi.Environment['TMP'] = $env:TEMP
-            foreach ($k in $extraEnv.Keys) { $psi.Environment[$k] = $extraEnv[$k] }
-            $sw = [Diagnostics.Stopwatch]::StartNew()
-            $p = [System.Diagnostics.Process]::Start($psi)
-            $out = $p.StandardOutput.ReadToEndAsync(); $err = $p.StandardError.ReadToEndAsync()
-            if (-not $p.WaitForExit(60000)) { $p.Kill($true); "$label : TIMED OUT after 60s" } else { "$label : exit $($p.ExitCode) in $($sw.Elapsed.TotalSeconds)s out=[$($out.Result.Trim())] err=[$($err.Result.Trim())]" }
+          $out = Join-Path $env:RUNNER_TEMP 'nextest.out'
+          $p = Start-Process cargo -ArgumentList 'nextest','run','-p','zel-server','--locked','--no-capture','--no-fail-fast','-E','test(allow_analysis_failures_cli_flag_returns_analysis_failure_info_end_to_end)' -RedirectStandardOutput $out -RedirectStandardError "$out.err" -PassThru -NoNewWindow
+          $deadline = (Get-Date).AddMinutes(45); $dumped = $false
+          while (-not $p.HasExited -and (Get-Date) -lt $deadline) {
+            Start-Sleep 10
+            $g = Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -match 'get_env\.bat' }
+            if ($g -and -not $dumped) {
+              Start-Sleep 90
+              $g = Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -match 'get_env\.bat' }
+              if ($g) {
+                $dumped = $true
+                "=== get_env.bat still running after 90s; process tree ==="
+                $all = Get-CimInstance Win32_Process
+                $all | Where-Object { $_.Name -match 'cmd|powershell|pwsh|conhost|vswhere|VsDevCmd|msbuild|zel|bazel|cl\.exe|link|python|java|node' } |
+                  Select-Object ProcessId, ParentProcessId, Name, @{n='Started';e={$_.CreationDate.ToString('HH:mm:ss')}}, @{n='Cmd';e={"$($_.CommandLine)".Substring(0, [Math]::Min(300, "$($_.CommandLine)".Length))}} | Format-List | Out-String -Width 400
+                $p.Kill($true)
+              }
+            }
           }
-          Try-Run 'minimal env' @{}
-          Try-Run 'minimal env + telemetry off' @{ VSCMD_SKIP_SENDTELEMETRY = '1' }
-          Try-Run 'minimal env + ProgramFiles etc' @{ 'ProgramFiles' = $env:ProgramFiles; 'ProgramFiles(x86)' = ${env:ProgramFiles(x86)}; 'ProgramData' = $env:ProgramData; 'ComSpec' = $env:ComSpec; 'USERPROFILE' = $env:USERPROFILE; 'LOCALAPPDATA' = $env:LOCALAPPDATA; 'APPDATA' = $env:APPDATA; 'windir' = 'C:\Windows' }
-          Try-Run 'minimal env + ProgramFiles + telemetry off' @{ VSCMD_SKIP_SENDTELEMETRY = '1'; 'ProgramFiles' = $env:ProgramFiles; 'ProgramFiles(x86)' = ${env:ProgramFiles(x86)}; 'ProgramData' = $env:ProgramData; 'ComSpec' = $env:ComSpec; 'USERPROFILE' = $env:USERPROFILE; 'LOCALAPPDATA' = $env:LOCALAPPDATA; 'APPDATA' = $env:APPDATA; 'windir' = 'C:\Windows' }
+          "=== exited=$($p.HasExited) dumped=$dumped ==="
+          Get-Content $out -Tail 40
+          Get-Content "$out.err" -Tail 10
