@@ -906,8 +906,8 @@ impl ServerRuntime {
         }
         // `ZEL_ANALYSIS_TIMING`: the table is printed on every exit path, failures included. Spans
         // recorded before this call (bzlmod discovery and repository fetches done while the
-        // requested packages were loaded) are kept so they show up in the table; the previous
-        // command's own table already drained its spans. The wall time shown covers only this call.
+        // requested packages were loaded) are kept so they show up in the table; each command drains
+        // earlier spans when it starts. The wall time shown covers only this call.
         let start = std::time::Instant::now();
         let result = self.analyze_roots_impl(parsed, loader, roots, key, stderr, hook);
         let stats = zel_util::phase_timing::take();
