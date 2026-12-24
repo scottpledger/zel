@@ -525,6 +525,9 @@ fn transitive_visibility_groups(ct: &ConfiguredTarget) -> Vec<String> {
 /// The last [`TargetResolver::reachable_targets`] answer, valid while `epoch` is current.
 struct ReachCache {
     epoch: u64,
+    /// `(order, all_deps, aspects)` lengths: a cheap second guard for code that changes the graph
+    /// without bumping `epoch`.
+    shape: (usize, usize, usize),
     roots: Vec<(String, String)>,
     result: Vec<Arc<ConfiguredTarget>>,
 }
@@ -1750,8 +1753,13 @@ impl TargetResolver {
             .iter()
             .map(|r| key(&r.label, &r.configuration))
             .collect();
+        let shape = (
+            self.order.lock().unwrap().len(),
+            self.all_deps.lock().unwrap().len(),
+            self.aspects.lock().unwrap().len(),
+        );
         if let Some(c) = self.reach_cache.lock().unwrap().as_ref() {
-            if c.epoch == epoch && c.roots == root_keys {
+            if c.epoch == epoch && c.shape == shape && c.roots == root_keys {
                 return c.result.clone();
             }
         }
@@ -1773,6 +1781,7 @@ impl TargetResolver {
         if self.reach_epoch.load(std::sync::atomic::Ordering::SeqCst) == epoch {
             *self.reach_cache.lock().unwrap() = Some(ReachCache {
                 epoch,
+                shape,
                 roots: root_keys,
                 result: v.clone(),
             });
