@@ -369,6 +369,7 @@ pub(crate) fn resolve_ctx_toolchains(
     acfg: &AnalysisConfig,
     resolver: &Arc<dyn DepResolver>,
 ) -> Result<ToolchainCtx, String> {
+    let _timing = zel_util::phase_timing::span("toolchain_resolution");
     let exec_platforms = acfg.all_execution_platforms()?;
     let core_cfg = cfg.to_core_only();
     let mut resolved_requests: Vec<ToolchainTypeRequest> = Vec::new();

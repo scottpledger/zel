@@ -1640,7 +1640,7 @@ def _rule_impl(ctx):
                 unreachable!()
             };
             let (_, in_dir) = &input_directories[0];
-            let child = Artifact {
+            let child = Artifact::from(crate::ArtifactData {
                 is_source: false,
                 is_tree_artifact: false,
                 root: in_dir.root,
@@ -1649,7 +1649,7 @@ def _rule_impl(ctx):
                 exec_path: in_dir.exec_path.get_relative_str("sub/item.txt"),
                 root_relative_path: in_dir.root_relative_path.get_relative_str("sub/item.txt"),
                 owner_label: in_dir.owner_label.clone(),
-            };
+            });
             let mut discovered = BTreeMap::new();
             discovered.insert("src".to_string(), vec![("sub/item.txt".to_string(), child)]);
             let sub_actions = expander.0.expand(&discovered).unwrap();
