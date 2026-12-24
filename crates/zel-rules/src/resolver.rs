@@ -456,6 +456,69 @@ pub use analysis_cache::{
     AnalysisCache, AnalysisKey, AnalysisNode, AnalysisNodeExport, RestoredAnalysis,
 };
 
+/// A list of dependency edges that rejects duplicates in O(1) per label instead of scanning the
+/// whole list: a target with thousands of dependencies (a big `filegroup`) otherwise costs
+/// quadratically many label and configuration comparisons.
+#[derive(Debug, Clone)]
+struct EdgeVec<E> {
+    items: Vec<E>,
+    by_label: HashMap<Label, Vec<usize>>,
+}
+
+impl<E> Default for EdgeVec<E> {
+    fn default() -> Self {
+        Self {
+            items: Vec::new(),
+            by_label: HashMap::new(),
+        }
+    }
+}
+
+impl<E> std::ops::Deref for EdgeVec<E> {
+    type Target = Vec<E>;
+    fn deref(&self) -> &Vec<E> {
+        &self.items
+    }
+}
+
+impl<E> IntoIterator for EdgeVec<E> {
+    type Item = E;
+    type IntoIter = std::vec::IntoIter<E>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.items.into_iter()
+    }
+}
+
+impl<'a, E> IntoIterator for &'a EdgeVec<E> {
+    type Item = &'a E;
+    type IntoIter = std::slice::Iter<'a, E>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.items.iter()
+    }
+}
+
+impl EdgeVec<(Label, BuildConfigurationKey)> {
+    fn from_vec(items: Vec<(Label, BuildConfigurationKey)>) -> Self {
+        let mut by_label: HashMap<Label, Vec<usize>> = HashMap::new();
+        for (i, (l, _)) in items.iter().enumerate() {
+            by_label.entry(l.clone()).or_default().push(i);
+        }
+        Self { items, by_label }
+    }
+}
+
+impl<E> EdgeVec<E> {
+    /// Appends `entry` unless an already recorded entry for `label` satisfies `same`.
+    fn push_unique(&mut self, label: &Label, entry: E, same: impl Fn(&E) -> bool) {
+        let slots = self.by_label.entry(label.clone()).or_default();
+        if slots.iter().any(|&i| same(&self.items[i])) {
+            return;
+        }
+        slots.push(self.items.len());
+        self.items.push(entry);
+    }
+}
+
 pub struct TargetResolver {
     /// Remote analysis cache consulted before a node is analyzed (see [`AnalysisCache`]).
     analysis_cache: Mutex<Option<Arc<dyn AnalysisCache>>>,
@@ -494,15 +557,16 @@ pub struct TargetResolver {
     /// Direct dependency edges of configured targets as seen by `check_dependency` (consumer
     /// key -> deps in attribute order); used by `cquery`.
     #[allow(clippy::type_complexity)]
-    edges: Mutex<HashMap<(String, String), Vec<(Label, BuildConfigurationKey)>>>,
+    edges: Mutex<HashMap<(String, String), EdgeVec<(Label, BuildConfigurationKey)>>>,
     /// Direct dependency edges with their attribute names for environment refinement.
     #[allow(clippy::type_complexity)]
-    constraint_edges: Mutex<HashMap<(String, String), Vec<(String, Label, BuildConfigurationKey)>>>,
+    constraint_edges:
+        Mutex<HashMap<(String, String), EdgeVec<(String, Label, BuildConfigurationKey)>>>,
     /// Attribute prerequisites of each analyzed target, excluding pseudo attributes
     /// (`$toolchains`, `[toolchain dependency: ...]`, ...) and edges added by aspects. Used for
     /// `--analysis_testing_deps_limit`.
     #[allow(clippy::type_complexity)]
-    prerequisite_edges: Mutex<HashMap<(String, String), Vec<(Label, BuildConfigurationKey)>>>,
+    prerequisite_edges: Mutex<HashMap<(String, String), EdgeVec<(Label, BuildConfigurationKey)>>>,
     /// All analysis dependency edges recorded across `analyze()` calls (including toolchains,
     /// output files, aliases, transitions, and aspect targets) for root-scoped graph queries.
     #[allow(clippy::type_complexity)]
@@ -2178,7 +2242,7 @@ impl TargetResolver {
             .lock()
             .unwrap()
             .get(&key(label, cfg))
-            .cloned()
+            .map(|e| e.items.clone())
             .unwrap_or_default()
     }
 
@@ -2358,9 +2422,8 @@ impl TargetResolver {
                         let v = e.entry(owner).or_default();
                         for l in cvs {
                             let dcfg = cfg.to_core_only();
-                            if !v.iter().any(|(x, c)| *x == l && *c == dcfg) {
-                                v.push((l, dcfg));
-                            }
+                            let entry = (l.clone(), dcfg.clone());
+                            v.push_unique(&l, entry, |(x, c)| *x == l && *c == dcfg);
                         }
                     }
                 }
@@ -3144,7 +3207,7 @@ impl DepResolver for TargetResolver {
                 .lock()
                 .unwrap()
                 .get(&top)
-                .cloned()
+                .map(|e| e.items.clone())
                 .unwrap_or_default(),
             None => self.direct_deps(label, cfg),
         };
@@ -3393,12 +3456,11 @@ impl DepResolver for TargetResolver {
             {
                 let mut e = self.edges.lock().unwrap();
                 let v = e.entry(owner.clone()).or_default();
-                if !v
-                    .iter()
-                    .any(|(l, c)| *l == dep.label && *c == dep.configuration)
-                {
-                    v.push((dep.label.clone(), dep.configuration.clone()));
-                }
+                v.push_unique(
+                    &dep.label,
+                    (dep.label.clone(), dep.configuration.clone()),
+                    |(l, c)| *l == dep.label && *c == dep.configuration,
+                );
             }
             let in_aspect = {
                 let ao = self.aspect_owners.lock().unwrap();
@@ -3408,25 +3470,23 @@ impl DepResolver for TargetResolver {
             if !in_aspect && !attr.starts_with('[') && !attr.starts_with('$') {
                 let mut pe = self.prerequisite_edges.lock().unwrap();
                 let v = pe.entry(owner.clone()).or_default();
-                if !v
-                    .iter()
-                    .any(|(l, c)| *l == dep.label && *c == dep.configuration)
-                {
-                    v.push((dep.label.clone(), dep.configuration.clone()));
-                }
+                v.push_unique(
+                    &dep.label,
+                    (dep.label.clone(), dep.configuration.clone()),
+                    |(l, c)| *l == dep.label && *c == dep.configuration,
+                );
             }
             let mut e = self.constraint_edges.lock().unwrap();
             let v = e.entry(owner).or_default();
-            if !v
-                .iter()
-                .any(|(a, l, c)| a == attr && *l == dep.label && *c == dep.configuration)
-            {
-                v.push((
+            v.push_unique(
+                &dep.label,
+                (
                     attr.to_string(),
                     dep.label.clone(),
                     dep.configuration.clone(),
-                ));
-            }
+                ),
+                |(a, l, c)| a == attr && *l == dep.label && *c == dep.configuration,
+            );
         }
         let prefix = || {
             let loc = consumer
