@@ -1625,7 +1625,7 @@ impl PackageLoader {
         };
         let r = match glob::evaluate_checked(&gctx, include, exclude, op) {
             Ok(r) => r,
-            Err(glob::GlobEvalError::BadPattern(e)) => return Err(herr(ctx, e)),
+            Err(glob::GlobEvalError::BadPattern(e)) => return Err(herr(ctx, e.to_string())),
             Err(glob::GlobEvalError::IoError(e)) => {
                 let msg = format!(
                     "error globbing [{}]{} op={}: {e}",
