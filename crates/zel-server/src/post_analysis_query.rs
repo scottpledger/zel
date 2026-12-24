@@ -188,21 +188,13 @@ impl ServerRuntime {
                         new_r.copy_exec_from(&r);
                     }
                     *lr = Some(new_r.clone());
-                    self.last_resolver_gen.store(
-                        self.state_generation
-                            .load(std::sync::atomic::Ordering::SeqCst),
-                        std::sync::atomic::Ordering::SeqCst,
-                    );
+                    self.mark_resolver_current();
                     new_r
                 }
             } else {
                 let r = TargetResolver::new(resolver.loader().clone(), acfg);
                 *lr = Some(r.clone());
-                self.last_resolver_gen.store(
-                    self.state_generation
-                        .load(std::sync::atomic::Ordering::SeqCst),
-                    std::sync::atomic::Ordering::SeqCst,
-                );
+                self.mark_resolver_current();
                 r
             }
         };

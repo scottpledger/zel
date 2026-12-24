@@ -32,6 +32,24 @@ struct SlotRepoResolver {
     workspace_dir: PathFragment,
 }
 
+/// Resolves a `ThreadConverter`-style flag (`--loading_phase_threads`,
+/// `--experimental_fsvc_threads`: an integer of at least 1, or `auto`/`HOST_CPUS`/`HOST_RAM`
+/// with an optional `[-|*]<float>`) against the host. The options parser already rejected
+/// invalid values, so a failure here falls back to `default`.
+pub(crate) fn resolve_thread_flag(
+    parsed: &ParsedCommandOptions,
+    name: &str,
+    default: &str,
+) -> usize {
+    use zel_util::resource_converter::IntegerSpec;
+    let spec = IntegerSpec::THREADS_MIN1;
+    let raw = crate::exec_phase::opt_last(parsed, name);
+    raw.as_deref()
+        .and_then(|v| spec.convert_detected(v).ok())
+        .or_else(|| spec.convert_detected(default).ok())
+        .map_or(1, |n| n.max(1) as usize)
+}
+
 impl RepoResolver for SlotRepoResolver {
     fn repo_root(&self, repo: &RepositoryName) -> Option<PathFragment> {
         if let Some(r) = self.slot.get() {
@@ -78,6 +96,11 @@ impl RepoResolver for SlotRepoResolver {
 }
 
 /// Flattens a (possibly repeated, comma-separated) list option into strings.
+/// Stale `.bzl` reloads after which the shared loader caches are dropped.
+const MAX_STALE_BZL_RELOADS: u64 = 512;
+/// Shared cache sets kept, one per loading signature and resolver key.
+const MAX_SHARED_CACHE_SETS: usize = 4;
+
 pub(crate) fn opt_list(parsed: &ParsedCommandOptions, name: &str) -> Vec<String> {
     fn collect(v: &zel_options::OptionValue, out: &mut Vec<String>) {
         match v {
@@ -154,6 +177,9 @@ impl ServerRuntime {
         // fetches external repos on demand and applies canonical repo mappings. Delegate through
         // the live slot so a reused `TargetResolver`'s loader always resolves through the active
         // command's Bzlmod resolver, and skip scanning `output_base/external` when Bzlmod is active.
+        // Part of the key under which `.bzl` caches are shared: cached modules are bound to the
+        // repository mapping they were evaluated under.
+        let mut resolver_key = String::from("bzlmod");
         let repo_resolver: Arc<dyn zel_packages::lookup::RepoResolver> =
             if self.repo_resolver.slot().get().is_some() {
                 Arc::new(SlotRepoResolver {
@@ -205,6 +231,19 @@ impl ServerRuntime {
                         }
                     }
                 }
+                let mut ext: Vec<String> = resolver
+                    .external
+                    .iter()
+                    .map(|(k, v)| format!("{k}={}", v.path_string()))
+                    .collect();
+                ext.sort();
+                let mut app: Vec<String> = resolver
+                    .apparent
+                    .iter()
+                    .map(|(k, v)| format!("{k}={}", v.name()))
+                    .collect();
+                app.sort();
+                resolver_key = format!("workspace:{ext:?}:{app:?}");
                 Arc::new(resolver)
             };
         // Package loading is memoized in the persistent Skyframe graph: the loader reads through
@@ -423,8 +462,75 @@ impl ServerRuntime {
                 .map(|o| format!("override={o}")),
         );
         self.configure_watchfs(parsed);
+        self.skyframe.set_package_load_threads(resolve_thread_flag(
+            parsed,
+            "loading_phase_threads",
+            "auto",
+        ));
         self.sync_skyframe(&sig_parts);
-        PackageLoader::new(cfg)
+        // Bzlmod resolution inputs that are not part of the loading signature.
+        use std::fmt::Write as _;
+        let mut cache_key = resolver_key;
+        for name in [
+            "enable_bzlmod",
+            "enable_workspace",
+            "registry",
+            "override_module",
+            "inject_repository",
+            "check_direct_dependencies",
+            "ignore_dev_dependency",
+            "lockfile_mode",
+            "vendor_dir",
+            "incompatible_use_plus_in_repo_names",
+            "module_mirrors",
+            "allow_yanked_versions",
+        ] {
+            let _ = write!(cache_key, "|{name}={:?}", opt_list(parsed, name));
+        }
+        // Builtins read from a custom path and autoloaded symbols are cached without
+        // re-validating their source files, so those configurations keep per-loader state.
+        let shareable = matches!(
+            cfg.semantics.experimental_builtins_bzl_path.as_str(),
+            "" | "%bundled%"
+        ) && cfg.incompatible_autoload_externally.is_empty();
+        let caches = if shareable {
+            self.loader_caches_for(&cache_key)
+        } else {
+            Arc::new(zel_packages::LoaderCaches::default())
+        };
+        PackageLoader::with_caches(cfg, caches)
+    }
+
+    /// The `.bzl` evaluation caches shared by every loader built under the loading signature
+    /// last synced into the graph (loading options plus `MODULE.bazel`/lockfile/`WORKSPACE`
+    /// contents). They outlive the command, like Bazel's `BzlLoadValue` nodes; a signature
+    /// change starts over. Modules are re-validated against their observed file digests when a
+    /// new loader first uses them.
+    fn loader_caches_for(&self, cache_key: &str) -> Arc<zel_packages::LoaderCaches> {
+        let sig = self
+            .synced_command
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|(_, sig)| format!("{sig}|{cache_key}"))
+            .unwrap_or_default();
+        let mut slots = self.loader_caches.lock().unwrap();
+        if let Some(i) = slots.iter().position(|(key, _)| *key == sig) {
+            // Reloading changed modules leaves their old definitions in the registry; start over
+            // once enough have piled up.
+            if slots[i].1.stale_reloads() < MAX_STALE_BZL_RELOADS {
+                return slots[i].1.clone();
+            }
+            slots.remove(i);
+        }
+        let caches = Arc::new(zel_packages::LoaderCaches::default());
+        slots.push((sig, caches.clone()));
+        // Commands that run without the Bzlmod resolver installed (`info`, `license`) use a
+        // different key; keep a few so they do not evict the build caches.
+        if slots.len() > MAX_SHARED_CACHE_SETS {
+            slots.remove(0);
+        }
+        caches
     }
 
     /// Once per command: invalidate whatever changed on disk since the previous command and
@@ -442,7 +548,7 @@ impl ServerRuntime {
         }
         let (_report, any_changed) = self.skyframe.sync_and_detect_changes(&sig);
         if any_changed {
-            self.invalidate_analysis_cache();
+            self.invalidate_analysis_cache("file changes detected during loading");
         }
         *self.last_sync_option_parts.lock().unwrap() = Some(option_parts.to_vec());
         *synced = Some((seq, sig));
@@ -969,6 +1075,61 @@ mod tests {
             stdout: String::from_utf8_lossy(&r.standard_output).to_string(),
             stderr: String::from_utf8_lossy(&r.standard_error).to_string(),
         }
+    }
+
+    #[test]
+    fn parallelism_flags_set_effective_thread_counts() {
+        let rt = tree();
+        let host =
+            zel_util::resource_converter::HostResources::detect_cached().host_cpus() as usize;
+        // Bazel's default (`--loading_phase_threads=auto`) is the host CPU count, not Zel's old 4.
+        let o = run(&rt, &["build", "--nobuild", "//lib:l"]);
+        assert_eq!(o.code, 0, "{}{}", o.stdout, o.stderr);
+        assert_eq!(rt.skyframe.package_load_threads(), host.max(1));
+        let o = run(
+            &rt,
+            &["build", "--nobuild", "--loading_phase_threads=3", "//lib:l"],
+        );
+        assert_eq!(o.code, 0, "{}{}", o.stdout, o.stderr);
+        assert_eq!(rt.skyframe.package_load_threads(), 3);
+        let o = run(
+            &rt,
+            &[
+                "build",
+                "--nobuild",
+                "--loading_phase_threads=HOST_CPUS*.5",
+                "//lib:l",
+            ],
+        );
+        assert_eq!(o.code, 0, "{}{}", o.stdout, o.stderr);
+        // `IntegerSpec` rounds like Java's `Math.round`, so odd CPU counts round the half up.
+        let half = (host as f64 * 0.5).round() as usize;
+        assert_eq!(rt.skyframe.package_load_threads(), half.max(1));
+    }
+
+    #[test]
+    fn resolve_thread_flag_uses_default_and_explicit_values() {
+        let host =
+            zel_util::resource_converter::HostResources::detect_cached().host_cpus() as usize;
+        let parse = |args: &[&str]| {
+            let args: Vec<String> = args.iter().map(std::string::ToString::to_string).collect();
+            ParsedCommandOptions::parse_for_command("build", &args).unwrap()
+        };
+        let p = parse(&[]);
+        assert_eq!(
+            resolve_thread_flag(&p, "loading_phase_threads", "auto"),
+            host.max(1)
+        );
+        assert_eq!(
+            resolve_thread_flag(&p, "experimental_fsvc_threads", "200"),
+            200
+        );
+        let p = parse(&["--experimental_fsvc_threads=7", "--loading_phase_threads=2"]);
+        assert_eq!(
+            resolve_thread_flag(&p, "experimental_fsvc_threads", "200"),
+            7
+        );
+        assert_eq!(resolve_thread_flag(&p, "loading_phase_threads", "auto"), 2);
     }
 
     fn tree() -> ServerRuntime {

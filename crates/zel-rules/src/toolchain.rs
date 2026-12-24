@@ -1009,6 +1009,31 @@ fn check_toolchain_candidate(
     })
 }
 
+fn toolchain_context_key(
+    types: &[ToolchainTypeRequest],
+    exec_compatible_with: &[Label],
+    extra_exec_platforms: &[Label],
+) -> String {
+    let mut key = String::new();
+    for t in types {
+        let _ = write!(
+            key,
+            "{}{},",
+            t.toolchain_type.canonical_form(),
+            if t.mandatory { "" } else { "?" }
+        );
+    }
+    key.push('|');
+    for l in exec_compatible_with {
+        let _ = write!(key, "{},", l.canonical_form());
+    }
+    key.push('|');
+    for l in extra_exec_platforms {
+        let _ = write!(key, "{},", l.canonical_form());
+    }
+    key
+}
+
 /// Resolves toolchains for a target using incremental, memoized pattern expansion and
 /// `toolchain_type` pre-filtering so unrelated registered toolchains (and their external repos)
 /// are not analyzed or fetched when earlier registrations already satisfy the requested types.
@@ -1054,6 +1079,16 @@ pub(crate) fn resolve_toolchains_lazy(
                 String::new()
             }
         ));
+    // `ToolchainContextKey`: the result depends on the requested types, `exec_compatible_with`,
+    // the extra execution platforms and the configuration (target platform), not on the
+    // requesting target. Debug-traced resolutions are not memoized so they emit the same output.
+    let memo_key =
+        (!wanted).then(|| toolchain_context_key(types, exec_compatible_with, extra_exec_platforms));
+    if let Some(key) = &memo_key {
+        if let Some(hit) = acfg.cached_toolchain_resolution(key, cfg) {
+            return Ok(hit);
+        }
+    }
     let resolved = resolve_toolchains_lazy_impl(
         owner,
         types,
@@ -1065,6 +1100,9 @@ pub(crate) fn resolve_toolchains_lazy(
         wanted,
         trace,
     )?;
+    if let Some(key) = memo_key {
+        acfg.cache_toolchain_resolution(key, cfg, resolved.clone());
+    }
     if trace {
         let target = target_platform(cfg, resolver, acfg)?.expect("platform");
         let selected = resolved

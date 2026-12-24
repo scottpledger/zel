@@ -11,6 +11,42 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use zel_starlark::Value;
 
+thread_local! {
+    /// Repos this thread is currently fetching, outermost first (for cycle error messages).
+    static FETCH_CHAIN: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn circular_error(chain: &[String], repeated: &str) -> FetchRepoError {
+    let mut names: Vec<String> = chain.iter().map(|c| format!("@@{c}")).collect();
+    names.push(format!("@@{repeated}"));
+    FetchRepoError::RepoRule(format!(
+        "Circular repository dependency while fetching: {}",
+        names.join(" -> ")
+    ))
+}
+
+/// Releases a repo's single-flight claim (and wakes waiting threads) when its fetch ends,
+/// including on error or panic.
+struct InFlightFetch<'a> {
+    rt: &'a Rt,
+    canonical: &'a str,
+}
+
+impl Drop for InFlightFetch<'_> {
+    fn drop(&mut self) {
+        FETCH_CHAIN.with(|c| {
+            c.borrow_mut().pop();
+        });
+        self.rt
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .fetching
+            .remove(self.canonical);
+        self.rt.fetch_done.notify_all();
+    }
+}
+
 /// Structured failure returned by [`Rt::fetch_repo_detailed`] and [`Rt::repo_spec_for_detailed`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FetchRepoError {
@@ -585,36 +621,56 @@ impl Rt {
             return Ok(self.opts.workspace_root.clone());
         }
         let dir = self.repo_dir(canonical);
+        let me = std::thread::current().id();
         {
-            let st = self.state.lock().unwrap();
-            if st.fetched.contains(canonical) && dir.exists() {
-                return Ok(dir);
+            let mut st = self.state.lock().unwrap();
+            loop {
+                if st.fetched.contains(canonical) && dir.exists() {
+                    return Ok(dir);
+                }
+                let Some(&owner) = st.fetching.get(canonical) else {
+                    break;
+                };
+                // The chain only holds this thread's own in-progress fetches, so concurrent
+                // fetches on other threads never show up as a false cycle.
+                if owner == me {
+                    return Err(circular_error(
+                        &FETCH_CHAIN.with(|c| c.borrow().clone()),
+                        canonical,
+                    ));
+                }
+                // Another thread is fetching it: wait for that fetch, unless it (transitively)
+                // waits on a repo this thread is fetching, which is a cross-thread cycle.
+                let mut walked = vec![];
+                let mut cur = owner;
+                while let Some(next) = st.fetch_waiting.get(&cur) {
+                    walked.push(next.clone());
+                    match st.fetching.get(next) {
+                        Some(&o) if o == me => {
+                            let mut chain = FETCH_CHAIN.with(|c| c.borrow().clone());
+                            chain.push(canonical.to_string());
+                            chain.extend(walked.iter().take(walked.len() - 1).cloned());
+                            return Err(circular_error(&chain, next));
+                        }
+                        Some(&o) => cur = o,
+                        None => break,
+                    }
+                }
+                st.fetch_waiting.insert(me, canonical.to_string());
+                st = self
+                    .fetch_done
+                    .wait(st)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                st.fetch_waiting.remove(&me);
             }
-            if st.fetching.iter().any(|f| f == canonical) {
-                let mut chain = st.fetching.clone();
-                chain.push(canonical.to_string());
-                return Err(FetchRepoError::RepoRule(format!(
-                    "Circular repository dependency while fetching: {}",
-                    chain
-                        .iter()
-                        .map(|c| format!("@@{c}"))
-                        .collect::<Vec<_>>()
-                        .join(" -> ")
-                )));
-            }
+            st.fetching.insert(canonical.to_string(), me);
         }
-        self.state
-            .lock()
-            .unwrap()
-            .fetching
-            .push(canonical.to_string());
-        let r = self.fetch_repo_inner_detailed(canonical, &dir);
-        self.state
-            .lock()
-            .unwrap()
-            .fetching
-            .retain(|c| c != canonical);
-        r?;
+        FETCH_CHAIN.with(|c| c.borrow_mut().push(canonical.to_string()));
+        let _in_flight = InFlightFetch {
+            rt: self,
+            canonical,
+        };
+        self.fetch_repo_inner_detailed(canonical, &dir)?;
         let recorded_inputs = std::fs::read_to_string(self.marker_path(canonical))
             .ok()
             .map(|text| {
@@ -625,10 +681,12 @@ impl Rt {
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default();
+        // `_in_flight` drops after this, waking waiters only once `fetched` is recorded.
         let mut st = self.state.lock().unwrap();
         st.fetched.insert(canonical.to_string());
         st.fetched_recorded_inputs
             .insert(canonical.to_string(), recorded_inputs);
+        drop(st);
         Ok(dir)
     }
 
@@ -3170,6 +3228,65 @@ mod tests {
         );
         let tool = attrs.iter().find(|(n, _)| n == "tool").unwrap();
         assert_eq!(tool.1.default, Some(AttrVal::Label("@@//:t".into())));
+    }
+
+    #[test]
+    fn concurrent_independent_repo_fetches_overlap() {
+        let e = setup(
+            "concurrent_fetches",
+            "module(name='root')\nr = use_repo_rule('//:defs.bzl', 'r')\nr(name='a')\nr(name='b')\nr(name='c')\nr(name='d')\n",
+            &[],
+        );
+        write(
+            &e.ws,
+            "defs.bzl",
+            "def _impl(ctx):\n    ctx.execute(['sleep', '1'])\n    ctx.file('BUILD.bazel', '')\nr = repository_rule(implementation = _impl)\n",
+        );
+        let start = std::time::Instant::now();
+        let handles: Vec<_> = ["a", "b", "c", "d"]
+            .iter()
+            .map(|n| {
+                let rt = e.rt.clone();
+                let name = format!("+r+{n}");
+                std::thread::spawn(move || rt.fetch_repo(&name))
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap().unwrap();
+        }
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_millis(2500),
+            "fetches ran serially: {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn concurrent_requests_for_one_repo_share_one_fetch() {
+        let e = setup(
+            "concurrent_single_flight",
+            "module(name='root')\nr = use_repo_rule('//:defs.bzl', 'r')\nr(name='a')\n",
+            &[],
+        );
+        let count = e.ws.join("fetch_count");
+        write(
+            &e.ws,
+            "defs.bzl",
+            &format!(
+                "def _impl(ctx):\n    ctx.execute(['sh', '-c', 'echo x >> {}; sleep 1'])\n    ctx.file('BUILD.bazel', '')\nr = repository_rule(implementation = _impl)\n",
+                count.display()
+            ),
+        );
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                let rt = e.rt.clone();
+                std::thread::spawn(move || rt.fetch_repo("+r+a"))
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap().unwrap();
+        }
+        assert_eq!(std::fs::read_to_string(count).unwrap().lines().count(), 1);
     }
 
     #[test]

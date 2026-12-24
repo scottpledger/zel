@@ -82,6 +82,11 @@ pub trait DepResolver: Send + Sync {
         Ok(())
     }
 
+    /// Memo of Starlark transition results (`StarlarkTransitionCache`), if the resolver keeps one.
+    fn transition_cache(&self) -> Option<&crate::transition::TransitionCache> {
+        None
+    }
+
     /// The package loader behind this resolver (`genquery` evaluates its query against it).
     fn package_loader(&self) -> Option<Arc<zel_packages::PackageLoader>> {
         None
@@ -1191,7 +1196,7 @@ def _bad_kwargs_impl(ctx):
         let make_rule = |label_str: &str, func: Value| -> RuleInstance {
             let rc = Arc::new(RuleClass {
                 name: "probe".into(),
-                attrs: BTreeMap::new(),
+                attrs: Default::default(),
                 attr_order: vec!["name".into()],
                 implicit: BTreeMap::new(),
                 is_test: false,
@@ -1217,7 +1222,7 @@ def _bad_kwargs_impl(ctx):
             RuleInstance {
                 label: Label::parse_canonical(label_str).unwrap(),
                 rule_class: "probe".into(),
-                attrs: BTreeMap::new(),
+                attrs: Default::default(),
                 srcs: Vec::new(),
                 deps: Vec::new(),
                 outs: Vec::new(),
@@ -1405,7 +1410,7 @@ def _cross_sib(ctx):
                 RuleInstance {
                     label: Label::parse_canonical(canon_label).unwrap(),
                     rule_class: "ext_decl".into(),
-                    attrs: BTreeMap::new(),
+                    attrs: Default::default(),
                     srcs: Vec::new(),
                     deps: Vec::new(),
                     outs: Vec::new(),
@@ -1573,7 +1578,7 @@ def _rule_impl(ctx):
         let make_rule = |label_str: &str| -> RuleInstance {
             let rc = Arc::new(RuleClass {
                 name: "mapper".into(),
-                attrs: BTreeMap::new(),
+                attrs: Default::default(),
                 attr_order: vec!["name".into()],
                 implicit: BTreeMap::new(),
                 is_test: false,
@@ -1599,7 +1604,7 @@ def _rule_impl(ctx):
             RuleInstance {
                 label: Label::parse_canonical(label_str).unwrap(),
                 rule_class: "mapper".into(),
-                attrs: BTreeMap::new(),
+                attrs: Default::default(),
                 srcs: Vec::new(),
                 deps: Vec::new(),
                 outs: Vec::new(),
@@ -1640,7 +1645,7 @@ def _rule_impl(ctx):
                 unreachable!()
             };
             let (_, in_dir) = &input_directories[0];
-            let child = Artifact {
+            let child = Artifact::from(crate::ArtifactData {
                 is_source: false,
                 is_tree_artifact: false,
                 root: in_dir.root,
@@ -1649,7 +1654,7 @@ def _rule_impl(ctx):
                 exec_path: in_dir.exec_path.get_relative_str("sub/item.txt"),
                 root_relative_path: in_dir.root_relative_path.get_relative_str("sub/item.txt"),
                 owner_label: in_dir.owner_label.clone(),
-            };
+            });
             let mut discovered = BTreeMap::new();
             discovered.insert("src".to_string(), vec![("sub/item.txt".to_string(), child)]);
             let sub_actions = expander.0.expand(&discovered).unwrap();
@@ -1832,7 +1837,7 @@ mod transition_attr_wrapping_tests {
         let mut rule = RuleInstance {
             label: Label::parse_canonical("//:probe").unwrap(),
             rule_class: "probe".into(),
-            attrs: BTreeMap::new(),
+            attrs: Default::default(),
             srcs: Vec::new(),
             deps: Vec::new(),
             outs: Vec::new(),

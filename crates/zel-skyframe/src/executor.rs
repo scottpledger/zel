@@ -260,6 +260,16 @@ impl SkyframeExecutor {
             .store(threads.max(1), Ordering::SeqCst);
     }
 
+    /// `--loading_phase_threads`: evaluator threads used for each package load.
+    pub fn set_package_load_threads(&self, threads: usize) {
+        self.package_load_threads
+            .store(threads.max(1), Ordering::SeqCst);
+    }
+
+    pub fn package_load_threads(&self) -> usize {
+        self.package_load_threads.load(Ordering::SeqCst)
+    }
+
     /// Updates the deleted-package option and invalidates cached package lookups.
     pub fn set_deleted_packages(&self, deleted: std::collections::BTreeSet<PackageIdentifier>) {
         let mut current = self.deleted_packages.write().unwrap();
@@ -446,6 +456,25 @@ impl PackageCache for SkyframePackageCache {
                     events: Vec::new(),
                     repo_fetch_error: None,
                 })
+            }
+        }
+    }
+
+    fn prefetch(&self, loader: &Arc<PackageLoader>, ids: &[PackageIdentifier]) {
+        *self.exec.pkg_ctx.loader.lock().unwrap() = Some(Arc::downgrade(loader));
+        let keys: Vec<SkyKey> = ids.iter().cloned().map(SkyKey::PackageLoad).collect();
+        let opts = EvaluationOptions {
+            // Errors surface later, from the `load` of the package that is actually needed.
+            keep_going: true,
+            threads: self.exec.package_load_threads.load(Ordering::SeqCst),
+            cancel: None,
+        };
+        let res = self.exec.evaluator.evaluate_with(&keys, &opts);
+        for key in &keys {
+            // Same rule as `load`: fetch failures depend on state outside the recording FS.
+            if matches!(res.get::<PackageLoadValue>(key), Some(v) if matches!(&v.0, Err(e) if e.repo_fetch_error.is_some()))
+            {
+                self.exec.evaluator.invalidate(std::slice::from_ref(key));
             }
         }
     }

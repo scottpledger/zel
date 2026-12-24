@@ -39,6 +39,11 @@ struct ExpansionCache {
     all_toolchains: Option<(Vec<Label>, Vec<String>, Vec<Label>)>,
     all_exec_platforms: Option<(Vec<Label>, Vec<String>, Vec<Label>)>,
     resolved_toolchain_types: HashMap<Label, Label>,
+    /// `ToolchainContextKey` -> resolution result (`ToolchainResolutionFunction` memo).
+    toolchain_resolutions:
+        HashMap<String, HashMap<BuildConfigurationKey, crate::toolchain::ResolvedToolchains>>,
+    toolchain_resolution_hits: u64,
+    toolchain_resolution_misses: u64,
 }
 
 /// Analysis-wide configuration (registered toolchains, platforms, ...).
@@ -179,8 +184,55 @@ impl AnalysisConfig {
             .insert(raw, resolved);
     }
 
+    /// Looks up a memoized toolchain resolution (counts a hit or a miss).
+    pub(crate) fn cached_toolchain_resolution(
+        &self,
+        key: &str,
+        cfg: &BuildConfigurationKey,
+    ) -> Option<crate::toolchain::ResolvedToolchains> {
+        let mut cache = self.expansion_cache.lock().unwrap();
+        let found = cache
+            .toolchain_resolutions
+            .get(key)
+            .and_then(|m| m.get(cfg))
+            .cloned();
+        if found.is_some() {
+            cache.toolchain_resolution_hits += 1;
+        } else {
+            cache.toolchain_resolution_misses += 1;
+        }
+        found
+    }
+
+    pub(crate) fn cache_toolchain_resolution(
+        &self,
+        key: String,
+        cfg: &BuildConfigurationKey,
+        resolved: crate::toolchain::ResolvedToolchains,
+    ) {
+        self.expansion_cache
+            .lock()
+            .unwrap()
+            .toolchain_resolutions
+            .entry(key)
+            .or_default()
+            .insert(cfg.clone(), resolved);
+    }
+
+    /// `(hits, misses)` of the toolchain resolution memo since the last command started.
+    pub fn toolchain_resolution_memo_stats(&self) -> (u64, u64) {
+        let cache = self.expansion_cache.lock().unwrap();
+        (
+            cache.toolchain_resolution_hits,
+            cache.toolchain_resolution_misses,
+        )
+    }
+
     pub(crate) fn clear_caches(&self) {
         let mut cache = self.expansion_cache.lock().unwrap();
+        cache.toolchain_resolutions.clear();
+        cache.toolchain_resolution_hits = 0;
+        cache.toolchain_resolution_misses = 0;
         cache.toolchain_patterns.clear();
         cache.all_toolchains = None;
         cache.all_exec_platforms = None;
@@ -409,6 +461,8 @@ pub struct TargetResolver {
     loader: Arc<PackageLoader>,
     pub config: AnalysisConfig,
     packages: Mutex<HashMap<PackageIdentifier, Arc<Package>>>,
+    /// Packages already submitted to `PackageLoader::prefetch_packages`.
+    prefetched_packages: Mutex<std::collections::HashSet<PackageIdentifier>>,
     project_inputs: Mutex<HashMap<zel_vfs::PathFragment, ProjectInput>>,
     project_directories: Mutex<HashMap<Label, Option<Vec<String>>>>,
     package_pieces: Mutex<HashMap<(PackageIdentifier, String), Arc<Package>>>,
@@ -416,6 +470,8 @@ pub struct TargetResolver {
     stack: Mutex<Vec<(String, String)>>,
     /// The configurations of `stack` (for the full checksums printed in cycle reports).
     stack_cfg: Mutex<Vec<BuildConfigurationKey>>,
+    /// Memo of Starlark transition results (`StarlarkTransitionCache`).
+    transition_cache: zel_analysis::transition::TransitionCache,
     pkg_sets:
         Mutex<HashMap<(String, String), zel_analysis::nested_set::NSet<zel_analysis::PkgMeta>>>,
     /// `CyclesReporter`: cycles (as sorted `label (config)` sets) already printed in full.
@@ -872,12 +928,14 @@ impl TargetResolver {
             loader,
             config,
             packages: Mutex::new(HashMap::new()),
+            prefetched_packages: Mutex::new(Default::default()),
             project_inputs: Mutex::new(HashMap::new()),
             project_directories: Mutex::new(HashMap::new()),
             package_pieces: Mutex::new(HashMap::new()),
             cache: Mutex::new(HashMap::new()),
             stack: Mutex::new(Vec::new()),
             stack_cfg: Mutex::new(Vec::new()),
+            transition_cache: zel_analysis::transition::TransitionCache::default(),
             pkg_sets: Mutex::new(HashMap::new()),
             reported_cycles: Mutex::new(Default::default()),
             defer_cycle_dedup: std::sync::atomic::AtomicBool::new(false),
@@ -901,7 +959,11 @@ impl TargetResolver {
         if let Some(p) = self.packages.lock().unwrap().get(id) {
             return Ok(p.clone());
         }
-        let pkg = self.loader.load_package(id).map_err(|e| {
+        let load = {
+            let _t = zel_util::phase_timing::span("package_load");
+            self.loader.load_package(id)
+        };
+        let pkg = load.map_err(|e| {
             // The events (with locations and Starlark tracebacks) precede the summary message.
             let mut lines: Vec<String> = e
                 .events
@@ -931,6 +993,27 @@ impl TargetResolver {
             .unwrap()
             .insert(id.clone(), pkg.clone());
         Ok(pkg)
+    }
+
+    /// Starts loading, as one batch, the packages `rule`'s dependencies live in, so the
+    /// dependency walk that follows finds them loaded instead of loading them one at a time.
+    fn prefetch_dependency_packages(&self, rule: &RuleInstance) {
+        let _t = zel_util::phase_timing::span("package_prefetch");
+        let mut ids: Vec<PackageIdentifier> = Vec::new();
+        {
+            let known = self.packages.lock().unwrap();
+            let mut done = self.prefetched_packages.lock().unwrap();
+            for l in rule.unconditional_dependency_labels() {
+                let id = l.package_identifier();
+                if id != rule.label.package_identifier()
+                    && !known.contains_key(id)
+                    && done.insert(id.clone())
+                {
+                    ids.push(id.clone());
+                }
+            }
+        }
+        self.loader.prefetch_packages(&ids);
     }
 
     fn package_for_target(&self, label: &Label) -> Result<Arc<Package>, String> {
@@ -1636,7 +1719,10 @@ impl TargetResolver {
             st.push(k.clone());
             self.stack_cfg.lock().unwrap().push(cfg.clone());
         }
-        let r = self.analyze_uncached(label, cfg);
+        let r = {
+            let _t = zel_util::phase_timing::span("analyze_target");
+            self.analyze_uncached(label, cfg)
+        };
         // A failed analysis must not leave staged warnings for a later analysis of this target.
         self.edge_warnings.lock().unwrap().remove(&k);
         self.stack.lock().unwrap().pop();
@@ -2082,6 +2168,7 @@ impl TargetResolver {
             }));
         }
         self.config.clear_caches();
+        self.transition_cache.clear();
         if !self.config.matches_for_reuse(&config) {
             self.retain_exec_only();
             if config.sibling_repository_layout != self.config.sibling_repository_layout {
@@ -2182,6 +2269,9 @@ impl TargetResolver {
                 }
             }
         };
+        if let Target::Rule(r) = &target {
+            self.prefetch_dependency_packages(r);
+        }
         if let Some(macro_name) = pkg.macro_namespace_violating_targets.get(label.name()) {
             return Err(format!(
                 "Target {} declared in symbolic macro '{}' violates macro naming rules and cannot be built. Name must be the same as the macro's name, or the macro's name followed by '_' (recommended), '-', or '.', and a non-empty string.",
@@ -2928,6 +3018,10 @@ impl DepResolver for TargetResolver {
 
     fn package_loader(&self) -> Option<Arc<PackageLoader>> {
         Some(self.loader.clone())
+    }
+
+    fn transition_cache(&self) -> Option<&zel_analysis::transition::TransitionCache> {
+        Some(&self.transition_cache)
     }
 
     fn constraint_dependency_targets(

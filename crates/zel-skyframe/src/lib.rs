@@ -1760,7 +1760,7 @@ impl SkyFunction for ConfiguredTargetFunction {
             Target::Rule(zel_packages::RuleInstance {
                 label: rt.label.clone(),
                 rule_class: rt.rule_class.clone(),
-                attrs: BTreeMap::new(),
+                attrs: Default::default(),
                 srcs: rt.srcs.clone(),
                 deps: rt.deps.clone(),
                 outs: rt.outs.clone(),

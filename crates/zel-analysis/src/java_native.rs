@@ -1689,7 +1689,7 @@ mod java_compile_lowering_tests {
         let rule = RuleInstance {
             label: label.clone(),
             rule_class: "java_library".into(),
-            attrs: BTreeMap::new(),
+            attrs: Default::default(),
             srcs: Vec::new(),
             deps: Vec::new(),
             outs: Vec::new(),
