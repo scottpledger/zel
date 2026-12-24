@@ -10586,7 +10586,7 @@ fn graph_memo_is_dropped_when_the_graph_changes() {
     );
     assert_ne!(
         TargetResolver::slice_fingerprint(&[a.clone(), a.clone(), b.clone()]),
-        TargetResolver::slice_fingerprint(&[a.clone(), b.clone(), b.clone()])
+        TargetResolver::slice_fingerprint(&[a, b.clone(), b])
     );
     assert!(r.graph_memo_get::<u32>("t", &fp).is_none());
     r.graph_memo_put("t", &fp, epoch, Arc::new(8u32));
