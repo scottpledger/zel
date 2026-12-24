@@ -1956,7 +1956,7 @@ impl Artifact {
         } else {
             PathFragment::create(&format!("{bin_dir}/{root_relative_path}"))
         };
-        Self {
+        Self::from(ArtifactData {
             is_source: false,
             is_tree_artifact: false,
             root,
@@ -1965,7 +1965,7 @@ impl Artifact {
             exec_path,
             root_relative_path,
             owner_label,
-        }
+        })
     }
 
     pub fn derived(
