@@ -947,13 +947,19 @@ impl ServerRuntime {
         if !zel_util::phase_timing::enabled() {
             return self.analyze_roots_impl(parsed, loader, roots, key, stderr, hook);
         }
-        // `ZEL_ANALYSIS_TIMING`: spans recorded by earlier commands on this server (or before this
-        // call) are dropped, and the table is printed on every exit path, failures included.
-        let _ = zel_util::phase_timing::take();
+        // `ZEL_ANALYSIS_TIMING`: the table is printed on every exit path, failures included. Spans
+        // recorded before this call (bzlmod discovery and repository fetches done while the
+        // requested packages were loaded) are kept so they show up in the table; each command drains
+        // earlier spans when it starts. The wall time shown covers only this call.
         let start = std::time::Instant::now();
+        let cpu_start = zel_util::phase_timing::process_cpu_time();
         let result = self.analyze_roots_impl(parsed, loader, roots, key, stderr, hook);
+        let wall = start.elapsed();
+        let cpu = zel_util::phase_timing::process_cpu_time()
+            .zip(cpu_start)
+            .map(|(end, begin)| end.saturating_sub(begin));
         let stats = zel_util::phase_timing::take();
-        let mut table = zel_util::phase_timing::render(&stats, start.elapsed())
+        let mut table = zel_util::phase_timing::render(&stats, wall, cpu)
             .trim_end()
             .to_string();
         table.push('\n');
