@@ -334,7 +334,7 @@ pub struct ServerRuntime {
     pub(crate) last_resolver_gen: std::sync::atomic::AtomicU64,
     /// Why `invalidate_analysis_cache`/`bump_state_generation` ran since the last resolver reuse
     /// decision, reported by `ZEL_EXPLAIN_ANALYSIS_REUSE` (#825).
-    pub(crate) analysis_invalidation_reasons: Mutex<Vec<&'static str>>,
+    pub(crate) analysis_invalidation_reasons: Mutex<Vec<String>>,
     /// The previous analysis' top-level `BuildOptions` (`SkyframeBuildView.originalConfigurationOptions`)
     /// and whether it asked to discard the analysis cache (`skyframeAnalysisWasDiscarded`).
     pub last_build_options: Mutex<Option<analysis_phase::AnalysisCacheState>>,
@@ -717,12 +717,12 @@ impl ServerRuntime {
             .clear();
     }
 
-    pub(crate) fn bump_state_generation(&self, reason: &'static str) {
+    pub(crate) fn bump_state_generation(&self, reason: impl Into<String>) {
         self.state_generation.fetch_add(1, Ordering::SeqCst);
         self.analysis_invalidation_reasons
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push(reason);
+            .push(reason.into());
     }
 
     /// `--experimental_skylark_debug`: opens the Starlark debug server (once per server process),
@@ -764,7 +764,7 @@ impl ServerRuntime {
         Ok(())
     }
 
-    pub(crate) fn invalidate_analysis_cache(&self, reason: &'static str) {
+    pub(crate) fn invalidate_analysis_cache(&self, reason: impl Into<String>) {
         self.bump_state_generation(reason);
         *self.last_resolver.lock().unwrap() = None;
         self.rule_action_counts
