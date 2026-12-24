@@ -41,8 +41,8 @@ use zel_vfs::{FileSystem, PathFragment};
 pub use attr::{AttrType, AttrValue, Attribute};
 pub use autoload::AutoloadSymbols;
 pub use loader::{
-    lookup_attr_descriptor, register_attr_descriptor, BzlOverride, LoaderConfig, PackageCache,
-    PackageLoadError, PackageLoader,
+    lookup_attr_descriptor, register_attr_descriptor, BzlOverride, LoaderCaches, LoaderConfig,
+    PackageCache, PackageLoadError, PackageLoader,
 };
 pub use lookup::{PackageEvent, PackageLookupConfig, RepoResolver, SimpleRepoResolver};
 pub use resolve::{PackageErrors, PatternError, PatternResolver, ResolveOutcome};

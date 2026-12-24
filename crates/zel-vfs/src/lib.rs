@@ -867,6 +867,11 @@ pub struct Dirent {
 /// Virtual File System abstraction matching `com.google.devtools.build.lib.vfs.FileSystem`.
 pub trait FileSystem: Send + Sync {
     fn digest_hash_function(&self) -> DigestHashFunction;
+    /// Whether reads through this file system are recorded as dependencies of the computation in
+    /// progress, so a cache hit must replay the reads it stands for.
+    fn records_dependencies(&self) -> bool {
+        false
+    }
     fn stat(&self, path: &PathFragment, follow_symlinks: bool) -> io::Result<FileStatus>;
     fn stat_nullable(&self, path: &PathFragment, follow_symlinks: bool) -> Option<FileStatus> {
         self.stat(path, follow_symlinks).ok()
