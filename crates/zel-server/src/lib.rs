@@ -402,6 +402,23 @@ thread_local! {
     static PROJECT_FLAGS_APPLIED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// Returns freed analysis memory to the OS.
+///
+/// The freed analysis state is spread over many allocator arenas (one per analysis thread) that
+/// glibc keeps instead of returning to the OS or reusing for the next analysis' other threads;
+/// without this, a second analysis on a warm server peaked at about twice the first (746 MB ->
+/// 1366 MB on a 5,000-target graph).
+pub(crate) fn return_freed_memory_to_os() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        extern "C" {
+            fn malloc_trim(pad: usize) -> i32;
+        }
+        // SAFETY: `malloc_trim` has no preconditions.
+        unsafe { malloc_trim(0) };
+    }
+}
+
 impl ServerRuntime {
     fn command_uses_external_repos(&self, command: &str, args: &[String]) -> bool {
         matches!(
@@ -787,19 +804,11 @@ impl ServerRuntime {
             // in turn hold the resolver, so it has to be emptied before the resolver can go.
             zel_analysis::objects::clear_all();
         }
-        drop(old);
-        #[cfg(all(target_os = "linux", target_env = "gnu"))]
-        {
-            extern "C" {
-                fn malloc_trim(pad: usize) -> i32;
-            }
-            // The freed analysis state is spread over many allocator arenas (one per analysis
-            // thread) that glibc keeps instead of returning to the OS or reusing for the next
-            // analysis' other threads; without this, a second analysis on a warm server
-            // peaked at about twice the first (746 MB -> 1366 MB on a 5,000-target graph).
-            // SAFETY: `malloc_trim` has no preconditions.
-            unsafe { malloc_trim(0) };
+        if let Some(old) = &old {
+            old.release_analysis_state();
         }
+        drop(old);
+        return_freed_memory_to_os();
     }
 
     pub(crate) fn invalidate_analysis_cache(&self, reason: impl Into<String>) {

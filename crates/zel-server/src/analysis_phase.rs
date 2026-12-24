@@ -252,6 +252,31 @@ const CONFIG_OPTIONS: &[&str] = &[
     "minimum_os_version",
 ];
 
+/// Releases the analysis state of a freshly created resolver when the analysis fails.
+///
+/// A resolver that is not stored as `last_resolver` is only referenced by the failed command, but
+/// its configured targets form reference cycles with it (see
+/// [`TargetResolver::release_analysis_state`]), so simply dropping it would keep every analysed
+/// target alive for the life of the server (about 1.7 GB per failed build of a large gVisor
+/// target).
+struct ReleaseOnFailure(Option<Arc<TargetResolver>>);
+
+impl ReleaseOnFailure {
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for ReleaseOnFailure {
+    fn drop(&mut self) {
+        if let Some(r) = self.0.take() {
+            r.release_analysis_state();
+            drop(r);
+            crate::return_freed_memory_to_os();
+        }
+    }
+}
+
 /// Result of analysing the requested targets.
 pub(crate) struct AnalysisOutcome {
     /// The memoizing analyzer (kept alive so callers can look up further configured targets).
@@ -1236,6 +1261,9 @@ impl ServerRuntime {
                 TargetResolver::new(loader.clone(), acfg)
             }
         };
+        // A new resolver is only referenced by this command until it is stored as `last_resolver`.
+        let mut release_on_failure =
+            ReleaseOnFailure(miss_reason.is_some().then(|| resolver.clone()));
         // Always consumed so a later command never reports another command's partial invalidation.
         let partial = std::mem::take(
             &mut *self
@@ -2451,6 +2479,7 @@ impl ServerRuntime {
             writeln_bytes(stderr, "ERROR: Build did NOT complete successfully");
             return Err(ExitCode::BUILD_FAILURE);
         }
+        release_on_failure.disarm();
         Ok(AnalysisOutcome {
             resolver,
             roots: out_roots,
