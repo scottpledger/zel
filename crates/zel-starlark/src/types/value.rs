@@ -21,7 +21,6 @@ use crate::types::range::RangeList;
 use crate::types::select::{SelectorElement, SelectorList};
 use crate::types::set::StarlarkSet;
 use crate::types::struct_value::StructValue;
-use std::collections::BTreeMap;
 use std::fmt;
 use std::fmt::Write as _;
 use std::hash::{Hash, Hasher};
@@ -1297,7 +1296,7 @@ mod tests {
         assert!(dict.is_immutable());
 
         let holder = Value::List(Arc::new(Mutex::new(StarlarkList::new(vec![]))));
-        let mut fields = BTreeMap::new();
+        let mut fields = std::collections::BTreeMap::new();
         fields.insert("items".into(), holder.clone());
         let wrapped = Value::Struct(Arc::new(StructValue::new(fields)));
         if let Value::List(l) = &holder {

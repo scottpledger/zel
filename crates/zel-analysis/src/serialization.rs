@@ -824,7 +824,8 @@ mod tests {
                         )
                         .unwrap(),
                     )),
-                )]).into(),
+                )])
+                .into(),
             },
         );
         ct.is_test = true;

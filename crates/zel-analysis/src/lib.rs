@@ -115,7 +115,8 @@ pub struct BuildConfigurationKey {
     /// `affected by Starlark transition` (`CoreOptions.affectedByStarlarkTransition`): the sorted
     /// names of options Starlark transitions changed under the `legacy` naming scheme, plus the
     /// exec transition's diff with `--experimental_exec_configuration_distinguisher=diff_to_affected`.
-    pub affected_by_starlark_transition: zel_util::shared_map::Shared<std::collections::BTreeSet<String>>,
+    pub affected_by_starlark_transition:
+        zel_util::shared_map::Shared<std::collections::BTreeSet<String>>,
     /// `platform_suffix` the exec transition fixed for `--experimental_exec_configuration_distinguisher=full_hash`
     /// (`exec-<hash of the configuration at exec time>`); later transitions do not change it.
     pub exec_platform_suffix: Option<String>,
@@ -326,7 +327,7 @@ impl BuildConfigurationKey {
     fn platform_allowed_in_output_dir(&self, platform: &str) -> bool {
         let name = "incompatible_limit_platforms_in_output_dir_to";
         let limit: Vec<String> = match self.native.get(name).map(|n| &n.value) {
-            Some(build_options::ConfigValue::List(l)) => l.clone().into(),
+            Some(build_options::ConfigValue::List(l)) => l.clone(),
             _ => self
                 .options
                 .get(name)
