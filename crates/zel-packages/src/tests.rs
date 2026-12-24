@@ -4149,3 +4149,21 @@ child_rule = rule(implementation = lambda ctx: [], parent = base_rule)
     let e = load_errors(&setting, "").join("\n");
     assert!(e.contains("is not extendable"), "{e}");
 }
+
+#[test]
+fn dependency_labels_dedups_in_first_seen_order_and_scales() {
+    // 60k srcs (and a label repeated across attributes) must not take quadratic time (`Vec::contains` dedup).
+    let build = "filegroup(name = 'all', srcs = ['z.txt', 'a.txt'] + ['f%d.txt' % i for i in range(60000)], data = ['a.txt'])\n";
+    let ws = Ws::new(&[("BUILD", build)]);
+    let pkg = ws.load("");
+    assert!(!pkg.contains_errors, "{:?}", errors(&pkg));
+    let start = std::time::Instant::now();
+    let labels: Vec<String> = rule(&pkg, "all")
+        .dependency_labels()
+        .iter()
+        .map(Label::canonical_form)
+        .collect();
+    assert!(start.elapsed() < std::time::Duration::from_secs(5));
+    assert_eq!(labels.len(), 60002);
+    assert_eq!(&labels[..3], ["//:a.txt", "//:z.txt", "//:f0.txt"]);
+}
