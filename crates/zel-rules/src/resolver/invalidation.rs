@@ -27,6 +27,11 @@ const IMPLICIT_CONSUMED_RULE_CLASSES: &[&str] = &[
     "empty_toolchain",
     "constraint_setting",
     "constraint_value",
+    // Environment compatibility is loaded directly from packages.
+    "environment_group",
+    "environment",
+    // Aliases may be followed by toolchain/platform registration without an edge.
+    "alias",
 ];
 
 /// What [`TargetResolver::invalidate_packages`] forgot.
@@ -47,19 +52,26 @@ impl TargetResolver {
         if self.has_cli_aspects() {
             return None;
         }
-        // 1. Refuse when a changed package defines something consumed without an edge.
+        // 1. Refuse when a changed package defines (before or after the edit) something consumed
+        //    without a recorded edge.
+        let consumed_implicitly = |pkg: &zel_packages::Package| {
+            pkg.targets.values().any(|t| {
+                matches!(t, Target::Rule(r)
+                    if IMPLICIT_CONSUMED_RULE_CLASSES.contains(&r.rule_class.as_str()))
+            })
+        };
         {
             let packages = self.packages.lock().unwrap();
             for id in pkgs {
-                if let Some(pkg) = packages.get(id) {
-                    let implicit = pkg.targets.values().any(|t| {
-                        matches!(t, Target::Rule(r)
-                            if IMPLICIT_CONSUMED_RULE_CLASSES.contains(&r.rule_class.as_str()))
-                    });
-                    if implicit {
-                        return None;
-                    }
+                if packages.get(id).is_some_and(|p| consumed_implicitly(p)) {
+                    return None;
                 }
+            }
+        }
+        for id in pkgs {
+            match self.loader.load_package(id) {
+                Ok(pkg) if !consumed_implicitly(&pkg) => {}
+                _ => return None,
             }
         }
         // 2. Seeds: every recorded node in a changed package.
@@ -149,8 +161,14 @@ impl TargetResolver {
             .lock()
             .unwrap()
             .retain(|k, _| !nodes.contains(k));
-        // Aspect applications and per-package memos are cheap to recompute.
-        self.aspects.lock().unwrap().clear();
+        // Aspect applications of forgotten targets; those of kept targets are not re-applied on a
+        // cache hit, so they must stay.
+        self.aspects
+            .lock()
+            .unwrap()
+            .retain(|_, ct| !nodes.contains(&key(&ct.label, &ct.configuration)));
+        // Toolchain pattern / platform / toolchain-type expansion memos.
+        self.config.clear_caches();
         self.package_pieces.lock().unwrap().clear();
         self.project_directories
             .lock()

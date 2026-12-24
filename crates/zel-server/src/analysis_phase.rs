@@ -1191,24 +1191,22 @@ impl ServerRuntime {
             miss_reason = Some(reasons.join(", "));
             TargetResolver::new(loader.clone(), acfg)
         };
+        // Always consumed so a later command never reports another command's partial invalidation.
+        let partial = std::mem::take(
+            &mut *self
+                .analysis_partial_invalidations
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
         if self.explain_analysis_reuse() {
             let msg = match &miss_reason {
-                None => {
-                    let partial = std::mem::take(
-                        &mut *self
-                            .analysis_partial_invalidations
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner),
-                    );
-                    if partial.is_empty() {
-                        "INFO: Analysis reuse: reusing the previous analysis state".to_string()
-                    } else {
-                        format!(
-                            "INFO: Analysis reuse: reusing the previous analysis state ({})",
-                            partial.join("; ")
-                        )
-                    }
+                None if partial.is_empty() => {
+                    "INFO: Analysis reuse: reusing the previous analysis state".to_string()
                 }
+                None => format!(
+                    "INFO: Analysis reuse: reusing the previous analysis state ({})",
+                    partial.join("; ")
+                ),
                 Some(r) => format!("INFO: Analysis reuse: starting with a new analysis state: {r}"),
             };
             writeln_bytes(stderr, &msg);

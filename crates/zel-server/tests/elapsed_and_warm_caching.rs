@@ -2151,4 +2151,21 @@ genrule(name = "c", outs = ["c.txt"], cmd = "echo c2 > $@")
     assert_eq!(read_out("p2/c.txt").trim(), "c2");
     let r3 = w.rt.last_resolver.lock().unwrap().clone().unwrap();
     assert!(Arc::ptr_eq(&r1, &r3));
+
+    // A package that gains something consumed without a dependency edge (toolchain machinery,
+    // aliases, environments, package groups) is never invalidated precisely.
+    w.write(
+        "p2/BUILD",
+        r#"genrule(name = "b", srcs = ["//p1:a"], outs = ["b.txt"], cmd = "cat $(SRCS) > $@")
+genrule(name = "c", outs = ["c.txt"], cmd = "echo c2 > $@")
+toolchain_type(name = "tt")
+"#,
+    );
+    let (code, _, err) = w.run(&["build", "//p2:b", "//p2:c"]);
+    assert_eq!(code, 0, "{err}");
+    let r4 = w.rt.last_resolver.lock().unwrap().clone().unwrap();
+    assert!(
+        !Arc::ptr_eq(&r1, &r4),
+        "adding a toolchain_type must drop the whole resolver"
+    );
 }
