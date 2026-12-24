@@ -956,7 +956,11 @@ impl TargetResolver {
         if let Some(p) = self.packages.lock().unwrap().get(id) {
             return Ok(p.clone());
         }
-        let pkg = self.loader.load_package(id).map_err(|e| {
+        let load = {
+            let _t = zel_util::phase_timing::span("package_load");
+            self.loader.load_package(id)
+        };
+        let pkg = load.map_err(|e| {
             // The events (with locations and Starlark tracebacks) precede the summary message.
             let mut lines: Vec<String> = e
                 .events
@@ -1691,7 +1695,10 @@ impl TargetResolver {
             st.push(k.clone());
             self.stack_cfg.lock().unwrap().push(cfg.clone());
         }
-        let r = self.analyze_uncached(label, cfg);
+        let r = {
+            let _t = zel_util::phase_timing::span("analyze_target");
+            self.analyze_uncached(label, cfg)
+        };
         // A failed analysis must not leave staged warnings for a later analysis of this target.
         self.edge_warnings.lock().unwrap().remove(&k);
         self.stack.lock().unwrap().pop();

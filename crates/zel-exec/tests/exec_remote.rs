@@ -215,7 +215,7 @@ fn rewinds_evicted_remote_executable_symlink_target() {
     };
     let symlink = ActionAnalysisMetadata::SymlinkAction {
         owner,
-        input_path: target.exec_path,
+        input_path: target.exec_path.clone(),
         output: link.clone(),
         is_executable: true,
         progress_message: None,

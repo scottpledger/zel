@@ -541,7 +541,7 @@ impl ServerRuntime {
             cache.clear();
         }
         self.repo_resolver.invalidate_cache();
-        self.invalidate_analysis_cache();
+        self.invalidate_analysis_cache("clean command");
         *self
             .eval_memo
             .lock()
