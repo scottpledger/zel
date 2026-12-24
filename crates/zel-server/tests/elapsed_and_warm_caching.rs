@@ -2245,7 +2245,7 @@ fn unobserved_root_listing_change_dirties_nothing() {
     let w = Ws::new("root-listing-pruned");
     w.write(
         "BUILD",
-        "package_group(name = \"pg\", packages = [\"//...\"])\nfilegroup(name = \"g\", srcs = [\"a.txt\"], visibility = [\"//visibility:public\"])\n",
+        "package_group(name = \"pg\", packages = [\"//...\"])\nfilegroup(name = \"g\", srcs = [\"a.txt\"] + glob([\"*.nothing\"], allow_empty = True), visibility = [\"//visibility:public\"])\n",
     );
     w.write("a.txt", "a");
     let argv = ["build", "--nobuild", "//:g", "--lockfile_mode=off"];
@@ -2308,7 +2308,7 @@ ext = module_extension(implementation = _ext_impl)
     );
     w.write(
         "BUILD",
-        "package_group(name = \"pg\", packages = [\"//...\"])\nfilegroup(name = \"g\", srcs = [\"@local_data//:val.txt\"], visibility = [\"//visibility:public\"])\n",
+        "package_group(name = \"pg\", packages = [\"//...\"])\nfilegroup(name = \"g\", srcs = [\"@local_data//:val.txt\"] + glob([\"*.nothing\"], allow_empty = True), visibility = [\"//visibility:public\"])\n",
     );
     let argv = ["build", "--nobuild", "//:g"];
     let (code, _, err) = w.run(&argv);
