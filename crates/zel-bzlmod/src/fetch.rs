@@ -1180,6 +1180,7 @@ impl Rt {
                     let _ = remove_any(&tmp);
                 } else {
                     let mut old = None;
+                    let mut lost_race = false;
                     if shared.exists() {
                         let aside = ib.join(format!("embedded_tools.old-{}", unique()));
                         match std::fs::rename(&shared, &aside) {
@@ -1189,11 +1190,21 @@ impl Rt {
                             Err(_) if !shared.exists() => {}
                             Err(e) => {
                                 let _ = remove_any(&tmp);
-                                return Err(format!("cannot replace {}: {e}", shared.display()));
+                                // ... or it has already published a fresh tree.
+                                if !self.opts.force && is_fresh() {
+                                    lost_race = true;
+                                } else {
+                                    return Err(format!(
+                                        "cannot replace {}: {e}",
+                                        shared.display()
+                                    ));
+                                }
                             }
                         }
                     }
-                    if let Err(e) = std::fs::rename(&tmp, &shared) {
+                    if lost_race {
+                        // Another server already published a fresh tree.
+                    } else if let Err(e) = std::fs::rename(&tmp, &shared) {
                         let _ = remove_any(&tmp);
                         if !is_fresh() {
                             return Err(format!("cannot publish {}: {e}", shared.display()));
