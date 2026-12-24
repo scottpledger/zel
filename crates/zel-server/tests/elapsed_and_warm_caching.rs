@@ -2326,3 +2326,47 @@ ext = module_extension(implementation = _ext_impl)
         "the lockfile written by the cold build must not drop the analysis"
     );
 }
+
+/// #825 (MacBook gvisor): the `bazel-*` convenience symlinks a cold build creates in the workspace
+/// root change its listing; the second, unchanged build must keep the resolver even though the
+/// root package defines rules consumed without dependency edges.
+#[test]
+fn convenience_symlinks_created_by_cold_build_do_not_drop_the_analysis() {
+    let w = Ws::new("cold-symlinks");
+    w.write("in.txt", "in");
+    // No shell action: the test must also run on Windows runners without `cat`.
+    w.write(
+        "defs.bzl",
+        r#"
+def _emit_impl(ctx):
+    out = ctx.actions.declare_file(ctx.label.name + ".out")
+    ctx.actions.expand_template(template = ctx.file.src, output = out, substitutions = {})
+    return [DefaultInfo(files = depset([out]))]
+
+emit = rule(implementation = _emit_impl, attrs = {"src": attr.label(allow_single_file = True)})
+"#,
+    );
+    w.write(
+        "BUILD",
+        "load(\"//:defs.bzl\", \"emit\")\npackage_group(name = \"pg\", packages = [\"//...\"])\nemit(name = \"app\", src = \"in.txt\")\n",
+    );
+    let argv = ["build", "//:app", "--lockfile_mode=off"];
+    let (code, _, err) = w.run(&argv);
+    assert_eq!(code, 0, "{err}");
+    let has_link = std::fs::read_dir(&w.ws)
+        .unwrap()
+        .filter_map(std::result::Result::ok)
+        .any(|e| {
+            e.file_name().to_string_lossy().starts_with("bazel-")
+                && e.file_type().map(|t| t.is_symlink()).unwrap_or(false)
+        });
+    assert!(has_link, "cold build must create bazel-* symlinks");
+    let r1 = w.rt.last_resolver.lock().unwrap().clone().unwrap();
+    let (code, _, err) = w.run(&argv);
+    assert_eq!(code, 0, "{err}");
+    let r2 = w.rt.last_resolver.lock().unwrap().clone().unwrap();
+    assert!(
+        Arc::ptr_eq(&r1, &r2),
+        "the bazel-* symlinks created by the cold build must not drop the analysis"
+    );
+}
