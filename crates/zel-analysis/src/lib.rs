@@ -79,6 +79,8 @@ impl From<bool> for SourceTrimming {
 struct DerivedConfigData {
     checksum: String,
     node_key: Arc<str>,
+    /// `node_key` interned once, so building a [`serialization::NodeKey`] needs no hashing of it.
+    node_id: serialization::ConfigId,
     /// [`REGISTRY_EPOCH`] this configuration was last recorded in the registry at, so
     /// `short_hash()` takes the registry lock once per configuration, not once per call.
     registered_epoch: std::sync::atomic::AtomicU64,
@@ -1722,6 +1724,12 @@ impl BuildConfigurationKey {
         self.derived().node_key.clone()
     }
 
+    /// The interned [`node_cache_key`](Self::node_cache_key): a `Copy` id that compares and
+    /// hashes as an integer.
+    pub fn node_config_id(&self) -> serialization::ConfigId {
+        self.derived().node_id
+    }
+
     /// Memoized checksum and node key. The key is hashed once; that hash picks one of
     /// [`DERIVED_SHARDS`] independent locks, so concurrent analysis threads rarely contend, and
     /// nothing is computed while a lock is held.
@@ -1765,6 +1773,7 @@ impl BuildConfigurationKey {
         .into();
         let data = Arc::new(DerivedConfigData {
             checksum,
+            node_id: serialization::ConfigId::intern(&node_key),
             node_key,
             registered_epoch: std::sync::atomic::AtomicU64::new(0),
         });

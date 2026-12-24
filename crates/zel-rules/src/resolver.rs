@@ -528,14 +528,13 @@ pub struct TargetResolver {
     project_inputs: Mutex<HashMap<zel_vfs::PathFragment, ProjectInput>>,
     project_directories: Mutex<HashMap<Label, Option<Vec<String>>>>,
     package_pieces: Mutex<HashMap<(PackageIdentifier, String), Arc<Package>>>,
-    cache: Mutex<HashMap<(String, String), Arc<ConfiguredTarget>>>,
-    stack: PerThread<(String, String)>,
+    cache: Mutex<HashMap<NodeKey, Arc<ConfiguredTarget>>>,
+    stack: PerThread<NodeKey>,
     /// The configurations of `stack` (for the full checksums printed in cycle reports).
     stack_cfg: PerThread<BuildConfigurationKey>,
     /// Memo of Starlark transition results (`StarlarkTransitionCache`).
     transition_cache: zel_analysis::transition::TransitionCache,
-    pkg_sets:
-        Mutex<HashMap<(String, String), zel_analysis::nested_set::NSet<zel_analysis::PkgMeta>>>,
+    pkg_sets: Mutex<HashMap<NodeKey, zel_analysis::nested_set::NSet<zel_analysis::PkgMeta>>>,
     /// Interned repository mappings, shared by every `PkgMeta` with equal content (see `pkg_meta`).
     #[allow(clippy::type_complexity)]
     repo_mappings:
@@ -554,7 +553,7 @@ pub struct TargetResolver {
     /// Memoized aspect applications (see `DepResolver::aspect_cache_get`).
     aspects: Mutex<HashMap<String, Arc<ConfiguredTarget>>>,
     exec_aspects: Mutex<(Vec<zel_starlark::Value>, BTreeMap<String, String>)>,
-    active_exec_aspects: PerThread<(String, String)>,
+    active_exec_aspects: PerThread<NodeKey>,
     /// Set once top-level CLI `--aspects` have been applied via `analyze_with_aspects`.
     /// Resolvers with CLI aspects must not be reused by subsequent commands without those aspects.
     has_cli_aspects: std::sync::atomic::AtomicBool,
@@ -562,30 +561,29 @@ pub struct TargetResolver {
     /// dependencies pulled in by aspects are recorded in `all_deps` under the aspected target
     /// without mutating `stack` or `edges`.
     #[allow(clippy::type_complexity)]
-    aspect_owners: PerThread<((String, String), usize)>,
+    aspect_owners: PerThread<(NodeKey, usize)>,
     /// Direct dependency edges of configured targets as seen by `check_dependency` (consumer
     /// key -> deps in attribute order); used by `cquery`.
     #[allow(clippy::type_complexity)]
-    edges: Mutex<HashMap<(String, String), EdgeVec<(Label, BuildConfigurationKey)>>>,
+    edges: Mutex<HashMap<NodeKey, EdgeVec<(Label, BuildConfigurationKey)>>>,
     /// Direct dependency edges with their attribute names for environment refinement.
     #[allow(clippy::type_complexity)]
-    constraint_edges:
-        Mutex<HashMap<(String, String), EdgeVec<(String, Label, BuildConfigurationKey)>>>,
+    constraint_edges: Mutex<HashMap<NodeKey, EdgeVec<(String, Label, BuildConfigurationKey)>>>,
     /// Attribute prerequisites of each analyzed target, excluding pseudo attributes
     /// (`$toolchains`, `[toolchain dependency: ...]`, ...) and edges added by aspects. Used for
     /// `--analysis_testing_deps_limit`.
     #[allow(clippy::type_complexity)]
-    prerequisite_edges: Mutex<HashMap<(String, String), EdgeVec<(Label, BuildConfigurationKey)>>>,
+    prerequisite_edges: Mutex<HashMap<NodeKey, EdgeVec<(Label, BuildConfigurationKey)>>>,
     /// All analysis dependency edges recorded across `analyze()` calls (including toolchains,
     /// output files, aliases, transitions, and aspect targets) for root-scoped graph queries.
     #[allow(clippy::type_complexity)]
-    all_deps: Mutex<HashMap<(String, String), Vec<(String, String)>>>,
+    all_deps: Mutex<HashMap<NodeKey, Vec<NodeKey>>>,
     /// Analysis-time rule warnings (`ruleContext.ruleWarning`), in the order they were reported.
     warnings: Mutex<Vec<String>>,
     /// Deprecated-prerequisite warnings reported while a consumer's edges were validated, keyed by
     /// the consumer's label; folded into that configured target's `warnings` so cached and
     /// remotely restored analysis replays them.
-    edge_warnings: Mutex<HashMap<(String, String), Vec<String>>>,
+    edge_warnings: Mutex<HashMap<NodeKey, Vec<String>>>,
     me: Weak<TargetResolver>,
 }
 
@@ -660,15 +658,17 @@ struct ReachCache {
     /// `(order, all_deps, aspects)` lengths: a cheap second guard for code that changes the graph
     /// without bumping `epoch`.
     shape: (usize, usize, usize),
-    roots: Vec<(String, String)>,
+    roots: Vec<NodeKey>,
     result: Vec<Arc<ConfiguredTarget>>,
 }
 
 mod invalidation;
 pub use invalidation::PackageInvalidation;
 
-fn key(label: &Label, cfg: &BuildConfigurationKey) -> (String, String) {
-    zel_analysis::serialization::analysis_node_key(label, cfg)
+type NodeKey = zel_analysis::serialization::NodeKey;
+
+fn key(label: &Label, cfg: &BuildConfigurationKey) -> NodeKey {
+    NodeKey::new(label, cfg)
 }
 
 /// [`PatternExpander`] backed by a [`PackageLoader`] (`PatternResolver` semantics: `:all`,
@@ -1692,14 +1692,17 @@ impl TargetResolver {
         if let Some(c) = self.cache.lock().unwrap().get(&k) {
             return Ok(c.clone());
         }
-        if let Some(restored) = self.try_restore(&k) {
+        if let Some(restored) = self.try_restore(k) {
             return Ok(restored);
         }
         {
             let mut st = self.stack.lock().unwrap();
             if let Some(pos) = st.iter().position(|x| *x == k) {
                 let cfgs = self.stack_cfg.lock().unwrap().clone();
-                let cycle_labels: Vec<String> = st[pos..].iter().map(|x| x.0.clone()).collect();
+                let cycle_labels: Vec<String> = st[pos..]
+                    .iter()
+                    .map(|x| x.label().canonical_form())
+                    .collect();
                 let is_pkg_group = |lbl: &str| {
                     Label::parse_canonical(lbl)
                         .ok()
@@ -1711,7 +1714,7 @@ impl TargetResolver {
                         .unwrap_or(false)
                 };
                 let hash = |i: usize| {
-                    if is_pkg_group(&st[i].0) {
+                    if is_pkg_group(&st[i].label().canonical_form()) {
                         "null".to_string()
                     } else {
                         cfgs.get(i)
@@ -1726,18 +1729,22 @@ impl TargetResolver {
                     let pre = root_cfg.untrimmed_build_options().checksum();
                     let trimmed = root_cfg.checksum();
                     if pre != trimmed {
-                        path.push(format!("    {} ({pre})", st[0].0));
+                        path.push(format!("    {} ({pre})", st[0].label().canonical_form()));
                     }
                 }
                 for i in 0..pos {
-                    path.push(format!("    {} ({})", st[i].0, hash(i)));
+                    path.push(format!(
+                        "    {} ({})",
+                        st[i].label().canonical_form(),
+                        hash(i)
+                    ));
                 }
                 let cyc: Vec<String> = (pos..st.len())
-                    .map(|i| format!("{} ({})", st[i].0, hash(i)))
+                    .map(|i| format!("{} ({})", st[i].label().canonical_form(), hash(i)))
                     .collect();
                 let first = cyc.first().cloned().unwrap_or_default();
                 let first_label = cycle_labels.first().cloned().unwrap_or_default();
-                let top_label = st[0].0.clone();
+                let top_label = st[0].label().canonical_form();
                 drop(st);
                 let mut identity = cyc.clone();
                 identity.sort();
@@ -1864,11 +1871,10 @@ impl TargetResolver {
     fn reachable_keys(
         &self,
         roots: &[Arc<ConfiguredTarget>],
-    ) -> std::collections::HashSet<(String, String)> {
+    ) -> std::collections::HashSet<NodeKey> {
         let deps = self.all_deps.lock().unwrap();
-        let mut visited: std::collections::HashSet<(String, String)> =
-            std::collections::HashSet::new();
-        let mut work: Vec<(String, String)> = Vec::with_capacity(roots.len());
+        let mut visited: std::collections::HashSet<NodeKey> = std::collections::HashSet::new();
+        let mut work: Vec<NodeKey> = Vec::with_capacity(roots.len());
         for r in roots {
             let k = key(&r.label, &r.configuration);
             if visited.insert(k.clone()) {
@@ -1895,7 +1901,7 @@ impl TargetResolver {
         // unchanged. Re-deriving it is O(graph) with a String key per node, so keep the last answer
         // until the graph changes.
         let epoch = self.reach_epoch.load(std::sync::atomic::Ordering::SeqCst);
-        let root_keys: Vec<(String, String)> = roots
+        let root_keys: Vec<NodeKey> = roots
             .iter()
             .map(|r| key(&r.label, &r.configuration))
             .collect();
@@ -2210,7 +2216,7 @@ impl TargetResolver {
         &self,
         label: &Label,
         cfg: &BuildConfigurationKey,
-        visiting: &mut Vec<(String, String)>,
+        visiting: &mut Vec<NodeKey>,
     ) -> zel_analysis::nested_set::NSet<zel_analysis::PkgMeta> {
         use zel_analysis::nested_set::{NSet, STABLE_ORDER};
         let k = key(label, cfg);
@@ -2311,8 +2317,7 @@ impl TargetResolver {
     pub fn clear_exec(&self) {
         let mut cache = self.cache.lock().unwrap();
         cache.retain(|_, ct| ct.configuration.core_only);
-        let mut kept_keys: std::collections::HashSet<(String, String)> =
-            cache.keys().cloned().collect();
+        let mut kept_keys: std::collections::HashSet<NodeKey> = cache.keys().cloned().collect();
         for ct in cache.values() {
             kept_keys.insert(key(&ct.label, &ct.configuration));
         }
@@ -2350,8 +2355,7 @@ impl TargetResolver {
             (ct.configuration.is_exec && ct.configuration.short_hash() == "04bf134")
                 || ct.configuration.core_only
         });
-        let mut kept_keys: std::collections::HashSet<(String, String)> =
-            cache.keys().cloned().collect();
+        let mut kept_keys: std::collections::HashSet<NodeKey> = cache.keys().cloned().collect();
         for ct in cache.values() {
             kept_keys.insert(key(&ct.label, &ct.configuration));
         }
@@ -2446,7 +2450,7 @@ impl TargetResolver {
                 // referencing rule (`... and referenced by '//x:y'`).
                 let st = self.stack.lock().unwrap().clone();
                 if e.starts_with("no such package") && st.len() >= 2 {
-                    let parent = st[st.len() - 2].0.clone();
+                    let parent = st[st.len() - 2].label().canonical_form();
                     let loc = Label::parse_canonical(&parent).ok().and_then(|l| {
                         let p = self.package(l.package_identifier()).ok()?;
                         match p.targets.get(l.name())? {
@@ -3303,7 +3307,7 @@ impl DepResolver for TargetResolver {
         // A rule transition records a target's edges under its pre-transition lookup key, while
         // the edges to it carry the transitioned configuration: index lookup keys by the
         // configured target they produced.
-        let mut lookup_keys: HashMap<(String, String), Vec<(String, String)>> = HashMap::new();
+        let mut lookup_keys: HashMap<NodeKey, Vec<NodeKey>> = HashMap::new();
         for (k, ct) in self.cache.lock().unwrap().iter() {
             lookup_keys
                 .entry(key(&ct.label, &ct.configuration))
@@ -3311,8 +3315,7 @@ impl DepResolver for TargetResolver {
                 .push(k.clone());
         }
         let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-        let mut visited: std::collections::HashSet<(String, String)> =
-            std::collections::HashSet::new();
+        let mut visited: std::collections::HashSet<NodeKey> = std::collections::HashSet::new();
         seen.insert(label.canonical_form());
         let mut work = vec![(label.clone(), cfg.clone(), false)];
         while let Some((l, c, inherited)) = work.pop() {
@@ -3387,7 +3390,7 @@ impl DepResolver for TargetResolver {
         let transitioned = top_cfg
             .as_ref()
             .is_some_and(|c| key(label, c) != key(label, cfg));
-        let mut deps = match top.filter(|(l, _)| transitioned && *l == label.canonical_form()) {
+        let mut deps = match top.filter(|k| transitioned && k.label() == *label) {
             Some(top) => self
                 .edges
                 .lock()
