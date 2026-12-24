@@ -906,7 +906,53 @@ impl std::hash::Hash for Label {
     }
 }
 
+/// A `Copy` handle to a [`Label`] interned in the process-wide label table (Bazel's interned
+/// `Label`). Equal ids mean equal labels (`Label`'s `Eq`, which ignores the display flag), and
+/// hashing or comparing an id never touches the strings. Ids are not ordered: sort by the label.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct LabelId(zel_util::interner::InternId<Label>);
+
+/// A `Copy` handle to an interned [`PackageIdentifier`]; see [`LabelId`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PackageId(zel_util::interner::InternId<PackageIdentifier>);
+
+fn label_interner() -> &'static zel_util::interner::Interner<Label> {
+    static T: std::sync::OnceLock<zel_util::interner::Interner<Label>> = std::sync::OnceLock::new();
+    T.get_or_init(zel_util::interner::Interner::new)
+}
+
+fn package_interner() -> &'static zel_util::interner::Interner<PackageIdentifier> {
+    static T: std::sync::OnceLock<zel_util::interner::Interner<PackageIdentifier>> =
+        std::sync::OnceLock::new();
+    T.get_or_init(zel_util::interner::Interner::new)
+}
+
+impl LabelId {
+    /// The interned label. Cheap: `Label` clones share their strings.
+    pub fn label(self) -> Label {
+        (*label_interner().get(self.0)).clone()
+    }
+}
+
+impl PackageId {
+    pub fn package_identifier(self) -> PackageIdentifier {
+        (*package_interner().get(self.0)).clone()
+    }
+}
+
+impl PackageIdentifier {
+    /// Interns this package identifier in the shared table.
+    pub fn intern(&self) -> PackageId {
+        PackageId(package_interner().intern(self))
+    }
+}
+
 impl Label {
+    /// Interns this label in the shared table. Thread-safe.
+    pub fn intern(&self) -> LabelId {
+        LabelId(label_interner().intern(self))
+    }
+
     pub fn create(pkg: PackageIdentifier, name: &str) -> Result<Self, LabelSyntaxError> {
         if let Err(msg) = validator::validate_target_name(name) {
             return Err(LabelSyntaxError(format!(
@@ -1414,6 +1460,27 @@ fn io_error_message(e: &std::io::Error) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn interned_ids_follow_label_equality() {
+        use super::Label;
+        let a = Label::parse_canonical("//x/y:z").unwrap();
+        let b = Label::parse_canonical("//x/y:z")
+            .unwrap()
+            .with_unambiguous_display();
+        let c = Label::parse_canonical("//x/y:w").unwrap();
+        assert_eq!(a.intern(), b.intern());
+        assert_ne!(a.intern(), c.intern());
+        assert_eq!(c.intern().label(), c);
+        assert_eq!(
+            a.package_identifier().intern(),
+            c.package_identifier().intern()
+        );
+        assert_eq!(
+            a.package_identifier().intern().package_identifier(),
+            *a.package_identifier()
+        );
+    }
+
     use super::*;
 
     #[test]
