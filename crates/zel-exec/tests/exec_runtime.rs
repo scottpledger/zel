@@ -1939,3 +1939,63 @@ fn sandboxed_flaky_retry_cleans_failed_attempt_extras() {
     assert!(!log_dir.join("test.outputs_manifest/MANIFEST").exists());
     assert!(!log_dir.join("test.outputs_manifest/ANNOTATIONS").exists());
 }
+
+#[test]
+fn derived_input_digest_is_computed_once_per_build() {
+    let w = ws("output-metadata-store");
+    let er = std::path::Path::new(w.execroot.path_string());
+    let bin = er.join("bazel-out/k8-fastbuild/bin/pkg");
+    std::fs::create_dir_all(&bin).unwrap();
+    let mid = out("bazel-out/k8-fastbuild/bin/pkg/mid");
+    let cache = CompactPersistentActionCache::new();
+    let store = Arc::new(artifact_metadata::ArtifactMetadataStore::new());
+    let opts = ExecOptions {
+        output_metadata: Some(store.clone()),
+        ..Default::default()
+    };
+    let producer = spawn(
+        "Gen",
+        "echo one > bazel-out/k8-fastbuild/bin/pkg/mid",
+        vec![],
+        vec![mid.clone()],
+        &[("local", "1")],
+    );
+    assert!(run(&producer, &w, &cache, &opts).failure.is_none());
+    // Two consumers of `mid`, each run twice (cold then up-to-date): `mid` is digested once.
+    let consumers: Vec<_> = ["a", "b"]
+        .iter()
+        .map(|n| {
+            spawn(
+                "Use",
+                &format!(
+                    "cp bazel-out/k8-fastbuild/bin/pkg/mid bazel-out/k8-fastbuild/bin/pkg/{n}"
+                ),
+                vec![mid.clone()],
+                vec![out(&format!("bazel-out/k8-fastbuild/bin/pkg/{n}"))],
+                &[("local", "1")],
+            )
+        })
+        .collect();
+    for c in &consumers {
+        assert!(!run(c, &w, &cache, &opts).cache_hit);
+    }
+    let before = store.computes();
+    for c in &consumers {
+        assert!(run(c, &w, &cache, &opts).cache_hit);
+    }
+    // The cold runs cleared the store; `mid` is digested once for the first up-to-date check and
+    // reused by the second.
+    assert_eq!(store.computes() - before, 1);
+    assert!(store.hits() >= 1);
+    // Re-running the producer drops the memoized digest so consumers rerun.
+    let producer_again = spawn(
+        "Gen",
+        "echo two > bazel-out/k8-fastbuild/bin/pkg/mid",
+        vec![],
+        vec![mid],
+        &[("local", "1")],
+    );
+    assert!(!run(&producer_again, &w, &cache, &opts).cache_hit);
+    assert!(!run(&consumers[0], &w, &cache, &opts).cache_hit);
+    assert_eq!(std::fs::read_to_string(bin.join("a")).unwrap(), "two\n");
+}
