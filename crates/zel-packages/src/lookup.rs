@@ -422,6 +422,11 @@ impl PackageLookupConfig {
     /// Validates `.bazelignore` in `repo_root`, returning an error when it contains an invalid
     /// (e.g. absolute) path entry (`IgnoredSubdirectoriesFunction`).
     pub fn check_bazelignore(&self, repo_root: &PathFragment) -> Result<Vec<PathFragment>, String> {
+        // `IgnoredSubdirectoriesFunction.computeIgnoredPrefixes`: only the main repository reads
+        // `.bazelignore`.
+        if self.resolver.repo_root(&RepositoryName::main()).as_ref() != Some(repo_root) {
+            return Ok(Vec::new());
+        }
         match self
             .fs
             .read_file(&repo_root.get_relative_str(".bazelignore"))
@@ -432,8 +437,7 @@ impl PackageLookupConfig {
         }
     }
 
-    /// Entries of `.bazelignore` in `repo_root` (main repository only in Bazel; applied to every
-    /// repo here since external repos may also ship one).
+    /// Entries of `.bazelignore` in `repo_root` (main repository only, as in Bazel).
     pub fn bazelignore(&self, repo_root: &PathFragment) -> Vec<PathFragment> {
         self.check_bazelignore(repo_root).unwrap_or_default()
     }
@@ -730,6 +734,34 @@ mod tests {
             );
             RepositoryMapping::new(m, owner.clone())
         }
+    }
+
+    #[test]
+    fn bazelignore_is_read_for_the_main_repository_only() {
+        let fs = Arc::new(InMemoryFileSystem::default());
+        for root in ["/ws", "/ext"] {
+            fs.create_directory_and_parents(&PathFragment::create(root))
+                .unwrap();
+            fs.write_file(
+                &PathFragment::create(&format!("{root}/.bazelignore")),
+                b"ignored\n",
+            )
+            .unwrap();
+        }
+        let cfg = PackageLookupConfig {
+            fs,
+            resolver: Arc::new(FailingFetchResolver {
+                main_root: PathFragment::create("/ws"),
+                err: RepoFetchError::repo_rule("x"),
+            }),
+            deleted_packages: BTreeSet::new(),
+            package_roots: Vec::new(),
+        };
+        assert_eq!(
+            cfg.bazelignore(&PathFragment::create("/ws")),
+            vec![PathFragment::create("ignored")]
+        );
+        assert!(cfg.bazelignore(&PathFragment::create("/ext")).is_empty());
     }
 
     #[test]

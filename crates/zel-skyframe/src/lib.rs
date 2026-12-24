@@ -1287,10 +1287,12 @@ impl SkyFunction for PackageLookupFunction {
             return Ok(None);
         }
         let ignore_path = repo_root.get_relative_str(".bazelignore");
-        let prefixes = if matches!(
-            ignore_state,
-            FileStateValue::RegularFile { .. } | FileStateValue::RegularFileProxy { .. }
-        ) {
+        // Only the main repository reads `.bazelignore` (`IgnoredSubdirectoriesFunction`).
+        let prefixes = if pkg_id.repository().is_main()
+            && matches!(
+                ignore_state,
+                FileStateValue::RegularFile { .. } | FileStateValue::RegularFileProxy { .. }
+            ) {
             match self.fs.read_file(&ignore_path) {
                 Ok(bytes) => {
                     zel_packages::lookup::parse_bazelignore_bytes(&bytes).map_err(|e| {
