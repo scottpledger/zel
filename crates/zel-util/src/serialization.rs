@@ -525,6 +525,18 @@ impl<K: Decode + Ord, V: Decode> Decode for BTreeMap<K, V> {
     }
 }
 
+impl<K: Encode + Ord, V: Encode> Encode for crate::shared_map::SharedMap<K, V> {
+    fn encode(&self, w: &mut Writer) -> Result<()> {
+        (**self).encode(w)
+    }
+}
+
+impl<K: Decode + Ord, V: Decode> Decode for crate::shared_map::SharedMap<K, V> {
+    fn decode(r: &mut Reader<'_>) -> Result<Self> {
+        Ok(BTreeMap::decode(r)?.into())
+    }
+}
+
 impl<A: Encode, B: Encode> Encode for (A, B) {
     fn encode(&self, w: &mut Writer) -> Result<()> {
         self.0.encode(w)?;
