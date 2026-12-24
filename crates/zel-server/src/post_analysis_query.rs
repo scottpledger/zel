@@ -157,6 +157,7 @@ impl ServerRuntime {
         };
         let has_cli_aspects = !crate::loading::opt_list(parsed, "aspects").is_empty()
             || !crate::loading::opt_list(parsed, "exec_aspects").is_empty();
+        self.release_failed_resolvers();
         let tr = {
             let mut lr = self.last_resolver.lock().unwrap();
             if let Some(r) = lr.clone() {

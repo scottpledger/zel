@@ -323,6 +323,8 @@ pub struct ServerRuntime {
     /// `RunRequest.invocation_policy` of the running command (`GotOptionsEvent.invocationPolicy`).
     invocation_policy: Mutex<String>,
     pub last_resolver: Mutex<Option<Arc<zel_rules::TargetResolver>>>,
+    /// Resolvers of failed overlapped (Skymeld) analyses, released by the next discard.
+    pub(crate) failed_resolvers: Mutex<Vec<Arc<zel_rules::TargetResolver>>>,
     /// `label@config` -> (rule class, action count) of every analyzed configured target, for
     /// `dump --rules`. Cleared whenever the analysis cache is invalidated.
     pub(crate) rule_action_counts: Mutex<BTreeMap<String, (String, usize)>>,
@@ -400,6 +402,23 @@ fn logging_level(parsed: Option<&ParsedCommandOptions>) -> u8 {
 thread_local! {
     /// Set while a command re-runs with the flags a project file applied.
     static PROJECT_FLAGS_APPLIED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Returns freed analysis memory to the OS.
+///
+/// The freed analysis state is spread over many allocator arenas (one per analysis thread) that
+/// glibc keeps instead of returning to the OS or reusing for the next analysis' other threads;
+/// without this, a second analysis on a warm server peaked at about twice the first (746 MB ->
+/// 1366 MB on a 5,000-target graph).
+pub(crate) fn return_freed_memory_to_os() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        extern "C" {
+            fn malloc_trim(pad: usize) -> i32;
+        }
+        // SAFETY: `malloc_trim` has no preconditions.
+        unsafe { malloc_trim(0) };
+    }
 }
 
 impl ServerRuntime {
@@ -664,6 +683,7 @@ impl ServerRuntime {
             startup_options: Mutex::new(Vec::new()),
             invocation_policy: Mutex::new(String::new()),
             last_resolver: Mutex::new(None),
+            failed_resolvers: Mutex::new(Vec::new()),
             rule_action_counts: Mutex::new(BTreeMap::new()),
             aspect_action_counts: Mutex::new(BTreeMap::new()),
             top_level_output_dirs: Mutex::new(BTreeMap::new()),
@@ -782,23 +802,29 @@ impl ServerRuntime {
     /// Starlark-visible analysis objects that would otherwise keep its configured targets alive.
     pub(crate) fn discard_last_resolver(&self) {
         let old = self.last_resolver.lock().unwrap().take();
-        if old.is_some() {
-            // The process-wide object table holds `Args` snapshots (and configured targets) that
-            // in turn hold the resolver, so it has to be emptied before the resolver can go.
-            zel_analysis::objects::clear_all();
+        // Cleared even without a stored resolver: an analysis that failed never became
+        // `last_resolver`, but it still filled the table.
+        // The process-wide table holds `Args` snapshots (and configured targets) that in turn hold
+        // the resolver, so it has to be emptied before the resolver can go.
+        zel_analysis::objects::clear_all();
+        if let Some(old) = &old {
+            old.release_analysis_state();
         }
+        self.release_failed_resolvers();
         drop(old);
-        #[cfg(all(target_os = "linux", target_env = "gnu"))]
-        {
-            extern "C" {
-                fn malloc_trim(pad: usize) -> i32;
-            }
-            // The freed analysis state is spread over many allocator arenas (one per analysis
-            // thread) that glibc keeps instead of returning to the OS or reusing for the next
-            // analysis' other threads; without this, a second analysis on a warm server
-            // peaked at about twice the first (746 MB -> 1366 MB on a 5,000-target graph).
-            // SAFETY: `malloc_trim` has no preconditions.
-            unsafe { malloc_trim(0) };
+        return_freed_memory_to_os();
+    }
+
+    /// Releases the resolvers of failed overlapped analyses (see `ReleaseOnFailure`); call it at
+    /// the start of any command that may install a new `last_resolver`.
+    pub(crate) fn release_failed_resolvers(&self) {
+        for failed in std::mem::take(
+            &mut *self
+                .failed_resolvers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        ) {
+            failed.release_analysis_state();
         }
     }
 
@@ -3011,6 +3037,7 @@ impl ServerRuntime {
                 }
             }
         };
+        self.release_failed_resolvers();
         *self.last_resolver.lock().unwrap() = Some(analysis.resolver.clone());
         self.mark_resolver_current();
         if analysis.dump_frontier_manifest_only {

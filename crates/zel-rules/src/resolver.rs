@@ -1889,6 +1889,30 @@ impl TargetResolver {
 
     /// Every configured target transitively reachable from `roots`, in analysis order, plus
     /// aspect-decorated targets attached to reachable nodes.
+    /// Drops everything this resolver caches about the analysis (configured targets, edges,
+    /// packages, transitions, the reachability cache).
+    ///
+    /// A configured target's actions hold deferred `Args` snapshots, which hold this resolver, so
+    /// every configured target is in a strong reference cycle with the resolver. Dropping the last
+    /// outside handle therefore frees nothing; call this when the analysis is discarded to cut the
+    /// cycle (the resolver is unusable for analysis afterwards).
+    pub fn release_analysis_state(&self) {
+        self.cache.lock().unwrap().clear();
+        self.order.lock().unwrap().clear();
+        self.edges.lock().unwrap().clear();
+        self.constraint_edges.lock().unwrap().clear();
+        self.prerequisite_edges.lock().unwrap().clear();
+        self.all_deps.lock().unwrap().clear();
+        self.aspects.lock().unwrap().clear();
+        self.pkg_sets.lock().unwrap().clear();
+        self.packages.lock().unwrap().clear();
+        self.package_pieces.lock().unwrap().clear();
+        self.edge_warnings.lock().unwrap().clear();
+        self.config.clear_caches();
+        self.transition_cache.clear();
+        *self.reach_cache.lock().unwrap() = None;
+    }
+
     pub fn reachable_targets(&self, roots: &[Arc<ConfiguredTarget>]) -> Vec<Arc<ConfiguredTarget>> {
         // A command asks for the same closure several times (analysis result, platform checks,
         // action-graph checks) and a warm server asks again on every command, while the graph is
