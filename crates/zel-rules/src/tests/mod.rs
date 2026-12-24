@@ -10412,3 +10412,41 @@ use_tc = rule(implementation = _use, toolchains = ["//dbgtc:tt"])
 }
 
 mod doc_extract;
+
+#[test]
+fn reachable_targets_is_cached_until_the_graph_changes() {
+    let ws = Ws::new(&[(
+        "BUILD",
+        "genrule(name = \"a\", outs = [\"a.txt\"], cmd = \"echo a > $@\")\n\
+         genrule(name = \"b\", srcs = [\":a\"], outs = [\"b.txt\"], cmd = \"cat $(SRCS) > $@\")\n\
+         genrule(name = \"c\", outs = [\"c.txt\"], cmd = \"echo c > $@\")\n",
+    )]);
+    let r = ws.resolver();
+    let cfg = BuildConfigurationKey::target("k8", "fastbuild");
+    let b = r
+        .analyze(&Label::parse_canonical("//:b").unwrap(), &cfg)
+        .unwrap();
+    let names = |v: &[Arc<ConfiguredTarget>]| -> Vec<String> {
+        v.iter().map(|c| c.label.canonical_form()).collect()
+    };
+    let first = r.reachable_targets(std::slice::from_ref(&b));
+    assert_eq!(
+        names(&first),
+        names(&r.reachable_targets(std::slice::from_ref(&b)))
+    );
+    assert!(
+        names(&first).contains(&"@@//:a".to_string())
+            || names(&first).iter().any(|n| n.ends_with("//:a"))
+    );
+    // Analysing another target changes the graph: a different root set must not reuse the answer,
+    // and the first root's answer must still be right afterwards.
+    let c = r
+        .analyze(&Label::parse_canonical("//:c").unwrap(), &cfg)
+        .unwrap();
+    let only_c = r.reachable_targets(std::slice::from_ref(&c));
+    assert!(names(&only_c).iter().all(|n| !n.ends_with("//:b")));
+    assert_eq!(
+        names(&first),
+        names(&r.reachable_targets(std::slice::from_ref(&b)))
+    );
+}

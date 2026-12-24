@@ -424,6 +424,10 @@ pub struct TargetResolver {
     defer_cycle_dedup: std::sync::atomic::AtomicBool,
     /// Analysis completion order (dependencies before dependents).
     order: Mutex<Vec<Arc<ConfiguredTarget>>>,
+    /// Bumped (after the change is visible) whenever `order`, `all_deps` or `aspects` change, so
+    /// [`reachable_targets`](Self::reachable_targets) can reuse its last answer.
+    reach_epoch: std::sync::atomic::AtomicU64,
+    reach_cache: Mutex<Option<ReachCache>>,
     /// Memoized aspect applications (see `DepResolver::aspect_cache_get`).
     aspects: Mutex<HashMap<String, Arc<ConfiguredTarget>>>,
     exec_aspects: Mutex<(Vec<zel_starlark::Value>, BTreeMap<String, String>)>,
@@ -516,6 +520,13 @@ fn transitive_visibility_groups(ct: &ConfiguredTarget) -> Vec<String> {
             .collect(),
         _ => Vec::new(),
     }
+}
+
+/// The last [`TargetResolver::reachable_targets`] answer, valid while `epoch` is current.
+struct ReachCache {
+    epoch: u64,
+    roots: Vec<(String, String)>,
+    result: Vec<Arc<ConfiguredTarget>>,
 }
 
 fn key(label: &Label, cfg: &BuildConfigurationKey) -> (String, String) {
@@ -882,6 +893,8 @@ impl TargetResolver {
             reported_cycles: Mutex::new(Default::default()),
             defer_cycle_dedup: std::sync::atomic::AtomicBool::new(false),
             order: Mutex::new(Vec::new()),
+            reach_epoch: std::sync::atomic::AtomicU64::new(0),
+            reach_cache: Mutex::new(None),
             aspects: Mutex::new(HashMap::new()),
             exec_aspects: Mutex::new((Vec::new(), BTreeMap::new())),
             active_exec_aspects: Mutex::new(Vec::new()),
@@ -1524,6 +1537,7 @@ impl TargetResolver {
             let entry = deps.entry(owner).or_default();
             if !entry.contains(&k) {
                 entry.push(k.clone());
+                self.bump_reach_epoch();
             }
         }
         if let Some(c) = self.cache.lock().unwrap().get(&k) {
@@ -1663,14 +1677,17 @@ impl TargetResolver {
             let fwd = deps.entry(k.clone()).or_default();
             if !fwd.contains(&actual_k) {
                 fwd.push(actual_k.clone());
+                self.bump_reach_epoch();
             }
             let rev = deps.entry(actual_k).or_default();
             if !rev.contains(&k) {
                 rev.push(k.clone());
+                self.bump_reach_epoch();
             }
         }
         self.cache.lock().unwrap().insert(k, ct.clone());
         self.order.lock().unwrap().push(ct.clone());
+        self.bump_reach_epoch();
         Ok(ct)
     }
 
@@ -1724,6 +1741,20 @@ impl TargetResolver {
     /// Every configured target transitively reachable from `roots`, in analysis order, plus
     /// aspect-decorated targets attached to reachable nodes.
     pub fn reachable_targets(&self, roots: &[Arc<ConfiguredTarget>]) -> Vec<Arc<ConfiguredTarget>> {
+        // A command asks for the same closure several times (analysis result, platform checks,
+        // action-graph checks) and a warm server asks again on every command, while the graph is
+        // unchanged. Re-deriving it is O(graph) with a String key per node, so keep the last answer
+        // until the graph changes.
+        let epoch = self.reach_epoch.load(std::sync::atomic::Ordering::SeqCst);
+        let root_keys: Vec<(String, String)> = roots
+            .iter()
+            .map(|r| key(&r.label, &r.configuration))
+            .collect();
+        if let Some(c) = self.reach_cache.lock().unwrap().as_ref() {
+            if c.epoch == epoch && c.roots == root_keys {
+                return c.result.clone();
+            }
+        }
         let reachable = self.reachable_keys(roots);
         let mut v: Vec<Arc<ConfiguredTarget>> = self
             .order
@@ -1738,7 +1769,20 @@ impl TargetResolver {
                 v.push(ct.clone());
             }
         }
+        // Only keep the answer if nothing changed while it was being computed.
+        if self.reach_epoch.load(std::sync::atomic::Ordering::SeqCst) == epoch {
+            *self.reach_cache.lock().unwrap() = Some(ReachCache {
+                epoch,
+                roots: root_keys,
+                result: v.clone(),
+            });
+        }
         v
+    }
+
+    fn bump_reach_epoch(&self) {
+        self.reach_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Resets per-command transient bookkeeping while preserving cached configured targets,
@@ -2008,6 +2052,7 @@ impl TargetResolver {
                 }
             }
         }
+        self.bump_reach_epoch();
     }
 
     pub fn clear_exec(&self) {
@@ -2043,6 +2088,7 @@ impl TargetResolver {
             .lock()
             .unwrap()
             .retain(|k, _| kept_keys.contains(k));
+        self.bump_reach_epoch();
     }
 
     pub fn retain_exec_only(&self) {
@@ -2084,6 +2130,7 @@ impl TargetResolver {
         self.reported_cycles.lock().unwrap().clear();
         self.warnings.lock().unwrap().clear();
         self.aspects.lock().unwrap().clear();
+        self.bump_reach_epoch();
     }
 
     pub fn update_for_command(&self, mut config: AnalysisConfig) {
@@ -3126,6 +3173,7 @@ impl DepResolver for TargetResolver {
 
     fn aspect_cache_put(&self, key: String, value: Arc<ConfiguredTarget>) {
         self.aspects.lock().unwrap().insert(key, value);
+        self.bump_reach_epoch();
     }
 
     fn push_aspect_owner(&self, label: &Label, cfg: &BuildConfigurationKey) {
