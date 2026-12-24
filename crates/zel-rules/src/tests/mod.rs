@@ -785,7 +785,7 @@ r = rule(implementation = _impl, output_to_genfiles = True)
         ),
     ]);
     let mut cfg = BuildConfigurationKey::target("k8", "fastbuild");
-    cfg.platforms = vec!["//:target".into()];
+    cfg.platforms = vec!["//:target".into()].into();
     cfg.options.insert(
         "incompatible_merge_genfiles_directory".into(),
         "false".into(),
@@ -1544,6 +1544,64 @@ use_tc = rule(implementation = _use, toolchains = ["//tc:t"])
 }
 
 #[test]
+fn toolchain_resolution_is_memoized_across_targets() {
+    let ws = Ws::new(&[
+        (
+            "tc/BUILD",
+            r#"
+load(":defs.bzl", "my_toolchain")
+toolchain_type(name = "t")
+my_toolchain(name = "impl", tool = "mytool")
+toolchain(name = "tc", toolchain_type = ":t", toolchain = ":impl")
+"#,
+        ),
+        (
+            "tc/defs.bzl",
+            r#"
+def _tc(ctx):
+    return [platform_common.ToolchainInfo(tool = ctx.attr.tool)]
+my_toolchain = rule(implementation = _tc, attrs = {"tool": attr.string()})
+
+def _use(ctx):
+    out = ctx.actions.declare_file(ctx.label.name + ".txt")
+    ctx.actions.write(out, ctx.toolchains["//tc:t"].tool)
+    return [DefaultInfo(files = depset([out]))]
+use_tc = rule(implementation = _use, toolchains = ["//tc:t"])
+"#,
+        ),
+        (
+            "BUILD",
+            r#"
+load("//tc:defs.bzl", "use_tc")
+use_tc(name = "a")
+use_tc(name = "b")
+use_tc(name = "c")
+"#,
+        ),
+    ]);
+    let mut acfg = AnalysisConfig::new();
+    acfg.registered_toolchains = vec![Label::parse_canonical("//tc:tc").unwrap()];
+    let (r, cfg) = ws.resolver_with(BuildConfigurationKey::target("k8", "fastbuild"), acfg);
+    for name in ["a", "b", "c"] {
+        let ct = r
+            .analyze(
+                &Label::parse_canonical(&format!("//:{name}")).unwrap(),
+                &cfg,
+            )
+            .unwrap();
+        let ActionKind::FileWrite { content, .. } = &ct.typed_actions[0].kind else {
+            panic!()
+        };
+        assert_eq!(content.render(), b"mytool");
+    }
+    // Targets with the same (types, exec constraints, configuration) key share one resolution:
+    // three targets cannot miss three times.
+    let (hits, misses) = r.config.toolchain_resolution_memo_stats();
+    assert!(hits >= 2, "hits={hits} misses={misses}");
+    assert!(misses < 3, "hits={hits} misses={misses}");
+}
+
+#[test]
 fn toolchain_resolution_reports_type_message_and_broken_target_settings() {
     let ws = Ws::new(&[
         (
@@ -1793,6 +1851,24 @@ fn input_files_and_environment_groups_use_null_configuration() {
     let group = ws.analyze("//:envs").unwrap();
     assert!(group.configuration.core_only);
     assert_eq!(group.configuration.mnemonic(), "fastbuild-noconfig");
+}
+
+#[test]
+fn input_files_are_analyzed_once_across_configurations() {
+    let ws = Ws::new(&[
+        ("BUILD", "filegroup(name = 'fg', srcs = ['source.txt'])\n"),
+        ("source.txt", "source"),
+    ]);
+    let r = ws.resolver();
+    let label = Label::parse_canonical("//:source.txt").unwrap();
+    let target = BuildConfigurationKey::target("k8", "fastbuild");
+    let opt = BuildConfigurationKey::target("k8", "opt");
+    let exec = target.to_exec();
+    let a = r.analyze(&label, &target).unwrap();
+    let b = r.analyze(&label, &opt).unwrap();
+    let c = r.analyze(&label, &exec).unwrap();
+    assert!(Arc::ptr_eq(&a, &b) && Arc::ptr_eq(&a, &c));
+    assert_eq!(r.analyzed_count(), 1);
 }
 
 #[test]
@@ -3562,7 +3638,7 @@ r(name = "wants_blue", cv = ":blue")
     ]);
     let run = |target: &str| {
         let mut cfg = BuildConfigurationKey::target("k8", "fastbuild");
-        cfg.platforms = vec!["//:p_red".to_string()];
+        cfg.platforms = vec!["//:p_red".to_string()].into();
         let (r, cfg) = ws.resolver_with(cfg, AnalysisConfig::new());
         let ct = r
             .analyze(&Label::parse_canonical(target).unwrap(), &cfg)
@@ -8988,7 +9064,7 @@ override_test(name = "t_override")
     //    `//:target_matching_exec` via `@bazel_tools//tools/test:default_test_toolchain`.
     let r = make_resolver();
     let mut cfg = BuildConfigurationKey::target("k8", "fastbuild");
-    cfg.platforms = vec!["//:target_matching_exec".to_string()];
+    cfg.platforms = vec!["//:target_matching_exec".to_string()].into();
     let ct = r
         .analyze(&Label::parse_canonical("//:t").unwrap(), &cfg)
         .unwrap();
@@ -9067,7 +9143,7 @@ override_test(name = "t_override")
     //    still allows building the test target by falling back to the first compatible platform.
     let r2 = make_resolver();
     let mut unmatched_cfg = BuildConfigurationKey::target("k8", "fastbuild");
-    unmatched_cfg.platforms = vec!["//:unmatched_target".to_string()];
+    unmatched_cfg.platforms = vec!["//:unmatched_target".to_string()].into();
     let ct_unmatched = r2
         .analyze(&Label::parse_canonical("//:t").unwrap(), &unmatched_cfg)
         .unwrap();
@@ -10412,3 +10488,63 @@ use_tc = rule(implementation = _use, toolchains = ["//dbgtc:tt"])
 }
 
 mod doc_extract;
+
+#[test]
+fn reachable_targets_is_cached_until_the_graph_changes() {
+    let ws = Ws::new(&[(
+        "BUILD",
+        "genrule(name = \"a\", outs = [\"a.txt\"], cmd = \"echo a > $@\")\n\
+         genrule(name = \"b\", srcs = [\":a\"], outs = [\"b.txt\"], cmd = \"cat $(SRCS) > $@\")\n\
+         genrule(name = \"c\", outs = [\"c.txt\"], cmd = \"echo c > $@\")\n",
+    )]);
+    let r = ws.resolver();
+    let cfg = BuildConfigurationKey::target("k8", "fastbuild");
+    let b = r
+        .analyze(&Label::parse_canonical("//:b").unwrap(), &cfg)
+        .unwrap();
+    let names = |v: &[Arc<ConfiguredTarget>]| -> Vec<String> {
+        v.iter().map(|c| c.label.canonical_form()).collect()
+    };
+    let first = r.reachable_targets(std::slice::from_ref(&b));
+    assert_eq!(
+        names(&first),
+        names(&r.reachable_targets(std::slice::from_ref(&b)))
+    );
+    assert!(
+        names(&first).contains(&"@@//:a".to_string())
+            || names(&first).iter().any(|n| n.ends_with("//:a"))
+    );
+    // Analysing another target changes the graph: a different root set must not reuse the answer,
+    // and the first root's answer must still be right afterwards.
+    let c = r
+        .analyze(&Label::parse_canonical("//:c").unwrap(), &cfg)
+        .unwrap();
+    let only_c = r.reachable_targets(std::slice::from_ref(&c));
+    assert!(names(&only_c).iter().all(|n| !n.ends_with("//:b")));
+    assert_eq!(
+        names(&first),
+        names(&r.reachable_targets(std::slice::from_ref(&b)))
+    );
+}
+
+#[test]
+fn reachable_targets_cache_is_dropped_by_package_invalidation() {
+    let ws = Ws::new(&[(
+        "BUILD",
+        "genrule(name = \"a\", outs = [\"a.txt\"], cmd = \"echo a > $@\")\n\
+         genrule(name = \"b\", srcs = [\":a\"], outs = [\"b.txt\"], cmd = \"cat $(SRCS) > $@\")\n",
+    )]);
+    let r = ws.resolver();
+    let cfg = BuildConfigurationKey::target("k8", "fastbuild");
+    let b = r
+        .analyze(&Label::parse_canonical("//:b").unwrap(), &cfg)
+        .unwrap();
+    let has_a =
+        |v: &[Arc<ConfiguredTarget>]| v.iter().any(|c| c.label.canonical_form().ends_with("//:a"));
+    assert!(has_a(&r.reachable_targets(std::slice::from_ref(&b))));
+    let pkgs: std::collections::HashSet<_> =
+        [zel_cmdline::PackageIdentifier::create_in_main_repo("").unwrap()].into();
+    assert!(r.invalidate_packages(&pkgs).is_some());
+    // `a` was forgotten with the package; the memoized answer for the same root must not return it.
+    assert!(!has_a(&r.reachable_targets(std::slice::from_ref(&b))));
+}

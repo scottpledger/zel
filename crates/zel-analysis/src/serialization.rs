@@ -22,16 +22,7 @@ use zel_util::serialization::{Decode, Encode, Reader, Result, SerializationError
 /// configuration's cache key (mnemonic, checksum, semantics and transition baselines). Baselines
 /// affect downstream PROJECT scope resets but not Bazel's option checksum.
 pub fn analysis_node_key(label: &Label, cfg: &BuildConfigurationKey) -> (String, String) {
-    (
-        label.canonical_form(),
-        format!(
-            "{}#{}{}#{:?}",
-            cfg.mnemonic(),
-            cfg.checksum(),
-            cfg.semantics_cache_key(),
-            cfg.flag_transition_baseline
-        ),
-    )
+    (label.canonical_form(), cfg.node_cache_key().to_string())
 }
 
 /// Makes sure the host-object codec is installed before values that may contain host handles
@@ -735,7 +726,7 @@ mod tests {
         config
             .flag_list_values
             .insert("//f:flag".into(), vec!["x".into()]);
-        config.platforms = vec!["//p:linux".into()];
+        config.platforms = vec!["//p:linux".into()].into();
         let mut ct = ConfiguredTarget::new(l.clone(), config, "cc_library".into());
         let src = artifact(&l, "pkg/a.cc");
         ct.default_info = DefaultInfo {
@@ -826,7 +817,8 @@ mod tests {
                         )
                         .unwrap(),
                     )),
-                )]),
+                )])
+                .into(),
             },
         );
         ct.is_test = true;

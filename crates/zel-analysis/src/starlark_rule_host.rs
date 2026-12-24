@@ -436,7 +436,7 @@ fn files_to_run_for(deps: Option<&Vec<Arc<ConfiguredTarget>>>, exe: &Value) -> V
     }
     Value::ProviderInstance {
         provider_name: "FilesToRunProvider".to_string(),
-        fields: BTreeMap::from([("executable".to_string(), exe.clone())]),
+        fields: BTreeMap::from([("executable".to_string(), exe.clone())]).into(),
     }
 }
 
@@ -1183,7 +1183,7 @@ fn target_attr(ct: &Arc<ConfiguredTarget>, attr: &str) -> HostResult {
             .cloned()
             .unwrap_or_else(|| Value::ProviderInstance {
                 provider_name: "OutputGroupInfo".to_string(),
-                fields: BTreeMap::new(),
+                fields: BTreeMap::new().into(),
             })),
         other => err(format!("'Target' value has no field or method '{other}'")),
     }

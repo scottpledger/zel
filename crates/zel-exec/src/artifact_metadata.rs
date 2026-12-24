@@ -23,13 +23,20 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+
+/// (generation, digests by path, tree listings by directory)
+type StoreState = (
+    u64,
+    HashMap<String, String>,
+    HashMap<String, Arc<Vec<String>>>,
+);
 
 /// Memoized digests of generated artifacts keyed by exec-root-relative path.
 #[derive(Debug, Default)]
 pub struct ArtifactMetadataStore {
     /// `(generation, digests)`; the generation advances on every `invalidate_all`.
-    digests: Mutex<(u64, HashMap<String, String>)>,
+    digests: Mutex<StoreState>,
     hits: AtomicU64,
     computes: AtomicU64,
 }
@@ -73,7 +80,35 @@ impl ArtifactMetadataStore {
         if let Ok(mut m) = self.digests.lock() {
             m.0 += 1;
             m.1.clear();
+            m.2.clear();
         }
+    }
+
+    /// Memoized sorted listing of a tree artifact's files (`expand_tree_dir_via_fs`), for the same
+    /// lifetime as the digests. Only successful listings are recorded.
+    pub fn get_or_compute_listing(
+        &self,
+        dir: &str,
+        compute: impl FnOnce() -> Result<Vec<String>, String>,
+    ) -> Result<Arc<Vec<String>>, String> {
+        let generation = match self.digests.lock() {
+            Ok(m) => {
+                if let Some(l) = m.2.get(dir) {
+                    self.hits.fetch_add(1, Ordering::Relaxed);
+                    return Ok(l.clone());
+                }
+                m.0
+            }
+            Err(_) => return compute().map(Arc::new),
+        };
+        self.computes.fetch_add(1, Ordering::Relaxed);
+        let l = Arc::new(compute()?);
+        if let Ok(mut m) = self.digests.lock() {
+            if m.0 == generation {
+                m.2.insert(dir.to_string(), l.clone());
+            }
+        }
+        Ok(l)
     }
 
     /// Number of lookups answered from the store.
@@ -120,6 +155,30 @@ mod tests {
             s.get_or_compute("a", || Some("new".into())).as_deref(),
             Some("new")
         );
+    }
+
+    #[test]
+    fn listings_are_memoized_until_invalidated() {
+        let s = ArtifactMetadataStore::new();
+        let mut n = 0;
+        for _ in 0..3 {
+            let l = s
+                .get_or_compute_listing("t", || {
+                    n += 1;
+                    Ok(vec!["a".into()])
+                })
+                .unwrap();
+            assert_eq!(*l, vec!["a".to_string()]);
+        }
+        assert_eq!(n, 1);
+        s.invalidate_all();
+        assert!(s
+            .get_or_compute_listing("t", || Err("gone".into()))
+            .is_err());
+        let l = s
+            .get_or_compute_listing("t", || Ok(vec!["b".into()]))
+            .unwrap();
+        assert_eq!(*l, vec!["b".to_string()]);
     }
 
     #[test]

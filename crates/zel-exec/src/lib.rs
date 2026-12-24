@@ -2965,9 +2965,16 @@ fn execute_action_inner(
                 executor_hostname: None,
             });
         }
-        let expanded = match original
-            .expand_command_line(&|dir| expand_tree_dir_via_fs(fs, execroot, dir, remote))
-        {
+        let expanded = match original.expand_command_line(&|dir| match (
+            opts.output_metadata.as_deref(),
+            remote,
+        ) {
+            // Every consumer of a tree artifact expands it; list it once per build.
+            (Some(store), None) => store
+                .get_or_compute_listing(dir, || expand_tree_dir_via_fs(fs, execroot, dir, None))
+                .map(|l| l.as_ref().clone()),
+            _ => expand_tree_dir_via_fs(fs, execroot, dir, remote),
+        }) {
             Ok(expanded) => expanded,
             Err(message) => {
                 for output in &outputs {

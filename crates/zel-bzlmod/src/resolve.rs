@@ -513,7 +513,13 @@ impl Ctx<'_> {
     }
 
     /// Fetches and evaluates the MODULE.bazel of `key` (non-root).
-    fn load_module(&mut self, key: &ModuleKey) -> Result<InterimModule, String> {
+    ///
+    /// `prefetched` is the registry lookup already done by [`Ctx::prefetch_horizon`], if any.
+    fn load_module(
+        &mut self,
+        key: &ModuleKey,
+        prefetched: Option<Result<RegistryLookup, String>>,
+    ) -> Result<InterimModule, String> {
         let ov = self
             .root_overrides
             .iter()
@@ -567,20 +573,32 @@ impl Ctx<'_> {
             }
             _ => self.default_registry_urls(),
         };
-        let mut hashes = FileHashes::new();
-        let mut found: Option<(String, String)> = None;
-        let mut not_found_trace: Vec<String> = Vec::new();
-        for u in &urls {
-            let reg = self.registry_for(u)?;
-            if let Some(c) = reg.get_module_file(key, &mut hashes)? {
-                found = Some((reg.url().to_string(), c));
-                break;
+        let (found, not_found_trace) = match prefetched {
+            Some(lookup) => {
+                let lookup = lookup?;
+                for (k, v) in lookup.hashes {
+                    self.hashes.insert(k, v);
+                }
+                (lookup.found, lookup.not_found_trace)
             }
-            not_found_trace.push(format!("{}: not found", reg.module_file_url(key)));
-        }
-        for (k, v) in hashes {
-            self.hashes.insert(k, v);
-        }
+            None => {
+                let mut hashes = FileHashes::new();
+                let mut found: Option<(String, String)> = None;
+                let mut not_found_trace: Vec<String> = Vec::new();
+                for u in &urls {
+                    let reg = self.registry_for(u)?;
+                    if let Some(c) = reg.get_module_file(key, &mut hashes)? {
+                        found = Some((reg.url().to_string(), c));
+                        break;
+                    }
+                    not_found_trace.push(format!("{}: not found", reg.module_file_url(key)));
+                }
+                for (k, v) in hashes {
+                    self.hashes.insert(k, v);
+                }
+                (found, not_found_trace)
+            }
+        };
         let Some((reg_url, mut content)) = found else {
             if key.version.is_empty() {
                 return Err(format!(
@@ -672,6 +690,128 @@ impl Ctx<'_> {
         }
         Ok(m)
     }
+}
+
+/// The result of looking a module file up in the registries (the I/O half of `load_module`).
+struct RegistryLookup {
+    /// `(registry url, MODULE.bazel content)` of the first registry that has the module.
+    found: Option<(String, String)>,
+    not_found_trace: Vec<String>,
+    hashes: FileHashes,
+}
+
+impl Ctx<'_> {
+    /// The registries `key` is looked up in, or `None` when it does not come from a registry.
+    fn registry_urls_for(&self, key: &ModuleKey) -> Option<Vec<String>> {
+        let ov = self
+            .root_overrides
+            .iter()
+            .find(|(n, _)| *n == key.name)
+            .map(|(_, o)| o);
+        if key.name == "bazel_tools" && ov.is_none_or(is_builtin_default_override) {
+            return None;
+        }
+        match ov {
+            Some(ModuleOverride::NonRegistry(_)) => None,
+            Some(ModuleOverride::SingleVersion { registry, .. })
+            | Some(ModuleOverride::MultipleVersion { registry, .. })
+                if !registry.is_empty() =>
+            {
+                Some(vec![registry.clone()])
+            }
+            _ => Some(self.default_registry_urls()),
+        }
+    }
+
+    /// Looks up the module files of a whole discovery horizon concurrently, as Bazel does by
+    /// requesting every `ModuleFileValue` of the horizon in one `getValuesAndExceptions` call.
+    ///
+    /// Only the registry round trips overlap (bounded by `--http_max_parallel_downloads`); the
+    /// results are consumed in horizon order by `load_module`, so the graph, the lockfile hashes
+    /// and the first reported error do not depend on which request finishes first. Keys that
+    /// need anything but a registry lookup are left to the sequential path.
+    fn prefetch_horizon(
+        &mut self,
+        keys: &[ModuleKey],
+    ) -> HashMap<ModuleKey, Result<RegistryLookup, String>> {
+        let mut jobs: Vec<(&ModuleKey, Vec<usize>)> = Vec::new();
+        for key in keys {
+            let Some(urls) = self.registry_urls_for(key) else {
+                continue;
+            };
+            let mut idx = Vec::with_capacity(urls.len());
+            for u in &urls {
+                // A registry that cannot be created is reported by the sequential path, at the
+                // point where the lookup would have reached it.
+                if self.registry_for(u).is_err() {
+                    break;
+                }
+                idx.push(self.local_registries[u]);
+            }
+            if idx.len() == urls.len() {
+                jobs.push((key, idx));
+            }
+        }
+        let workers = self
+            .opts
+            .download_tuning
+            .http_max_parallel_downloads
+            .max(1)
+            .min(jobs.len());
+        if workers < 2 {
+            return HashMap::new();
+        }
+        let registries = &self.registries;
+        let auth = crate::registry::current_auth_context();
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let results: std::sync::Mutex<Vec<Option<Result<RegistryLookup, String>>>> =
+            std::sync::Mutex::new((0..jobs.len()).map(|_| None).collect());
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                scope.spawn(|| {
+                    let _auth = crate::registry::install_auth_context(auth.clone());
+                    loop {
+                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some((key, idx)) = jobs.get(i) else {
+                            break;
+                        };
+                        let r = lookup_in_registries(registries, idx, key);
+                        results.lock().unwrap()[i] = Some(r);
+                    }
+                });
+            }
+        });
+        let results = results.into_inner().unwrap();
+        jobs.iter()
+            .zip(results)
+            .filter_map(|((key, _), r)| r.map(|r| ((*key).clone(), r)))
+            .collect()
+    }
+}
+
+fn lookup_in_registries(
+    registries: &[Registry],
+    idx: &[usize],
+    key: &ModuleKey,
+) -> Result<RegistryLookup, String> {
+    let mut hashes = FileHashes::new();
+    let mut not_found_trace = Vec::new();
+    for &i in idx {
+        let reg = &registries[i];
+        if let Some(c) = reg.get_module_file(key, &mut hashes)? {
+            return Ok(RegistryLookup {
+                found: Some((reg.url().to_string(), c)),
+                not_found_trace,
+                hashes,
+            });
+        }
+        not_found_trace.push(format!("{}: not found", reg.module_file_url(key)));
+    }
+    Ok(RegistryLookup {
+        found: None,
+        not_found_trace,
+        hashes,
+    })
 }
 
 /// Collapses `.` and `..` path components without touching the file system.
@@ -957,8 +1097,9 @@ fn discover(ctx: &mut Ctx, root: &InterimModule) -> Result<Discovered, ResolveEr
                     next.push(dk.clone());
                 }
             }
+            let mut prefetched = ctx.prefetch_horizon(&next);
             for dk in &next {
-                let m = ctx.load_module(dk).map_err(|e| {
+                let m = ctx.load_module(dk, prefetched.remove(dk)).map_err(|e| {
                     // Discovery.maybeReportDependencyChain only adds the chain for BAD_MODULE /
                     // MODULE_NOT_FOUND; registry access (I/O) errors and override fetch errors are reported as-is.
                     if e.starts_with("Error accessing registry")
@@ -2259,6 +2400,57 @@ mod tests {
             &format!("module(name='{name}', version='{ver}')\n{body}"),
             r#"{"type":"local_path","path":"/nonexistent"}"#,
         );
+    }
+
+    /// Modules of one horizon are looked up concurrently, but the first failing module in horizon
+    /// order is the one reported, whichever lookup finishes first.
+    #[test]
+    fn parallel_horizon_reports_first_error_in_horizon_order() {
+        let (r, url) = reg("par_err");
+        add(&r, "a", "1.0", "");
+        add(&r, "c", "1.0", "");
+        let ws = tmpdir("ws_par_err");
+        write(&ws, "MODULE.bazel", "module(name='root')\nbazel_dep(name='a', version='1.0')\nbazel_dep(name='missing_b', version='1.0')\nbazel_dep(name='c', version='1.0')\nbazel_dep(name='missing_d', version='1.0')\n");
+        let mut msgs = Vec::new();
+        for n in [1usize, 2, 8] {
+            let mut o = opts(&ws, &url);
+            o.check_direct_dependencies = CheckMode::Off;
+            o.download_tuning.http_max_parallel_downloads = n;
+            let e = resolve(&o).map(|_| ()).expect_err("must fail");
+            assert!(
+                e.message.contains("missing_b@1.0 not found"),
+                "{}",
+                e.message
+            );
+            assert!(!e.message.contains("missing_d"), "{}", e.message);
+            msgs.push(e.message);
+        }
+        assert!(msgs.iter().all(|m| *m == msgs[0]));
+    }
+
+    #[test]
+    fn parallel_horizon_resolution_matches_sequential() {
+        let (r, url) = reg("par_ok");
+        for n in ["a", "b", "c", "d", "e"] {
+            add(&r, n, "1.0", "bazel_dep(name='leaf', version='1.0')");
+        }
+        add(&r, "leaf", "1.0", "");
+        let ws = tmpdir("ws_par_ok");
+        write(&ws, "MODULE.bazel", "module(name='root')\nbazel_dep(name='e', version='1.0')\nbazel_dep(name='a', version='1.0')\nbazel_dep(name='d', version='1.0')\nbazel_dep(name='b', version='1.0')\nbazel_dep(name='c', version='1.0')\n");
+        let run = |n: usize| {
+            let mut o = opts(&ws, &url);
+            o.check_direct_dependencies = CheckMode::Off;
+            o.download_tuning.http_max_parallel_downloads = n;
+            let res = resolve(&o).unwrap_or_else(|e| panic!("{e}"));
+            let keys: Vec<String> = res.dep_graph.keys.iter().map(ToString::to_string).collect();
+            (keys, res.registry_file_hashes)
+        };
+        let (seq_keys, seq_hashes) = run(1);
+        for _ in 0..5 {
+            let (k, h) = run(8);
+            assert_eq!(k, seq_keys);
+            assert_eq!(h, seq_hashes);
+        }
     }
 
     #[test]

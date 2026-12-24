@@ -1999,3 +1999,86 @@ fn derived_input_digest_is_computed_once_per_build() {
     assert!(!run(&consumers[0], &w, &cache, &opts).cache_hit);
     assert_eq!(std::fs::read_to_string(bin.join("a")).unwrap(), "two\n");
 }
+
+#[test]
+fn tree_listing_is_refreshed_after_an_action_changes_the_tree() {
+    let w = ws("tree-listing-memo");
+    let er = std::path::Path::new(w.execroot.path_string());
+    std::fs::create_dir_all(er.join("bazel-out/k8-fastbuild/bin/pkg")).unwrap();
+    let mut tree = out("bazel-out/k8-fastbuild/bin/pkg/tree");
+    tree.is_tree_artifact = true;
+    let producer = |files: &str| {
+        spawn(
+            "Gen",
+            &format!(
+                "mkdir -p bazel-out/k8-fastbuild/bin/pkg/tree && cd bazel-out/k8-fastbuild/bin/pkg/tree && touch {files}"
+            ),
+            vec![],
+            vec![tree.clone()],
+            &[("local", "1")],
+        )
+    };
+    let consumer = |name: &str| {
+        let mut action = Action::new(
+            Label::parse_canonical("//pkg:t").unwrap(),
+            "TreeConsumer",
+            ActionKind::Spawn {
+                executable: "/bin/sh".into(),
+                arguments: vec![
+                    CommandLineArgs {
+                        args: vec![
+                            "-c".into(),
+                            format!("echo \"$@\" > bazel-out/k8-fastbuild/bin/pkg/{name}"),
+                            "sh".into(),
+                        ],
+                        param_file: None,
+                        deferred: None,
+                    },
+                    CommandLineArgs {
+                        args: vec![format!(
+                            "{}\u{1}\u{1}{}",
+                            zel_analysis::args::TREE_MARKER,
+                            tree.exec_path
+                        )],
+                        param_file: None,
+                        deferred: None,
+                    },
+                ],
+                shell_command: None,
+            },
+        );
+        action.inputs.push(tree.clone());
+        action
+            .outputs
+            .push(out(&format!("bazel-out/k8-fastbuild/bin/pkg/{name}")));
+        action
+    };
+    let cache = CompactPersistentActionCache::new();
+    let opts = ExecOptions {
+        output_metadata: Some(Arc::new(artifact_metadata::ArtifactMetadataStore::new())),
+        ..Default::default()
+    };
+    let run_consumer = |name: &str| {
+        for a in consumer(name).lower() {
+            let r = run(&a, &w, &cache, &opts);
+            assert!(r.failure.is_none(), "{:?}", r.failure);
+        }
+        std::fs::read_to_string(er.join(format!("bazel-out/k8-fastbuild/bin/pkg/{name}"))).unwrap()
+    };
+    assert!(run(&producer("a.txt"), &w, &cache, &opts).failure.is_none());
+    let first = run_consumer("out1");
+    assert!(
+        first.contains("a.txt") && !first.contains("b.txt"),
+        "{first}"
+    );
+    // A later action rewrites the tree; a consumer analysed afterwards must see the new listing,
+    // not the one memoized for the first consumer.
+    assert!(run(&producer("a.txt b.txt"), &w, &cache, &opts)
+        .failure
+        .is_none());
+    let second = run_consumer("out2");
+    assert!(
+        second.contains("a.txt") && second.contains("b.txt"),
+        "{second}"
+    );
+}
