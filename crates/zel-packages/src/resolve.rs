@@ -1369,6 +1369,12 @@ impl PatternResolver {
     }
 }
 
+/// Whether `path` is `dir` or below it, on whole path segments.
+fn starts_with_dir(path: &str, dir: &str) -> bool {
+    let dir = dir.trim_end_matches('/');
+    path == dir || path.strip_prefix(dir).is_some_and(|r| r.starts_with('/'))
+}
+
 #[cfg(test)]
 mod path_prefix_error_tests {
     use super::*;
@@ -1385,10 +1391,4 @@ mod path_prefix_error_tests {
         );
         assert_eq!(path_fragment("").unwrap().path_string(), "");
     }
-}
-
-/// Whether `path` is `dir` or below it, on whole path segments.
-fn starts_with_dir(path: &str, dir: &str) -> bool {
-    let dir = dir.trim_end_matches('/');
-    path == dir || path.strip_prefix(dir).is_some_and(|r| r.starts_with('/'))
 }
