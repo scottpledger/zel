@@ -1490,6 +1490,7 @@ impl ServerRuntime {
                 .collect();
             h.begin(&labels);
         }
+        let analysis_timing_start = std::time::Instant::now();
         for label in &root_labels {
             if let Ok(pkg) = loader.load_package(label.package_identifier()) {
                 if pkg.contains_errors && parsed.keep_going {
@@ -1966,6 +1967,13 @@ impl ServerRuntime {
                     }
                 }
             }
+        }
+        if zel_util::phase_timing::enabled() {
+            let stats = zel_util::phase_timing::take();
+            writeln_bytes(
+                stderr,
+                zel_util::phase_timing::render(&stats, analysis_timing_start.elapsed()).trim_end(),
+            );
         }
         let decorated: Vec<Arc<ConfiguredTarget>> = out_roots.iter().flatten().cloned().collect();
         let reachable = resolver.reachable_targets(&decorated);
