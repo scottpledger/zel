@@ -1649,6 +1649,7 @@ name = "zel-packages"
 version = "0.0.1"
 dependencies = [
  "criterion",
+ "libc",
  "thiserror",
  "zel-bazel-tools",
  "zel-builtins",

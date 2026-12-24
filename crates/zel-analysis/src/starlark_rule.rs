@@ -82,6 +82,11 @@ pub trait DepResolver: Send + Sync {
         Ok(())
     }
 
+    /// Memo of Starlark transition results (`StarlarkTransitionCache`), if the resolver keeps one.
+    fn transition_cache(&self) -> Option<&crate::transition::TransitionCache> {
+        None
+    }
+
     /// The package loader behind this resolver (`genquery` evaluates its query against it).
     fn package_loader(&self) -> Option<Arc<zel_packages::PackageLoader>> {
         None
@@ -636,6 +641,21 @@ impl CtxState {
         Artifact::derived_in_root_with_layout(
             &cfg.mnemonic(),
             ArtifactRoot::Bin,
+            rel,
+            self.label.clone(),
+            self.inputs.sibling_repository_layout,
+        )
+    }
+    /// An artifact at an exact root-relative path (`getShareableArtifact`): no `external/<repo>/`
+    /// prefix is added, so the caller's path is what appears below the bin directory.
+    fn shareable(&self, cfg: Option<&BuildConfigurationKey>, rel: PathFragment) -> Artifact {
+        Artifact::derived_in_root_unprefixed(
+            &cfg.unwrap_or(&self.cfg).mnemonic(),
+            if cfg.is_some() {
+                ArtifactRoot::Bin
+            } else {
+                self.root()
+            },
             rel,
             self.label.clone(),
             self.inputs.sibling_repository_layout,

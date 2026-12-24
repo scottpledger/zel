@@ -1965,6 +1965,37 @@ impl Artifact {
         }
     }
 
+    /// Like [`Artifact::derived_in_root_with_layout`], but `root_relative_path` is taken as is: no
+    /// `external/<repo>/` prefix is added for an external owner. This is
+    /// `ActionConstructionContext.getShareableArtifact(rootRelativePath, root)`, whose callers
+    /// (virtual includes, solib symlinks, ...) pass a path that is already root-relative.
+    pub fn derived_in_root_unprefixed(
+        config_mnemonic: &str,
+        root: ArtifactRoot,
+        root_relative_path: PathFragment,
+        owner_label: Label,
+        sibling_repository_layout: bool,
+    ) -> Self {
+        let repo = owner_label.package_identifier().repository();
+        let bin_dir =
+            Self::output_dir_for_repo(config_mnemonic, repo, sibling_repository_layout, root);
+        let exec_path = if root_relative_path.is_empty() {
+            PathFragment::create(&bin_dir)
+        } else {
+            PathFragment::create(&format!("{bin_dir}/{root_relative_path}"))
+        };
+        Self {
+            is_source: false,
+            is_tree_artifact: false,
+            root,
+            is_unresolved_symlink: false,
+            is_constant_metadata: false,
+            exec_path,
+            root_relative_path,
+            owner_label,
+        }
+    }
+
     pub fn derived(
         config_mnemonic: &str,
         root_relative_path: PathFragment,
@@ -3022,6 +3053,9 @@ pub struct ConfiguredTarget {
     pub test_exec_group: Option<String>,
     /// Execution platform resolved for `test_exec_group` on a test target.
     pub test_execution_platform: Option<String>,
+    /// The target's and execution platform's `exec_properties` for the test exec group
+    /// (`TestTargetProperties.getExecProperties`), applied to the test spawn.
+    pub test_exec_properties: BTreeMap<String, String>,
     /// Resolved default execution platform label of this target (`ToolchainContext.executionPlatform`).
     pub exec_platform: Option<String>,
     /// Resolved named `exec_group` execution platform labels of this target.
@@ -3119,6 +3153,7 @@ impl ConfiguredTarget {
             incompatible: None,
             test_exec_group: None,
             test_execution_platform: None,
+            test_exec_properties: BTreeMap::new(),
             exec_platform: None,
             exec_group_platforms: BTreeMap::new(),
             toolchains: BTreeMap::new(),
