@@ -63,7 +63,8 @@ impl<'a> Opts<'a> {
 
     fn raw(&self, k: &str) -> Option<String> {
         if let Some(v) = self.cfg.options.get(k) {
-            return Some(v.clone());
+            // A transition reset the option to null.
+            return (v != crate::NULL_VALUE).then(|| v.clone());
         }
         if let Some(n) = self.cfg.native.get(k) {
             return match &n.value {

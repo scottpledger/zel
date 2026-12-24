@@ -956,7 +956,7 @@ impl BuildObserver {
                 o
             }
             Err(e) => {
-                setup_errors.push(e);
+                setup_errors.push(e.to_string());
                 UiOptions::default()
             }
         };
