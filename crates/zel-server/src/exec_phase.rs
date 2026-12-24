@@ -3242,7 +3242,7 @@ fn display_label(label: &str, mapping: &zel_cmdline::RepositoryMapping) -> Strin
 /// A derived artifact at an arbitrary exec path (the `_coverage` tree is not under a configuration
 /// output directory).
 fn coverage_artifact(exec_path: &str, owner: &zel_cmdline::Label) -> Artifact {
-    Artifact {
+    Artifact::from(zel_analysis::ArtifactData {
         is_source: false,
         is_tree_artifact: false,
         root: zel_analysis::ArtifactRoot::Bin,
@@ -3251,7 +3251,7 @@ fn coverage_artifact(exec_path: &str, owner: &zel_cmdline::Label) -> Artifact {
         exec_path: PathFragment::create(exec_path),
         root_relative_path: PathFragment::create(exec_path),
         owner_label: owner.clone(),
-    }
+    })
 }
 
 /// Exec path of a test's `InstrumentedFileManifestAction` output
