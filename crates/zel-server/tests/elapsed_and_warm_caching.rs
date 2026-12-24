@@ -488,7 +488,8 @@ emit(name = "app", src = "@local_data//:val.txt", tag = "t1")
         "warm build with unchanged inputs must reuse TargetResolver analysis cache"
     );
 
-    // 3. Edit BUILD -> must invalidate analysis cache (even within racy window), keep Bzlmod cache
+    // 3. Edit BUILD -> must re-analyze that package (even within racy window) and keep the Bzlmod
+    //    cache; only the package and its dependents are forgotten, the resolver is kept (#825).
     w.write(
         "BUILD",
         r#"
@@ -501,8 +502,8 @@ emit(name = "app", src = "@local_data//:val.txt", tag = "t2")
     assert_eq!(code, 0, "{err}");
     let r3 = w.rt.last_resolver.lock().unwrap().clone().unwrap();
     assert!(
-        !Arc::ptr_eq(&r2, &r3),
-        "editing BUILD must invalidate cached TargetResolver"
+        Arc::ptr_eq(&r2, &r3),
+        "editing BUILD must only dirty the edited package, not drop the TargetResolver"
     );
     assert_eq!(
         line_count(&fetch_log),
@@ -2092,4 +2093,62 @@ emit(name = "app", src = "@scan//:names.txt")
         1,
         "first warm build must not re-fetch a repo whose DIRENTS input is the workspace root"
     );
+}
+
+/// #825: editing one package's `BUILD` file forgets only that package and its dependents; the
+/// resolver and the analysis of unrelated packages are kept.
+#[test]
+fn editing_a_build_file_reanalyzes_only_dependent_targets() {
+    let w = Ws::new("build-edit-partial");
+    w.write(
+        "p1/BUILD",
+        r#"genrule(name = "a", visibility = ["//visibility:public"], outs = ["a.txt"], cmd = "echo one > $@")
+"#,
+    );
+    w.write(
+        "p2/BUILD",
+        r#"genrule(name = "b", srcs = ["//p1:a"], outs = ["b.txt"], cmd = "cat $(SRCS) > $@")
+genrule(name = "c", outs = ["c.txt"], cmd = "echo c > $@")
+"#,
+    );
+    let read_out = |rel: &str| std::fs::read_to_string(w.bin_dir().join(rel)).unwrap();
+
+    let (code, _, err) = w.run(&["build", "//p2:b", "//p2:c"]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(read_out("p2/b.txt").trim(), "one");
+    let r1 = w.rt.last_resolver.lock().unwrap().clone().unwrap();
+    let analyzed_before = r1.analyzed_count();
+
+    // Changing p1's action re-analyzes //p1:a and its dependent //p2:b, but keeps the resolver.
+    w.write(
+        "p1/BUILD",
+        r#"genrule(name = "a", visibility = ["//visibility:public"], outs = ["a.txt"], cmd = "echo two > $@")
+"#,
+    );
+    let (code, _, err) = w.run(&["build", "//p2:b", "//p2:c"]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(
+        read_out("p2/b.txt").trim(),
+        "two",
+        "dependent must see the edit"
+    );
+    let r2 = w.rt.last_resolver.lock().unwrap().clone().unwrap();
+    assert!(
+        Arc::ptr_eq(&r1, &r2),
+        "a BUILD-only edit must keep the resolver"
+    );
+    assert_eq!(r2.analyzed_count(), analyzed_before);
+
+    // Editing a package nothing else depends on leaves //p1 alone.
+    w.write(
+        "p2/BUILD",
+        r#"genrule(name = "b", srcs = ["//p1:a"], outs = ["b.txt"], cmd = "cat $(SRCS) > $@")
+genrule(name = "c", outs = ["c.txt"], cmd = "echo c2 > $@")
+"#,
+    );
+    let (code, _, err) = w.run(&["build", "//p2:b", "//p2:c"]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(read_out("p2/c.txt").trim(), "c2");
+    let r3 = w.rt.last_resolver.lock().unwrap().clone().unwrap();
+    assert!(Arc::ptr_eq(&r1, &r3));
 }

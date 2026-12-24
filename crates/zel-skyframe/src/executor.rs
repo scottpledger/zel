@@ -50,6 +50,12 @@ pub struct SyncReport {
     /// Why `sync_and_detect_changes` reported a change (diagnostics for #825): the first few
     /// keys whose re-evaluated value actually differed, or a description of the broader cause.
     pub change_causes: Vec<String>,
+    /// Every key whose re-evaluated value actually differed, when `sync_and_detect_changes` could
+    /// enumerate them all (`changed_keys_complete`); empty otherwise.
+    pub changed_keys: Vec<SkyKey>,
+    /// `changed_keys` is the exact set of changes: no state reset, no loading-option change, no
+    /// "everything modified" and no evaluation failure.
+    pub changed_keys_complete: bool,
 }
 
 pub struct SkyframeExecutor {
@@ -392,6 +398,8 @@ impl SkyframeExecutor {
                                 .change_causes
                                 .push(format!("... and {} more changed keys", changed.len() - 5));
                         }
+                        report.changed_keys = changed.iter().map(|k| (*k).clone()).collect();
+                        report.changed_keys_complete = true;
                         !changed.is_empty()
                     }
                 }

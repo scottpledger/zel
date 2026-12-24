@@ -335,6 +335,8 @@ pub struct ServerRuntime {
     /// Why `invalidate_analysis_cache`/`bump_state_generation` ran since the last resolver reuse
     /// decision, reported by `ZEL_EXPLAIN_ANALYSIS_REUSE` (#825).
     pub(crate) analysis_invalidation_reasons: Mutex<Vec<String>>,
+    /// Per-package invalidations applied to the kept resolver since the last reuse report.
+    pub(crate) analysis_partial_invalidations: Mutex<Vec<String>>,
     /// The previous analysis' top-level `BuildOptions` (`SkyframeBuildView.originalConfigurationOptions`)
     /// and whether it asked to discard the analysis cache (`skyframeAnalysisWasDiscarded`).
     pub last_build_options: Mutex<Option<analysis_phase::AnalysisCacheState>>,
@@ -661,6 +663,7 @@ impl ServerRuntime {
             state_generation: std::sync::atomic::AtomicU64::new(1),
             last_resolver_gen: std::sync::atomic::AtomicU64::new(0),
             analysis_invalidation_reasons: Mutex::new(Vec::new()),
+            analysis_partial_invalidations: Mutex::new(Vec::new()),
             last_build_options: Mutex::new(None),
             focus_state: Mutex::new(introspection::FocusState::default()),
             thread_dumper: introspection::ThreadDumper::new(),
@@ -723,6 +726,10 @@ impl ServerRuntime {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push(reason.into());
+        self.analysis_partial_invalidations
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
     }
 
     /// `--experimental_skylark_debug`: opens the Starlark debug server (once per server process),

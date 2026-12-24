@@ -518,6 +518,9 @@ fn transitive_visibility_groups(ct: &ConfiguredTarget) -> Vec<String> {
     }
 }
 
+mod invalidation;
+pub use invalidation::PackageInvalidation;
+
 fn key(label: &Label, cfg: &BuildConfigurationKey) -> (String, String) {
     zel_analysis::serialization::analysis_node_key(label, cfg)
 }
