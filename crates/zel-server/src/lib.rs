@@ -3628,7 +3628,11 @@ impl ServerRuntime {
                     zel_util::phase_timing::render_titled(
                         "ZEL_EXECUTION_TIMING",
                         &stats,
-                        exec_timing_start.elapsed(),
+                        // Execution overlaps analysis under Skymeld, so the header wall is the
+                        // time with an action running, not the time since analysis ended.
+                        stats
+                            .get("exec.action")
+                            .map_or_else(|| exec_timing_start.elapsed(), |a| a.wall),
                     )
                     .as_bytes(),
                 );

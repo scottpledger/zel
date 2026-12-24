@@ -100,8 +100,10 @@ pub fn span(name: &'static str) -> Span {
         return Span { name, start: None };
     }
     OPEN.with(|o| o.borrow_mut().push(Duration::ZERO));
-    let now = Instant::now();
+    // The clock is read under the lock, in the same critical section that updates the busy
+    // interval, so concurrent entries and exits cannot double count an interval.
     let mut t = totals();
+    let now = Instant::now();
     let e = t.entry(name).or_default();
     if e.active == 0 {
         e.busy_since = Some(now);
@@ -117,7 +119,9 @@ pub fn span(name: &'static str) -> Span {
 impl Drop for Span {
     fn drop(&mut self) {
         let Some(start) = self.start else { return };
-        let inclusive = start.elapsed();
+        let mut t = totals();
+        let now = Instant::now();
+        let inclusive = now.saturating_duration_since(start);
         let children = OPEN.with(|o| {
             let mut o = o.borrow_mut();
             let children = o.pop().unwrap_or_default();
@@ -126,7 +130,6 @@ impl Drop for Span {
             }
             children
         });
-        let mut t = totals();
         let e = t.entry(self.name).or_default();
         e.stats.count += 1;
         e.stats.inclusive += inclusive;
@@ -135,7 +138,7 @@ impl Drop for Span {
         e.active = e.active.saturating_sub(1);
         if e.active == 0 {
             if let Some(since) = e.busy_since.take() {
-                e.stats.wall += since.elapsed();
+                e.stats.wall += now.saturating_duration_since(since);
             }
         }
     }
@@ -232,8 +235,18 @@ pub fn render_titled(
 mod tests {
     use super::*;
 
+    /// The span totals and the enabled flag are process-wide: tests take turns.
+    static SERIAL: Mutex<()> = Mutex::new(());
+
+    fn serial() -> std::sync::MutexGuard<'static, ()> {
+        SERIAL
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     #[test]
     fn self_time_excludes_nested_spans() {
+        let _serial = serial();
         set_enabled(true);
         let _ = take();
         {
@@ -254,6 +267,7 @@ mod tests {
 
     #[test]
     fn wall_time_counts_overlapping_threads_once() {
+        let _serial = serial();
         set_enabled(true);
         let _ = take();
         std::thread::scope(|s| {
@@ -273,6 +287,7 @@ mod tests {
 
     #[test]
     fn analysis_and_execution_spans_are_taken_separately() {
+        let _serial = serial();
         set_enabled(true);
         let _ = take();
         drop(span("analyze_t"));
