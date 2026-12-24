@@ -28,9 +28,25 @@ use std::sync::{Arc, Mutex};
 /// (generation, digests by path, tree listings by directory)
 type StoreState = (
     u64,
-    HashMap<String, String>,
-    HashMap<String, Arc<Vec<String>>>,
+    HashMap<String, Entry<String>>,
+    HashMap<String, Entry<Arc<Vec<String>>>>,
 );
+
+/// A memoized value and the absolute paths whose contents it was derived from (the artifact, each
+/// symlink target resolved on the way, ...). `None` means "unknown": dropped by any invalidation.
+#[derive(Debug, Clone)]
+struct Entry<T> {
+    value: T,
+    deps: Option<Vec<String>>,
+}
+
+/// Whether `a` and `b` are the same path or one contains the other (component-wise).
+fn paths_related(a: &str, b: &str) -> bool {
+    let (short, long) = if a.len() <= b.len() { (a, b) } else { (b, a) };
+    long == short
+        || (long.starts_with(short)
+            && (short.ends_with('/') || long.as_bytes().get(short.len()) == Some(&b'/')))
+}
 
 /// Memoized digests of generated artifacts keyed by exec-root-relative path.
 #[derive(Debug, Default)]
@@ -53,21 +69,38 @@ impl ArtifactMetadataStore {
         rel: &str,
         compute: impl FnOnce() -> Option<String>,
     ) -> Option<String> {
+        self.get_or_compute_with_deps(rel, || compute().map(|d| (d, None)))
+    }
+
+    /// Like [`get_or_compute`](Self::get_or_compute), but the computation also reports the absolute
+    /// paths its result depends on, so [`invalidate_outputs`](Self::invalidate_outputs) can keep the
+    /// entry when an action writes elsewhere.
+    pub fn get_or_compute_with_deps(
+        &self,
+        rel: &str,
+        compute: impl FnOnce() -> Option<(String, Option<Vec<String>>)>,
+    ) -> Option<String> {
         let generation = match self.digests.lock() {
             Ok(m) => {
                 if let Some(d) = m.1.get(rel) {
                     self.hits.fetch_add(1, Ordering::Relaxed);
-                    return Some(d.clone());
+                    return Some(d.value.clone());
                 }
                 m.0
             }
-            Err(_) => return compute(),
+            Err(_) => return compute().map(|(d, _)| d),
         };
         self.computes.fetch_add(1, Ordering::Relaxed);
-        let d = compute()?;
+        let (d, deps) = compute()?;
         if let Ok(mut m) = self.digests.lock() {
             if m.0 == generation {
-                m.1.insert(rel.to_string(), d.clone());
+                m.1.insert(
+                    rel.to_string(),
+                    Entry {
+                        value: d.clone(),
+                        deps,
+                    },
+                );
             }
         }
         Some(d)
@@ -84,6 +117,25 @@ impl ArtifactMetadataStore {
         }
     }
 
+    /// Forgets the entries that may be affected by an action rewriting `outputs` (absolute paths):
+    /// those with unknown dependencies and those depending on a path that contains, or lies inside,
+    /// one of the outputs. Like Bazel, which only records new metadata for an action's declared
+    /// outputs, other paths are assumed unchanged. A value being computed concurrently is discarded
+    /// (the generation advances).
+    pub fn invalidate_outputs(&self, outputs: &[String]) {
+        if let Ok(mut m) = self.digests.lock() {
+            m.0 += 1;
+            let affected = |deps: &Option<Vec<String>>| match deps {
+                None => true,
+                Some(d) => d
+                    .iter()
+                    .any(|p| outputs.iter().any(|o| paths_related(p, o))),
+            };
+            m.1.retain(|_, e| !affected(&e.deps));
+            m.2.retain(|_, e| !affected(&e.deps));
+        }
+    }
+
     /// Memoized sorted listing of a tree artifact's files (`expand_tree_dir_via_fs`), for the same
     /// lifetime as the digests. Only successful listings are recorded.
     pub fn get_or_compute_listing(
@@ -91,21 +143,38 @@ impl ArtifactMetadataStore {
         dir: &str,
         compute: impl FnOnce() -> Result<Vec<String>, String>,
     ) -> Result<Arc<Vec<String>>, String> {
+        self.get_or_compute_listing_with_deps(dir, || compute().map(|l| (l, None)))
+    }
+
+    /// [`get_or_compute_listing`](Self::get_or_compute_listing) with dependency paths (see
+    /// [`get_or_compute_with_deps`](Self::get_or_compute_with_deps)).
+    pub fn get_or_compute_listing_with_deps(
+        &self,
+        dir: &str,
+        compute: impl FnOnce() -> Result<(Vec<String>, Option<Vec<String>>), String>,
+    ) -> Result<Arc<Vec<String>>, String> {
         let generation = match self.digests.lock() {
             Ok(m) => {
                 if let Some(l) = m.2.get(dir) {
                     self.hits.fetch_add(1, Ordering::Relaxed);
-                    return Ok(l.clone());
+                    return Ok(l.value.clone());
                 }
                 m.0
             }
-            Err(_) => return compute().map(Arc::new),
+            Err(_) => return compute().map(|(l, _)| Arc::new(l)),
         };
         self.computes.fetch_add(1, Ordering::Relaxed);
-        let l = Arc::new(compute()?);
+        let (l, deps) = compute()?;
+        let l = Arc::new(l);
         if let Ok(mut m) = self.digests.lock() {
             if m.0 == generation {
-                m.2.insert(dir.to_string(), l.clone());
+                m.2.insert(
+                    dir.to_string(),
+                    Entry {
+                        value: l.clone(),
+                        deps,
+                    },
+                );
             }
         }
         Ok(l)
@@ -125,6 +194,42 @@ impl ArtifactMetadataStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn invalidate_outputs_drops_only_overlapping_dependencies() {
+        let s = ArtifactMetadataStore::new();
+        let put = |rel: &str, deps: Option<Vec<&str>>| {
+            s.get_or_compute_with_deps(rel, || {
+                Some((
+                    "d".to_string(),
+                    deps.map(|d| d.into_iter().map(str::to_string).collect()),
+                ))
+            });
+        };
+        put("tree", Some(vec!["/er/out/tree", "/er/out/real"]));
+        put("far", Some(vec!["/er/out/far"]));
+        put("unknown", None);
+        put("sibling", Some(vec!["/er/out/tree2"]));
+        s.invalidate_outputs(&["/er/out/real/child".to_string()]);
+        let computed = |rel: &str| {
+            let mut ran = false;
+            s.get_or_compute_with_deps(rel, || {
+                ran = true;
+                Some(("d".into(), Some(vec![])))
+            });
+            ran
+        };
+        assert!(computed("tree"), "an output inside a dependency");
+        assert!(
+            computed("unknown"),
+            "unknown dependencies are always dropped"
+        );
+        assert!(!computed("far"));
+        assert!(!computed("sibling"), "`tree2` is not inside `tree`");
+        // An output containing a dependency also invalidates it.
+        s.invalidate_outputs(&["/er/out".to_string()]);
+        assert!(computed("far"));
+    }
 
     #[test]
     fn computes_once_until_invalidated() {

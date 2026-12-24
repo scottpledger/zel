@@ -1644,6 +1644,33 @@ fn delete_path_recursive(fs: &dyn FileSystem, path: &PathFragment) {
     let _ = fs.delete(path);
 }
 
+thread_local! {
+    /// Paths read by the digest or listing currently being computed for the per-build
+    /// [`artifact_metadata::ArtifactMetadataStore`] (see [`record_dep`]).
+    static DIGEST_DEPS: std::cell::RefCell<Option<Vec<String>>> = const { std::cell::RefCell::new(None) };
+}
+
+fn record_dep(path: &PathFragment) {
+    DIGEST_DEPS.with(|d| {
+        if let Some(v) = d.borrow_mut().as_mut() {
+            v.push(path.path_string().to_string());
+        }
+    });
+}
+
+/// Runs `f` collecting every path it records through [`record_dep`] (nested calls share the
+/// outermost collection).
+fn with_recorded_deps<T>(f: impl FnOnce() -> T) -> (T, Option<Vec<String>>) {
+    let outer = DIGEST_DEPS.with(|d| d.borrow().is_some());
+    if outer {
+        return (f(), None);
+    }
+    DIGEST_DEPS.with(|d| *d.borrow_mut() = Some(Vec::new()));
+    let r = f();
+    let deps = DIGEST_DEPS.with(|d| d.borrow_mut().take());
+    (r, deps)
+}
+
 /// Resolves all symbolic links along `path`, returning `io::ErrorKind::InvalidData` (`ELOOP`) if
 /// more than 40 symlink indirections are encountered (`Path.resolveSymbolicLinks`).
 fn resolve_symlink_path(fs: &dyn FileSystem, path: &PathFragment) -> io::Result<PathFragment> {
@@ -1668,6 +1695,8 @@ fn resolve_symlink_path(fs: &dyn FileSystem, path: &PathFragment) -> io::Result<
                 if !st.is_symlink {
                     break;
                 }
+                // The link itself is a dependency: rewriting it redirects everything below.
+                record_dep(&acc);
                 *depth += 1;
                 if *depth > 40 {
                     return Err(io::Error::new(
@@ -1734,6 +1763,7 @@ where
             let lst = fs.stat(&child_abs, false)?;
             if e.dirent_type == zel_vfs::DirentType::Symlink || lst.is_symlink {
                 let real_target = resolve_symlink_path(fs, &child_abs)?;
+                record_dep(&real_target);
                 let Some(target_st) = fs.stat_if_found(&real_target, false)? else {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
@@ -1772,6 +1802,7 @@ where
                 ));
             } else if lst.is_directory {
                 let real_dir = resolve_symlink_path(fs, &child_abs)?;
+                record_dep(&real_dir);
                 let inserted = active_dirs.insert(real_dir.clone());
                 on_entry(&rel, TreeVisitEvent::EnterDir)?;
                 let res = walk(fs, real_base, &rel, &child_abs, active_dirs, on_entry);
@@ -1788,6 +1819,8 @@ where
     }
 
     let real_base = resolve_symlink_path(fs, base_abs)?;
+    record_dep(base_abs);
+    record_dep(&real_base);
     let mut active_dirs = BTreeSet::new();
     active_dirs.insert(real_base.clone());
     walk(
@@ -1878,6 +1911,12 @@ pub fn path_digest(
     }
     if !st.is_file {
         return None;
+    }
+    record_dep(path);
+    match resolve_symlink_path(fs, path) {
+        Ok(real) => record_dep(&real),
+        // Unknown real location: make the entry depend on everything.
+        Err(_) => DIGEST_DEPS.with(|d| *d.borrow_mut() = None),
     }
     cached_file_digest_bytes(digest, fs, path, &st, cache_capacity)
         .ok()
@@ -2208,7 +2247,10 @@ fn hybrid_path_digest(
     let abs_path = execroot.get_relative_str(rel);
     let Some(r) = remote else {
         return match store {
-            Some(st) => st.get_or_compute(rel, || path_digest(digest, fs, &abs_path)),
+            Some(st) => st.get_or_compute_with_deps(rel, || {
+                let (d, deps) = with_recorded_deps(|| path_digest(digest, fs, &abs_path));
+                d.map(|d| (d, deps))
+            }),
             None => path_digest(digest, fs, &abs_path),
         };
     };
@@ -2792,6 +2834,11 @@ fn expand_tree_dir_via_fs(
     let remote_entries = remote
         .map(|r| r.remote_tree_entries(&dir_norm))
         .unwrap_or_default();
+    record_dep(&root);
+    match resolve_symlink_path(fs, &root) {
+        Ok(real) => record_dep(&real),
+        Err(_) => DIGEST_DEPS.with(|d| *d.borrow_mut() = None),
+    }
     let mut files = std::collections::BTreeSet::new();
     let mut stack: Vec<(PathFragment, String)> = if fs.exists(&root, true) {
         vec![(root.clone(), dir_norm.clone())]
@@ -2821,6 +2868,13 @@ fn expand_tree_dir_via_fs(
                     .unwrap_or(false),
                 zel_vfs::DirentType::File => false,
             };
+            if is_dir && entry.dirent_type != zel_vfs::DirentType::Directory {
+                // A symlinked directory: its target may live anywhere.
+                match resolve_symlink_path(fs, &child_abs) {
+                    Ok(real) => record_dep(&real),
+                    Err(_) => DIGEST_DEPS.with(|d| *d.borrow_mut() = None),
+                }
+            }
             if is_dir {
                 stack.push((child_abs, child_rel));
             } else {
@@ -2885,6 +2939,11 @@ pub(crate) fn execute_action_with_rewind(
     force_rewind: bool,
     implicit_generated_input: Option<&PathFragment>,
 ) -> io::Result<ActionExecutionOutcome> {
+    let resolved_before = if opts.output_metadata.is_some() {
+        store_invalidation_paths(action, execroot, fs, opts)
+    } else {
+        Vec::new()
+    };
     let result = execute_action_inner(
         action,
         execroot,
@@ -2897,10 +2956,73 @@ pub(crate) fn execute_action_with_rewind(
     );
     if let Some(store) = opts.output_metadata.as_deref() {
         if !matches!(&result, Ok(o) if o.cache_hit) {
-            store.invalidate_all();
+            invalidate_store_for_action(store, action, execroot, fs, opts, &resolved_before);
         }
     }
     result
+}
+
+/// Drops the memoized digests an action that ran (or failed) may have invalidated: those derived
+/// from paths overlapping its declared outputs. A `MapDirectoryAction` also runs sub-actions with
+/// outputs of their own, so it drops everything.
+fn invalidate_store_for_action(
+    store: &artifact_metadata::ArtifactMetadataStore,
+    action: &ActionAnalysisMetadata,
+    execroot: &PathFragment,
+    fs: &dyn FileSystem,
+    opts: &ExecOptions,
+    resolved_before: &[String],
+) {
+    if matches!(action, ActionAnalysisMetadata::MapDirectoryAction(_)) {
+        store.invalidate_all();
+        return;
+    }
+    let mut paths = store_invalidation_paths(action, execroot, fs, opts);
+    // A write-through symlink may be gone after the action (it failed, or replaced the link), so
+    // the locations resolved before it ran count too.
+    paths.extend(resolved_before.iter().cloned());
+    store.invalidate_outputs(&paths);
+}
+
+/// The paths an action may change: its declared outputs, the tool runfiles trees that running
+/// it rebuilds (not declared outputs), and where each of those currently resolves to, because
+/// an action can write through a symlink left at (or above) such a path.
+fn store_invalidation_paths(
+    action: &ActionAnalysisMetadata,
+    execroot: &PathFragment,
+    fs: &dyn FileSystem,
+    opts: &ExecOptions,
+) -> Vec<String> {
+    let mut raw: Vec<PathFragment> = action
+        .outputs()
+        .iter()
+        .map(|o| execroot.get_relative_str(o.exec_path.path_string()))
+        .collect();
+    if let ActionAnalysisMetadata::SpawnAction { tools, .. } = action {
+        for tp in tools {
+            if opts.tool_runfiles.get(tp.exec_path.path_string()).is_some() {
+                let abs = execroot.get_relative_str(tp.exec_path.path_string());
+                raw.push(PathFragment::create(&format!(
+                    "{}.runfiles",
+                    abs.path_string()
+                )));
+                raw.push(PathFragment::create(&format!(
+                    "{}.runfiles_manifest",
+                    abs.path_string()
+                )));
+            }
+        }
+    }
+    let mut paths = Vec::with_capacity(raw.len());
+    for abs in raw {
+        if let Ok(real) = resolve_symlink_path(fs, &abs) {
+            if real != abs {
+                paths.push(real.path_string().to_string());
+            }
+        }
+        paths.push(abs.path_string().to_string());
+    }
+    paths
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2982,7 +3104,11 @@ fn execute_action_inner(
         ) {
             // Every consumer of a tree artifact expands it; list it once per build.
             (Some(store), None) => store
-                .get_or_compute_listing(dir, || expand_tree_dir_via_fs(fs, execroot, dir, None))
+                .get_or_compute_listing_with_deps(dir, || {
+                    let (r, deps) =
+                        with_recorded_deps(|| expand_tree_dir_via_fs(fs, execroot, dir, None));
+                    r.map(|l| (l, deps))
+                })
                 .map(|l| l.as_ref().clone()),
             _ => expand_tree_dir_via_fs(fs, execroot, dir, remote),
         }) {
@@ -3460,9 +3586,14 @@ fn execute_action_inner(
     // The action will (re)write outputs: drop memoized digests and stop memoizing for the rest of
     // this execution (sub-actions, discovered inputs) until the wrapper clears the store again.
     if let Some(store) = opts.output_metadata.as_deref() {
-        store.invalidate_all();
+        invalidate_store_for_action(store, action, execroot, fs, opts, &[]);
     }
-    memoize_inputs.set(false);
+    // Entries overlapping this action's outputs were just dropped, so later lookups (the input
+    // digests recorded after execution, discovered inputs) stay sound. Only a map-directory action
+    // runs sub-actions that write outputs of their own; those must observe the filesystem.
+    if matches!(action, ActionAnalysisMetadata::MapDirectoryAction(_)) {
+        memoize_inputs.set(false);
+    }
 
     let owner = action.owner();
     let loc = build_file_location(opts.workspace_dir.as_ref(), owner);
