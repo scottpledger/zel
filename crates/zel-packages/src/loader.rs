@@ -916,6 +916,7 @@ impl PackageLoader {
         self.caches.bzl_cache.lock().unwrap().clear();
         self.caches.bzl_validated.lock().unwrap().clear();
         self.caches.closure_memo.lock().unwrap().clear();
+        self.cfg.lookup.clear_lookup_memo();
     }
 
     /// Starts a new validation epoch: cached `.bzl` modules are re-checked against the file
@@ -926,6 +927,7 @@ impl PackageLoader {
         self.caches
             .bzl_epoch
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.cfg.lookup.clear_lookup_memo();
     }
 
     /// Files observed while loading a cached Starlark module and its transitive loads.

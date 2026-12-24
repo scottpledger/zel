@@ -693,6 +693,12 @@ impl PackageLookupConfig {
         result
     }
 
+    /// Forgets every memoized lookup. Called when a long-lived loader starts a new validation
+    /// epoch or drops its `.bzl` caches, since `BUILD` files may have changed in between.
+    pub fn clear_lookup_memo(&self) {
+        self.subpackage_memo.lock().unwrap().entries.clear();
+    }
+
     /// Whether `id` is a package, for the subpackage-crossing check.
     fn probe_directory_is_package(&self, id: &PackageIdentifier) -> bool {
         matches!(self.lookup_memoized(id), PackageLookup::Found { .. })
@@ -944,6 +950,29 @@ mod tests {
         assert_eq!(cfg.lookup_memoized(&b), PackageLookup::NoBuildFile);
         cfg.deleted_packages.insert(a.clone());
         assert!(matches!(cfg.lookup_memoized(&a), PackageLookup::Deleted(_)));
+    }
+
+    #[test]
+    fn cleared_lookup_memo_sees_new_build_files() {
+        let fs = Arc::new(InMemoryFileSystem::default());
+        let cfg = PackageLookupConfig {
+            fs: fs.clone(),
+            resolver: Arc::new(TwoRepoResolver),
+            deleted_packages: BTreeSet::new(),
+            package_roots: Vec::new(),
+            execroot: None,
+            subpackage_memo: Default::default(),
+        };
+        let b =
+            PackageIdentifier::create(RepositoryName::main(), PathFragment::create("b")).unwrap();
+        assert_eq!(cfg.lookup_memoized(&b), PackageLookup::NoBuildFile);
+        touch(&fs, "/ws/b/BUILD");
+        assert_eq!(cfg.lookup_memoized(&b), PackageLookup::NoBuildFile);
+        cfg.clear_lookup_memo();
+        assert!(matches!(
+            cfg.lookup_memoized(&b),
+            PackageLookup::Found { .. }
+        ));
     }
 
     #[test]
