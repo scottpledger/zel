@@ -691,6 +691,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::vec_init_then_push)]
     fn merge_many_matches_folding_merge_in_place() {
         let mut parts: Vec<Runfiles> = Vec::new();
         // Empty, duplicates across parts, symlinks (map and entry forms), root symlinks,
