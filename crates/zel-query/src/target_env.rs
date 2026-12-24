@@ -2463,6 +2463,20 @@ impl QueryEnv for TargetEnv<'_> {
         f
     }
 
+    fn prefetch(&mut self, nodes: &[Node]) {
+        if nodes.len() < 2 || self.genquery_scope.is_some() {
+            return;
+        }
+        let cache = self.cache.borrow();
+        let ids: Vec<_> = nodes
+            .iter()
+            .filter(|n| !cache.contains_key(&n.label))
+            .map(|n| n.label.package_identifier().clone())
+            .collect();
+        drop(cache);
+        self.resolver.prefetch(&ids);
+    }
+
     fn preload_patterns(&mut self, patterns: &[String], diag: &mut Diag) -> Result<(), QueryError> {
         if self.opts.sky {
             return Ok(());
