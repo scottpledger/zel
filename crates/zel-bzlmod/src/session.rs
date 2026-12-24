@@ -166,6 +166,24 @@ pub fn info_repository_cache(
     }
 }
 
+/// Variables that change between commands without affecting repository rules or module
+/// extensions in practice: the shell's previous directory and nesting level, the last command,
+/// and zel's own debugging switches. A changed value must not drop the Bzlmod session (and with it
+/// the whole analysis); every other variable still does, since a repository rule may read it.
+fn env_var_ignored_for_reuse(name: &str) -> bool {
+    matches!(name, "OLDPWD" | "SHLVL" | "_") || name.starts_with("ZEL_")
+}
+
+fn reuse_relevant_env_eq(a: &BTreeMap<String, String>, b: &BTreeMap<String, String>) -> bool {
+    let relevant = |m: &BTreeMap<String, String>| -> Vec<(String, String)> {
+        m.iter()
+            .filter(|(k, _)| !env_var_ignored_for_reuse(k))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect()
+    };
+    relevant(a) == relevant(b)
+}
+
 fn resolve_user_home(client_env: &BTreeMap<String, String>) -> Option<String> {
     let non_empty = |v: Option<&String>| v.filter(|s| !s.is_empty()).cloned();
     let non_empty_env = |k: &str| std::env::var(k).ok().filter(|s| !s.is_empty());
@@ -700,12 +718,15 @@ impl BzlmodConfig {
         if self.output_base != other.output_base {
             diff.push("output_base".to_string());
         }
-        if self.client_env != other.client_env {
+        if !reuse_relevant_env_eq(&self.client_env, &other.client_env) {
             let mut keys: Vec<&String> = self
                 .client_env
                 .keys()
                 .chain(other.client_env.keys())
-                .filter(|k| self.client_env.get(*k) != other.client_env.get(*k))
+                .filter(|k| {
+                    !env_var_ignored_for_reuse(k)
+                        && self.client_env.get(*k) != other.client_env.get(*k)
+                })
                 .collect();
             keys.sort();
             keys.dedup();
@@ -941,7 +962,7 @@ impl BzlmodConfig {
         } = other;
         workspace == o_workspace
             && output_base == o_output_base
-            && client_env == o_client_env
+            && reuse_relevant_env_eq(client_env, o_client_env)
             && registries == o_registries
             && check_direct_dependencies == o_check_direct_dependencies
             && bazel_compatibility_mode == o_bazel_compatibility_mode
@@ -2918,5 +2939,36 @@ mod allow_yanked_tests {
         // Whitespace is not trimmed.
         assert!(parse(None, &flags(&["a@1.0, b@2.0"])).is_err());
         assert!(parse(None, &flags(&[" a@1.0"])).is_err());
+    }
+}
+
+#[cfg(test)]
+mod reuse_env_tests {
+    use super::*;
+
+    fn env(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+        pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect()
+    }
+
+    /// #825: `cd` between builds or toggling a `ZEL_*` debug switch must not drop the Bzlmod
+    /// session; a variable a repository rule may read still does.
+    #[test]
+    fn volatile_variables_do_not_defeat_session_reuse() {
+        let base = env(&[("PATH", "/bin"), ("OLDPWD", "/a"), ("SHLVL", "1")]);
+        let moved = env(&[
+            ("PATH", "/bin"),
+            ("OLDPWD", "/b"),
+            ("SHLVL", "2"),
+            ("ZEL_ANALYSIS_TIMING", "1"),
+            ("_", "/usr/bin/zel"),
+        ]);
+        assert!(reuse_relevant_env_eq(&base, &moved));
+        let other_path = env(&[("PATH", "/usr/bin"), ("OLDPWD", "/a"), ("SHLVL", "1")]);
+        assert!(!reuse_relevant_env_eq(&base, &other_path));
+        let extra = env(&[("PATH", "/bin"), ("CC", "gcc")]);
+        assert!(!reuse_relevant_env_eq(&base, &extra));
     }
 }
