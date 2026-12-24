@@ -2197,7 +2197,10 @@ impl ServerRuntime {
             .chain(decorated.iter())
             .flat_map(|ct| ct.typed_actions.iter())
             .partition(|a| streamed.contains(&a.instance_key()));
-        let conflicts = zel_analysis::collect_action_conflicts(first.into_iter().chain(rest));
+        let conflicts = {
+            let _timing = zel_util::phase_timing::span("action_conflicts");
+            zel_analysis::collect_action_conflicts(first.into_iter().chain(rest))
+        };
         for c in &conflicts {
             report_analysis_error(stderr, &c.conflict.message);
         }
