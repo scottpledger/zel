@@ -459,7 +459,7 @@ impl ServerRuntime {
         *synced = Some((seq, sig));
     }
 
-    /// When the only detected changes are edits of existing main-repository `BUILD` files, forgets
+    /// When the only detected changes are edits of main-repository `BUILD` files or directory listings, forgets
     /// just those packages and the configured targets depending on them instead of the whole
     /// previous resolver (#825). Returns whether that was done.
     fn try_invalidate_changed_packages(&self, report: &zel_skyframe::executor::SyncReport) -> bool {
@@ -475,22 +475,54 @@ impl ServerRuntime {
             .to_string();
         let mut pkgs: HashSet<zel_cmdline::PackageIdentifier> = HashSet::new();
         for k in &report.changed_keys {
-            let zel_skyframe::SkyKey::FileState(rp) = k else {
-                return false;
-            };
-            let abs = rp.as_path();
-            let abs = abs.path_string();
-            let Some(rel) = abs.strip_prefix(&ws).and_then(|r| r.strip_prefix('/')) else {
-                return false;
-            };
-            let (dir, base) = rel.rsplit_once('/').unwrap_or(("", rel));
-            if base != "BUILD" && base != "BUILD.bazel" {
-                return false;
+            match k {
+                zel_skyframe::SkyKey::FileState(rp) => {
+                    let abs = rp.as_path();
+                    let abs = abs.path_string();
+                    let Some(rel) = abs.strip_prefix(&ws).and_then(|r| r.strip_prefix('/')) else {
+                        return false;
+                    };
+                    let (dir, base) = rel.rsplit_once('/').unwrap_or(("", rel));
+                    if base != "BUILD" && base != "BUILD.bazel" {
+                        return false;
+                    }
+                    let Ok(id) = zel_cmdline::PackageIdentifier::create_in_main_repo(dir) else {
+                        return false;
+                    };
+                    pkgs.insert(id);
+                }
+                // A directory listing changed, e.g. the convenience symlinks a build creates in
+                // the workspace root. Only globs of the packages enclosing that directory can
+                // observe it.
+                zel_skyframe::SkyKey::DirectoryListingState(rp) => {
+                    let abs = rp.as_path();
+                    let abs = abs.path_string();
+                    let rel = if abs == ws {
+                        ""
+                    } else if let Some(r) = abs.strip_prefix(&ws).and_then(|r| r.strip_prefix('/'))
+                    {
+                        r
+                    } else {
+                        return false;
+                    };
+                    let mut dir = String::new();
+                    let comps = std::iter::once("").chain(rel.split('/').filter(|c| !c.is_empty()));
+                    for comp in comps {
+                        if !comp.is_empty() {
+                            if !dir.is_empty() {
+                                dir.push('/');
+                            }
+                            dir.push_str(comp);
+                        }
+                        let Ok(id) = zel_cmdline::PackageIdentifier::create_in_main_repo(&dir)
+                        else {
+                            return false;
+                        };
+                        pkgs.insert(id);
+                    }
+                }
+                _ => return false,
             }
-            let Ok(id) = zel_cmdline::PackageIdentifier::create_in_main_repo(dir) else {
-                return false;
-            };
-            pkgs.insert(id);
         }
         let Some(resolver) = self.last_resolver.lock().unwrap().clone() else {
             return false;

@@ -2176,3 +2176,46 @@ fn editing_a_build_file_reanalyzes_only_dependent_targets() {
         "adding a toolchain_type must drop the whole resolver"
     );
 }
+
+/// #825: the convenience symlinks a cold build creates in the workspace root change the root
+/// directory listing; the second build must keep the resolver and keep unrelated packages.
+#[test]
+fn root_listing_change_after_cold_build_keeps_the_resolver() {
+    let w = Ws::new("root-listing");
+    w.write("x.txt", "x");
+    w.write(
+        "BUILD",
+        "filegroup(name = \"g\", srcs = glob([\"*.txt\"]))\n",
+    );
+    w.write(
+        "sub/BUILD",
+        "genrule(name = \"s\", outs = [\"s.out\"], cmd = \"echo s > $@\")\n",
+    );
+    let argv = ["build", "--nobuild", "//...", "--lockfile_mode=off"];
+    let named = |r: &Arc<zel_rules::TargetResolver>, name: &str| {
+        r.analyzed_targets()
+            .into_iter()
+            .filter(|ct| ct.label.name() == name)
+            .collect::<Vec<_>>()
+    };
+    let (code, _, err) = w.run(&argv);
+    assert_eq!(code, 0, "{err}");
+    let r1 = w.rt.last_resolver.lock().unwrap().clone().unwrap();
+    let s1 = named(&r1, "s");
+    // A new file in the workspace root changes its listing (like bazel-* convenience symlinks).
+    w.write("y.txt", "y");
+    let (code, _, err) = w.run(&argv);
+    assert_eq!(code, 0, "{err}");
+    let r2 = w.rt.last_resolver.lock().unwrap().clone().unwrap();
+    assert!(
+        Arc::ptr_eq(&r1, &r2),
+        "a root listing change must not drop the resolver"
+    );
+    let s2 = named(&r2, "s");
+    assert!(
+        !s1.is_empty()
+            && s1.len() == s2.len()
+            && s1.iter().all(|x| s2.iter().any(|y| Arc::ptr_eq(x, y))),
+        "//sub:s must stay cached"
+    );
+}

@@ -68,7 +68,16 @@ impl TargetResolver {
                 }
             }
         }
-        for id in pkgs {
+        // Packages never analyzed by this resolver have nothing cached to protect (they may not
+        // even exist: the caller passes every directory enclosing a changed listing).
+        let known: Vec<PackageIdentifier> = {
+            let packages = self.packages.lock().unwrap();
+            pkgs.iter()
+                .filter(|id| packages.contains_key(*id))
+                .cloned()
+                .collect()
+        };
+        for id in &known {
             match self.loader.load_package(id) {
                 Ok(pkg) if !consumed_implicitly(&pkg) => {}
                 _ => return None,
