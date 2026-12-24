@@ -63,6 +63,16 @@ impl<T> PerThread<T> {
     }
 }
 
+impl<T> Drop for PerThreadGuard<'_, T> {
+    /// Forgets the thread's entry once its stack is empty, so threads that have exited (command
+    /// threads are never reused) do not leave entries behind.
+    fn drop(&mut self) {
+        if self.all.get(&self.id).is_some_and(Vec::is_empty) {
+            self.all.remove(&self.id);
+        }
+    }
+}
+
 impl<T> Deref for PerThreadGuard<'_, T> {
     type Target = Vec<T>;
     fn deref(&self) -> &Vec<T> {
@@ -94,5 +104,7 @@ mod tests {
         assert_eq!(*s.lock().unwrap(), vec![1]);
         s.clear_all();
         assert!(s.lock().unwrap().is_empty());
+        // Empty stacks leave no per-thread entry behind.
+        assert!(s.stacks.lock().unwrap().is_empty());
     }
 }
