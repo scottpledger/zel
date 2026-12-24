@@ -2041,73 +2041,77 @@ fn depset_digest_key(d: &zel_starlark::Depset) -> DepsetDigestKey {
     (d.id, d.order.as_str(), d.node_order().as_str())
 }
 
-/// A node whose digest is being computed on this thread (depsets and shared functions/modules).
-/// Digests are cached across the process, so a digest that was cut short at a node still being
-/// digested further up this stack must not be cached: it depends on where the walk started.
-#[derive(Clone, PartialEq)]
-enum DigestNode {
-    Shared(FingerprintNodeKind, usize),
-    Depset(DepsetDigestKey),
-}
-
+// Depsets and shared functions/modules whose digest is being computed on this thread.
+//
+// Digests are cached for the whole process, so each cached digest must depend only on the node
+// it belongs to and not on where a walk started or on what was cached at the time. Only a walk
+// that starts with an empty stack (a top-level walk) reads or writes the caches; everything it
+// reaches is walked inline, with the ordinary cycle handling of [`StarlarkFingerprintState`].
+// Walks nested inside it (a depset's elements are fingerprinted with a state of their own) only
+// need the stack to cut a depset reached again from its own elements.
 thread_local! {
-    static DIGEST_STACK: std::cell::RefCell<Vec<DigestNode>> = const { std::cell::RefCell::new(Vec::new()) };
-    /// Lowest stack index at which a back edge was cut since the current frame started.
-    static DIGEST_MIN_CUT: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
+    static DIGEST_STACK: std::cell::RefCell<Vec<DepsetDigestKey>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// Depset back edges cut on this thread; digests computed while it changed depend on where
+    /// the walk started.
+    static DEPSET_CYCLE_CUTS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
+fn digest_stack_is_empty() -> bool {
+    DIGEST_STACK.with(|s| s.borrow().is_empty())
+}
+
+/// Marks a top-level shared function or module as being digested, so that walks nested in it
+/// are not top-level. Pops on drop, including when unwinding.
 struct DigestFrame {
     index: usize,
-    saved_cut: usize,
 }
 
-/// Starts digesting `node`; `Err(distance)` if it is already being digested, which records the
-/// back edge.
-fn digest_enter(node: DigestNode) -> Result<DigestFrame, u64> {
-    DIGEST_STACK.with(|stack| {
-        let mut stack = stack.borrow_mut();
-        if let Some(pos) = stack.iter().position(|n| *n == node) {
-            DIGEST_MIN_CUT.with(|c| c.set(c.get().min(pos)));
-            return Err((stack.len() - pos) as u64);
-        }
-        stack.push(node);
-        Ok(DigestFrame {
-            index: stack.len() - 1,
-            saved_cut: DIGEST_MIN_CUT.with(|c| c.replace(usize::MAX)),
+impl DigestFrame {
+    fn enter(key: DepsetDigestKey) -> Self {
+        DIGEST_STACK.with(|s| {
+            let mut s = s.borrow_mut();
+            s.push(key);
+            Self { index: s.len() - 1 }
         })
-    })
+    }
 }
 
-/// Finishes `frame`; returns (cacheable, clean): `cacheable` when every back edge cut inside led
-/// to the node itself or below it, `clean` when there was none.
-fn digest_leave(frame: DigestFrame) -> (bool, bool) {
-    DIGEST_STACK.with(|stack| {
-        stack.borrow_mut().truncate(frame.index);
-    });
-    let cut = DIGEST_MIN_CUT.with(std::cell::Cell::get);
-    let escaping = cut < frame.index;
-    DIGEST_MIN_CUT.with(|c| c.set(frame.saved_cut.min(if escaping { cut } else { usize::MAX })));
-    (!escaping, cut == usize::MAX)
+impl Drop for DigestFrame {
+    fn drop(&mut self) {
+        DIGEST_STACK.with(|s| s.borrow_mut().truncate(self.index));
+    }
+}
+
+/// The key under which a shared function or module is on the stack: no depset has id 0 with
+/// these order names.
+fn shared_stack_key(ptr: usize) -> DepsetDigestKey {
+    (ptr as u64, "shared", "shared")
 }
 
 fn depset_digest(root: &Arc<zel_starlark::Depset>) -> Arc<str> {
+    let top_level = digest_stack_is_empty();
     let cached = |key: &DepsetDigestKey| {
+        if !top_level {
+            return None;
+        }
         DEPSET_DIGESTS
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(key)
             .cloned()
     };
-    if let Some(digest) = cached(&depset_digest_key(root)) {
+    let root_key = depset_digest_key(root);
+    if let Some(digest) = cached(&root_key) {
         return digest;
     }
     // A depset reached again from its own elements (through a function's closure or globals) is
     // digested as a cycle instead of recursing forever.
-    let root_key = depset_digest_key(root);
-    let frame = match digest_enter(DigestNode::Depset(root_key)) {
-        Ok(frame) => frame,
-        Err(distance) => return Arc::from(format!("Cycle{distance}")),
-    };
+    if DIGEST_STACK.with(|s| s.borrow().contains(&root_key)) {
+        DEPSET_CYCLE_CUTS.with(|c| c.set(c.get() + 1));
+        return Arc::from("Cycle");
+    }
+    let cuts_before = DEPSET_CYCLE_CUTS.with(std::cell::Cell::get);
+    let _frame = DigestFrame::enter(root_key);
     // Post-order over the DAG without recursion: depset chains can be thousands of nodes deep.
     let mut computed: std::collections::HashMap<DepsetDigestKey, Arc<str>> =
         std::collections::HashMap::new();
@@ -2152,12 +2156,11 @@ fn depset_digest(root: &Arc<zel_starlark::Depset>) -> Arc<str> {
         .get(&depset_digest_key(root))
         .cloned()
         .expect("the root was digested");
-    let (cacheable, clean) = digest_leave(frame);
-    if !cacheable {
+    if !top_level {
         return digest;
     }
-    if !clean {
-        // Elements of the nodes below were cut at the root, so only the root's digest is general.
+    if DEPSET_CYCLE_CUTS.with(std::cell::Cell::get) != cuts_before {
+        // The nodes below were cut at the root; only the root's digest is its own.
         computed.retain(|key, _| *key == root_key);
     }
     let mut shared = DEPSET_DIGESTS
@@ -2197,6 +2200,10 @@ fn fingerprint_shared_node<T>(
     build: impl FnOnce(&mut StarlarkFingerprintState, &mut zel_util::Fingerprint) -> Option<usize>,
 ) -> Option<usize> {
     let ptr = Arc::as_ptr(node) as usize;
+    if !digest_stack_is_empty() {
+        // Inside another digest: walk inline, without reading or filling the caches.
+        return state.enter_node(fp, kind, tag, ptr, build);
+    }
     let cached = cache
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -2206,26 +2213,17 @@ fn fingerprint_shared_node<T>(
         fp.add_str(tag).add_str(&digest);
         return None;
     }
-    if state.active.iter().any(|&(k, p)| k == kind && p == ptr) {
-        // Reached again within the walk that is digesting it: the ordinary cycle handling.
-        return state.enter_node(fp, kind, tag, ptr, build);
-    }
-    let frame = match digest_enter(DigestNode::Shared(kind, ptr)) {
-        Ok(frame) => frame,
-        Err(distance) => {
-            // Reached again from another walk (a fresh state) of the node being digested.
-            fp.add_str("Cycle").add_str(tag).add_u64(distance);
-            return None;
+    let digest: Arc<str> = {
+        let _frame = DigestFrame::enter(shared_stack_key(ptr));
+        let mut fresh = StarlarkFingerprintState::default();
+        let mut scratch = zel_util::Fingerprint::new();
+        fresh.enter_node(&mut scratch, kind, tag, ptr, build);
+        match fresh.memo.remove(&(kind, ptr)) {
+            Some(d) => Arc::from(d),
+            None => Arc::from(scratch.hex_digest_and_reset()),
         }
     };
-    let mut fresh = StarlarkFingerprintState::default();
-    let mut scratch = zel_util::Fingerprint::new();
-    fresh.enter_node(&mut scratch, kind, tag, ptr, build);
-    let digest: Arc<str> = match fresh.memo.remove(&(kind, ptr)) {
-        Some(d) => Arc::from(d),
-        None => Arc::from(scratch.hex_digest_and_reset()),
-    };
-    if digest_leave(frame).0 {
+    {
         let mut shared = cache
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
