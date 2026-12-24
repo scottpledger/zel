@@ -558,11 +558,25 @@ impl CommandResolver {
                     && prev
                         .as_ref()
                         .is_some_and(|prev_cfg| prev_cfg.matches_for_reuse(&cfg));
+                let plain_reason = if unchanged {
+                    String::new()
+                } else if had_cached {
+                    "a Bzlmod session was cached for this workspace before MODULE.bazel disappeared"
+                        .to_string()
+                } else {
+                    match prev.as_ref() {
+                        None => "first command in a workspace without MODULE.bazel".to_string(),
+                        Some(prev_cfg) => format!(
+                            "Bzlmod options changed since the previous command: {}",
+                            prev_cfg.reuse_mismatch(&cfg).unwrap_or_default()
+                        ),
+                    }
+                };
                 *prev = Some(cfg.clone());
                 self.invalidated_this_command
                     .store(!unchanged, Ordering::SeqCst);
                 if !unchanged {
-                    self.set_reason(format!("workspace without MODULE.bazel: {why}"));
+                    self.set_reason(format!("workspace without MODULE.bazel: {plain_reason}"));
                 }
                 return Arc::new(LazyBzlmodResolver::new(cfg));
             }

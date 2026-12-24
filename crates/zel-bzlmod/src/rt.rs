@@ -2814,6 +2814,11 @@ impl Rt {
             l.dirty = true;
         }
         let mut names: Vec<String> = stale_repos.iter().map(|r| format!("@@{r}")).collect();
+        names.extend(
+            stale_exts
+                .iter()
+                .map(|e| format!("extension {}", crate::lockfile::extension_key(e))),
+        );
         names.sort();
         names.truncate(5);
         RevalidateOutcome::PartialInvalidation(format!(
