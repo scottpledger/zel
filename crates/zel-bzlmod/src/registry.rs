@@ -446,6 +446,12 @@ thread_local! {
     static REGISTRY_WARNINGS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
+/// Hands warnings collected on another thread to this thread's list, in the order a sequential
+/// read would have produced them.
+pub(crate) fn push_registry_warnings(warnings: Vec<String>) {
+    REGISTRY_WARNINGS.with(|w| w.borrow_mut().extend(warnings));
+}
+
 /// Warnings produced while reading registry files since the last call.
 pub fn take_registry_warnings() -> Vec<String> {
     REGISTRY_WARNINGS.with(|w| std::mem::take(&mut *w.borrow_mut()))

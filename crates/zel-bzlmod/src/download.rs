@@ -2388,6 +2388,21 @@ fn map_ureq_error(err: ureq::Error, url: &Url, clean_url: &str) -> FetchError {
     }
 }
 
+/// What distinguishes one shared `ureq::Agent` from another: everything `native_ureq_single_hop`
+/// puts in its configuration.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct AgentKey {
+    proxy: Option<String>,
+    connect_timeout: Duration,
+    io_timeout: Duration,
+    global_timeout: Option<Duration>,
+    tls: usize,
+}
+
+static SHARED_AGENTS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<AgentKey, ureq::Agent>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
 struct UreqTlsOptions<'a> {
     cache: Option<&'a OnceLock<ureq::tls::TlsConfig>>,
     #[cfg(test)]
@@ -2470,7 +2485,26 @@ fn native_ureq_single_hop(
     if let Some(gt) = global_timeout.filter(|d| !d.is_zero()) {
         cfg = cfg.timeout_global(Some(gt));
     }
-    let agent = ureq::Agent::new_with_config(cfg.build());
+    let agent = match tls_cache {
+        // One agent per distinct configuration, so keep-alive connections are reused across
+        // requests like the JDK's `HttpURLConnection` pool does in Bazel. Without a shared TLS
+        // configuration (tests with their own roots) every request gets its own agent.
+        Some(cache) => {
+            let key = AgentKey {
+                proxy: resolve_proxy_url(&clean_url, client_env),
+                connect_timeout,
+                io_timeout,
+                global_timeout,
+                tls: std::ptr::from_ref(cache) as usize,
+            };
+            let mut agents = SHARED_AGENTS.lock().unwrap();
+            agents
+                .entry(key)
+                .or_insert_with(|| ureq::Agent::new_with_config(cfg.build()))
+                .clone()
+        }
+        None => ureq::Agent::new_with_config(cfg.build()),
+    };
 
     let mut req = agent.get(&clean_url);
     for (k, v) in headers {
