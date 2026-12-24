@@ -14,8 +14,9 @@
 
 //! Platform mapping file parsing and application.
 
-use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use zel_analysis::{BuildConfigurationKey, NativeSetting};
 use zel_options::ParsedCommandOptions;
 use zel_packages::PackageLoader;
@@ -35,10 +36,46 @@ pub struct MappingFlags {
     pub starlark: BTreeMap<String, MappedStarlarkFlag>,
 }
 
+/// Per-mapping memo of `PlatformMapping::map` results (`PlatformMappingValue`'s
+/// `mappingCache`). It is not part of the mapping's identity: clones start empty and all memos
+/// compare equal.
+#[derive(Default)]
+struct MapMemo {
+    entries: Mutex<HashMap<BuildConfigurationKey, BuildConfigurationKey>>,
+    hits: AtomicU64,
+    misses: AtomicU64,
+}
+
+/// The memo is invisible in `Debug` output: `AnalysisConfig::fingerprint` hashes it, and the
+/// fingerprint must not change as results are memoized.
+impl std::fmt::Debug for MapMemo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("MapMemo")
+    }
+}
+
+impl Clone for MapMemo {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl PartialEq for MapMemo {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for MapMemo {}
+
+/// Upper bound on memoized configurations, so a long-lived mapping cannot grow without limit.
+const MAP_MEMO_LIMIT: usize = 4096;
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PlatformMapping {
     platforms: BTreeMap<String, MappingFlags>,
     flags: Vec<(MappingFlags, String)>,
+    memo: MapMemo,
 }
 
 impl PlatformMapping {
@@ -122,10 +159,33 @@ impl PlatformMapping {
         Ok(result)
     }
 
+    /// `(hits, misses)` of the per-configuration memo of [`PlatformMapping::map`].
+    pub fn memo_stats(&self) -> (u64, u64) {
+        (
+            self.memo.hits.load(Ordering::Relaxed),
+            self.memo.misses.load(Ordering::Relaxed),
+        )
+    }
+
     pub fn map(&self, cfg: &BuildConfigurationKey) -> Result<BuildConfigurationKey, String> {
         if cfg.core_only {
             return Ok(cfg.clone());
         }
+        if let Some(hit) = self.memo.entries.lock().unwrap().get(cfg) {
+            self.memo.hits.fetch_add(1, Ordering::Relaxed);
+            return Ok(hit.clone());
+        }
+        self.memo.misses.fetch_add(1, Ordering::Relaxed);
+        let out = self.map_uncached(cfg)?;
+        let mut entries = self.memo.entries.lock().unwrap();
+        if entries.len() >= MAP_MEMO_LIMIT {
+            entries.clear();
+        }
+        entries.insert(cfg.clone(), out.clone());
+        Ok(out)
+    }
+
+    fn map_uncached(&self, cfg: &BuildConfigurationKey) -> Result<BuildConfigurationKey, String> {
         let mut out = cfg.clone();
         if let Some(platform) = cfg.platforms.first() {
             if let Some(flags) = self.platforms.get(platform) {
@@ -373,5 +433,27 @@ mod tests {
             Some(&ConfigValue::List(vec!["-new".into()]))
         );
         assert_eq!(mapping.map(&mapped).unwrap(), mapped);
+    }
+
+    #[test]
+    fn map_is_memoized_per_configuration() {
+        let label = |s: &str| Ok(s.to_string());
+        let mapping =
+            PlatformMapping::parse("flags:\n--cpu=two\n//:b\n", &label, &parse_flags).unwrap();
+        let debug_before = format!("{mapping:?}");
+        let mut cfg = BuildConfigurationKey::target("k8", "fastbuild");
+        cfg.cpu = "two".into();
+        let first = mapping.map(&cfg).unwrap();
+        assert_eq!(mapping.memo_stats(), (0, 1));
+        for _ in 0..3 {
+            assert_eq!(mapping.map(&cfg).unwrap(), first);
+        }
+        assert_eq!(mapping.memo_stats(), (3, 1));
+        cfg.cpu = "three".into();
+        mapping.map(&cfg).unwrap();
+        assert_eq!(mapping.memo_stats(), (3, 2));
+        // The memo is not part of the mapping's identity or its `Debug` output (fingerprint).
+        assert_eq!(mapping, mapping.clone());
+        assert_eq!(format!("{mapping:?}"), debug_before);
     }
 }

@@ -90,6 +90,8 @@ fn default_test_runner_exec_group() -> Value {
     let mut eg_fields: BTreeMap<String, Value> = BTreeMap::new();
     eg_fields.insert("_exec_group".into(), Value::Bool(true));
     eg_fields.insert("_default_test_exec_group".into(), Value::Bool(true));
+    // `StarlarkRuleClassFunctions`: the test exec group copies the rule's constraints and toolchains.
+    eg_fields.insert("copy_from_rule".into(), Value::Bool(true));
     eg_fields.insert("toolchains".into(), mk_list(vec![tt_val]));
     Value::Struct(Arc::new(zel_starlark::StructValue::new_builtin(
         eg_fields,
