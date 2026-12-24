@@ -7,39 +7,33 @@ on:
 jobs:
   debug:
     runs-on: [self-hosted, Windows, zel-windows-vm]
-    timeout-minutes: 60
-    env:
-      CARGO_PROFILE_DEV_DEBUG: line-tables-only
-      CARGO_INCREMENTAL: "0"
+    timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
-      - uses: ./.github/actions/setup-deps
-      - name: Install cargo-nextest
-        uses: taiki-e/install-action@v2
-        with:
-          tool: nextest
-      - name: Run the hanging test and dump the process tree while it hangs
+      - name: Spawn cmd.exe the way a detached Bazel server does
         shell: pwsh
         run: |
-          $out = Join-Path $env:RUNNER_TEMP 'nextest.out'
-          $p = Start-Process cargo -ArgumentList 'nextest','run','-p','zel-server','--locked','--no-capture','--no-fail-fast','-E','test(allow_analysis_failures_cli_flag_returns_analysis_failure_info_end_to_end)' -RedirectStandardOutput $out -RedirectStandardError "$out.err" -PassThru -NoNewWindow
-          $deadline = (Get-Date).AddMinutes(45); $dumped = $false
-          while (-not $p.HasExited -and (Get-Date) -lt $deadline) {
-            Start-Sleep 10
-            $g = Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -match 'get_env\.bat' }
-            if ($g -and -not $dumped) {
-              Start-Sleep 90
-              $g = Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -match 'get_env\.bat' }
-              if ($g) {
-                $dumped = $true
-                "=== get_env.bat still running after 90s; process tree ==="
-                $all = Get-CimInstance Win32_Process
-                $all | Where-Object { $_.Name -match 'cmd|powershell|pwsh|conhost|vswhere|VsDevCmd|msbuild|zel|bazel|cl\.exe|link|python|java|node' } |
-                  Select-Object ProcessId, ParentProcessId, Name, @{n='Started';e={$_.CreationDate.ToString('HH:mm:ss')}}, @{n='Cmd';e={"$($_.CommandLine)".Substring(0, [Math]::Min(300, "$($_.CommandLine)".Length))}} | Format-List | Out-String -Width 400
-                $p.Kill($true)
-              }
+          Add-Type -TypeDefinition @"
+          using System; using System.Runtime.InteropServices;
+          public static class Spawn {
+            [StructLayout(LayoutKind.Sequential, CharSet=CharSet.Unicode)] public struct SI { public int cb; public string r,d,t; public int x,y,xs,ys,xc,yc,fa,fl; public short sw,cr; public IntPtr r2,i,o,e; }
+            [StructLayout(LayoutKind.Sequential)] public struct PI { public IntPtr h,t; public int pid,tid; }
+            [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)] public static extern bool CreateProcess(string app, string cmd, IntPtr pa, IntPtr ta, bool inh, uint flags, IntPtr env, string cwd, ref SI si, out PI pi);
+            [DllImport("kernel32.dll")] public static extern uint WaitForSingleObject(IntPtr h, uint ms);
+            [DllImport("kernel32.dll")] public static extern bool GetExitCodeProcess(IntPtr h, out uint code);
+            public static string Run(string cmd, uint flags) {
+              SI si = new SI(); si.cb = Marshal.SizeOf(si); PI pi;
+              if (!CreateProcess(null, cmd, IntPtr.Zero, IntPtr.Zero, false, flags, IntPtr.Zero, null, ref si, out pi)) return "CreateProcess failed " + Marshal.GetLastWin32Error();
+              uint w = WaitForSingleObject(pi.h, 30000); uint code; GetExitCodeProcess(pi.h, out code);
+              return w == 0 ? "exit " + code : "TIMED OUT (30s)";
             }
           }
-          "=== exited=$($p.HasExited) dumped=$dumped ==="
-          Get-Content $out -Tail 40
-          Get-Content "$out.err" -Tail 10
+          "@
+          "session: $((Get-Process -Id $PID).SessionId); user: $env:USERNAME"
+          "DETACHED_PROCESS (0x8):        " + [Spawn]::Run('cmd.exe /c echo hi > C:\detached.txt', 0x8)
+          "CREATE_NO_WINDOW (0x08000000): " + [Spawn]::Run('cmd.exe /c echo hi > C:\nowin.txt', 0x08000000)
+          "CREATE_NEW_CONSOLE (0x10):     " + [Spawn]::Run('cmd.exe /c echo hi > C:\newcons.txt', 0x10)
+          "inherit console (0):           " + [Spawn]::Run('cmd.exe /c echo hi > C:\inherit.txt', 0)
+          "reg AutoRun/Command Processor:"
+          Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Command Processor','HKCU:\SOFTWARE\Microsoft\Command Processor' -ErrorAction SilentlyContinue | Format-List
+          "ConsoleAllocationPolicy etc:"
+          reg query "HKCU\Console" 2>&1
