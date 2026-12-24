@@ -3082,7 +3082,7 @@ impl TargetResolver {
         if target_label.package_identifier() == consumer.label.package_identifier() {
             return;
         }
-        let Ok(pkg) = self.loader.load_package(target_label.package_identifier()) else {
+        let Ok(pkg) = self.package(target_label.package_identifier()) else {
             return;
         };
         let (generating, rule) = match pkg.targets.get(target_label.name()) {
