@@ -1073,23 +1073,6 @@ impl Rt {
     fn make_bazel_tools(&self, dir: &Path) -> Result<(), String> {
         let marker = self.marker_path("bazel_tools");
         let digest = bazel_tools_digest();
-        // A plain directory left by an older server is replaced by the link below.
-        let wants_link = cfg!(unix)
-            && crate::session::install_base().is_some()
-            && !dir
-                .symlink_metadata()
-                .is_ok_and(|m| m.file_type().is_symlink());
-        if !self.opts.force
-            && !wants_link
-            && dir.join("MODULE.bazel").exists()
-            && dir.join("BUILD.bazel").exists()
-        {
-            if let Ok(m) = std::fs::read_to_string(&marker) {
-                if m.trim() == digest {
-                    return Ok(());
-                }
-            }
-        }
         // Like Bazel, `external/bazel_tools` is a link to `<install_base>/embedded_tools`:
         // wrappers such as aspect-cli add packages there (`aspect_<hash>/aspect.bzl`) and
         // apply them as `@bazel_tools//aspect_<hash>:aspect.bzl%name`.
@@ -1097,13 +1080,32 @@ impl Rt {
         if let Some(ib) = crate::session::install_base() {
             let shared = ib.join("embedded_tools");
             let shared_marker = ib.join("embedded_tools.digest");
-            let fresh = !self.opts.force
+            let shared_fresh = !self.opts.force
                 && shared.join("MODULE.bazel").exists()
                 && shared.join("BUILD.bazel").exists()
                 && std::fs::read_to_string(&shared_marker).is_ok_and(|m| m.trim() == digest);
-            if !fresh {
+            let linked = std::fs::read_link(dir).is_ok_and(|t| t == shared);
+            if shared_fresh
+                && linked
+                && std::fs::read_to_string(&marker).is_ok_and(|m| m.trim() == digest)
+            {
+                return Ok(());
+            }
+            if !shared_fresh {
+                // Build the tree beside the install base entry and swap it in, so a server that
+                // is already reading `@bazel_tools` never sees a half-written tree and files of
+                // another version don't linger.
                 let _ = std::fs::remove_file(&shared_marker);
-                write_bazel_tools_dir(&shared)?;
+                let tmp = ib.join(format!("embedded_tools.tmp-{}", std::process::id()));
+                let _ = remove_any(&tmp);
+                write_bazel_tools_dir(&tmp)?;
+                let _ = remove_any(&shared);
+                if let Err(e) = std::fs::rename(&tmp, &shared) {
+                    let _ = remove_any(&tmp);
+                    if !shared.join("MODULE.bazel").exists() {
+                        return Err(e.to_string());
+                    }
+                }
                 let _ = std::fs::write(&shared_marker, format!("{digest}\n"));
             }
             let _ = remove_any(dir);
@@ -1114,6 +1116,14 @@ impl Rt {
             std::os::unix::fs::symlink(&shared, dir).map_err(|e| e.to_string())?;
             let _ = std::fs::write(&marker, format!("{digest}\n"));
             return Ok(());
+        }
+        if !self.opts.force && dir.join("MODULE.bazel").exists() && dir.join("BUILD.bazel").exists()
+        {
+            if let Ok(m) = std::fs::read_to_string(&marker) {
+                if m.trim() == digest {
+                    return Ok(());
+                }
+            }
         }
         let _ = remove_any(dir);
         let _ = std::fs::remove_file(&marker);
