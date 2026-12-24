@@ -814,6 +814,13 @@ impl PackageLoader {
         caches
             .bzl_epoch
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        // `print()` output is reported by the first importer within a loader, as a fresh loader
+        // would do for a module it evaluates itself.
+        for module in caches.bzl_cache.lock().unwrap().values().flatten() {
+            module
+                .debug_emitted
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+        }
         Arc::new(Self {
             builtins_materialize_error,
             autoload_symbols,
@@ -2208,7 +2215,8 @@ impl PackageLoader {
     /// module's own file digests do not cover that.
     fn bzl_locations_valid(&self, label: &Label, entry: &BzlResult) -> bool {
         let Ok(m) = entry else {
-            return true;
+            // A cached error stands or falls with the location of its own file.
+            return self.check_bzl_location(label);
         };
         let epoch = self
             .caches
