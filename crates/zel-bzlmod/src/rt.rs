@@ -334,14 +334,14 @@ impl FileStamp {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum RevalidateOutcome {
     /// All cached `.bzl` files, extension results, and fetched repositories remain valid.
     Unchanged,
     /// One or more cached extensions or repos were evicted; the session itself can remain open.
-    PartialInvalidation,
+    PartialInvalidation(String),
     /// A `.bzl` file (or repo supplying a `.bzl` file) changed; reopen the session from scratch.
-    MustReopen,
+    MustReopen(String),
 }
 
 /// A module loaded by `repository_ctx.load_wasm` (`StarlarkWasmModule`).
@@ -2712,7 +2712,10 @@ impl Rt {
 
         for (path, stamp) in &bzl_stamps {
             if !stamp.matches(path) {
-                return RevalidateOutcome::MustReopen;
+                return RevalidateOutcome::MustReopen(format!(
+                    "loaded .bzl file changed or was touched: {}",
+                    path.display()
+                ));
             }
         }
 
@@ -2763,7 +2766,9 @@ impl Rt {
         for canonical in &stale_repos {
             let dir = self.repo_dir(canonical);
             if bzl_stamps.iter().any(|(p, _)| p.starts_with(&dir)) {
-                return RevalidateOutcome::MustReopen;
+                return RevalidateOutcome::MustReopen(format!(
+                    "repository @@{canonical} is stale and supplied a loaded .bzl file"
+                ));
             }
         }
 
@@ -2790,7 +2795,15 @@ impl Rt {
             l.used.retain(|u| !stale_keys.contains(&u.key));
             l.dirty = true;
         }
-        RevalidateOutcome::PartialInvalidation
+        let mut names: Vec<String> = stale_repos.iter().map(|r| format!("@@{r}")).collect();
+        names.sort();
+        names.truncate(5);
+        RevalidateOutcome::PartialInvalidation(format!(
+            "{} module extension(s) and {} repositories are stale (e.g. {})",
+            stale_exts.len(),
+            stale_repos.len(),
+            names.join(", ")
+        ))
     }
 
     /// Computes the lockfiles (workspace, hidden) to write after the session, per
