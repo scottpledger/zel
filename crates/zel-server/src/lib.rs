@@ -3533,6 +3533,7 @@ impl ServerRuntime {
         let workspace_name_owned = self.dirs.execroot_workspace_name();
         let workspace_name = workspace_name_owned.as_str();
         let use_action_cache = exec_phase::opt_bool(&parsed, "use_action_cache", true);
+        let exec_timing_start = std::time::Instant::now();
         let mut build_out = {
             let cache_guard = &*self.action_cache;
             let dummy_cache =
@@ -3619,6 +3620,20 @@ impl ServerRuntime {
             }
             out
         };
+        if zel_util::phase_timing::enabled() {
+            // `ZEL_ANALYSIS_TIMING`: the execution-phase table follows the analysis one.
+            let stats = zel_util::phase_timing::take_execution();
+            if !stats.is_empty() {
+                stderr.extend_from_slice(
+                    zel_util::phase_timing::render_titled(
+                        "ZEL_EXECUTION_TIMING",
+                        &stats,
+                        exec_timing_start.elapsed(),
+                    )
+                    .as_bytes(),
+                );
+            }
+        }
         for f in &analysis.failed {
             build_out.failed_targets.insert(f.clone());
         }

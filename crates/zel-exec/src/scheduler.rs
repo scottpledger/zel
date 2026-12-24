@@ -685,6 +685,7 @@ where
                     .outputs()
                     .first()
                     .is_some_and(|o| forced.contains(o.exec_path.path_string()));
+                let action_span = zel_util::phase_timing::span("exec.action");
                 let res = execute_action_with_rewind(
                     action,
                     execroot,
@@ -695,6 +696,7 @@ where
                     force,
                     implicit_input.as_ref(),
                 );
+                drop(action_span);
                 if let Some(i) = &info {
                     reporter.action_finished(i, &action_result_info(&res, start_millis));
                 }

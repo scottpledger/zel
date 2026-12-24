@@ -952,7 +952,7 @@ impl ServerRuntime {
         let _ = zel_util::phase_timing::take();
         let start = std::time::Instant::now();
         let result = self.analyze_roots_impl(parsed, loader, roots, key, stderr, hook);
-        let stats = zel_util::phase_timing::take();
+        let stats = zel_util::phase_timing::take_analysis();
         let mut table = zel_util::phase_timing::render(&stats, start.elapsed())
             .trim_end()
             .to_string();

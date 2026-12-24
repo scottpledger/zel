@@ -1647,6 +1647,7 @@ fn delete_path_recursive(fs: &dyn FileSystem, path: &PathFragment) {
 /// Resolves all symbolic links along `path`, returning `io::ErrorKind::InvalidData` (`ELOOP`) if
 /// more than 40 symlink indirections are encountered (`Path.resolveSymbolicLinks`).
 fn resolve_symlink_path(fs: &dyn FileSystem, path: &PathFragment) -> io::Result<PathFragment> {
+    let _timing = zel_util::phase_timing::span("ac.resolve_symlink");
     fn step(
         fs: &dyn FileSystem,
         orig: &PathFragment,
@@ -1710,6 +1711,7 @@ fn visit_tree_artifact<F>(
 where
     F: FnMut(&str, TreeVisitEvent<'_>) -> io::Result<()>,
 {
+    let _timing = zel_util::phase_timing::span("ac.visit_tree");
     fn walk<F>(
         fs: &dyn FileSystem,
         real_base: &PathFragment,
@@ -3025,8 +3027,10 @@ fn execute_action_inner(
         }
         return Ok(outcome);
     }
+    let ac_check = zel_util::phase_timing::span("exec.cache_check");
     let abs = |p: &PathFragment| execroot.get_relative(p);
 
+    let key_span = zel_util::phase_timing::span("ac.key");
     let mut parts = action_key_parts(action);
     parts.action_execution_salt = opts.action_execution_salt.clone();
     parts.path_mapping_guid = zel_sandbox::path_mappers::fingerprint_contribution(
@@ -3044,6 +3048,7 @@ fn execute_action_inner(
         }
     }
     let action_key = action_cache.compute_action_key(&parts);
+    drop(key_span);
     // `ActionCacheChecker.computeEffectiveEnvironment`: the values of the inherited variables
     // that exist in the client environment.
     let used_client_env: BTreeMap<String, String> = match action {
@@ -3091,6 +3096,7 @@ fn execute_action_inner(
         .filter(|a| a.is_source && !a.is_tree_artifact && !a.is_unresolved_symlink)
         .map(|a| (a.exec_path.path_string(), a))
         .collect();
+    let scan_span = zel_util::phase_timing::span("ac.include_scan");
     let include_scan_reachable = match action {
         ActionAnalysisMetadata::SpawnAction {
             mnemonic,
@@ -3109,6 +3115,7 @@ fn execute_action_inner(
         ),
         _ => None,
     };
+    drop(scan_span);
     let remote_runner = opts.runtime.as_ref().and_then(|rt| rt.remote.as_deref());
     let builtin_ijar_exe = match action {
         ActionAnalysisMetadata::SpawnAction { argv, mnemonic, .. }
@@ -3145,6 +3152,7 @@ fn execute_action_inner(
     // post-execution digests (discovered inputs) must observe the filesystem, not the store.
     let memoize_inputs = std::cell::Cell::new(true);
     let input_digest_with = |p: &str, check_ttl: bool| -> Option<String> {
+        let _timing = zel_util::phase_timing::span("ac.input_digest");
         let lookup_hybrid = || {
             hybrid_path_digest(
                 digest,
@@ -3262,6 +3270,7 @@ fn execute_action_inner(
         );
 
     let out_digest_with = |o: &Artifact, check_ttl: bool| -> Option<String> {
+        let _timing = zel_util::phase_timing::span("ac.output_digest");
         let p = abs(&o.exec_path);
         let rel = o.exec_path.path_string();
         if o.is_unresolved_symlink {
@@ -3297,6 +3306,7 @@ fn execute_action_inner(
             .iter()
             .map(|o| (o.exec_path.path_string().to_string(), out_digest(o)))
             .collect();
+        let must_exec_span = zel_util::phase_timing::span("ac.must_execute");
         let reason = action_cache.must_execute(
             primary.exec_path.path_string(),
             &action_key,
@@ -3304,6 +3314,7 @@ fn execute_action_inner(
             &md_digest_of,
             &current,
         );
+        drop(must_exec_span);
         if !is_unconditional
             && missing_generated_inputs().is_empty()
             && reason == MustExecuteReason::UpToDate
@@ -3454,6 +3465,7 @@ fn execute_action_inner(
         });
     }
 
+    drop(ac_check);
     // `ActionCacheChecker.getTokenIfNeedToExecute`: on a miss, evict the stale entry (under every
     // output key) before execution starts, so an interrupted run cannot leave it behind.
     action_cache.remove_all(outputs.iter().map(|o| o.exec_path.path_string()));
@@ -3534,6 +3546,13 @@ fn execute_action_inner(
     if !missing.is_empty() {
         return Ok(lost(missing, Vec::new(), Vec::new(), None));
     }
+    let _run = zel_util::phase_timing::span(
+        if matches!(action, ActionAnalysisMetadata::SpawnAction { .. }) {
+            "exec.run_spawn_action"
+        } else {
+            "exec.run_internal_action"
+        },
+    );
     if matches!(
         action,
         ActionAnalysisMetadata::TemplateExpansionAction { .. }
@@ -4437,6 +4456,7 @@ fn execute_action_inner(
                     }
                     execute_builtin_ijar(&spawn, execroot, fs)
                 } else {
+                    let _spawn = zel_util::phase_timing::span("spawn.execute");
                     match &opts.runtime {
                         Some(rt) => match rt.execute_opt(
                             &spawn,
@@ -5293,6 +5313,7 @@ fn execute_action_inner(
     // Record the action in the cache (`ActionCacheChecker.updateActionCache`): output digests and
     // the metadata digest over declared + discovered inputs (from `.d` depfiles and `/showIncludes`).
     if let Some(primary) = outputs.first() {
+        let _record = zel_util::phase_timing::span("ac.record");
         let mut discovered: Vec<String> = Vec::new();
         let mut malformed_depfile = false;
         if let Some(reachable) = &include_scan_reachable {
