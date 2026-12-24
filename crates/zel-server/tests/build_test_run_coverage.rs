@@ -185,7 +185,9 @@ conflict(name = "healthy", path = "healthy.txt")
                 res.err
             );
             assert!(res.err.contains("INFO: Found 6 targets..."), "{}", res.err);
-            assert!(!w.ws.join("bazel-bin/tree").exists());
+            // Skymeld lets `c` (analyzed before the prefix conflict with `d` surfaced) run, as in
+            // Bazel; `d` never ran because its output would sit below the file `c` wrote.
+            assert!(!w.ws.join("bazel-bin/tree/child").exists());
         } else {
             assert!(!w.ws.join("bazel-bin/healthy.txt").exists());
         }
@@ -2771,6 +2773,35 @@ fn test_keep_going_analysis_failure_analyzed_line_before_warning() {
 }
 
 #[test]
+fn test_test_spawn_gets_platform_and_target_exec_properties() {
+    // `TestTargetProperties.getExecProperties`: the test exec group inherits the rule's
+    // `exec_compatible_with`, and the platform's and target's `exec_properties` (including
+    // `test.`-prefixed ones) reach the test spawn.
+    let w = make_ws("test-exec-props");
+    w.write(
+        "p/rules.bzl",
+        "def _impl(ctx):\n    f = ctx.actions.declare_file(\"t.sh\")\n    ctx.actions.write(f, \"#!/bin/bash\\n\", is_executable = True)\n    return [DefaultInfo(executable = f)]\n\nmy_test = rule(implementation = _impl, test = True)\n",
+    );
+    w.write(
+        "p/BUILD",
+        "load(\"//p:rules.bzl\", \"my_test\")\nconstraint_setting(name = \"setting\")\nconstraint_value(name = \"local\", constraint_setting = \":setting\")\nmy_test(name = \"a\", exec_properties = {\"key3\": \"v3\"}, exec_compatible_with = [\":local\"])\nplatform(name = \"plat\", exec_properties = {\"key2\": \"v2\", \"test.key9\": \"v9\"}, constraint_values = [\":local\"])\n",
+    );
+    let log_path = w.ws.join("out.json");
+    let log_flag = format!("--execution_log_json_file={}", log_path.display());
+    let r = w.run(&[
+        "test",
+        "--extra_execution_platforms=//p:plat",
+        &log_flag,
+        "//p:a",
+    ]);
+    assert_eq!(r.code, 0, "{}", r.err);
+    let log = std::fs::read_to_string(&log_path).unwrap();
+    for needle in ["key2", "key3", "key9"] {
+        assert!(log.contains(needle), "{needle} missing: {log}");
+    }
+}
+
+#[test]
 fn test_command_line_aspect_bzl_need_not_be_a_declared_target() {
     // `BzlLoadValue` loads `--aspects=//pkg:f.bzl%a` without requiring `f.bzl` as a target.
     let w = make_ws("aspect-bzl-not-target");
@@ -4147,4 +4178,132 @@ fn use_repo_rule_defined_in_its_own_repo_reports_circular_definition() {
         "{}",
         res.err
     );
+}
+
+#[test]
+fn starlark_flag_test_canary_marks_print_in_build_bzl_rule_and_aspect() {
+    let w = make_ws("flag-canary");
+    w.write("MODULE.bazel", "module(name = \"w\")\n");
+    w.write(
+        "p/BUILD",
+        "print(\"In BUILD: \")\nload(\":t.bzl\", \"macro\", \"some_rule\")\nmacro()\nsome_rule(name = \"r\")\n",
+    );
+    w.write(
+        "p/t.bzl",
+        r#"
+print("In bzl: ")
+def macro():
+    print("In macro: ")
+def _impl(ctx):
+    print("In rule: ")
+some_rule = rule(implementation = _impl)
+def _aspect_impl(target, ctx):
+    print("In aspect: ")
+    return []
+some_aspect = aspect(implementation = _aspect_impl)
+"#,
+    );
+    let plain = w.run(&["build", "//p:r", "--aspects", "p/t.bzl%some_aspect"]);
+    assert_eq!(plain.code, 0, "{}", plain.err);
+    for what in [
+        "In BUILD: ",
+        "In bzl: ",
+        "In macro: ",
+        "In rule: ",
+        "In aspect: ",
+    ] {
+        assert!(
+            plain.err.contains(&format!("{what}\n")),
+            "{what}: {}",
+            plain.err
+        );
+    }
+    assert!(
+        !plain.err.contains("<== Starlark flag test ==>"),
+        "{}",
+        plain.err
+    );
+    let marked = w.run(&[
+        "build",
+        "//p:r",
+        "--aspects",
+        "p/t.bzl%some_aspect",
+        "--internal_starlark_flag_test_canary",
+    ]);
+    assert_eq!(marked.code, 0, "{}", marked.err);
+    for what in [
+        "In BUILD: ",
+        "In bzl: ",
+        "In macro: ",
+        "In rule: ",
+        "In aspect: ",
+    ] {
+        assert!(
+            marked
+                .err
+                .contains(&format!("{what}<== Starlark flag test ==>")),
+            "{what}: {}",
+            marked.err
+        );
+    }
+}
+
+#[test]
+fn legacy_aspect_path_to_missing_bzl_reports_missing_file() {
+    let w = make_ws("legacy-aspect-missing");
+    w.write(
+        "pkg/BUILD",
+        "genrule(name = \"g\", outs = [\"o\"], cmd = \"touch $@\")\n",
+    );
+    w.write("sub/dir/BUILD", "\n");
+    let r = w.run(&["build", "--aspects=sub/dir/x.bzl%y", "//pkg:g"]);
+    assert_eq!(r.code, 1, "{}", r.err);
+    assert!(
+        r.err.contains("ERROR: Analysis of aspects '[//sub/dir:x.bzl%y] with parameters {} on //pkg:g' failed; build aborted: cannot load '//sub/dir:x.bzl': no such file"),
+        "{}",
+        r.err
+    );
+}
+
+#[test]
+fn build_does_not_build_runfiles_of_non_executable_top_level_targets() {
+    let w = make_ws("lib-runfiles-not-built");
+    w.write(
+        "defs.bzl",
+        r##"
+def _impl(ctx):
+    lib = ctx.actions.declare_file(ctx.label.name + ".lib")
+    dll = ctx.actions.declare_file(ctx.label.name + ".dll")
+    ctx.actions.write(lib, "static")
+    ctx.actions.write(dll, "dynamic")
+    return [DefaultInfo(
+        files = depset([lib]),
+        default_runfiles = ctx.runfiles(files = [dll]),
+        data_runfiles = ctx.runfiles(files = [dll]),
+    )]
+
+def _bin_impl(ctx):
+    exe = ctx.actions.declare_file(ctx.label.name + ".sh")
+    data = ctx.actions.declare_file(ctx.label.name + ".data")
+    ctx.actions.write(exe, "#!/bin/sh\n", is_executable = True)
+    ctx.actions.write(data, "runfile")
+    return [DefaultInfo(executable = exe, runfiles = ctx.runfiles(files = [data]))]
+
+lib_like = rule(implementation = _impl)
+bin_like = rule(implementation = _bin_impl, executable = True)
+"##,
+    );
+    w.write(
+        "BUILD",
+        "load(':defs.bzl', 'lib_like', 'bin_like')\nlib_like(name = 'l')\nbin_like(name = 'b')\n",
+    );
+    let res = w.run(&["build", "//:l", "//:b"]);
+    assert_eq!(res.code, 0, "{}", res.err);
+    assert!(w.ws.join("bazel-bin/l.lib").exists(), "{}", res.err);
+    assert!(
+        !w.ws.join("bazel-bin/l.dll").exists(),
+        "a library's runfiles must not be built: {}",
+        res.err
+    );
+    assert!(w.ws.join("bazel-bin/b.data").exists(), "{}", res.err);
 }

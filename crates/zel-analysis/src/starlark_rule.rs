@@ -641,6 +641,21 @@ impl CtxState {
             self.inputs.sibling_repository_layout,
         )
     }
+    /// An artifact at an exact root-relative path (`getShareableArtifact`): no `external/<repo>/`
+    /// prefix is added, so the caller's path is what appears below the bin directory.
+    fn shareable(&self, cfg: Option<&BuildConfigurationKey>, rel: PathFragment) -> Artifact {
+        Artifact::derived_in_root_unprefixed(
+            &cfg.unwrap_or(&self.cfg).mnemonic(),
+            if cfg.is_some() {
+                ArtifactRoot::Bin
+            } else {
+                self.root()
+            },
+            rel,
+            self.label.clone(),
+            self.inputs.sibling_repository_layout,
+        )
+    }
     fn bin_dir(&self) -> String {
         Artifact::bin_dir_for_repo(
             &self.cfg.mnemonic(),
@@ -1640,7 +1655,7 @@ def _rule_impl(ctx):
                 unreachable!()
             };
             let (_, in_dir) = &input_directories[0];
-            let child = Artifact {
+            let child = Artifact::from(crate::ArtifactData {
                 is_source: false,
                 is_tree_artifact: false,
                 root: in_dir.root,
@@ -1649,7 +1664,7 @@ def _rule_impl(ctx):
                 exec_path: in_dir.exec_path.get_relative_str("sub/item.txt"),
                 root_relative_path: in_dir.root_relative_path.get_relative_str("sub/item.txt"),
                 owner_label: in_dir.owner_label.clone(),
-            };
+            });
             let mut discovered = BTreeMap::new();
             discovered.insert("src".to_string(), vec![("sub/item.txt".to_string(), child)]);
             let sub_actions = expander.0.expand(&discovered).unwrap();

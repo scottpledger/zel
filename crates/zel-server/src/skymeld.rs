@@ -265,9 +265,9 @@ pub(crate) trait RootAnalysisHook {
     );
     /// Analysis failed without `--keep_going`: the build stops and nothing else is submitted.
     fn analysis_aborted(&mut self);
-    /// `Action::instance_key`s of the actions already analyzed when their root was handed to
-    /// the streaming executor. They cannot be unbuilt, so a conflict must be resolved in their
-    /// favor.
+    /// `Action::instance_key`s of the actions a conflict must be resolved in favor of: those
+    /// already analyzed when their root was handed to the streaming executor (they cannot be
+    /// unbuilt) and those the incremental conflict check accepted.
     fn streamed_actions(&self) -> HashSet<u64> {
         HashSet::new()
     }
@@ -276,6 +276,8 @@ pub(crate) trait RootAnalysisHook {
 enum ExecutorMsg {
     Submit(Vec<Arc<ActionAnalysisMetadata>>),
     Release,
+    /// The build is over: running actions finish, nothing queued starts.
+    Stop,
 }
 
 /// Runs the streaming scheduler on its own thread so actions execute while the calling thread
@@ -313,6 +315,7 @@ impl StreamingExecutor {
                             match msg {
                                 ExecutorMsg::Submit(actions) => submitter.submit(actions),
                                 ExecutorMsg::Release => submitter.release(),
+                                ExecutorMsg::Stop => submitter.stop(),
                             }
                         }
                     },
@@ -338,6 +341,11 @@ impl StreamingExecutor {
 
     pub(crate) fn release(&self) {
         self.send(ExecutorMsg::Release);
+    }
+
+    /// Stops starting new actions (only effective without `--keep_going`).
+    pub(crate) fn stop(&self) {
+        self.send(ExecutorMsg::Stop);
     }
 
     /// Lets everything held back run, waits for all submitted actions and returns the schedule.
@@ -408,9 +416,14 @@ pub(crate) struct StreamingSession<'a> {
     /// Actions of the roots submitted to the executor (see `streamed_actions`), as they were
     /// when the root was analyzed.
     streamed: HashSet<u64>,
+    /// Actions rejected by a conflict while `--keep_going` kept the run going: the roots that
+    /// reach them are left out of the stream (the final conflict resolution fails them).
+    rejected: HashSet<u64>,
+    /// Every action registered with the conflict index, streamed or not.
+    registered: HashSet<u64>,
     watcher: Option<AnalysisOperationWatcher>,
     overlap: u32,
-    /// The streamed run was abandoned (a conflict, a target that may be incompatible with the
+    /// The streamed run was abandoned (a conflict that `--keep_going` cannot isolate, a target that may be incompatible with the
     /// platform, or an analysis failure): its results and events were dropped and the regular
     /// sequential flow builds everything, with the action cache turning what already ran into hits.
     pub(crate) abandoned: bool,
@@ -444,6 +457,8 @@ impl<'a> StreamingSession<'a> {
             indexed: HashSet::new(),
             submitted: HashSet::new(),
             streamed: HashSet::new(),
+            rejected: HashSet::new(),
+            registered: HashSet::new(),
             watcher: None,
             overlap: overlap_percentage(parsed),
             abandoned: false,
@@ -461,6 +476,11 @@ impl<'a> StreamingSession<'a> {
     /// sequential flow.
     pub(crate) fn abandon(&mut self) {
         if let Some(executor) = self.executor.take() {
+            // The results are dropped: without `--keep_going` the build ends here, so actions
+            // that have not started yet need not run (Bazel interrupts the execution too).
+            if !self.parsed.keep_going {
+                executor.stop();
+            }
             let _ = executor.finish();
         }
         self.reporter.discard_deferred_action_events();
@@ -505,16 +525,43 @@ impl RootAnalysisHook for StreamingSession<'_> {
             &std::path::PathBuf::from(self.output_base.path_string()),
             false,
         );
-        let mut conflicting = false;
+        let mut conflicts = Vec::new();
         for ct in &reachable {
-            if self.indexed.insert(Arc::as_ptr(ct) as usize)
-                && !self.conflicts.add_target(ct.clone()).is_empty()
-            {
-                conflicting = true;
+            if self.indexed.insert(Arc::as_ptr(ct) as usize) {
+                self.registered.extend(
+                    ct.typed_actions
+                        .iter()
+                        .map(zel_analysis::Action::instance_key),
+                );
+                conflicts.extend(self.conflicts.add_target(ct.clone()));
             }
         }
-        if conflicting {
-            self.abandon();
+        for c in &conflicts {
+            self.rejected
+                .extend(c.actions.iter().map(zel_analysis::Action::instance_key));
+        }
+        let tainted = reachable
+            .iter()
+            .flat_map(|ct| ct.typed_actions.iter())
+            .any(|a| self.rejected.contains(&a.instance_key()));
+        if tainted {
+            // With `--keep_going` the build goes on without the roots that reach a rejected
+            // action, as in Bazel, as long as no streamed action is involved. The final conflict
+            // resolution (which favors the streamed actions) fails exactly those roots. Anything
+            // else (no `--keep_going`, a prefix conflict, a streamed action in the conflict)
+            // gives up on the streamed run.
+            let isolated = self.parsed.keep_going
+                && conflicts.iter().all(|c| {
+                    !c.conflict.is_prefix_conflict
+                        && c.actions
+                            .iter()
+                            .all(|a| !self.streamed.contains(&a.instance_key()))
+                });
+            if isolated {
+                self.conclude(root);
+            } else {
+                self.abandon();
+            }
             return;
         }
         // A root that is incompatible with the target platform is skipped after analysis by the
@@ -587,7 +634,12 @@ impl RootAnalysisHook for StreamingSession<'_> {
     }
 
     fn streamed_actions(&self) -> HashSet<u64> {
-        self.streamed.clone()
+        // The final conflict resolution must reach the incremental verdicts: every action that
+        // the index accepted wins over the ones it rejected, streamed or not (a root left out
+        // of the stream may hold the winning action).
+        let mut first = self.streamed.clone();
+        first.extend(self.registered.difference(&self.rejected));
+        first
     }
 }
 

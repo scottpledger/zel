@@ -2431,10 +2431,14 @@ inspector_test(name = "inspect_wrapped", target_under_test = ":wrapped")
         build_code, 0,
         "expected --allow_analysis_failures build to succeed: {build_err}"
     );
-    let test_script = std::fs::read_to_string(w.bin_dir().join("inspect_wrapped"))
-        .expect("inspect_wrapped analysis_test script");
+    let test_script = std::fs::read_to_string(w.bin_dir().join(if cfg!(windows) {
+        "inspect_wrapped.cmd"
+    } else {
+        "inspect_wrapped"
+    }))
+    .expect("inspect_wrapped analysis_test script");
     assert!(
-        test_script.contains("exit 0"),
+        test_script.contains(if cfg!(windows) { "exit /b 0" } else { "exit 0" }),
         "expected AnalysisTestResultInfo(success = True) script, got: {test_script}"
     );
 
@@ -3456,5 +3460,61 @@ real_ok(name = "mat_real_ok", dep = ":p")
     assert!(
         err.contains("materializer rules can depend on only dependency resolution rules via non-dormant attributes; dep is a non-dormant attribute, and //:p is not a dependency resolution rule"),
         "{err}"
+    );
+}
+
+#[test]
+fn aspects_applied_through_an_alias_run_on_the_aliased_target() {
+    // `AspectFunction.createAliasAspect`: the aspect is computed on the real target (so
+    // `ctx.label` is the real label and its files live in the real package) and the rule that
+    // depends on the alias sees the aspect's providers (protobuf's `cc_proto_aspect` reaches
+    // `proto_library` deps through `alias` targets).
+    let w = Ws::new("aspect-through-alias");
+    w.write(
+        "defs.bzl",
+        r#"
+PInfo = provider(fields = ["v"])
+CInfo = provider(fields = ["v"])
+DInfo = provider(fields = ["v"])
+
+def _prov_impl(ctx):
+    return [PInfo(v = ctx.label.name)]
+prov = rule(implementation = _prov_impl, provides = [PInfo])
+
+def _asp_impl(target, ctx):
+    return [CInfo(v = [ctx.label.package + ":" + ctx.label.name])]
+asp = aspect(implementation = _asp_impl, attr_aspects = ["deps"], required_providers = [PInfo], provides = [CInfo])
+
+def _asp2_impl(target, ctx):
+    return [DInfo(v = target[CInfo].v + ["second"])]
+asp2 = aspect(implementation = _asp2_impl, attr_aspects = ["deps"], requires = [asp], required_aspect_providers = [[CInfo]], provides = [DInfo])
+
+def _lib_impl(ctx):
+    out = []
+    for d in ctx.attr.deps:
+        out += d[DInfo].v if DInfo in d else ["MISSING:" + str(d.label)]
+    f = ctx.actions.declare_file(ctx.label.name + ".txt")
+    ctx.actions.write(f, "\n".join(out))
+    return [DefaultInfo(files = depset([f]))]
+lib = rule(implementation = _lib_impl, attrs = {"deps": attr.label_list(aspects = [asp, asp2])})
+"#,
+    );
+    w.write(
+        "real/BUILD",
+        "load(\"//:defs.bzl\", \"prov\")\nprov(name = \"real\", visibility = [\"//visibility:public\"])\n",
+    );
+    w.write(
+        "BUILD",
+        r#"
+load(":defs.bzl", "lib")
+alias(name = "al", actual = "//real:real")
+lib(name = "c", deps = [":al"])
+"#,
+    );
+    let (code, _, err, _) = w.run(&["build", "//:c"]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(
+        std::fs::read_to_string(w.bin_dir().join("c.txt")).unwrap(),
+        "real:real\nsecond"
     );
 }

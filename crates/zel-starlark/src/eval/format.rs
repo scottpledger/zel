@@ -93,9 +93,7 @@ fn format_one_value(
         'd' | 'o' | 'x' | 'X' => {
             let n = match arg {
                 Value::Int(n) => n.clone(),
-                Value::Float(f) => {
-                    crate::bigint::finite_double_to_int_exact(*f).map_err(StarlarkError)?
-                }
+                Value::Float(f) => crate::bigint::finite_double_to_int_exact(*f)?,
                 _ => {
                     return Err(StarlarkError(format!(
                         "got {} for '%{conv}' format, want int or float",
@@ -143,10 +141,7 @@ fn format_one_value(
         }
         'e' | 'f' | 'g' | 'E' | 'F' | 'G' => match arg {
             Value::Float(f) => out.push_str(&format_float_conv(*f, conv)),
-            Value::Int(n) => out.push_str(&format_float_conv(
-                n.to_f64_checked().map_err(StarlarkError)?,
-                conv,
-            )),
+            Value::Int(n) => out.push_str(&format_float_conv(n.to_f64_checked()?, conv)),
             _ => {
                 return Err(StarlarkError(format!(
                     "got {} for '%{conv}' format, want int or float",

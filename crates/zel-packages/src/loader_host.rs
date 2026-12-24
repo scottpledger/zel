@@ -18,8 +18,8 @@
 use std::fmt::Write as _;
 type HostResult = Result<Value, StarlarkError>;
 
-fn herr(ctx: &EvalContext, msg: impl AsRef<str>) -> StarlarkError {
-    StarlarkError(format!("{}: {}", fmt_loc(&ctx.last_call_loc), msg.as_ref()))
+fn herr(ctx: &EvalContext, msg: impl std::fmt::Display) -> StarlarkError {
+    StarlarkError(format!("{}: {msg}", fmt_loc(&ctx.last_call_loc)))
 }
 
 fn type_mismatch(param: &str, v: &Value, want: &str, func: &str) -> String {
@@ -90,6 +90,8 @@ fn default_test_runner_exec_group() -> Value {
     let mut eg_fields: BTreeMap<String, Value> = BTreeMap::new();
     eg_fields.insert("_exec_group".into(), Value::Bool(true));
     eg_fields.insert("_default_test_exec_group".into(), Value::Bool(true));
+    // `StarlarkRuleClassFunctions`: the test exec group copies the rule's constraints and toolchains.
+    eg_fields.insert("copy_from_rule".into(), Value::Bool(true));
     eg_fields.insert("toolchains".into(), mk_list(vec![tt_val]));
     Value::Struct(Arc::new(zel_starlark::StructValue::new_builtin(
         eg_fields,
@@ -1479,7 +1481,7 @@ impl PackageLoader {
                 ));
             }
             let spec = PackageSpec::parse(&mapping, owner.repository(), raw)
-                .map_err(|e| herr(ctx, e))?;
+                .map_err(|e| herr(ctx, e.to_string()))?;
             if matches!(spec, PackageSpec::Negative(_)) {
                 return Err(herr(
                     ctx,
@@ -1590,7 +1592,12 @@ impl PackageLoader {
             .map(|m| if m.starts_with('@') { format!(":{m}") } else { m })
             .collect();
         matches.sort_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
-        Ok(mk_list(matches.into_iter().map(Value::String).collect()))
+        // `glob()` returns a fresh mutable list (`StarlarkList.copyOf(thread.mutability(), ..)`),
+        // so macros may `append`/`extend` it (e.g. rules_python's `distribution_filegroup`).
+        Ok(mk_mutable_list(
+            matches.into_iter().map(Value::String).collect(),
+            &ctx.mutability,
+        ))
     }
 
     fn run_glob(
@@ -1620,7 +1627,7 @@ impl PackageLoader {
         };
         let r = match glob::evaluate_checked(&gctx, include, exclude, op) {
             Ok(r) => r,
-            Err(glob::GlobEvalError::BadPattern(e)) => return Err(herr(ctx, e)),
+            Err(glob::GlobEvalError::BadPattern(e)) => return Err(herr(ctx, e.to_string())),
             Err(glob::GlobEvalError::IoError(e)) => {
                 let msg = format!(
                     "error globbing [{}]{} op={}: {e}",
@@ -1710,7 +1717,11 @@ impl PackageLoader {
         };
         let mut m = self.run_glob(ctx, st, &include, &exclude, GlobOp::Subpackages, allow_empty)?;
         m.sort_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
-        Ok(mk_list(m.into_iter().map(Value::String).collect()))
+        // Mutable like `glob()` (`StarlarkList.copyOf(thread.mutability(), ..)`).
+        Ok(mk_mutable_list(
+            m.into_iter().map(Value::String).collect(),
+            &ctx.mutability,
+        ))
     }
 
     fn native_package(
@@ -1811,7 +1822,7 @@ impl PackageLoader {
         let loc = fmt_loc(&ctx.last_call_loc);
         for f in files {
             if let Err(e) = zel_cmdline::validator::validate_target_name(&f) {
-                return Err(herr(ctx, e));
+                return Err(herr(ctx, e.to_string()));
             }
             match s.targets.get(&f) {
                 Some(Target::InputFile { .. }) => {
@@ -3124,6 +3135,41 @@ impl PackageLoader {
         for (k, v) in kw {
             fields.insert(k, v);
         }
+        // `StarlarkAttrModule.createAttribute`: a label default written as a string is resolved
+        // when `attr.label()` runs, against the repository of the .bzl evaluating it (the thread's
+        // `LabelConverter`), not later against whichever .bzl passes the attribute to `rule()`.
+        // E.g. rules_go's `attr.label(default = "//go/config:pure")` used from a rule defined in
+        // another repository must still mean `@io_bazel_rules_go//go/config:pure`.
+        if matches!(kind, "label" | "label_list") {
+            if let (Some(d), Some((pkg, mapping))) =
+                (fields.get("default").cloned(), ctx.current_label_ctx())
+            {
+                let cctx = ConvertCtx {
+                    pkg: &pkg,
+                    mapping: &mapping,
+                    rule_class: "attr",
+                };
+                let resolve = |v: &Value| match v {
+                    Value::String(sv) => convert_label(sv, &cctx).map(Value::Label).ok(),
+                    _ => None,
+                };
+                let resolved = match &d {
+                    Value::String(_) if kind == "label" => resolve(&d),
+                    Value::List(l) if kind == "label_list" => {
+                        let items = l.lock().unwrap().elements.clone();
+                        items
+                            .iter()
+                            .map(|i| resolve(i).or_else(|| Some(i.clone()).filter(|v| matches!(v, Value::Label(_)))))
+                            .collect::<Option<Vec<_>>>()
+                            .map(|out| Value::List(Arc::new(Mutex::new(zel_starlark::StarlarkList::new(out)))))
+                    }
+                    _ => None,
+                };
+                if let Some(r) = resolved {
+                    fields.insert("default".into(), r);
+                }
+            }
+        }
         Ok(register_attr_descriptor(fields))
     }
 }
@@ -3419,21 +3465,10 @@ impl PackageLoader {
                 };
                 let converted = convert_value(d, &a, &cctx)
                     .map_err(|e| format!("for attribute '{name}': {e}"))?;
-                if a.mandatory {
-                    // Bazel's `attr.*` Starlark signatures declare `default` with the type's
-                    // empty/zero value (`[]`, `{}`, `""`, `0`, `False`, `None`), so passing it
-                    // explicitly alongside `mandatory = True` is indistinguishable from omitting
-                    // `default` and leaves the attribute mandatory with no default.
-                    let is_empty_default =
-                        !matches!(d, Value::SelectorList(_)) && converted == a.default_value();
-                    if !is_empty_default {
-                        return Err(format!(
-                            "attribute '{name}' has mandatory=True and a default value"
-                        ));
-                    }
-                } else {
-                    a.default = Some(converted);
-                }
+                // `StarlarkAttrModule.createAttribute` / `Attribute.Builder` accept `mandatory = True`
+                // together with a `default`: the attribute still has to be set explicitly by every
+                // rule instance ("missing value for mandatory attribute"), the default is just kept.
+                a.default = Some(converted);
             }
         } else if !a.mandatory && ty == AttrType::String {
             a.default = Some(AttrValue::Str(String::new()));

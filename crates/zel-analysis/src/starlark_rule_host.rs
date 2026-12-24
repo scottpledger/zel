@@ -22,13 +22,11 @@ fn dispatch(
     if name == "builtins.get_flag" {
         return zel_builtins::natives::get_flag(&pos, &kw, &|f| st.cfg.option_str(f));
     }
+    // `BazelCcModule.checkExperimentalCcSharedLibrary`: returns the semantic flag's value; it
+    // never fails (`cc_shared_library` only forbids its no-op `static_deps` when it is false).
     if name == "builtins.cc_common.check_experimental_cc_shared_library" {
         let enabled = crate::fragments::Opts::new(&st.cfg).b("experimental_cc_shared_library", false);
-        return if enabled {
-            Ok(Value::None)
-        } else {
-            err("Target/Rule requires --experimental_cc_shared_library to be enabled")
-        };
+        return Ok(Value::Bool(enabled));
     }
     // `_builtins.internal.*` semantic-flag natives read the active configuration (Bazel 9 defaults).
     if let Some((key, default)) = match name {
@@ -1055,6 +1053,15 @@ fn is_alias_override_provider(ct: &ConfiguredTarget, pk: &str) -> bool {
     (ct.is_alias() || ct.is_late_bound_alias) && ALIAS_CLASS_OVERRIDES.contains(&pk)
 }
 
+/// `ConfiguredTarget.getProvider` of an alias: the aliased target's providers (aspects applied to
+/// the alias are merged into the aliased target, see `apply_aspect_path`).
+fn provider_of<'a>(ct: &'a ConfiguredTarget, pk: &str) -> Option<&'a Value> {
+    if is_alias_override_provider(ct, pk) {
+        return None;
+    }
+    ct.get_actual().providers.get(pk)
+}
+
 fn action_attr(act: &Arc<Action>, attr: &str) -> HostResult {
     match attr {
         "mnemonic" => Ok(Value::String(act.mnemonic.clone())),
@@ -1088,13 +1095,7 @@ fn action_attr(act: &Arc<Action>, attr: &str) -> HostResult {
             ActionKind::Spawn { arguments, .. } => {
                 let mut list = Vec::with_capacity(arguments.len());
                 for ca in arguments {
-                    let b = ArgsBuilder {
-                        args: ca.args.clone(),
-                        param_file: ca.param_file.clone(),
-                        format: ca.param_file.as_ref().map(|p| p.format),
-                        ..Default::default()
-                    };
-                    list.push(args_value(b));
+                    list.push(args_value(ArgsBuilder::from_command_line(ca)));
                 }
                 Ok(mk_list(list))
             }
@@ -1199,11 +1200,7 @@ pub(crate) fn target_provider_lookup(recv: &Value, key: &Value) -> HostResult {
         ))
     })?;
     let actual = ct.get_actual();
-    let found = if is_alias_override_provider(&ct, &pk) {
-        None
-    } else {
-        actual.providers.get(&pk).cloned()
-    };
+    let found = provider_of(&ct, &pk).cloned();
     found.ok_or_else(|| {
         StarlarkError(format!(
             "<target {}> (rule '{}') doesn't contain declared provider '{}'",
@@ -1375,8 +1372,7 @@ fn host_contains(
             let ct = target_of(recv).ok_or_else(|| StarlarkError("invalid Target".into()))?;
             let pk = zel_packages::provider::provider_key_of(key)
                 .ok_or_else(|| StarlarkError("'in <target>' requires a provider as left operand".into()))?;
-            let has = !is_alias_override_provider(&ct, &pk)
-                && ct.get_actual().providers.contains_key(&pk);
+            let has = provider_of(&ct, &pk).is_some();
             Ok(Value::Bool(has))
         }
         "constraint_collection" => {
@@ -1487,7 +1483,7 @@ fn ctx_attr(st: &Arc<CtxState>, attr: &str) -> HostResult {
         }
         "bin_dir" => file_root_value(st.bin_dir(), ArtifactRoot::Bin),
         "genfiles_dir" => file_root_value(st.genfiles_dir(), st.cfg.genfiles_root()),
-        "info_file" => file_value(&Artifact {
+        "info_file" => file_value(&Artifact::from(crate::ArtifactData {
             is_source: false,
             is_tree_artifact: false,
             root: ArtifactRoot::Bin,
@@ -1496,8 +1492,8 @@ fn ctx_attr(st: &Arc<CtxState>, attr: &str) -> HostResult {
             exec_path: PathFragment::create("bazel-out/stable-status.txt"),
             root_relative_path: PathFragment::create("stable-status.txt"),
             owner_label: st.label.clone(),
-        }),
-        "version_file" => file_value(&Artifact {
+        })),
+        "version_file" => file_value(&Artifact::from(crate::ArtifactData {
             is_source: false,
             is_tree_artifact: false,
             root: ArtifactRoot::Bin,
@@ -1506,7 +1502,7 @@ fn ctx_attr(st: &Arc<CtxState>, attr: &str) -> HostResult {
             exec_path: PathFragment::create("bazel-out/volatile-status.txt"),
             root_relative_path: PathFragment::create("volatile-status.txt"),
             owner_label: st.label.clone(),
-        }),
+        })),
         "build_file_path" => {
             if st
                 .cfg
@@ -1549,7 +1545,18 @@ fn ctx_attr(st: &Arc<CtxState>, attr: &str) -> HostResult {
             }
             var
         }
-        "fragments" => Value::Host("fragments".into(), "0".into()),
+        // `FragmentCollection.getFieldNames`: the declared fragments that the configuration
+        // actually has, so `"apple" in dir(ctx.fragments)` works (apple_support's
+        // `read_possibly_native_flag` branches on it). Carried in the host value's id.
+        "fragments" => {
+            let mut names: Vec<String> = declared_fragments(st)
+                .into_iter()
+                .filter(|n| matches!(crate::fragments::fragment(n, &st.cfg), Ok(Some(_))))
+                .collect();
+            names.sort();
+            names.dedup();
+            Value::Host("fragments".into(), names.join(","))
+        }
         // `StarlarkRuleContext.getFeatures` returns a Java `ImmutableList`, which
         // `Starlark.fromJava` copies into a list owned by the calling thread's `Mutability`: the
         // result is mutable (rules_cc `cc_binary` does `ctx.features.append(...)`), so it must
