@@ -880,6 +880,31 @@ impl ServerRuntime {
         roots: &[PkgTarget],
         key: &BuildConfigurationKey,
         stderr: &mut Vec<u8>,
+        hook: Option<&mut dyn crate::skymeld::RootAnalysisHook>,
+    ) -> Result<AnalysisOutcome, ExitCode> {
+        if !zel_util::phase_timing::enabled() {
+            return self.analyze_roots_impl(parsed, loader, roots, key, stderr, hook);
+        }
+        // `ZEL_ANALYSIS_TIMING`: spans recorded by earlier commands on this server (or before this
+        // call) are dropped, and the table is printed on every exit path, failures included.
+        let _ = zel_util::phase_timing::take();
+        let start = std::time::Instant::now();
+        let result = self.analyze_roots_impl(parsed, loader, roots, key, stderr, hook);
+        let stats = zel_util::phase_timing::take();
+        writeln_bytes(
+            stderr,
+            zel_util::phase_timing::render(&stats, start.elapsed()).trim_end(),
+        );
+        result
+    }
+
+    fn analyze_roots_impl(
+        &self,
+        parsed: &ParsedCommandOptions,
+        loader: &Arc<PackageLoader>,
+        roots: &[PkgTarget],
+        key: &BuildConfigurationKey,
+        stderr: &mut Vec<u8>,
         mut hook: Option<&mut dyn crate::skymeld::RootAnalysisHook>,
     ) -> Result<AnalysisOutcome, ExitCode> {
         let mut transformed_roots: Vec<zel_packages::Target> = Vec::new();
@@ -1490,7 +1515,6 @@ impl ServerRuntime {
                 .collect();
             h.begin(&labels);
         }
-        let analysis_timing_start = std::time::Instant::now();
         for label in &root_labels {
             if let Ok(pkg) = loader.load_package(label.package_identifier()) {
                 if pkg.contains_errors && parsed.keep_going {
@@ -1967,13 +1991,6 @@ impl ServerRuntime {
                     }
                 }
             }
-        }
-        if zel_util::phase_timing::enabled() {
-            let stats = zel_util::phase_timing::take();
-            writeln_bytes(
-                stderr,
-                zel_util::phase_timing::render(&stats, analysis_timing_start.elapsed()).trim_end(),
-            );
         }
         let decorated: Vec<Arc<ConfiguredTarget>> = out_roots.iter().flatten().cloned().collect();
         let reachable = resolver.reachable_targets(&decorated);
