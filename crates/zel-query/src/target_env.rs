@@ -1758,7 +1758,7 @@ impl<'a> TargetEnv<'a> {
             } => raw.push((generating_rule.clone(), None)),
             Target::InputFile { label } => {
                 if self.opts.nodep_deps {
-                    for l in visibility_group_labels(&self.visibility_labels(&info)) {
+                    for l in visibility_group_labels(&self.visibility_labels(info)) {
                         raw.push((l, Some(label.clone())));
                     }
                 }
