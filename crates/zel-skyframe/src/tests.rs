@@ -472,11 +472,12 @@ fn prefetch_loads_a_batch_once_and_later_loads_hit_the_graph() {
 }
 
 #[test]
-fn package_closure_prefetch_follows_unconditional_deps_only() {
+fn package_closure_prefetch_follows_only_reachable_unconditional_deps() {
     let dir = tmpdir("closure");
     let build = [
         (".", "config_setting(name = \"never\", values = {\"cpu\": \"nope\"})\n"),
-        ("a", "filegroup(name = \"a\", srcs = [\"//b:b\"] + select({\"//conditions:default\": [], \"//:never\": [\"//d:d\"]}))\n"),
+        ("a", "filegroup(name = \"a\", srcs = [\"//b:b\"] + select({\"//conditions:default\": [], \"//:never\": [\"//d:d\"]}))\nfilegroup(name = \"sibling\", srcs = [\"//e:e\"])\n"),
+        ("e", "filegroup(name = \"e\", srcs = [])\n"),
         ("b", "filegroup(name = \"b\", srcs = [\"//c:c\"])\n"),
         ("c", "filegroup(name = \"c\", srcs = [])\n"),
         ("d", "filegroup(name = \"d\", srcs = [])\n"),
@@ -497,7 +498,8 @@ fn package_closure_prefetch_follows_unconditional_deps_only() {
     let loader = loader_for(&exec, &ws);
     let resolver = zel_rules::TargetResolver::new(loader, zel_rules::AnalysisConfig::new());
     resolver.prefetch_package_closure(&[zel_cmdline::Label::parse_canonical("//a:a").unwrap()]);
-    // a, b, c and the root package holding the select condition; d is only a branch value.
+    // a, b, c and the root package holding the select condition. d is only a select branch
+    // value and e is only needed by a sibling target of the root.
     assert_eq!(exec.package_loads(), 4);
 }
 

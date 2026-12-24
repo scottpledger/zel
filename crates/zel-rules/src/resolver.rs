@@ -938,42 +938,69 @@ impl TargetResolver {
         Ok(pkg)
     }
 
-    /// Loads the packages reachable from `roots` through unconditional dependency labels, one
-    /// breadth-first level at a time, each level as a single batch. This is the package-loading
-    /// half of what Bazel's Skyframe gets by requesting every dependency key of a node at once:
-    /// the whole closure fans out over the evaluator's threads before the (sequential) analysis
-    /// walk asks for the packages one by one. `select()` branch values and toolchain candidates
-    /// are not followed, so no package is loaded that analysis would not load anyway. Errors are
-    /// ignored here and reported by the later `package()` call that really needs the package.
+    /// Loads the packages of the targets reachable from `roots` through unconditional dependency
+    /// labels, one breadth-first level at a time, each level's packages as a single batch. This is
+    /// the package-loading half of what Bazel's Skyframe gets by requesting every dependency key
+    /// of a node at once: the closure fans out over the evaluator's threads before the
+    /// (sequential) analysis walk asks for the packages one by one.
+    ///
+    /// Only targets actually reachable from `roots` are followed (not every rule of a package that
+    /// holds a root), packages with errors are not expanded, and `select()` branch values and
+    /// toolchain candidates are not followed, so no package is loaded that analysis would not load
+    /// anyway. Errors are ignored here and reported by the later `package()` call that needs the
+    /// package.
     pub fn prefetch_package_closure(&self, roots: &[Label]) {
         if !self.loader.has_package_cache() {
             return;
         }
         let _t = zel_util::phase_timing::span("package_prefetch");
-        let mut seen: std::collections::HashSet<PackageIdentifier> = Default::default();
-        let mut level: Vec<PackageIdentifier> = Vec::new();
+        let mut seen: std::collections::HashSet<Label> = Default::default();
+        let mut level: Vec<Label> = Vec::new();
         for l in roots {
-            let id = l.package_identifier();
-            if seen.insert(id.clone()) {
-                level.push(id.clone());
+            if seen.insert(l.clone()) {
+                level.push(l.clone());
             }
         }
         while !level.is_empty() {
-            self.loader.prefetch_packages(&level);
-            let mut next: Vec<PackageIdentifier> = Vec::new();
-            for id in &level {
-                if self.loader.lazy_macro_expansion_enabled(id) {
+            // The targets of this level, grouped by package in first-seen order.
+            let mut ids: Vec<PackageIdentifier> = Vec::new();
+            let mut by_pkg: HashMap<PackageIdentifier, Vec<Label>> = HashMap::new();
+            for l in level {
+                let entry = by_pkg.entry(l.package_identifier().clone()).or_default();
+                if entry.is_empty() {
+                    ids.push(l.package_identifier().clone());
+                }
+                entry.push(l);
+            }
+            self.loader.prefetch_packages(&ids);
+            let mut next: Vec<Label> = Vec::new();
+            for id in ids {
+                if self.loader.lazy_macro_expansion_enabled(&id) {
                     continue;
                 }
-                let Ok(pkg) = self.loader.load_package(id) else {
+                let Ok(pkg) = self.loader.load_package(&id) else {
                     continue;
                 };
-                for target in pkg.targets.values() {
-                    let Target::Rule(rule) = target else { continue };
-                    for dep in rule.unconditional_dependency_labels() {
-                        let dep_pkg = dep.package_identifier();
-                        if seen.insert(dep_pkg.clone()) {
-                            next.push(dep_pkg.clone());
+                if pkg.contains_errors {
+                    continue;
+                }
+                let mut work = by_pkg.remove(&id).unwrap_or_default();
+                while let Some(l) = work.pop() {
+                    let deps = match pkg.targets.get(l.name()) {
+                        Some(Target::Rule(rule)) => rule.unconditional_dependency_labels(),
+                        Some(Target::OutputFile {
+                            generating_rule, ..
+                        }) => vec![generating_rule.clone()],
+                        _ => continue,
+                    };
+                    for dep in deps {
+                        if !seen.insert(dep.clone()) {
+                            continue;
+                        }
+                        if dep.package_identifier() == &id {
+                            work.push(dep);
+                        } else {
+                            next.push(dep);
                         }
                     }
                 }
