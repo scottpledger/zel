@@ -74,6 +74,12 @@ impl From<bool> for SourceTrimming {
     }
 }
 
+/// Values derived purely from a [`BuildConfigurationKey`], memoized per distinct key.
+struct DerivedConfigData {
+    checksum: String,
+    node_key: Arc<str>,
+}
+
 /// Key identifying a `BuildConfigurationValue` in Skyframe.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct BuildConfigurationKey {
@@ -1671,20 +1677,42 @@ impl BuildConfigurationKey {
 
     /// `BuildOptions.checksum()` of the (test-trimmed) configuration non-test targets use.
     pub fn checksum(&self) -> String {
+        self.derived().checksum.clone()
+    }
+
+    /// The configuration part of [`analysis_node_key`](crate::serialization::analysis_node_key):
+    /// mnemonic, checksum, semantics and transition baselines. Memoized with the checksum so a
+    /// lookup does not re-render it (cf. Bazel's interned, hash-carrying `BuildConfigurationKey`).
+    pub fn node_cache_key(&self) -> Arc<str> {
+        self.derived().node_key.clone()
+    }
+
+    fn derived(&self) -> Arc<DerivedConfigData> {
         static CACHE: std::sync::OnceLock<
-            std::sync::RwLock<std::collections::HashMap<BuildConfigurationKey, String>>,
+            std::sync::RwLock<
+                std::collections::HashMap<BuildConfigurationKey, Arc<DerivedConfigData>>,
+            >,
         > = std::sync::OnceLock::new();
         let cache = CACHE.get_or_init(|| std::sync::RwLock::new(std::collections::HashMap::new()));
         if let Some(hit) = cache.read().unwrap().get(self) {
             return hit.clone();
         }
-        let sum = self.build_options().checksum();
+        let checksum = self.build_options().checksum();
+        let node_key: Arc<str> = format!(
+            "{}#{}{}#{:?}",
+            self.mnemonic(),
+            checksum,
+            self.semantics_cache_key(),
+            self.flag_transition_baseline
+        )
+        .into();
+        let data = Arc::new(DerivedConfigData { checksum, node_key });
         let mut guard = cache.write().unwrap();
         if guard.len() >= 2048 {
             guard.clear();
         }
-        guard.insert(self.clone(), sum.clone());
-        sum
+        guard.insert(self.clone(), data.clone());
+        data
     }
 
     pub fn short_hash(&self) -> String {
@@ -1956,7 +1984,7 @@ impl Artifact {
         } else {
             PathFragment::create(&format!("{bin_dir}/{root_relative_path}"))
         };
-        Self {
+        Self::from(ArtifactData {
             is_source: false,
             is_tree_artifact: false,
             root,
@@ -1965,7 +1993,7 @@ impl Artifact {
             exec_path,
             root_relative_path,
             owner_label,
-        }
+        })
     }
 
     pub fn derived(
