@@ -17,6 +17,7 @@
 
 use std::collections::HashMap;
 use std::fmt;
+use std::sync::Arc;
 use zel_vfs::{OsPathPolicy, PathFragment};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -176,50 +177,52 @@ pub mod validator {
 /// The canonical name of an external repository, matching `RepositoryName.java`.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub struct RepositoryName {
-    name: String,
-    owner_repo_if_not_visible: Option<Box<RepositoryName>>,
-    did_you_mean_suffix: String,
+    // Shared immutable strings: cloning a `RepositoryName` (and so a `Label`) is a few refcount
+    // bumps instead of allocations, like Bazel's interned `RepositoryName`.
+    name: Arc<str>,
+    owner_repo_if_not_visible: Option<Arc<RepositoryName>>,
+    did_you_mean_suffix: Arc<str>,
 }
 
 impl RepositoryName {
     pub fn main() -> Self {
         Self {
-            name: String::new(),
+            name: Arc::from(""),
             owner_repo_if_not_visible: None,
-            did_you_mean_suffix: String::new(),
+            did_you_mean_suffix: Arc::from(""),
         }
     }
 
     pub fn bazel_tools() -> Self {
         Self {
-            name: "bazel_tools".to_string(),
+            name: Arc::from("bazel_tools"),
             owner_repo_if_not_visible: None,
-            did_you_mean_suffix: String::new(),
+            did_you_mean_suffix: Arc::from(""),
         }
     }
 
     pub fn builtins() -> Self {
         Self {
-            name: "_builtins".to_string(),
+            name: Arc::from("_builtins"),
             owner_repo_if_not_visible: None,
-            did_you_mean_suffix: String::new(),
+            did_you_mean_suffix: Arc::from(""),
         }
     }
 
     pub fn create(name: &str) -> Result<Self, LabelSyntaxError> {
         Self::validate(name)?;
         Ok(Self {
-            name: name.to_string(),
+            name: Arc::from(name),
             owner_repo_if_not_visible: None,
-            did_you_mean_suffix: String::new(),
+            did_you_mean_suffix: Arc::from(""),
         })
     }
 
     pub fn create_unvalidated(name: impl Into<String>) -> Self {
         Self {
-            name: name.into(),
+            name: Arc::from(name.into()),
             owner_repo_if_not_visible: None,
-            did_you_mean_suffix: String::new(),
+            did_you_mean_suffix: Arc::from(""),
         }
     }
 
@@ -242,9 +245,9 @@ impl RepositoryName {
         did_you_mean_suffix: impl Into<String>,
     ) -> Self {
         Self {
-            name: self.name.clone(),
-            owner_repo_if_not_visible: Some(Box::new(owner_repo)),
-            did_you_mean_suffix: did_you_mean_suffix.into(),
+            name: Arc::clone(&self.name),
+            owner_repo_if_not_visible: Some(Arc::new(owner_repo)),
+            did_you_mean_suffix: Arc::from(did_you_mean_suffix.into()),
         }
     }
 
@@ -876,7 +879,7 @@ pub fn validate_package_identifier(input: &str) -> Result<(), LabelSyntaxError> 
 #[derive(Debug, Clone)]
 pub struct Label {
     package_identifier: PackageIdentifier,
-    name: String,
+    name: Arc<str>,
     unambiguous_display: bool,
 }
 
@@ -912,7 +915,7 @@ impl Label {
         }
         Ok(Self {
             package_identifier: pkg,
-            name: name.to_string(),
+            name: Arc::from(name),
             unambiguous_display: false,
         })
     }
@@ -1033,7 +1036,7 @@ impl Label {
     pub fn shorthand_form(&self) -> String {
         let pkg = self.package_name();
         let last_seg = pkg.rsplit('/').next().unwrap_or(pkg);
-        if !pkg.is_empty() && last_seg == self.name {
+        if !pkg.is_empty() && last_seg == &*self.name {
             self.package_identifier.canonical_form()
         } else {
             self.canonical_form()
@@ -2065,7 +2068,10 @@ mod serialization_codecs {
     impl Encode for RepositoryName {
         fn encode(&self, w: &mut Writer) -> Result<()> {
             w.write_str(&self.name);
-            self.owner_repo_if_not_visible.encode(w)?;
+            self.owner_repo_if_not_visible
+                .as_deref()
+                .map(|r| Box::new(r.clone()))
+                .encode(w)?;
             w.write_str(&self.did_you_mean_suffix);
             Ok(())
         }
@@ -2074,9 +2080,10 @@ mod serialization_codecs {
     impl Decode for RepositoryName {
         fn decode(r: &mut Reader<'_>) -> Result<Self> {
             Ok(Self {
-                name: r.read_string()?,
-                owner_repo_if_not_visible: Option::<Box<RepositoryName>>::decode(r)?,
-                did_you_mean_suffix: r.read_string()?,
+                name: r.read_string()?.into(),
+                owner_repo_if_not_visible: Option::<Box<RepositoryName>>::decode(r)?
+                    .map(|b| std::sync::Arc::new(*b)),
+                did_you_mean_suffix: r.read_string()?.into(),
             })
         }
     }
