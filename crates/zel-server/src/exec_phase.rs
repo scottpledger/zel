@@ -68,8 +68,9 @@ pub(crate) fn opt_last(p: &ParsedCommandOptions, name: &str) -> Option<String> {
     opt_all(p, name).pop()
 }
 
-/// `--cache_computed_file_digests`: maximum number of cached file digests (default 50,000;
-/// zero or negative disables the cache).
+/// `--cache_computed_file_digests` (default 50,000; zero or negative disables the cache). Zel keeps the
+/// digests of the last builds' working set regardless of the size, like Bazel's Skyframe graph, so the
+/// number only decides whether the cache is on.
 fn computed_digest_cache_size(p: &ParsedCommandOptions) -> usize {
     opt_last(p, "cache_computed_file_digests")
         .and_then(|v| zel_options::converters::convert_long(&v).ok())
@@ -1704,6 +1705,7 @@ pub(crate) fn prepare_execution(
         cache_computed_file_digests: {
             let n = computed_digest_cache_size(parsed);
             zel_exec::set_computed_digest_cache_capacity(n);
+            zel_exec::begin_computed_digest_cache_build();
             n
         },
         experimental_cpu_load_scheduling: opt_bool(
