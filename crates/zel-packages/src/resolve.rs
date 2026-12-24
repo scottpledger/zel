@@ -18,7 +18,7 @@
 use crate::loader::{PackageLoadError, PackageLoader};
 use crate::lookup::{EventKind, PackageEvent, PackageLookup};
 use crate::{Package, Target};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use zel_cmdline::{
     Label, PackageIdentifier, PatternSign, RepositoryMapping, RepositoryName, SignedTargetPattern,
@@ -333,6 +333,10 @@ pub struct PatternResolver {
     cache: Mutex<HashMap<PackageIdentifier, Result<Arc<Package>, PackageLoadError>>>,
     pieces: Mutex<PackagePieceCache>,
     reported: Mutex<HashSet<PackageIdentifier>>,
+    /// Packages added to `cache` since the last `drain_new_events`, so that draining does not
+    /// have to sort and scan the whole cache on every call (which is quadratic over a `//...`
+    /// pattern).
+    unreported: Mutex<BTreeSet<PackageIdentifier>>,
     reported_pieces: Mutex<HashSet<PackagePieceKey>>,
     reported_load_errors: Mutex<Vec<PackageEvent>>,
     /// Client working directory relative to the workspace root.
@@ -352,6 +356,7 @@ impl PatternResolver {
             cache: Mutex::new(HashMap::new()),
             pieces: Mutex::new(HashMap::new()),
             reported: Mutex::new(HashSet::new()),
+            unreported: Mutex::new(BTreeSet::new()),
             reported_pieces: Mutex::new(HashSet::new()),
             reported_load_errors: Mutex::new(Vec::new()),
             relative_dir,
@@ -370,6 +375,7 @@ impl PatternResolver {
         }
         let r = self.loader.load_package(id).map(Arc::new);
         self.cache.lock().unwrap().insert(id.clone(), r.clone());
+        self.unreported.lock().unwrap().insert(id.clone());
         r
     }
 
@@ -1281,11 +1287,10 @@ impl PatternResolver {
     /// Events of loaded packages (including failed package loads) that have not been reported
     /// yet (each package once, ordered by package identifier).
     pub fn drain_new_events(&self) -> Vec<PackageEvent> {
+        let ids = std::mem::take(&mut *self.unreported.lock().unwrap());
         let cache = self.cache.lock().unwrap();
-        let mut ids: Vec<&PackageIdentifier> = cache.keys().collect();
-        ids.sort();
         let mut out = Vec::new();
-        for id in ids {
+        for id in &ids {
             match cache.get(id) {
                 Some(Ok(p)) => {
                     if self.reported.lock().unwrap().insert(id.clone()) {
