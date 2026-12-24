@@ -2041,6 +2041,7 @@ fn canonicalize_in_execroot(
                 if hops > 32 {
                     return None;
                 }
+                record_dep(&acc);
                 let target = fs.read_symbolic_link(&acc).ok()?;
                 let resolved_head = if target.is_absolute() {
                     target
@@ -2248,7 +2249,13 @@ fn hybrid_path_digest(
     // The digest of what is on disk at `path`, memoized per build when a store is given.
     let local_digest = |path: &PathFragment| match store {
         Some(st) => st.get_or_compute_with_deps(rel, || {
-            let (d, deps) = with_recorded_deps(|| path_digest(digest, fs, path));
+            let (d, deps) = with_recorded_deps(|| {
+                // The entry is keyed by `rel` but may be computed from the canonical path, so
+                // it also depends on `rel` itself and on every symlink resolved to get there.
+                record_dep(&abs_path);
+                let _ = canonicalize_in_execroot(fs, execroot, &abs_path);
+                path_digest(digest, fs, path)
+            });
             d.map(|d| (d, deps))
         }),
         None => path_digest(digest, fs, path),
@@ -5886,6 +5893,19 @@ mod tests {
         // Repeated lookups, as for every action sharing these inputs, hit the store.
         assert_eq!((digest("tree"), digest("f.h")), (tree1, file1));
         assert_eq!(store.computes() - before, 0);
+        // An entry reached through a symlink depends on the link itself, not just its target.
+        std::os::unix::fs::symlink(root.join("f.h"), root.join("lnk")).unwrap();
+        assert!(digest("lnk").is_some());
+        let before = store.computes();
+        assert!(digest("lnk").is_some());
+        assert_eq!(store.computes() - before, 0);
+        store.invalidate_outputs(&[root.join("lnk").to_str().unwrap().to_string()]);
+        assert!(digest("lnk").is_some());
+        assert_eq!(
+            store.computes() - before,
+            1,
+            "rewriting the link drops the entry"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
