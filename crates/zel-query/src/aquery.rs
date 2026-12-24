@@ -294,7 +294,7 @@ fn executable_actions(
         label.clone(),
         sibling_repository_layout,
     );
-    let tree_dir = Artifact {
+    let tree_dir = Artifact::from(zel_analysis::ArtifactData {
         is_source: false,
         is_tree_artifact: false,
         root,
@@ -306,7 +306,7 @@ fn executable_actions(
             rs.executable.root_relative_path.path_string()
         )),
         owner_label: label.clone(),
-    };
+    });
     let mut st = Action::new(
         label.clone(),
         "SymlinkTree",
@@ -375,30 +375,36 @@ fn executable_actions(
                 format!("testlogs/external/{}/{short}", repo.name()),
             )
         };
-        let out_art = |name: &str, tree: bool| Artifact {
-            is_source: false,
-            is_tree_artifact: tree,
-            root,
-            is_unresolved_symlink: false,
-            is_constant_metadata: false,
-            exec_path: zel_vfs::PathFragment::create(&format!("{logs}/{name}")),
-            root_relative_path: zel_vfs::PathFragment::create(&format!("{log_rel_prefix}/{name}")),
-            owner_label: label.clone(),
+        let out_art = |name: &str, tree: bool| {
+            Artifact::from(zel_analysis::ArtifactData {
+                is_source: false,
+                is_tree_artifact: tree,
+                root,
+                is_unresolved_symlink: false,
+                is_constant_metadata: false,
+                exec_path: zel_vfs::PathFragment::create(&format!("{logs}/{name}")),
+                root_relative_path: zel_vfs::PathFragment::create(&format!(
+                    "{log_rel_prefix}/{name}"
+                )),
+                owner_label: label.clone(),
+            })
         };
         let tools_prefix = if sibling_repository_layout {
             "../bazel_tools"
         } else {
             "external/bazel_tools"
         };
-        let tool = |p: &str| Artifact {
-            is_source: true,
-            is_tree_artifact: false,
-            root: zel_analysis::ArtifactRoot::Source,
-            is_unresolved_symlink: false,
-            is_constant_metadata: false,
-            exec_path: zel_vfs::PathFragment::create(&format!("{tools_prefix}/{p}")),
-            root_relative_path: zel_vfs::PathFragment::create(p),
-            owner_label: label.clone(),
+        let tool = |p: &str| {
+            Artifact::from(zel_analysis::ArtifactData {
+                is_source: true,
+                is_tree_artifact: false,
+                root: zel_analysis::ArtifactRoot::Source,
+                is_unresolved_symlink: false,
+                is_constant_metadata: false,
+                exec_path: zel_vfs::PathFragment::create(&format!("{tools_prefix}/{p}")),
+                root_relative_path: zel_vfs::PathFragment::create(p),
+                owner_label: label.clone(),
+            })
         };
         // `TestActionBuilder`: Windows runs tests through the native wrapper and XML writer.
         let (test_wrapper, xml_writer) = if cfg!(windows) {
@@ -807,7 +813,7 @@ fn tool_runfiles_inputs(
                 hidden.insert(rm.exec_path.path_string().to_string());
             }
             let exe = &rs.executable;
-            out.push(Artifact {
+            out.push(Artifact::from(zel_analysis::ArtifactData {
                 is_source: false,
                 is_tree_artifact: false,
                 root: exe.root,
@@ -819,7 +825,7 @@ fn tool_runfiles_inputs(
                     exe.root_relative_path.path_string()
                 )),
                 owner_label: exe.owner_label.clone(),
-            });
+            }));
         }
     }
     (out, hidden)
