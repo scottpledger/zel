@@ -2264,7 +2264,24 @@ impl ServerRuntime {
         // result to remember when there is no conflict, and the graph being unchanged means the
         // same actions, so skip the walk (Bazel checks conflicts once per analysed target).
         let mut conflict_fingerprint = TargetResolver::slice_fingerprint(&reachable).to_vec();
-        conflict_fingerprint.extend(TargetResolver::slice_fingerprint(&healthy));
+        // The requested roots are rebuilt as new `Arc`s on every command (they can carry
+        // top-level aspects), so identify them by content: label, configuration and the outputs
+        // of their actions.
+        conflict_fingerprint.push({
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            for ct in &healthy {
+                ct.label.canonical_form().hash(&mut h);
+                ct.configuration.checksum().hash(&mut h);
+                ct.typed_actions.len().hash(&mut h);
+                for action in &ct.typed_actions {
+                    for out in &action.outputs {
+                        out.exec_path.path_string().hash(&mut h);
+                    }
+                }
+            }
+            h.finish() as usize
+        });
         let conflict_epoch = resolver.graph_epoch();
         if resolver
             .graph_memo_get::<()>("action_conflicts_ok", &conflict_fingerprint)
