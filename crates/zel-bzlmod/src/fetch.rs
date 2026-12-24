@@ -1138,10 +1138,12 @@ impl Rt {
             // The digest marker lives inside the tree, so a tree renamed into place is complete and
             // marked in one atomic step.
             let shared_marker = shared.join(".zel_embedded_tools_digest");
-            let shared_fresh = !self.opts.force
-                && shared.join("MODULE.bazel").exists()
-                && shared.join("BUILD.bazel").exists()
-                && std::fs::read_to_string(&shared_marker).is_ok_and(|m| m.trim() == digest);
+            let is_fresh = || {
+                shared.join("MODULE.bazel").exists()
+                    && shared.join("BUILD.bazel").exists()
+                    && std::fs::read_to_string(&shared_marker).is_ok_and(|m| m.trim() == digest)
+            };
+            let shared_fresh = !self.opts.force && is_fresh();
             let linked = std::fs::read_link(dir).is_ok_and(|t| t == shared);
             if shared_fresh
                 && linked
@@ -1173,17 +1175,27 @@ impl Rt {
                     format!("{digest}\n"),
                 )
                 .map_err(|e| e.to_string())?;
-                if shared.exists() {
-                    let old = ib.join(format!("embedded_tools.old-{}", unique()));
-                    if std::fs::rename(&shared, &old).is_ok() {
-                        let _ = remove_any(&old);
-                    }
-                }
-                if std::fs::rename(&tmp, &shared).is_err() {
-                    // Another server published a tree first.
+                if !self.opts.force && is_fresh() {
+                    // Another server published a complete tree while this one was building.
                     let _ = remove_any(&tmp);
-                    if !shared.join("MODULE.bazel").exists() {
-                        return Err(format!("cannot publish {}", shared.display()));
+                } else {
+                    let mut old = None;
+                    if shared.exists() {
+                        let aside = ib.join(format!("embedded_tools.old-{}", unique()));
+                        if let Err(e) = std::fs::rename(&shared, &aside) {
+                            let _ = remove_any(&tmp);
+                            return Err(format!("cannot replace {}: {e}", shared.display()));
+                        }
+                        old = Some(aside);
+                    }
+                    if let Err(e) = std::fs::rename(&tmp, &shared) {
+                        let _ = remove_any(&tmp);
+                        if !is_fresh() {
+                            return Err(format!("cannot publish {}: {e}", shared.display()));
+                        }
+                    }
+                    if let Some(old) = old {
+                        let _ = remove_any(&old);
                     }
                 }
             }
