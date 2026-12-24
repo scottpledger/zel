@@ -880,6 +880,41 @@ impl ServerRuntime {
         roots: &[PkgTarget],
         key: &BuildConfigurationKey,
         stderr: &mut Vec<u8>,
+        hook: Option<&mut dyn crate::skymeld::RootAnalysisHook>,
+    ) -> Result<AnalysisOutcome, ExitCode> {
+        if !zel_util::phase_timing::enabled() {
+            return self.analyze_roots_impl(parsed, loader, roots, key, stderr, hook);
+        }
+        // `ZEL_ANALYSIS_TIMING`: spans recorded by earlier commands on this server (or before this
+        // call) are dropped, and the table is printed on every exit path, failures included.
+        let _ = zel_util::phase_timing::take();
+        let start = std::time::Instant::now();
+        let result = self.analyze_roots_impl(parsed, loader, roots, key, stderr, hook);
+        let stats = zel_util::phase_timing::take();
+        let mut table = zel_util::phase_timing::render(&stats, start.elapsed())
+            .trim_end()
+            .to_string();
+        table.push('\n');
+        // A failed analysis ends its stderr with `ERROR: Build did NOT complete successfully`,
+        // which callers look for (`test` adds its own trailer after it): keep it the last line. Any other
+        // ending (for example a multiline diagnostic) is left intact and the table is appended.
+        let trailer: &[u8] = b"ERROR: Build did NOT complete successfully\n";
+        let at = if result.is_err() && stderr.ends_with(trailer) {
+            stderr.len() - trailer.len()
+        } else {
+            stderr.len()
+        };
+        stderr.splice(at..at, table.into_bytes());
+        result
+    }
+
+    fn analyze_roots_impl(
+        &self,
+        parsed: &ParsedCommandOptions,
+        loader: &Arc<PackageLoader>,
+        roots: &[PkgTarget],
+        key: &BuildConfigurationKey,
+        stderr: &mut Vec<u8>,
         mut hook: Option<&mut dyn crate::skymeld::RootAnalysisHook>,
     ) -> Result<AnalysisOutcome, ExitCode> {
         let mut transformed_roots: Vec<zel_packages::Target> = Vec::new();

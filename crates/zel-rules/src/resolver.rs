@@ -901,7 +901,11 @@ impl TargetResolver {
         if let Some(p) = self.packages.lock().unwrap().get(id) {
             return Ok(p.clone());
         }
-        let pkg = self.loader.load_package(id).map_err(|e| {
+        let load = {
+            let _t = zel_util::phase_timing::span("package_load");
+            self.loader.load_package(id)
+        };
+        let pkg = load.map_err(|e| {
             // The events (with locations and Starlark tracebacks) precede the summary message.
             let mut lines: Vec<String> = e
                 .events
@@ -1426,10 +1430,15 @@ impl TargetResolver {
         label: &Label,
         cfg: &BuildConfigurationKey,
     ) -> Result<Arc<ConfiguredTarget>, String> {
-        let loaded_target = self
-            .package(label.package_identifier())
-            .ok()
-            .and_then(|p| p.targets.get(label.name()).cloned());
+        // Everything up to the cache lookup runs on every call, including cache hits; its count
+        // is the number of dependency lookups and its self time is the cost of the hit path.
+        let mut prologue = Some(zel_util::phase_timing::span("analyze_lookup"));
+        // The target is only inspected here, so borrow it from the package instead of cloning
+        // the `RuleInstance` on every call (this runs for cache hits too).
+        let loaded_package = self.package(label.package_identifier()).ok();
+        let loaded_target = loaded_package
+            .as_ref()
+            .and_then(|p| p.targets.get(label.name()));
         let is_noconfig = loaded_target.as_ref().is_some_and(|t| match t {
             Target::Rule(r) => {
                 if matches!(
@@ -1451,9 +1460,15 @@ impl TargetResolver {
                         _ => false,
                     })
             }
-            Target::PackageGroup { .. } => true,
+            // `Target.isConfigurable()` is false for `InputFile`, `PackageGroup` and
+            // `EnvironmentGroup`: Bazel analyzes them once with the null configuration
+            // (`TargetAndConfigurationProducer.determineConfiguration`), not once per
+            // configuration a dependent happens to use.
+            Target::PackageGroup { .. }
+            | Target::InputFile { .. }
+            | Target::EnvironmentGroup { .. } => true,
             _ => false,
-        });
+        }) || (loaded_package.is_some() && loaded_target.is_none());
         let mut adj_cfg;
         let mapped_cfg;
         let cfg = if is_noconfig {
@@ -1636,7 +1651,11 @@ impl TargetResolver {
             st.push(k.clone());
             self.stack_cfg.lock().unwrap().push(cfg.clone());
         }
-        let r = self.analyze_uncached(label, cfg);
+        prologue.take();
+        let r = {
+            let _t = zel_util::phase_timing::span("analyze_target");
+            self.analyze_uncached(label, cfg)
+        };
         // A failed analysis must not leave staged warnings for a later analysis of this target.
         self.edge_warnings.lock().unwrap().remove(&k);
         self.stack.lock().unwrap().pop();
@@ -2188,12 +2207,20 @@ impl TargetResolver {
                 label.canonical_form(), macro_name
             ));
         }
-        let mut ct = analyze_target_with(
-            &target,
-            cfg,
-            self.me() as Arc<dyn DepResolver>,
-            &self.config,
-        )?;
+        let mut ct = {
+            let _t = zel_util::phase_timing::span(match &target {
+                Target::Rule(_) => "analyze_with:rule",
+                Target::InputFile { .. } => "analyze_with:input_file",
+                Target::OutputFile { .. } => "analyze_with:output_file",
+                _ => "analyze_with:other",
+            });
+            analyze_target_with(
+                &target,
+                cfg,
+                self.me() as Arc<dyn DepResolver>,
+                &self.config,
+            )?
+        };
         match &target {
             Target::Rule(_) => self.attach_transitive_visibility(label, cfg, &pkg, &mut ct)?,
             // A generated file carries its generating rule's requirement.
