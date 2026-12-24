@@ -16,6 +16,9 @@ zel-util = { workspace = true }
 zel-vfs = { workspace = true }
 thiserror = { workspace = true }
 
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }
+
 
 [dev-dependencies]
 criterion = { version = "0.5", default-features = false }

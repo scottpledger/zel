@@ -847,6 +847,46 @@ filegroup(name = "bad", srcs = [], target_compatible_with = [":cv"])
 }
 
 #[test]
+fn warm_cached_platform_check_notices_targets_that_become_incompatible() {
+    let w = Ws::new("tcw-warm");
+    let build = |maybe_attrs: &str| {
+        format!(
+            "constraint_setting(name = \"cs\")\n\
+             constraint_value(name = \"cv\", constraint_setting = \":cs\")\n\
+             filegroup(name = \"good\", srcs = [])\n\
+             filegroup(name = \"maybe\", srcs = []{maybe_attrs})\n"
+        )
+    };
+    w.write("BUILD", &build(""));
+    // Compatible: repeated identical builds (the later ones reuse the cached check) skip nothing.
+    for _ in 0..3 {
+        let (code, _, err, _) = w.run(&["build", "//:all"]);
+        assert_eq!(code, 0, "{err}");
+        assert!(!err.contains("was skipped"), "{err}");
+    }
+    // An edit makes //:maybe incompatible: the check must run again.
+    w.write("BUILD", &build(", target_compatible_with = [\":cv\"]"));
+    for _ in 0..2 {
+        let (code, _, err, _) = w.run(&["build", "//:all"]);
+        assert_eq!(code, 0, "{err}");
+        assert!(err.contains("Target //:maybe was skipped"), "{err}");
+    }
+    let (code, _, err, _) = w.run(&["build", "//:maybe"]);
+    assert_ne!(code, 0);
+    assert!(
+        err.contains(
+            "Target //:maybe is incompatible and cannot be built, but was explicitly requested"
+        ),
+        "{err}"
+    );
+    // And back: the stale "incompatible" answer must not stick.
+    w.write("BUILD", &build(""));
+    let (code, _, err, _) = w.run(&["build", "//:all"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(!err.contains("was skipped"), "{err}");
+}
+
+#[test]
 fn target_compatible_with_select_constraint_value_and_alias() {
     let w = Ws::new("tcw-select-cv");
     w.write(

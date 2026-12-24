@@ -1067,7 +1067,7 @@ pub fn make_analysis_failure_target(
         "OutputGroupInfo".to_string(),
         Value::ProviderInstance {
             provider_name: "OutputGroupInfo".to_string(),
-            fields: BTreeMap::new(),
+            fields: BTreeMap::new().into(),
         },
     );
     ct.providers.insert(
@@ -1717,7 +1717,7 @@ fn finish_target(
             }
             fields.clone()
         }
-        _ => BTreeMap::new(),
+        _ => BTreeMap::new().into(),
     };
     let is_exec_rule = rc.is_executable || rc.is_test;
     let rule_warnings: Vec<String> = Vec::new();
@@ -2019,7 +2019,7 @@ fn finish_target(
         "OutputGroupInfo".to_string(),
         Value::ProviderInstance {
             provider_name: "OutputGroupInfo".to_string(),
-            fields: normalized_og_fields,
+            fields: normalized_og_fields.into(),
         },
     );
 
@@ -2043,6 +2043,15 @@ fn finish_target(
     ct.testonly = rule.testonly;
     ct.is_test = rc.is_test;
     ct.test_exec_group = test_exec_group;
+    if rc.is_test {
+        let platform = test_execution_platform
+            .clone()
+            .or_else(|| st.inputs.exec_platform.clone());
+        ct.test_exec_properties = st
+            .inputs
+            .resolver
+            .execution_properties(rule, cfg, platform.as_deref(), ct.test_exec_group.as_deref().or(Some("test")))?;
+    }
     ct.test_execution_platform = test_execution_platform;
     ct.required_defines = st.required_defines.lock().unwrap().clone();
     ct.warnings = rule_warnings;

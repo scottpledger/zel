@@ -23,6 +23,7 @@ use crate::{ActionAnalysisMetadata, Artifact};
 use std::collections::BTreeMap;
 use zel_cmdline::Label;
 use zel_util::Fingerprint;
+use zel_vfs::typed_paths::{ExecPath, RootRelativePath};
 use zel_vfs::PathFragment;
 
 mod codec;
@@ -1211,8 +1212,8 @@ impl Action {
                         root: crate::ArtifactRoot::Bin,
                         is_unresolved_symlink: false,
                         is_constant_metadata: false,
-                        exec_path: PathFragment::create(&path),
-                        root_relative_path: PathFragment::create(
+                        exec_path: ExecPath::from_fragment(PathFragment::create(&path)),
+                        root_relative_path: RootRelativePath::from_fragment(PathFragment::create(
                             path.strip_prefix(&format!(
                                 "{}/",
                                 self.outputs
@@ -1221,7 +1222,7 @@ impl Action {
                                     .unwrap_or_default()
                             ))
                             .unwrap_or(&path),
-                        ),
+                        )),
                         owner_label: self.owner.clone(),
                     });
                     let param_inputs = if spec.has_tree_artifacts() {
@@ -1334,7 +1335,7 @@ impl Action {
             } => {
                 if let Some(output) = self.outputs.first() {
                     let input_path = match (target_file, target_path) {
-                        (Some(f), _) => f.exec_path.clone(),
+                        (Some(f), _) => f.exec_path.clone().into_fragment(),
                         (None, Some(p)) => PathFragment::create(p),
                         (None, None) => PathFragment::empty(),
                     };

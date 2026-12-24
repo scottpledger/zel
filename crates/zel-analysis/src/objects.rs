@@ -103,6 +103,18 @@ fn table() -> &'static Mutex<Table> {
     })
 }
 
+/// Drops every interned object (files, runfiles, configured targets, `Args`, ...).
+///
+/// The table is append-only and ids are never reused, so a server that analyzes under a new
+/// configuration (or after an invalidation) would otherwise keep every configured target,
+/// artifact and runfiles of every earlier analysis alive for the lifetime of the daemon, on top
+/// of the next analysis. Call this once the previous analysis state (the `TargetResolver` and
+/// every `ConfiguredTarget` whose providers embed `Host` handles into this table) is gone.
+pub fn clear_all() {
+    let old = std::mem::take(&mut *table().lock().unwrap());
+    drop(old);
+}
+
 fn format_file_repr(a: &Artifact) -> String {
     if a.is_source {
         format!("<source file {}>", a.root_relative_path)

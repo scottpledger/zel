@@ -11,7 +11,13 @@ workspace = true
 name = "zel"
 path = "src/main.rs"
 
+[features]
+# Heap profiling build: jemalloc with sampling enabled (see docs/memory-profiling.md).
+heap-profile = ["dep:tikv-jemallocator", "dep:tikv-jemalloc-ctl"]
+
 [dependencies]
+tikv-jemallocator = { version = "0.6", optional = true, features = ["profiling", "unprefixed_malloc_on_supported_platforms"] }
+tikv-jemalloc-ctl = { version = "0.6", optional = true, features = ["use_std"] }
 zel-cmdline = { workspace = true }
 zel-options = { workspace = true }
 zel-proto = { workspace = true }
