@@ -660,9 +660,11 @@ impl ServerRuntime {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push(format!(
-                "kept the analysis state but re-analyzing {} configured targets in or depending on changed package(s) {}",
+                "kept the analysis state; of {} candidate package(s) ({}) {} re-evaluated to identical contents, {} configured targets in or depending on the rest are re-analyzed",
+                pkgs.len(),
+                names.join(", "),
+                inv.unchanged_packages,
                 inv.dirtied_targets.len(),
-                names.join(", ")
             ));
         true
     }
