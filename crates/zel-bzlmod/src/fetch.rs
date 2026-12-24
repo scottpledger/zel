@@ -3328,6 +3328,45 @@ mod tests {
     }
 
     #[test]
+    fn repos_that_wait_on_each_other_across_threads_report_a_cycle() {
+        // Two fetches run on two threads and each needs the repo the other one is fetching. They
+        // rendezvous first so both are in flight, then reference each other. Neither may wait
+        // forever: the cycle must come back as an error.
+        let e = setup(
+            "cross_thread_cycle",
+            "module(name='root')\nr = use_repo_rule('//:defs.bzl', 'r')\nr(name='a', other='b')\nr(name='b', other='a')\n",
+            &[],
+        );
+        let rv = e.ws.join("rendezvous");
+        std::fs::create_dir_all(&rv).unwrap();
+        let rv_s = rv.display().to_string().replace('\\', "/");
+        write(
+            &e.ws,
+            "defs.bzl",
+            &format!(
+                "def _impl(ctx):\n    script = 'd=\"{rv_s}\"; : > \"$d/started_$1\"; i=0; while [ $(ls \"$d\" | grep -c started_) -lt 2 ] && [ $i -lt 300 ]; do sleep 0.1; i=$((i+1)); done'\n    ctx.execute(['sh', '-c', script, 'sh', ctx.name])\n    ctx.path(Label('@@+r+' + ctx.attr.other + '//:BUILD.bazel'))\n    ctx.file('BUILD.bazel', '')\nr = repository_rule(implementation = _impl, attrs = {{'other': attr.string()}})\n"
+            ),
+        );
+        let handles: Vec<_> = ["a", "b"]
+            .iter()
+            .map(|n| {
+                let rt = e.rt.clone();
+                let name = format!("+r+{n}");
+                std::thread::spawn(move || rt.fetch_repo(&name))
+            })
+            .collect();
+        let results: Vec<Result<PathBuf, String>> =
+            handles.into_iter().map(|h| h.join().unwrap()).collect();
+        assert!(
+            results.iter().any(|r| r
+                .as_ref()
+                .err()
+                .is_some_and(|m| m.contains("Circular definition of repositories"))),
+            "expected a cycle error, got {results:?}"
+        );
+    }
+
+    #[test]
     fn report_progress_emits_progress_events() {
         let e = setup(
             "report_progress_events",
