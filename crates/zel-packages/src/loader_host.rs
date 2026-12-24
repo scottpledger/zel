@@ -18,8 +18,8 @@
 use std::fmt::Write as _;
 type HostResult = Result<Value, StarlarkError>;
 
-fn herr(ctx: &EvalContext, msg: impl AsRef<str>) -> StarlarkError {
-    StarlarkError(format!("{}: {}", fmt_loc(&ctx.last_call_loc), msg.as_ref()))
+fn herr(ctx: &EvalContext, msg: impl std::fmt::Display) -> StarlarkError {
+    StarlarkError(format!("{}: {msg}", fmt_loc(&ctx.last_call_loc)))
 }
 
 fn type_mismatch(param: &str, v: &Value, want: &str, func: &str) -> String {
