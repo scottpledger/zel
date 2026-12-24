@@ -885,6 +885,9 @@ impl ServerRuntime {
     /// Executes a single Bazel command and returns a `RunResponse`.
     pub fn dispatch_command(&self, req: &RunRequest, response_cookie: &str) -> RunResponse {
         let _cmd_start_guard = CommandStartGuard::start();
+        // Keeps other commands in this process (several servers share one in tests) from emptying
+        // the process-wide analysis object table under this command's feet.
+        let _objects_guard = zel_analysis::objects::enter_command();
         remote_repo_cache::install();
         remote_downloader::install();
         repo_remote_exec::install();
@@ -900,6 +903,9 @@ impl ServerRuntime {
         )));
         self.command_seq.fetch_add(1, Ordering::SeqCst);
         let _ = failure::take_pending();
+        // `ZEL_ANALYSIS_TIMING`: spans left by an earlier command must not show up in this
+        // command's table.
+        let _ = zel_util::phase_timing::take();
         // Idle repo contents cache GC settings are (re)registered by commands that open a module
         // session; clearing them here keeps a stale cache path from outliving the command that
         // configured it (e.g. `--repo_contents_cache=` on a later command disables the GC).

@@ -10600,3 +10600,41 @@ fn graph_memo_is_dropped_when_the_graph_changes() {
     r.graph_memo_put("t", &fp, r.graph_epoch(), Arc::new(9u32));
     assert_eq!(r.graph_memo_get::<u32>("t", &fp).as_deref(), Some(&9));
 }
+
+#[test]
+fn toolchain_patterns_prefetch_their_packages_together() {
+    struct Recording(std::sync::Mutex<Vec<Vec<String>>>);
+    impl zel_packages::loader::PackageCache for Recording {
+        fn load(
+            &self,
+            loader: &Arc<PackageLoader>,
+            id: &zel_cmdline::PackageIdentifier,
+        ) -> Result<zel_packages::Package, zel_packages::loader::PackageLoadError> {
+            loader.load_package_uncached(id)
+        }
+        fn prefetch(&self, _loader: &Arc<PackageLoader>, ids: &[zel_cmdline::PackageIdentifier]) {
+            self.0.lock().unwrap().push(
+                ids.iter()
+                    .map(|i| i.package_fragment().to_string())
+                    .collect(),
+            );
+        }
+    }
+    let ws = Ws::new(&[
+        ("a/BUILD", "toolchain_type(name = 'tt')\n"),
+        ("b/BUILD", "toolchain_type(name = 'tt')\n"),
+        ("c/BUILD", "toolchain_type(name = 'tt')\n"),
+    ]);
+    let cache = Arc::new(Recording(Default::default()));
+    let mut lc = LoaderConfig::new(ws.fs.clone(), Arc::new(SimpleRepoResolver::new(ws.root)));
+    lc.package_cache = Some(cache.clone());
+    let mut acfg = AnalysisConfig::new();
+    acfg.toolchain_patterns = vec!["//a:all".into(), "//b:all".into(), "-//c:all".into()];
+    let r = TargetResolver::new(PackageLoader::new(lc), acfg);
+    r.config.prefetch_toolchain_patterns();
+    // One batch with the two positive patterns' packages; the exclusion is left alone.
+    assert_eq!(
+        *cache.0.lock().unwrap(),
+        vec![vec!["a".to_string(), "b".to_string()]]
+    );
+}
