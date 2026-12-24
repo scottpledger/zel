@@ -896,10 +896,11 @@ impl ServerRuntime {
             .to_string();
         table.push('\n');
         // A failed analysis ends its stderr with `ERROR: Build did NOT complete successfully`,
-        // which callers look for (`test` adds its own trailer after it): keep it the last line.
-        let at = if result.is_err() {
-            let body = stderr.strip_suffix(b"\n").unwrap_or(stderr);
-            body.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1)
+        // which callers look for (`test` adds its own trailer after it): keep it the last line. Any other
+        // ending (for example a multiline diagnostic) is left intact and the table is appended.
+        let trailer: &[u8] = b"ERROR: Build did NOT complete successfully\n";
+        let at = if result.is_err() && stderr.ends_with(trailer) {
+            stderr.len() - trailer.len()
         } else {
             stderr.len()
         };
