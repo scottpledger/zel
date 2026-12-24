@@ -2106,9 +2106,14 @@ fn depset_digest(root: &Arc<zel_starlark::Depset>) -> Arc<str> {
     }
     // A depset reached again from its own elements (through a function's closure or globals) is
     // digested as a cycle instead of recursing forever.
-    if DIGEST_STACK.with(|s| s.borrow().contains(&root_key)) {
+    let on_stack = DIGEST_STACK.with(|s| {
+        let s = s.borrow();
+        s.iter().position(|k| *k == root_key).map(|pos| s.len() - pos)
+    });
+    if let Some(distance) = on_stack {
+        // Say which ancestor the edge closes on, as the per-walk cycle markers do.
         DEPSET_CYCLE_CUTS.with(|c| c.set(c.get() + 1));
-        return Arc::from("Cycle");
+        return Arc::from(format!("Cycle{distance}"));
     }
     let cuts_before = DEPSET_CYCLE_CUTS.with(std::cell::Cell::get);
     let _frame = DigestFrame::enter(root_key);
