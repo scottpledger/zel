@@ -1465,6 +1465,7 @@ impl Rt {
                 let mut st = self.state.lock().unwrap();
                 st.ext_results.insert(id.clone(), computed.clone());
                 st.mapping_cache.clear();
+                st.mapping_epoch += 1;
             }
             computed
         };
