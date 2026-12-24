@@ -1525,11 +1525,10 @@ impl Rt {
             // holder publishes: a nested evaluation inside it must not hand other threads a
             // result while the holder is still evaluating (or after it fails).
             if _claim.is_some() {
-                self.state
-                    .lock()
-                    .unwrap()
-                    .ext_results
-                    .insert(id.clone(), computed.clone());
+                let mut st = self.state.lock().unwrap();
+                st.ext_results.insert(id.clone(), computed.clone());
+                st.mapping_cache.clear();
+                st.mapping_epoch += 1;
             }
             computed
         };

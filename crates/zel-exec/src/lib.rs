@@ -3758,6 +3758,9 @@ fn execute_action_inner(
                 },
             );
             let final_bytes = crate::runfiles_tree::encode_source_manifest_iso_8859_1(&resolved);
+            // The previous build left the manifest read-only (`0555`); remove it first, as Bazel
+            // does for every action output before the action runs, so it can be rewritten.
+            clean_stale_output(fs, &out_path);
             let host_parent_exists = out_path
                 .parent_directory()
                 .is_some_and(|pd| std::path::Path::new(pd.path_string()).is_dir());
@@ -5264,10 +5267,12 @@ fn execute_action_inner(
                     ));
                 }
             }
-        } else if !pending
-            && !out_art.is_unresolved_symlink
-            && matches!(action, ActionAnalysisMetadata::SpawnAction { .. })
-        {
+        } else if !pending && !out_art.is_unresolved_symlink {
+            // Bazel's `ActionMetadataHandler` makes every regular-file action output read-only and
+            // executable (`0555`, or `0755` with `--experimental_writable_outputs`) once its
+            // metadata is read, whatever kind of action produced it. Write, template-expansion and
+            // copy actions therefore end up with the same mode as spawn outputs, which is part of a
+            // file's entry in a remote action's input tree and so of the action cache key.
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
@@ -5927,7 +5932,7 @@ mod tests {
     }
 
     #[test]
-    fn file_write_preserves_raw_bytes_and_ors_executable_bits() {
+    fn file_write_preserves_raw_bytes_and_makes_outputs_read_only_executable() {
         let d = std::env::temp_dir().join(format!("zel-fw-raw-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
@@ -5959,7 +5964,8 @@ mod tests {
             raw
         );
 
-        // Make-executable ORs 0111 onto existing mode (preserving group-write / umask bits).
+        // The action ORs 0111 onto the written file's mode, and the post-action step then makes
+        // every regular-file output read-only and executable like Bazel's `ActionMetadataHandler`.
         let exe_art = Artifact::derived(
             "k8-fastbuild",
             PathFragment::create("pkg/script.sh"),
@@ -5983,9 +5989,86 @@ mod tests {
                 .permissions()
                 .mode()
                 & 0o777;
-            assert_ne!(mode & 0o111, 0);
-            assert_eq!(mode & 0o600, 0o600);
+            assert_eq!(mode, 0o555);
         }
+
+        // Non-executable write outputs get the same mode (this is what Bazel's execroot has for
+        // params, json and other generated files, and it is part of the remote input tree).
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(d.join(out_art.exec_path.path_string()))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o555);
+        }
+    }
+
+    /// A read-only manifest left by the previous build (every output is made `0555`) is replaced
+    /// when the `SourceSymlinkManifestAction` runs again with different content.
+    #[cfg(unix)]
+    #[test]
+    fn source_symlink_manifest_is_rewritten_over_read_only_output() {
+        let d = std::env::temp_dir().join(format!("zel-ssm-ro-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("pkg")).unwrap();
+        std::fs::write(d.join("pkg/a.txt"), b"a").unwrap();
+        std::fs::write(d.join("pkg/b.txt"), b"b").unwrap();
+        let execroot = PathFragment::create(d.to_str().unwrap());
+        let fs = zel_vfs::LocalFileSystem::default();
+        let cache = CompactPersistentActionCache::new();
+        let reporter = Reporter::new();
+        let lbl = Label::parse_canonical("//pkg:m").unwrap();
+        let out = Artifact::derived(
+            "k8-fastbuild",
+            PathFragment::create("pkg/m_manifest"),
+            lbl.clone(),
+        );
+        let make = |names: &[&str]| ActionAnalysisMetadata::SourceSymlinkManifestAction {
+            owner: lbl.clone(),
+            output: out.clone(),
+            spec: zel_analysis::SourceSymlinkManifestSpec {
+                entries: names
+                    .iter()
+                    .map(|n| (format!("_main/pkg/{n}"), format!("pkg/{n}")))
+                    .collect(),
+                workspace_name: "_main".into(),
+                legacy_external_runfiles: false,
+            },
+            inputs: Vec::new(),
+        };
+        let path = d.join(out.exec_path.path_string());
+        let first =
+            execute_action(&make(&["a.txt"]), &execroot, &fs, &cache, &reporter, false).unwrap();
+        assert!(first.succeeded());
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o555);
+        }
+        // Keep the old file alive through a hard link: it only keeps its content if the action
+        // deletes the output instead of truncating it in place.
+        let old_copy = d.join("old_manifest");
+        std::fs::hard_link(&path, &old_copy).unwrap();
+        let second = execute_action(
+            &make(&["a.txt", "b.txt"]),
+            &execroot,
+            &fs,
+            &cache,
+            &reporter,
+            false,
+        )
+        .unwrap();
+        assert!(second.succeeded(), "{:?}", second.failure);
+        assert!(std::fs::read_to_string(&path).unwrap().contains("b.txt"));
+        // Truncating the read-only file in place would fail for an ordinary user, and as root
+        // (where the open succeeds) it would also change the hard-linked copy.
+        assert!(!std::fs::read_to_string(&old_copy)
+            .unwrap()
+            .contains("b.txt"));
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
