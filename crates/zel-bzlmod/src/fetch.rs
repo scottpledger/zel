@@ -38,6 +38,71 @@ fn circular_error(chain: &[String], repeated: &str) -> FetchRepoError {
     FetchRepoError::RepoRule(msg)
 }
 
+/// Follows what the thread `owner` is waiting for. When that chain reaches something `me` has
+/// claimed, waiting on `owner` would deadlock: returns the claims passed on the way (without the
+/// last) and the claim `me` holds, the point where the cycle closes.
+fn cross_thread_wait_cycle(
+    st: &RtState,
+    me: std::thread::ThreadId,
+    owner: std::thread::ThreadId,
+) -> Option<(Vec<String>, String)> {
+    let mut walked: Vec<String> = Vec::new();
+    let mut cur = owner;
+    while let Some(next) = st.fetch_waiting.get(&cur) {
+        walked.push(next.clone());
+        match st.fetching.get(next) {
+            Some(&o) if o == me => {
+                walked.pop();
+                return Some((walked, next.clone()));
+            }
+            Some(&o) => cur = o,
+            None => break,
+        }
+    }
+    None
+}
+
+enum ExtClaim<'a> {
+    Cached(ExtensionResult),
+    Mine(Option<ExtClaimGuard<'a>>),
+}
+
+/// Releases a module extension's single-flight claim and wakes the threads waiting for it.
+struct ExtClaimGuard<'a> {
+    rt: &'a Rt,
+    key: String,
+}
+
+impl Drop for ExtClaimGuard<'_> {
+    fn drop(&mut self) {
+        self.rt
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .fetching
+            .remove(&self.key);
+        self.rt.fetch_done.notify_all();
+    }
+}
+
+/// Marks an extension as being evaluated by the calling thread while alive.
+struct EvaluatingExt;
+
+impl EvaluatingExt {
+    fn enter(id: &ExtensionId) -> Self {
+        EXT_EVALUATING.with(|e| e.borrow_mut().push(id.clone()));
+        Self
+    }
+}
+
+impl Drop for EvaluatingExt {
+    fn drop(&mut self) {
+        EXT_EVALUATING.with(|e| {
+            e.borrow_mut().pop();
+        });
+    }
+}
+
 /// Releases a repo's single-flight claim (and wakes waiting threads) when its fetch ends,
 /// including on error or panic.
 struct InFlightFetch<'a> {
@@ -199,28 +264,24 @@ impl Drop for ActiveCtxGuard<'_> {
 }
 
 struct CollectorGuard<'a> {
-    rt: &'a Rt,
+    _rt: &'a Rt,
     active: bool,
 }
 
 impl<'a> CollectorGuard<'a> {
     fn enter(rt: &'a Rt) -> Self {
-        rt.state
-            .lock()
-            .unwrap()
-            .collectors
-            .push(crate::rt::RepoCollector::default());
-        Self { rt, active: true }
+        crate::rt::REPO_COLLECTORS
+            .with(|c| c.borrow_mut().push(crate::rt::RepoCollector::default()));
+        Self {
+            _rt: rt,
+            active: true,
+        }
     }
 
     fn finish(mut self) -> Vec<crate::rt::DeferredRepoCall> {
         self.active = false;
-        self.rt
-            .state
-            .lock()
-            .unwrap()
-            .collectors
-            .pop()
+        crate::rt::REPO_COLLECTORS
+            .with(|c| c.borrow_mut().pop())
             .map(|c| c.calls)
             .unwrap_or_default()
     }
@@ -230,7 +291,7 @@ impl Drop for CollectorGuard<'_> {
     fn drop(&mut self) {
         if self.active {
             self.active = false;
-            let _ = self.rt.state.lock().unwrap().collectors.pop();
+            let _ = crate::rt::REPO_COLLECTORS.with(|c| c.borrow_mut().pop());
         }
     }
 }
@@ -498,7 +559,7 @@ impl Rt {
                     st.ext_results
                         .get(&id)
                         .map(|r| r.generated.iter().any(|(n, _)| n == exported)),
-                    st.evaluating_exts.contains(&id),
+                    is_evaluating_ext(&id),
                     st.me.upgrade(),
                 )
             };
@@ -656,20 +717,11 @@ impl Rt {
                 }
                 // Another thread is fetching it: wait for that fetch, unless it (transitively)
                 // waits on a repo this thread is fetching, which is a cross-thread cycle.
-                let mut walked = vec![];
-                let mut cur = owner;
-                while let Some(next) = st.fetch_waiting.get(&cur) {
-                    walked.push(next.clone());
-                    match st.fetching.get(next) {
-                        Some(&o) if o == me => {
-                            let mut chain = FETCH_CHAIN.with(|c| c.borrow().clone());
-                            chain.push(canonical.to_string());
-                            chain.extend(walked.iter().take(walked.len() - 1).cloned());
-                            return Err(circular_error(&chain, next));
-                        }
-                        Some(&o) => cur = o,
-                        None => break,
-                    }
+                if let Some((walked, repeated)) = cross_thread_wait_cycle(&st, me, owner) {
+                    let mut chain = FETCH_CHAIN.with(|c| c.borrow().clone());
+                    chain.push(canonical.to_string());
+                    chain.extend(walked);
+                    return Err(circular_error(&chain, &repeated));
                 }
                 st.fetch_waiting.insert(me, canonical.to_string());
                 st = self
@@ -1449,19 +1501,30 @@ impl Rt {
         let result = if let Some(r) = cached {
             r
         } else {
-            self.state.lock().unwrap().evaluating_exts.push(id.clone());
+            // One thread evaluates an extension; the others wait for its result. A thread that is
+            // already inside this extension (a nested lookup) evaluates it again as before.
+            let _claim = if is_evaluating_ext(id) {
+                None
+            } else {
+                match self.claim_extension(id)? {
+                    ExtClaim::Cached(r) => {
+                        return self.finish_extension_eval(id, r, &usages, verify_imports);
+                    }
+                    ExtClaim::Mine(guard) => guard,
+                }
+            };
+            let _evaluating = EvaluatingExt::enter(id);
             let r = if id.is_innate() {
                 self.eval_innate_with_lockfile(id, &usages)
             } else {
                 self.eval_regular(id, &usages)
             };
-            self.state
-                .lock()
-                .unwrap()
-                .evaluating_exts
-                .retain(|x| x != id);
+            drop(_evaluating);
             let computed = r?;
-            {
+            // Recorded before the claim is released, so waiting threads find it. Only the claim
+            // holder publishes: a nested evaluation inside it must not hand other threads a
+            // result while the holder is still evaluating (or after it fails).
+            if _claim.is_some() {
                 let mut st = self.state.lock().unwrap();
                 st.ext_results.insert(id.clone(), computed.clone());
                 st.mapping_cache.clear();
@@ -1469,6 +1532,51 @@ impl Rt {
             }
             computed
         };
+        self.finish_extension_eval(id, result, &usages, verify_imports)
+    }
+
+    /// Claims the evaluation of `id` for this thread, or waits for the thread evaluating it and
+    /// returns its result. A wait that would close a cycle with this thread's own claims fails
+    /// with the cycle instead of deadlocking.
+    fn claim_extension(&self, id: &ExtensionId) -> Result<ExtClaim<'_>, String> {
+        let key = format!("ext:{id:?}");
+        let me = std::thread::current().id();
+        let mut st = self.state.lock().unwrap();
+        loop {
+            if let Some(r) = st.ext_results.get(id) {
+                return Ok(ExtClaim::Cached(r.clone()));
+            }
+            let Some(&owner) = st.fetching.get(&key) else {
+                break;
+            };
+            if owner == me {
+                return Ok(ExtClaim::Mine(None));
+            }
+            if let Some((walked, repeated)) = cross_thread_wait_cycle(&st, me, owner) {
+                let mut chain = FETCH_CHAIN.with(|c| c.borrow().clone());
+                chain.push(key);
+                chain.extend(walked);
+                return Err(circular_error(&chain, &repeated).into_message());
+            }
+            st.fetch_waiting.insert(me, key.clone());
+            st = self
+                .fetch_done
+                .wait(st)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            st.fetch_waiting.remove(&me);
+        }
+        st.fetching.insert(key.clone(), me);
+        Ok(ExtClaim::Mine(Some(ExtClaimGuard { rt: self, key })))
+    }
+
+    fn finish_extension_eval(
+        self: &Arc<Self>,
+        id: &ExtensionId,
+        result: ExtensionResult,
+        usages: &[(&ModuleKey, &ExtensionUsage)],
+        verify_imports: bool,
+    ) -> Result<ExtensionResult, String> {
+        let res = self.resolution.clone();
         if let Some(meta) = &result.metadata {
             if let Some((_root_key, root_usage)) = usages.iter().find(|(k, _)| k.is_root()) {
                 let all_repos: BTreeSet<String> =
@@ -1518,7 +1626,7 @@ impl Rt {
                 let _ = write!(ext_id, "%{module}+{usage}");
             }
             let overrides_for_ext = res.repo_overrides.get(id);
-            for (mk, u) in &usages {
+            for (mk, u) in usages {
                 if mk.is_root() {
                     for (exported, ov) in &u.repo_overrides {
                         let exists = result.generated.iter().any(|(n, _)| n == exported);
@@ -3365,6 +3473,81 @@ mod tests {
                 .is_some_and(|m| m.contains("Circular definition of repositories"))),
             "expected a cycle error, got {results:?}"
         );
+    }
+
+    #[test]
+    fn extensions_evaluate_on_several_threads_without_mixing_their_repos() {
+        // Two extensions evaluate on two threads at the same time (proved by a rendezvous) while
+        // two more threads ask for the same extensions. Each extension runs once and generates
+        // exactly its own repos.
+        let e = setup(
+            "concurrent_extensions",
+            "module(name='root')\nea = use_extension('//:defs.bzl', 'ext_a')\nuse_repo(ea, 'a1', 'a2', 'a3')\neb = use_extension('//:defs.bzl', 'ext_b')\nuse_repo(eb, 'b1', 'b2', 'b3')\n",
+            &[],
+        );
+        let rv = e.ws.join("rendezvous");
+        std::fs::create_dir_all(&rv).unwrap();
+        let rv_s = rv.display().to_string().replace('\\', "/");
+        write(
+            &e.ws,
+            "defs.bzl",
+            &format!(
+                r#"
+def _repo(ctx):
+    ctx.file("BUILD.bazel", "")
+r = repository_rule(implementation = _repo)
+def _wait(ctx, who):
+    script = 'd="{rv_s}"; echo x >> "$d/ran_$1"; : > "$d/started_$1"; i=0; while [ $(ls "$d" | grep -c started_) -lt 2 ] && [ $i -lt 300 ]; do sleep 0.1; i=$((i+1)); done'
+    ctx.execute(['sh', '-c', script, 'sh', who])
+def _ext_a(ctx):
+    _wait(ctx, 'a')
+    r(name = 'a1')
+    r(name = 'a2')
+    r(name = 'a3')
+def _ext_b(ctx):
+    _wait(ctx, 'b')
+    r(name = 'b1')
+    r(name = 'b2')
+    r(name = 'b3')
+ext_a = module_extension(implementation = _ext_a)
+ext_b = module_extension(implementation = _ext_b)
+"#
+            ),
+        );
+        let id_of = |name: &str| {
+            e.rt.resolution
+                .extension_ids()
+                .into_iter()
+                .find(|id| id.name == name)
+                .unwrap()
+        };
+        let ids = [
+            id_of("ext_a"),
+            id_of("ext_b"),
+            id_of("ext_a"),
+            id_of("ext_b"),
+        ];
+        let handles: Vec<_> = ids
+            .into_iter()
+            .map(|id| {
+                let rt = e.rt.clone();
+                std::thread::spawn(move || (id.name.clone(), rt.eval_extension(&id)))
+            })
+            .collect();
+        for h in handles {
+            let (name, result) = h.join().unwrap();
+            let result = result.unwrap_or_else(|err| panic!("{name}: {err}"));
+            let mut generated: Vec<String> =
+                result.generated.iter().map(|(n, _)| n.clone()).collect();
+            generated.sort();
+            let prefix = if name == "ext_a" { "a" } else { "b" };
+            let expected: Vec<String> = (1..=3).map(|i| format!("{prefix}{i}")).collect();
+            assert_eq!(generated, expected, "{name}");
+        }
+        for who in ["a", "b"] {
+            let ran = std::fs::read_to_string(rv.join(format!("ran_{who}"))).unwrap();
+            assert_eq!(ran.lines().count(), 1, "extension {who} ran more than once");
+        }
     }
 
     #[test]
@@ -6357,7 +6540,7 @@ inspect_repo(name = "via_use_repo_rule")
                     recorded_inputs: Vec::new(),
                 },
             );
-            st.evaluating_exts.push(short_id.clone());
+            crate::rt::EXT_EVALUATING.with(|e| e.borrow_mut().push(short_id.clone()));
         }
 
         let canonical = "+_tool+++iso_ext+only_short";
@@ -6379,7 +6562,7 @@ inspect_repo(name = "via_use_repo_rule")
 
         // Same check when `short_id` is not in `evaluating_exts` and on-demand eval fails because
         // `ws_missing` has no `.bzl` files: `long_id` is still permanently eliminated.
-        rt.state.lock().unwrap().evaluating_exts.clear();
+        crate::rt::EXT_EVALUATING.with(|e| e.borrow_mut().clear());
         assert_eq!(
             rt.owning_extension_for_canonical(canonical),
             Some((short_id.clone(), "++iso_ext+only_short"))
@@ -6390,7 +6573,7 @@ inspect_repo(name = "via_use_repo_rule")
         {
             let mut st = rt.state.lock().unwrap();
             st.ext_results.remove(&long_id);
-            st.evaluating_exts.push(long_id.clone());
+            crate::rt::EXT_EVALUATING.with(|e| e.borrow_mut().push(long_id.clone()));
             st.ext_results.insert(
                 short_id.clone(),
                 ExtensionResult {
@@ -6410,7 +6593,7 @@ inspect_repo(name = "via_use_repo_rule")
         // 3. Both candidates evaluated and neither generated `ghost`: returns `None`.
         {
             let mut st = rt.state.lock().unwrap();
-            st.evaluating_exts.clear();
+            crate::rt::EXT_EVALUATING.with(|e| e.borrow_mut().clear());
             st.ext_results.insert(
                 long_id,
                 ExtensionResult {
