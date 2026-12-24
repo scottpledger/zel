@@ -25,15 +25,18 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+/// (generation, digests by path, tree listings by directory)
+type StoreState = (
+    u64,
+    HashMap<String, String>,
+    HashMap<String, Arc<Vec<String>>>,
+);
+
 /// Memoized digests of generated artifacts keyed by exec-root-relative path.
 #[derive(Debug, Default)]
 pub struct ArtifactMetadataStore {
     /// `(generation, digests)`; the generation advances on every `invalidate_all`.
-    digests: Mutex<(
-        u64,
-        HashMap<String, String>,
-        HashMap<String, Arc<Vec<String>>>,
-    )>,
+    digests: Mutex<StoreState>,
     hits: AtomicU64,
     computes: AtomicU64,
 }
