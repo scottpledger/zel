@@ -3290,7 +3290,7 @@ mod tests {
             "defs.bzl",
             &format!(
                 "def _impl(ctx):\n    ctx.execute(['sh', '-c', 'echo x >> {}; sleep 1'])\n    ctx.file('BUILD.bazel', '')\nr = repository_rule(implementation = _impl)\n",
-                count.display()
+                count.display().to_string().replace('\\', "/")
             ),
         );
         let handles: Vec<_> = (0..4)
