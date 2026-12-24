@@ -1931,14 +1931,26 @@ impl TargetResolver {
     }
 
     /// Identity of a slice of configured targets for [`graph_memo_get`](Self::graph_memo_get):
-    /// its length and the addresses of its first and last element. Valid while the graph epoch is
-    /// unchanged (the resolver keeps every `Arc` alive, so addresses are not reused).
+    /// its length and a content hash of every target's label, configuration, action outputs and
+    /// extra-action artifacts. Content (not `Arc` addresses) because callers rebuild targets as
+    /// temporary copies (top-level aspects, extra-action shadows) whose addresses may be reused.
     pub fn slice_fingerprint(targets: &[Arc<ConfiguredTarget>]) -> [usize; 3] {
-        [
-            targets.len(),
-            targets.first().map_or(0, |t| Arc::as_ptr(t) as usize),
-            targets.last().map_or(0, |t| Arc::as_ptr(t) as usize),
-        ]
+        use std::hash::{Hash, Hasher};
+        let mut h1 = std::collections::hash_map::DefaultHasher::new();
+        let mut h2 = std::collections::hash_map::DefaultHasher::new();
+        for ct in targets {
+            ct.label.canonical_form().hash(&mut h1);
+            ct.configuration.checksum().hash(&mut h1);
+            ct.typed_actions.len().hash(&mut h2);
+            for action in &ct.typed_actions {
+                action.outputs.len().hash(&mut h2);
+                for out in &action.outputs {
+                    out.exec_path.path_string().hash(&mut h2);
+                }
+            }
+            ct.extra_action_artifacts.is_some().hash(&mut h2);
+        }
+        [targets.len(), h1.finish() as usize, h2.finish() as usize]
     }
 
     /// Current analysis-graph epoch; pass it to [`graph_memo_put`](Self::graph_memo_put) so a value

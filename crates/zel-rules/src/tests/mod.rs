@@ -10571,8 +10571,23 @@ fn graph_memo_is_dropped_when_the_graph_changes() {
     assert!(r.graph_memo_get::<String>("t", &fp).is_none());
     // Analysing another target changes the graph: the entry is gone, and a value computed against
     // the old epoch is refused.
-    r.analyze(&Label::parse_canonical("//:b").unwrap(), &cfg)
+    let b = r
+        .analyze(&Label::parse_canonical("//:b").unwrap(), &cfg)
         .unwrap();
+    // The fingerprint is by content: a rebuilt copy matches, a different target does not, and the
+    // middle of a slice counts (not only its first and last element).
+    assert_eq!(
+        fp,
+        TargetResolver::slice_fingerprint(&[Arc::new((*a).clone())])
+    );
+    assert_ne!(
+        fp,
+        TargetResolver::slice_fingerprint(std::slice::from_ref(&b))
+    );
+    assert_ne!(
+        TargetResolver::slice_fingerprint(&[a.clone(), a.clone(), b.clone()]),
+        TargetResolver::slice_fingerprint(&[a.clone(), b.clone(), b.clone()])
+    );
     assert!(r.graph_memo_get::<u32>("t", &fp).is_none());
     r.graph_memo_put("t", &fp, epoch, Arc::new(8u32));
     assert!(r.graph_memo_get::<u32>("t", &fp).is_none());
