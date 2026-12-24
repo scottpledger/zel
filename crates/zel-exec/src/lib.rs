@@ -2939,6 +2939,11 @@ pub(crate) fn execute_action_with_rewind(
     force_rewind: bool,
     implicit_generated_input: Option<&PathFragment>,
 ) -> io::Result<ActionExecutionOutcome> {
+    let resolved_before = if opts.output_metadata.is_some() {
+        store_invalidation_paths(action, execroot, fs, opts)
+    } else {
+        Vec::new()
+    };
     let result = execute_action_inner(
         action,
         execroot,
@@ -2951,7 +2956,7 @@ pub(crate) fn execute_action_with_rewind(
     );
     if let Some(store) = opts.output_metadata.as_deref() {
         if !matches!(&result, Ok(o) if o.cache_hit) {
-            invalidate_store_for_action(store, action, execroot, fs, opts);
+            invalidate_store_for_action(store, action, execroot, fs, opts, &resolved_before);
         }
     }
     result
@@ -2966,34 +2971,58 @@ fn invalidate_store_for_action(
     execroot: &PathFragment,
     fs: &dyn FileSystem,
     opts: &ExecOptions,
+    resolved_before: &[String],
 ) {
     if matches!(action, ActionAnalysisMetadata::MapDirectoryAction(_)) {
         store.invalidate_all();
         return;
     }
-    let mut outputs: Vec<String> = Vec::new();
-    for o in action.outputs() {
-        let abs = execroot.get_relative_str(o.exec_path.path_string());
-        outputs.push(abs.path_string().to_string());
-        // An action can write through a symlink left at its output path (or below a replaced
-        // symlinked parent), changing the file the link points to.
-        if let Ok(real) = resolve_symlink_path(fs, &abs) {
-            if real != abs {
-                outputs.push(real.path_string().to_string());
-            }
-        }
-    }
-    // Running a tool rebuilds its runfiles tree, which is not a declared output.
+    let mut paths = store_invalidation_paths(action, execroot, fs, opts);
+    // A write-through symlink may be gone after the action (it failed, or replaced the link), so
+    // the locations resolved before it ran count too.
+    paths.extend(resolved_before.iter().cloned());
+    store.invalidate_outputs(&paths);
+}
+
+/// The paths an action may change: its declared outputs, the tool runfiles trees that running
+/// it rebuilds (not declared outputs), and where each of those currently resolves to, because
+/// an action can write through a symlink left at (or above) such a path.
+fn store_invalidation_paths(
+    action: &ActionAnalysisMetadata,
+    execroot: &PathFragment,
+    fs: &dyn FileSystem,
+    opts: &ExecOptions,
+) -> Vec<String> {
+    let mut raw: Vec<PathFragment> = action
+        .outputs()
+        .iter()
+        .map(|o| execroot.get_relative_str(o.exec_path.path_string()))
+        .collect();
     if let ActionAnalysisMetadata::SpawnAction { tools, .. } = action {
         for tp in tools {
             if opts.tool_runfiles.get(tp.exec_path.path_string()).is_some() {
                 let abs = execroot.get_relative_str(tp.exec_path.path_string());
-                outputs.push(format!("{}.runfiles", abs.path_string()));
-                outputs.push(format!("{}.runfiles_manifest", abs.path_string()));
+                raw.push(PathFragment::create(&format!(
+                    "{}.runfiles",
+                    abs.path_string()
+                )));
+                raw.push(PathFragment::create(&format!(
+                    "{}.runfiles_manifest",
+                    abs.path_string()
+                )));
             }
         }
     }
-    store.invalidate_outputs(&outputs);
+    let mut paths = Vec::with_capacity(raw.len());
+    for abs in raw {
+        if let Ok(real) = resolve_symlink_path(fs, &abs) {
+            if real != abs {
+                paths.push(real.path_string().to_string());
+            }
+        }
+        paths.push(abs.path_string().to_string());
+    }
+    paths
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3557,7 +3586,7 @@ fn execute_action_inner(
     // The action will (re)write outputs: drop memoized digests and stop memoizing for the rest of
     // this execution (sub-actions, discovered inputs) until the wrapper clears the store again.
     if let Some(store) = opts.output_metadata.as_deref() {
-        invalidate_store_for_action(store, action, execroot, fs, opts);
+        invalidate_store_for_action(store, action, execroot, fs, opts, &[]);
     }
     // Entries overlapping this action's outputs were just dropped, so later lookups (the input
     // digests recorded after execution, discovered inputs) stay sound. Only a map-directory action
