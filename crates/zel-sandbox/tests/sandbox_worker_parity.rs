@@ -42,7 +42,7 @@ fn worker_invalidates_when_tool_file_hash_changes() {
                 format!("@{params}"),
             ],
             inputs: vec![PathFragment::create(params)],
-            outputs: vec![PathFragment::create(out)],
+            outputs: vec![out.into()],
             tool_inputs: vec![PathFragment::create("pkg/worker_tool.bin")],
             ..Default::default()
         };
@@ -104,7 +104,7 @@ fn sandbox_moves_output_dirs_and_stages_tool_runfiles() {
         inputs: vec![PathFragment::create("pkg/tool")],
         tool_inputs: vec![PathFragment::create("pkg/tool")],
         outputs: vec![],
-        output_dirs: vec![PathFragment::create("very/output.dir")],
+        output_dirs: vec!["very/output.dir".into()],
         ..Default::default()
     };
     let res = runner.exec(&spawn).unwrap();
@@ -186,8 +186,8 @@ fn sandbox_stages_tool_runfiles_preserving_relative_symlinks() {
             "bazel-out/k8-opt-exec/bin/pylyglot/private/bundler",
         )],
         outputs: vec![
-            PathFragment::create("bazel-out/k8-fastbuild/bin/link.txt"),
-            PathFragment::create("bazel-out/k8-fastbuild/bin/out.txt"),
+            "bazel-out/k8-fastbuild/bin/link.txt".into(),
+            "bazel-out/k8-fastbuild/bin/out.txt".into(),
         ],
         ..Default::default()
     };
@@ -255,7 +255,7 @@ fn worker_pool_quota_counts_borrowed_only_and_parse_instances_keywords() {
         ],
         inputs: vec![PathFragment::create("pkg/a.params")],
         tool_inputs: vec![PathFragment::create("pkg/tool.bin")],
-        outputs: vec![PathFragment::create("a.out")],
+        outputs: vec!["a.out".into()],
         ..Default::default()
     };
     sp.execution_info
@@ -408,7 +408,7 @@ fn sandbox_base_init_mount_validation_hermetic_input_and_xcode_env() {
         owner_label: "//pkg:m".into(),
         argv: vec!["/bin/true".into()],
         inputs: vec![PathFragment::create("pkg/in.txt")],
-        outputs: vec![PathFragment::create("pkg/out.txt")],
+        outputs: vec!["pkg/out.txt".into()],
         ..Default::default()
     };
     let (layout, _env) = runner.prepare(&sp, 1).unwrap();

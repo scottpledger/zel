@@ -48,6 +48,7 @@ use zel_analysis::{ActionAnalysisMetadata, Artifact};
 use zel_events::{Event, Reporter};
 use zel_remote::spawn_runner::{ExecMode, RemoteSpawnRunner, SpawnRunner};
 use zel_sandbox::{execute_spawn_local, Spawn, SpawnStatus};
+use zel_vfs::typed_paths::ExecPath;
 use zel_vfs::{FileSystem, PathFragment};
 
 pub use action_cache::{
@@ -2422,7 +2423,7 @@ impl<'a> GrepSpawnRunner<'a> {
             argv: command.to_vec(),
             inputs: vec![PathFragment::create(tool), PathFragment::create(input)],
             tool_inputs: vec![PathFragment::create(tool)],
-            outputs: vec![PathFragment::create(output)],
+            outputs: vec![output.as_str().into()],
             ..Default::default()
         };
         let description = format!("Extracting include lines from {input}");
@@ -4177,7 +4178,7 @@ fn execute_action_inner(
                 .collect();
             let mut java_fallback = false;
             loop {
-                let (attempt_inputs, optional_outputs): (Vec<PathFragment>, Vec<PathFragment>) =
+                let (attempt_inputs, optional_outputs): (Vec<PathFragment>, Vec<ExecPath>) =
                     match jc {
                         Some(spec) => {
                             let cp: Vec<String> = if java_fallback {
@@ -4218,7 +4219,7 @@ fn execute_action_inner(
                                 spawn_outputs
                                     .iter()
                                     .filter(|a| a.exec_path.path_string() != spec.deps_proto)
-                                    .map(|a| a.exec_path.clone().into_fragment())
+                                    .map(|a| a.exec_path.clone())
                                     .collect()
                             };
                             (ins, opt)
@@ -4285,14 +4286,11 @@ fn execute_action_inner(
                     env: env.clone(),
                     inputs: attempt_inputs,
                     optional_outputs,
-                    outputs: spawn_outputs
-                        .iter()
-                        .map(|a| a.exec_path.clone().into_fragment())
-                        .collect(),
+                    outputs: spawn_outputs.iter().map(|a| a.exec_path.clone()).collect(),
                     output_dirs: spawn_outputs
                         .iter()
                         .filter(|a| a.is_tree_artifact)
-                        .map(|a| a.exec_path.clone().into_fragment())
+                        .map(|a| a.exec_path.clone())
                         .collect(),
                     execution_info: spawn_execution_info,
                     kill_delay: opts.runtime.as_ref().and_then(|r| r.kill_delay),

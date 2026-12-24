@@ -76,6 +76,13 @@ macro_rules! relative_path_newtype {
             }
         }
 
+        /// Unvalidated, like [`PathFragment::from`]; see [`Self::from_fragment`].
+        impl From<&str> for $name {
+            fn from(raw: &str) -> Self {
+                Self(PathFragment::create(raw))
+            }
+        }
+
         impl PartialEq<PathFragment> for $name {
             fn eq(&self, other: &PathFragment) -> bool {
                 self.0 == *other
