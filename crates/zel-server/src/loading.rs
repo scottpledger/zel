@@ -470,7 +470,7 @@ impl ServerRuntime {
             return;
         }
         let (report, any_changed) = self.skyframe.sync_and_detect_changes(&sig);
-        if any_changed {
+        if any_changed && !self.try_invalidate_changed_packages(&report) {
             self.invalidate_analysis_cache(format!(
                 "changes detected during loading ({} modified keys via {}; {})",
                 report.modified_keys,
@@ -480,6 +480,108 @@ impl ServerRuntime {
         }
         *self.last_sync_option_parts.lock().unwrap() = Some(option_parts.to_vec());
         *synced = Some((seq, sig));
+    }
+
+    /// When the only detected changes are edits of main-repository `BUILD` files or directory listings, forgets
+    /// just those packages and the configured targets depending on them instead of the whole
+    /// previous resolver (#825). Returns whether that was done.
+    fn try_invalidate_changed_packages(&self, report: &zel_skyframe::executor::SyncReport) -> bool {
+        use std::collections::HashSet;
+        if !report.changed_keys_complete || report.changed_keys.is_empty() {
+            return false;
+        }
+        let ws = self
+            .dirs
+            .workspace_dir
+            .path_string()
+            .trim_end_matches('/')
+            .to_string();
+        let mut pkgs: HashSet<zel_cmdline::PackageIdentifier> = HashSet::new();
+        for k in &report.changed_keys {
+            match k {
+                zel_skyframe::SkyKey::FileState(rp) => {
+                    let abs = rp.as_path();
+                    let abs = abs.path_string();
+                    let Some(rel) = abs.strip_prefix(&ws).and_then(|r| r.strip_prefix('/')) else {
+                        return false;
+                    };
+                    let (dir, base) = rel.rsplit_once('/').unwrap_or(("", rel));
+                    if base != "BUILD" && base != "BUILD.bazel" {
+                        return false;
+                    }
+                    let Ok(id) = zel_cmdline::PackageIdentifier::create_in_main_repo(dir) else {
+                        return false;
+                    };
+                    pkgs.insert(id);
+                }
+                // A directory listing changed, e.g. the convenience symlinks a build creates in
+                // the workspace root. Only globs of the packages enclosing that directory can
+                // observe it.
+                zel_skyframe::SkyKey::DirectoryListingState(rp) => {
+                    let abs = rp.as_path();
+                    let abs = abs.path_string();
+                    let rel = if abs == ws {
+                        ""
+                    } else if let Some(r) = abs.strip_prefix(&ws).and_then(|r| r.strip_prefix('/'))
+                    {
+                        r
+                    } else {
+                        return false;
+                    };
+                    let mut dir = String::new();
+                    let comps = std::iter::once("").chain(rel.split('/').filter(|c| !c.is_empty()));
+                    for comp in comps {
+                        if !comp.is_empty() {
+                            if !dir.is_empty() {
+                                dir.push('/');
+                            }
+                            dir.push_str(comp);
+                        }
+                        let Ok(id) = zel_cmdline::PackageIdentifier::create_in_main_repo(&dir)
+                        else {
+                            return false;
+                        };
+                        pkgs.insert(id);
+                    }
+                }
+                _ => return false,
+            }
+        }
+        let Some(resolver) = self.last_resolver.lock().unwrap().clone() else {
+            return false;
+        };
+        let Some(inv) = resolver.invalidate_packages(&pkgs) else {
+            return false;
+        };
+        {
+            let mut counts = self
+                .rule_action_counts
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut aspect_counts = self
+                .aspect_action_counts
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for (label, checksum) in &inv.dirtied_targets {
+                let k = format!("{label}@{checksum}");
+                counts.remove(&k);
+                aspect_counts.retain(|key, _| !key.starts_with(&k));
+            }
+        }
+        let mut names: Vec<String> = pkgs
+            .iter()
+            .map(zel_cmdline::PackageIdentifier::canonical_form)
+            .collect();
+        names.sort();
+        self.analysis_partial_invalidations
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(format!(
+                "kept the analysis state but re-analyzing {} configured targets in or depending on changed package(s) {}",
+                inv.dirtied_targets.len(),
+                names.join(", ")
+            ));
+        true
     }
 
     /// Refreshes the cached `loading_signature` after `CommandResolver::finish()` flushes
