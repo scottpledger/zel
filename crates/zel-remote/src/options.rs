@@ -1257,6 +1257,8 @@ impl RemoteOptions {
             verify_downloads: self.verify_downloads,
             execution_priority: self.execution_priority,
             result_cache_priority: self.result_cache_priority,
+            max_connections: self.max_connections,
+            max_concurrency_per_connection: self.max_concurrency_per_connection,
         }
     }
 
