@@ -3082,8 +3082,21 @@ impl TargetResolver {
         if target_label.package_identifier() == consumer.label.package_identifier() {
             return;
         }
-        let Ok(pkg) = self.package(target_label.package_identifier()) else {
-            return;
+        // The resolver's memo skips a clone of the package for the common case; a package that is
+        // not memoized (including one with errors, whose targets are still readable here) goes
+        // through the loader as before.
+        let memoized = self
+            .packages
+            .lock()
+            .unwrap()
+            .get(target_label.package_identifier())
+            .cloned();
+        let pkg = match memoized {
+            Some(pkg) => pkg,
+            None => match self.loader.load_package(target_label.package_identifier()) {
+                Ok(pkg) => Arc::new(pkg),
+                Err(_) => return,
+            },
         };
         let (generating, rule) = match pkg.targets.get(target_label.name()) {
             Some(zel_packages::Target::Rule(r)) => (None, r),
