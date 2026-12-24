@@ -416,6 +416,11 @@ pub struct PackageLookupConfig {
     pub deleted_packages: BTreeSet<PackageIdentifier>,
     /// Ordered roots of main-repository packages; empty uses the repository root.
     pub package_roots: Vec<PathFragment>,
+    /// Memo of "is this directory a package" for the subpackage-crossing check, which probes the
+    /// same ancestor directories for every label under them. Bazel answers these from
+    /// Skyframe's per-build `PackageLookupValue` cache; this config lives for one command's
+    /// loader, so BUILD files created mid-command are not noticed, matching that behavior.
+    pub subpackage_memo: std::sync::Mutex<std::collections::HashMap<PackageIdentifier, bool>>,
 }
 
 impl PackageLookupConfig {
@@ -660,7 +665,20 @@ impl PackageLookupConfig {
             ) else {
                 continue;
             };
-            if let PackageLookup::Found { .. } = self.lookup(&id) {
+            let is_package = {
+                let memo = self.subpackage_memo.lock().unwrap();
+                memo.get(&id).copied()
+            };
+            let is_package = match is_package {
+                Some(v) => v,
+                None => {
+                    // Computed outside the lock: lookup does file system work.
+                    let v = matches!(self.lookup(&id), PackageLookup::Found { .. });
+                    self.subpackage_memo.lock().unwrap().insert(id, v);
+                    v
+                }
+            };
+            if is_package {
                 found = Some((i + 1, cur.clone()));
             }
         }
@@ -745,6 +763,7 @@ mod tests {
             }),
             deleted_packages: BTreeSet::new(),
             package_roots: Vec::new(),
+            subpackage_memo: Default::default(),
         };
 
         let bad_pkg = PackageIdentifier::create(
@@ -833,6 +852,7 @@ mod tests {
             resolver: Arc::new(TwoRepoResolver),
             deleted_packages: BTreeSet::new(),
             package_roots: Vec::new(),
+            subpackage_memo: Default::default(),
         };
         let repo = RepositoryName::create_unvalidated("ext+");
         let label = Label::parse_canonical("@@ext+//a:sub/f.txt").unwrap();
