@@ -139,9 +139,6 @@ impl RuleInstance {
             "aspect_hints",
         ];
         let mut out: Vec<Label> = Vec::new();
-        // Hash set for the duplicate check: a linear `contains` made this
-        // quadratic for rules with tens of thousands of labels (#887).
-        let mut seen: std::collections::HashSet<Label> = std::collections::HashSet::new();
         for (name, v) in &self.extra.attr_values {
             if NON_DEPS.contains(&name.as_str()) {
                 continue;
@@ -157,7 +154,7 @@ impl RuleInstance {
                 continue;
             }
             for l in v.labels() {
-                if seen.insert(l.clone()) {
+                if !out.contains(&l) {
                     out.push(l);
                 }
             }
@@ -165,7 +162,7 @@ impl RuleInstance {
         for values in self.extra.computed_defaults.values() {
             for (_, value) in values {
                 for label in value.labels() {
-                    if seen.insert(label.clone()) {
+                    if !out.contains(&label) {
                         out.push(label);
                     }
                 }
