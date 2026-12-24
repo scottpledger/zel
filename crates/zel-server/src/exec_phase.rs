@@ -1442,6 +1442,19 @@ pub(crate) struct PreparedExecution {
     pub(crate) requested_remote_outputs: Vec<String>,
 }
 
+/// The runfiles artifacts that building `ct` as a top-level target requires: those of executable
+/// roots only (see `analysis_phase::top_level_builds_runfiles`).
+fn top_level_runfile_artifacts(
+    ct: &ConfiguredTarget,
+) -> impl Iterator<Item = &zel_analysis::Artifact> {
+    let built = crate::analysis_phase::top_level_builds_runfiles(ct);
+    ct.default_info
+        .default_runfiles
+        .iter()
+        .chain(ct.default_info.data_runfiles.iter())
+        .filter(move |_| built)
+}
+
 /// The outputs `--remote_download_toplevel` must materialize: the files, executables and
 /// runfiles of every top-level target, plus its output groups.
 pub(crate) fn requested_remote_outputs(
@@ -2033,8 +2046,7 @@ pub(crate) fn finish_execution(
                 .default_info
                 .files
                 .iter()
-                .chain(ct.default_info.default_runfiles.iter())
-                .chain(ct.default_info.data_runfiles.iter())
+                .chain(top_level_runfile_artifacts(ct))
                 .all(|o| sched.output_ok(o.exec_path.path_string()).unwrap_or(true));
         if ok {
             let mut missing_sources = Vec::new();
@@ -2042,8 +2054,7 @@ pub(crate) fn finish_execution(
                 .default_info
                 .files
                 .iter()
-                .chain(ct.default_info.default_runfiles.iter())
-                .chain(ct.default_info.data_runfiles.iter())
+                .chain(top_level_runfile_artifacts(ct))
                 .chain(
                     ct.runfiles_support
                         .iter()
@@ -3462,6 +3473,20 @@ fn target_runs_per_test(label: &str, parsed: &ParsedCommandOptions) -> u32 {
     resolved
 }
 
+/// Writes a prebuilt tool of the embedded `@bazel_tools` repository (e.g. `tools/test/tw.exe`) to
+/// `dest` unless it already has the right contents.
+fn install_embedded_test_tool(dest: &std::path::Path, embedded: &str) -> std::io::Result<()> {
+    let bytes = zel_bazel_tools::read(embedded)
+        .ok_or_else(|| std::io::Error::other(format!("{embedded} is not embedded")))?;
+    if std::fs::read(dest).is_ok_and(|c| c == bytes) {
+        return Ok(());
+    }
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(dest, bytes)
+}
+
 /// Runs the tests, prints live test output to `live_out` and the summary to `summary_out`.
 pub(crate) fn run_tests(
     input: &TestPhaseInput,
@@ -3471,11 +3496,23 @@ pub(crate) fn run_tests(
 ) -> TestPhaseOutput {
     let parsed = input.parsed;
     let is_streamed = parsed.test_output == "streamed";
-    let setup = PathBuf::from(input.output_base.path_string())
-        .join("install/embedded_tools/tools/test/test-setup.sh");
-    let _ = install_test_setup(&setup);
-    let xml_generator = setup.with_file_name("generate-xml.sh");
-    let _ = zel_exec::test_runner::install_xml_generator(&xml_generator);
+    let test_tools_dir =
+        PathBuf::from(input.output_base.path_string()).join("install/embedded_tools/tools/test");
+    // `TestActionBuilder`: tests executed on Windows run through the native test wrapper
+    // (`tw.exe`) and XML writer (`xml.exe`) instead of `test-setup.sh` / `generate-xml.sh`.
+    let (setup, xml_generator) = if cfg!(windows) {
+        let setup = test_tools_dir.join("tw.exe");
+        let xml_generator = test_tools_dir.join("xml.exe");
+        let _ = install_embedded_test_tool(&setup, "tools/test/tw.exe");
+        let _ = install_embedded_test_tool(&xml_generator, "tools/test/xml.exe");
+        (setup, xml_generator)
+    } else {
+        let setup = test_tools_dir.join("test-setup.sh");
+        let _ = install_test_setup(&setup);
+        let xml_generator = test_tools_dir.join("generate-xml.sh");
+        let _ = zel_exec::test_runner::install_xml_generator(&xml_generator);
+        (setup, xml_generator)
+    };
     // Coverage mode: Bazel's collect_coverage.sh (verbatim) and the LCOV merger, overridden by flags if set.
     let coverage_tools = if input.coverage {
         let custom_support = opt_last(parsed, "coverage_support").and_then(|s| {
@@ -3632,6 +3669,8 @@ pub(crate) fn run_tests(
     struct Job {
         label: String,
         config_checksum: String,
+        rule_class: String,
+        execution_platform: Option<String>,
         spec: TestSpec,
         key: String,
         no_cache: bool,
@@ -4070,6 +4109,8 @@ pub(crate) fn run_tests(
         };
         jobs.push(Job {
             config_checksum: ct.configuration.checksum(),
+            rule_class: ct.actual_rule_class_name().to_string(),
+            execution_platform: ct.test_execution_platform.clone(),
             inputs,
             info,
             resources,
@@ -4629,6 +4670,8 @@ pub(crate) fn run_tests(
                     resources: j.resources.clone(),
                     announce_subcommands: parsed.subcommands,
                     config_checksum: j.config_checksum.clone(),
+                    rule_class: j.rule_class.clone(),
+                    execution_platform: j.execution_platform.clone(),
                     cache_results,
                     exclusive: j.exclusive,
                     xml_generator: Some(xml_generator.clone()),
@@ -5274,7 +5317,7 @@ pub(crate) fn run_tests(
     // FAILED TO BUILD (NO STATUS without `--keep_going`) in the console summary only; the BEP
     // events keep the real status.
     let bep_results = results.clone();
-    for (label, status, result) in results.iter_mut() {
+    for (label, status, result) in &mut results {
         if input.validation_failed.contains(label) && *status != TestStatus::NoStatus {
             *status = if !parsed.keep_going {
                 TestStatus::NoStatus

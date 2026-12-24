@@ -15,13 +15,13 @@
 //! Per-command host monitors: Bazel's `SystemThermalModule`, `SystemCPUSpeedModule`,
 //! `SystemSuspensionModule`, `SystemDiskSpaceModule` and `SystemMemoryPressureModule`.
 //!
-//! Events from `zel_ffi_bridge::monitors` are logged to the server log (Bazel's `java.log`) and
+//! Events from `zel_sys::monitors` are logged to the server log (Bazel's `java.log`) and
 //! counted while a command is running. Counting starts in [`SystemMonitors::before_command`]
 //! and stops in [`SystemMonitors::after_command`], which returns the command's [`CommandStats`].
 
 use std::sync::{Arc, Mutex, OnceLock};
-use zel_ffi_bridge::monitors::{self, DiskSpaceLevel, SuspensionReason, SystemEvent};
-use zel_ffi_bridge::native::system::MemoryPressure;
+use zel_sys::monitors::{self, DiskSpaceLevel, SuspensionReason, SystemEvent};
+use zel_sys::native::system::MemoryPressure;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ThermalStats {

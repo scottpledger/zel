@@ -56,7 +56,7 @@ pub use version::Version;
 
 /// Formats a local filesystem path as a `file://` (or `file:///C:/...` on Windows) URL.
 pub fn file_url_for_path(p: &std::path::Path) -> String {
-    let s = p.to_string_lossy().replace('\\', "/");
+    let s = zel_vfs::path_encoding::slash_separated(p);
     if s.starts_with('/') {
         format!("file://{s}")
     } else {

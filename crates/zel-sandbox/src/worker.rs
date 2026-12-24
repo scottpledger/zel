@@ -374,12 +374,19 @@ pub fn supports_worker_cancellation(info: &BTreeMap<String, String>) -> bool {
         .map(|v| v == "1")
         .unwrap_or(false)
 }
+/// `requires-worker-protocol` named a protocol other than `json` or `proto`.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{0} is not a supported worker protocol")]
+pub struct UnsupportedWorkerProtocol(pub String);
+
 /// `Spawns.getWorkerProtocolFormat`: `requires-worker-protocol` = `json` | `proto`.
-pub fn worker_protocol_format(info: &BTreeMap<String, String>) -> Result<ProtocolFormat, String> {
+pub fn worker_protocol_format(
+    info: &BTreeMap<String, String>,
+) -> Result<ProtocolFormat, UnsupportedWorkerProtocol> {
     match info.get("requires-worker-protocol").map(String::as_str) {
         None | Some("proto") => Ok(ProtocolFormat::Proto),
         Some("json") => Ok(ProtocolFormat::Json),
-        Some(o) => Err(format!("{o} is not a supported worker protocol")),
+        Some(o) => Err(UnsupportedWorkerProtocol(o.to_string())),
     }
 }
 
@@ -739,30 +746,35 @@ pub fn parse_json(s: &str) -> Result<Json, String> {
     Ok(v)
 }
 
-const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-
 pub fn base64_encode(data: &[u8]) -> String {
     zel_util::base64_encode(data)
 }
 
+/// Lenient decoder for JSON `bytes` fields: standard alphabet, everything from the first `=` on
+/// ignored, a lone trailing sextet dropped, `None` on any other non-alphabet byte.
 pub fn base64_decode(s: &str) -> Option<Vec<u8>> {
-    let mut out = Vec::new();
-    let mut buf = 0u32;
-    let mut bits = 0;
-    for c in s.bytes() {
-        if c == b'=' {
-            break;
-        }
-        let v = B64.iter().position(|&x| x == c)? as u32;
-        buf = (buf << 6) | v;
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push((buf >> bits) as u8);
-            buf &= (1 << bits) - 1;
-        }
+    use base64::engine::general_purpose::{GeneralPurpose, GeneralPurposeConfig};
+    use base64::Engine as _;
+    const LENIENT: GeneralPurpose = GeneralPurpose::new(
+        &base64::alphabet::STANDARD,
+        GeneralPurposeConfig::new()
+            .with_encode_padding(false)
+            .with_decode_padding_mode(base64::engine::DecodePaddingMode::RequireNone)
+            .with_decode_allow_trailing_bits(true),
+    );
+    let body = s.split('=').next().unwrap_or("").as_bytes();
+    if !body
+        .iter()
+        .all(|c| c.is_ascii_alphanumeric() || *c == b'+' || *c == b'/')
+    {
+        return None;
     }
-    Some(out)
+    let body = if body.len() % 4 == 1 {
+        &body[..body.len() - 1]
+    } else {
+        body
+    };
+    LENIENT.decode(body).ok()
 }
 
 /// protobuf-JSON of a `WorkRequest` (`JsonFormat.printer().omittingInsignificantWhitespace()`,
@@ -952,6 +964,7 @@ fn poll_fd_ready(fd: std::os::unix::io::RawFd) -> io::Result<bool> {
         events: POLLIN,
         revents: 0,
     };
+    // SAFETY: `poll` reads one `pollfd` from the live local `pfd` and the count passed is 1.
     let rc = unsafe { poll(&mut pfd, 1, 0) };
     if rc < 0 {
         let e = io::Error::last_os_error();
@@ -3043,7 +3056,7 @@ impl WorkerSpawnRunner {
         };
         let protocol = match worker_protocol_format(&spawn.execution_info) {
             Ok(p) => p,
-            Err(m) => return Ok(fail(SpawnStatus::ExecutionFailed, 1, m + "\n")),
+            Err(m) => return Ok(fail(SpawnStatus::ExecutionFailed, 1, m.to_string() + "\n")),
         };
 
         // Update runfiles trees for tool runfiles inputs (and spawn runfiles trees) before borrowing.
@@ -3784,20 +3797,62 @@ mod tests {
 
     #[test]
     fn instances_flag_parsing() {
-        assert_eq!(parse_instances_flag("3").unwrap(), ("".to_string(), 3));
+        assert_eq!(parse_instances_flag("3").unwrap(), (String::new(), 3));
         assert_eq!(
             parse_instances_flag("Javac=2").unwrap(),
             ("Javac".to_string(), 2)
         );
         assert!(parse_instances_flag("x").is_err());
         let o = WorkerOptions {
-            max_instances: vec![("".into(), 6), ("Javac".into(), 2)],
+            max_instances: vec![(String::new(), 6), ("Javac".into(), 2)],
             ..Default::default()
         };
         assert_eq!(o.max_instances_for("Javac"), 2);
         assert_eq!(o.max_instances_for("Other"), 6);
         assert_eq!(WorkerOptions::default().max_instances_for("X"), 4);
         assert_eq!(WorkerOptions::default().max_multiplex_instances_for("X"), 8);
+    }
+
+    #[test]
+    fn base64_decode_matches_hand_rolled_reference() {
+        fn reference(s: &str) -> Option<Vec<u8>> {
+            const T: &[u8; 64] =
+                b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            let mut out = Vec::new();
+            let mut buf = 0u32;
+            let mut bits = 0;
+            for c in s.bytes() {
+                if c == b'=' {
+                    break;
+                }
+                let v = T.iter().position(|&x| x == c)? as u32;
+                buf = (buf << 6) | v;
+                bits += 6;
+                if bits >= 8 {
+                    bits -= 8;
+                    out.push((buf >> bits) as u8);
+                    buf &= (1 << bits) - 1;
+                }
+            }
+            Some(out)
+        }
+        let alphabet = ['A', 'Z', 'g', '9', '+', '/', '=', '-', '_', ' ', 'é'];
+        let mut frontier = vec![String::new()];
+        for _ in 0..6 {
+            let mut next = Vec::new();
+            for s in &frontier {
+                for c in alphabet {
+                    let mut t = s.clone();
+                    t.push(c);
+                    next.push(t);
+                }
+            }
+            for s in &next {
+                assert_eq!(base64_decode(s), reference(s), "input {s:?}");
+            }
+            frontier = next;
+        }
+        assert_eq!(base64_decode(""), Some(vec![]));
     }
 
     #[test]
@@ -4006,5 +4061,20 @@ mod tests {
         expand_argument(&d, &declared, "--flagfile=a.flags", &mut out).unwrap();
         assert_eq!(out, vec!["--one", "--two"]);
         let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+#[cfg(test)]
+mod protocol_error_tests {
+    use super::*;
+
+    #[test]
+    fn unsupported_protocol_message_is_unchanged() {
+        let mut info = BTreeMap::new();
+        info.insert("requires-worker-protocol".to_string(), "xml".to_string());
+        assert_eq!(
+            worker_protocol_format(&info).unwrap_err().to_string(),
+            "xml is not a supported worker protocol"
+        );
     }
 }

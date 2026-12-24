@@ -500,7 +500,7 @@ mod tests {
                     AttrVal::List(vec![AttrVal::Str("https://x/y.tgz".into())]),
                 ),
                 ("integrity".into(), AttrVal::Str("sha256-abc".into())),
-                ("strip_prefix".into(), AttrVal::Str("".into())),
+                ("strip_prefix".into(), AttrVal::Str(String::new())),
                 ("remote_patches".into(), AttrVal::Dict(vec![])),
                 ("remote_patch_strip".into(), AttrVal::Int(0)),
             ],

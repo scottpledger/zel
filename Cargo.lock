@@ -555,6 +555,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e17592d60ebacc7d5e169f4663c5f84f9161cc90328abcfe8456f41e4dfcb284"
 
 [[package]]
+name = "hex"
+version = "0.4.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
+
+[[package]]
 name = "hkdf"
 version = "0.12.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1538,6 +1544,9 @@ dependencies = [
 [[package]]
 name = "zel-bazel-tools"
 version = "0.0.1"
+dependencies = [
+ "thiserror",
+]
 
 [[package]]
 name = "zel-builtins"
@@ -1589,6 +1598,7 @@ dependencies = [
 name = "zel-cmdline"
 version = "0.0.1"
 dependencies = [
+ "thiserror",
  "zel-util",
  "zel-vfs",
 ]
@@ -1624,19 +1634,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "zel-ffi-bridge"
-version = "0.0.1"
-dependencies = [
- "zel-cmdline",
- "zel-skyframe",
- "zel-util",
- "zel-vfs",
-]
-
-[[package]]
 name = "zel-options"
 version = "0.0.1"
 dependencies = [
+ "base64",
  "zel-cmdline",
  "zel-proto",
  "zel-util",
@@ -1648,6 +1649,7 @@ name = "zel-packages"
 version = "0.0.1"
 dependencies = [
  "criterion",
+ "thiserror",
  "zel-bazel-tools",
  "zel-builtins",
  "zel-cmdline",
@@ -1660,6 +1662,7 @@ dependencies = [
 name = "zel-proto"
 version = "0.0.1"
 dependencies = [
+ "base64",
  "ruzstd",
 ]
 
@@ -1712,6 +1715,8 @@ dependencies = [
 name = "zel-sandbox"
 version = "0.0.1"
 dependencies = [
+ "base64",
+ "thiserror",
  "zel-proto",
  "zel-util",
  "zel-vfs",
@@ -1728,7 +1733,6 @@ dependencies = [
  "zel-cmdline",
  "zel-events",
  "zel-exec",
- "zel-ffi-bridge",
  "zel-options",
  "zel-packages",
  "zel-proto",
@@ -1738,6 +1742,7 @@ dependencies = [
  "zel-sandbox",
  "zel-skyframe",
  "zel-starlark",
+ "zel-sys",
  "zel-util",
  "zel-vfs",
 ]
@@ -1760,7 +1765,18 @@ name = "zel-starlark"
 version = "0.0.1"
 dependencies = [
  "criterion",
+ "thiserror",
  "zel-cmdline",
+ "zel-util",
+ "zel-vfs",
+]
+
+[[package]]
+name = "zel-sys"
+version = "0.0.1"
+dependencies = [
+ "zel-cmdline",
+ "zel-skyframe",
  "zel-util",
  "zel-vfs",
 ]
@@ -1769,8 +1785,10 @@ dependencies = [
 name = "zel-util"
 version = "0.0.1"
 dependencies = [
+ "base64",
  "blake3",
  "criterion",
+ "hex",
  "libc",
  "md-5",
  "miniz_oxide",

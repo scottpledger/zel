@@ -1061,26 +1061,8 @@ fn decode_value(
 
 /// Standard base64 with padding (as used by `JsonFormat` for `bytes`).
 pub fn base64_encode(data: &[u8]) -> String {
-    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
-    for c in data.chunks(3) {
-        let n = ((c[0] as u32) << 16)
-            | ((*c.get(1).unwrap_or(&0) as u32) << 8)
-            | (*c.get(2).unwrap_or(&0) as u32);
-        out.push(T[(n >> 18) as usize & 63] as char);
-        out.push(T[(n >> 12) as usize & 63] as char);
-        out.push(if c.len() > 1 {
-            T[(n >> 6) as usize & 63] as char
-        } else {
-            '='
-        });
-        out.push(if c.len() > 2 {
-            T[n as usize & 63] as char
-        } else {
-            '='
-        });
-    }
-    out
+    use base64::Engine as _;
+    base64::engine::general_purpose::STANDARD.encode(data)
 }
 
 fn civil_from_days(z: i64) -> (i64, u32, u32) {
@@ -1135,6 +1117,43 @@ pub fn format_duration(secs: i64, nanos: i32) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn base64_encode_matches_hand_rolled_reference() {
+        fn reference(data: &[u8]) -> String {
+            const T: &[u8; 64] =
+                b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            let mut out = String::new();
+            for c in data.chunks(3) {
+                let n = ((c[0] as u32) << 16)
+                    | ((*c.get(1).unwrap_or(&0) as u32) << 8)
+                    | (*c.get(2).unwrap_or(&0) as u32);
+                out.push(T[(n >> 18) as usize & 63] as char);
+                out.push(T[(n >> 12) as usize & 63] as char);
+                out.push(if c.len() > 1 {
+                    T[(n >> 6) as usize & 63] as char
+                } else {
+                    '='
+                });
+                out.push(if c.len() > 2 {
+                    T[n as usize & 63] as char
+                } else {
+                    '='
+                });
+            }
+            out
+        }
+        assert_eq!(super::base64_encode(b""), "");
+        assert_eq!(super::base64_encode(b"foobar"), "Zm9vYmFy");
+        let data: Vec<u8> = (0..=255u8).cycle().take(1000).collect();
+        for len in 0..data.len() {
+            assert_eq!(
+                super::base64_encode(&data[..len]),
+                reference(&data[..len]),
+                "len {len}"
+            );
+        }
+    }
+
     use super::*;
 
     #[test]
@@ -1221,7 +1240,11 @@ mod tests {
     fn map_defaults_dedup_and_any_json() {
         let mut md = Msg::new("build_event_stream.BuildMetadata");
         md.put_map("metadata", Value::Str("k".into()), Value::Str("v1".into()));
-        md.put_map("metadata", Value::Str("k".into()), Value::Str("".into()));
+        md.put_map(
+            "metadata",
+            Value::Str("k".into()),
+            Value::Str(String::new()),
+        );
         assert_eq!(md.to_json(), r#"{"metadata":{"k":""}}"#);
         assert_eq!(md.to_text(), "metadata {\n  key: \"k\"\n}\n");
         let bin = md.encode_to_vec();

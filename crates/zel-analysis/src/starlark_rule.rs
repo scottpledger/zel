@@ -143,6 +143,12 @@ pub trait DepResolver: Send + Sync {
         Vec::new()
     }
 
+    /// The root module's `repo_name` (`BuiltinRestriction`'s `moduleRepoName`); `None` without
+    /// Bzlmod.
+    fn root_module_repo_name(&self) -> Option<String> {
+        None
+    }
+
     /// Canonical repository names of the packages transitively loaded by the configured target
     /// `label` in `cfg` (deterministic per target, independent of what else was loaded so far).
     fn loaded_package_repos(&self, _label: &Label, _cfg: &BuildConfigurationKey) -> Vec<String> {
@@ -477,6 +483,9 @@ struct CtxState {
     outputs_struct: Value,
     /// Artifacts predeclared by the rule class (`outputs`, `attr.output`).
     predeclared: Vec<Artifact>,
+    /// Names of the rule's `attr.label_list` attributes (`ctx.expand_location` only mixes in
+    /// `srcs`/`deps`/`implementation_deps`/`tools` when they are label lists).
+    label_list_attrs: BTreeSet<String>,
     default_executable: Option<Artifact>,
     default_executable_accessed: Mutex<bool>,
     actions: Mutex<Vec<Action>>,

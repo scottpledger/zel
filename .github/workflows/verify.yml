@@ -50,7 +50,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        crate: [zel-sandbox, zel-ffi-bridge]
+        crate: [zel-sandbox, zel-sys]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@nightly

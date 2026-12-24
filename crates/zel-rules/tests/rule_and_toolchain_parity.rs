@@ -873,6 +873,56 @@ feat_rule(name = "r", features = ["b", "-c", "d", "layering_check"])
 }
 
 #[test]
+fn ctx_fragments_dir_lists_declared_fragments() {
+    // `FragmentCollection.getFieldNames`: apple_support's `read_possibly_native_flag` reads the
+    // native `--macos_minimum_os` only when `"apple" in dir(ctx.fragments)` (#811).
+    let fs = Arc::new(InMemoryFileSystem::default());
+    let root = PathFragment::create("/ws");
+    write(
+        &fs,
+        &root,
+        "defs.bzl",
+        r#"
+Info = provider(fields = ["names", "min_os"])
+def _impl(ctx):
+    return [Info(names = dir(ctx.fragments), min_os = str(ctx.fragments.apple.macos_minimum_os_flag))]
+frag_rule = rule(implementation = _impl, fragments = ["cpp", "apple"])
+none_rule = rule(implementation = lambda ctx: [Info(names = dir(ctx.fragments), min_os = "")])
+"#,
+    );
+    write(
+        &fs,
+        &root,
+        "BUILD",
+        r#"
+load(":defs.bzl", "frag_rule", "none_rule")
+frag_rule(name = "r")
+none_rule(name = "n")
+"#,
+    );
+
+    let r = resolver_for(fs, root);
+    let mut cfg = BuildConfigurationKey::target("k8", "fastbuild");
+    cfg.options.insert("macos_minimum_os".into(), "13.0".into());
+    let info = |label: &str| {
+        let ct = r
+            .analyze(&Label::parse_canonical(label).unwrap(), &cfg)
+            .unwrap();
+        let Value::ProviderInstance { fields, .. } = &ct.providers["//:defs.bzl%Info"] else {
+            panic!("expected Info");
+        };
+        (
+            fields["names"].to_string_list(),
+            fields["min_os"].to_string(),
+        )
+    };
+    let (names, min_os) = info("//:r");
+    assert_eq!(names, vec!["apple".to_string(), "cpp".to_string()]);
+    assert!(min_os.contains("13.0"), "{min_os}");
+    assert!(info("//:n").0.is_empty());
+}
+
+#[test]
 fn ctx_version_file_placeholders_and_package_relative_label() {
     let fs = Arc::new(InMemoryFileSystem::default());
     let root = PathFragment::create("/ws");
@@ -1571,7 +1621,20 @@ builtin_cc_common_dll = rule(
         ws_dir.join("BUILD"),
         r#"
 load("@rules_cc//cc:cc_binary.bzl", "cc_binary")
+load("@rules_cc//cc:cc_library.bzl", "cc_library")
+load("@rules_cc//cc:cc_shared_library.bzl", "cc_shared_library")
 load(":windows_dll_library.bzl", "builtin_cc_common_dll", "windows_dll_library")
+
+cc_library(
+    name = "plain",
+    srcs = ["hellolib.cc"],
+    hdrs = ["hellolib.h"],
+)
+
+cc_shared_library(
+    name = "shared",
+    deps = [":plain"],
+)
 
 windows_dll_library(
     name = "hellolib",
@@ -1675,6 +1738,12 @@ builtin_cc_common_dll(
         "expected hellolib.dll.if.lib in //:hello CppLink inputs: {hello_inputs:?}"
     );
 
+    // `cc_shared_library` needs no `--experimental_cc_shared_library` in Bazel 9
+    // (`BazelCcModule.checkExperimentalCcSharedLibrary` only reports the flag).
+    resolver
+        .analyze(&Label::parse_canonical("//:shared").unwrap(), &cfg)
+        .unwrap();
+
     // 3. Analyze //:raw_builtin exercising predeclared builtin cc_common.link & create_library_to_link
     //    directly with @rules_cc's Windows CcToolchainInfo.
     let builtin_ct = resolver
@@ -1709,11 +1778,14 @@ fn param_file_formats_flag_per_line_groups_and_tree_inputs() {
     assert_eq!(windows_param_escape("foo bar"), "\"foo bar\"");
     assert_eq!(windows_param_escape("a\\\"b"), "a\\\\\\\"b");
     assert_eq!(
-        render_param_file(&["foo bar".into(), "".into()], ParamFileFormat::GccQuoted),
+        render_param_file(
+            &["foo bar".into(), String::new()],
+            ParamFileFormat::GccQuoted
+        ),
         "foo\\ bar\n''\n"
     );
     assert_eq!(
-        render_param_file(&["foo bar".into(), "".into()], ParamFileFormat::Windows),
+        render_param_file(&["foo bar".into(), String::new()], ParamFileFormat::Windows),
         "\"foo bar\"\n\"\"\n"
     );
 

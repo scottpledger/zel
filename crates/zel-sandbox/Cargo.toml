@@ -11,6 +11,8 @@ workspace = true
 zel-proto = { workspace = true }
 zel-util = { workspace = true }
 zel-vfs = { workspace = true }
+thiserror = { workspace = true }
+base64 = { workspace = true }
 
 
 [[bin]]

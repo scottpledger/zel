@@ -327,7 +327,7 @@ fn output_base_layout_and_symlink_forest() {
     let w = ws("layout");
     w.write("pkg/BUILD", GENRULES);
     w.write("pkg/in.txt", "x\n");
-    let (code, out) = w.build(&["//pkg:ok"]);
+    let (code, out) = w.build(&["//pkg:ok", "--write_command_log"]);
     assert_eq!(code, 0, "{out}");
     let er = w.ob.join("execroot/_main");
     assert!(

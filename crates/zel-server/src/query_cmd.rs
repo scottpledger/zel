@@ -92,9 +92,13 @@ impl ServerRuntime {
                 .get("experimental_graphless_query")
                 .map(|d| &d.value)
             {
-                Some(zel_options::OptionValue::TriState(zel_options::TriState::Yes)) => Some(true),
-                Some(zel_options::OptionValue::TriState(zel_options::TriState::No)) => Some(false),
-                _ => None,
+                Some(zel_options::OptionValue::TriState(zel_options::TriState::Yes)) => {
+                    zel_query::target_env::GraphlessQuery::Yes
+                }
+                Some(zel_options::OptionValue::TriState(zel_options::TriState::No)) => {
+                    zel_query::target_env::GraphlessQuery::No
+                }
+                _ => zel_query::target_env::GraphlessQuery::Auto,
             },
         }
     }
@@ -276,9 +280,8 @@ impl ServerRuntime {
                 // Streaming prints straight to the client: not with `--output_file` or the
                 // `--experimental_ui_debug_all_events` wrapper, which need the whole output.
                 let streaming = opened_file.is_none()
-                    && !parsed
-                        .get_bool("experimental_ui_debug_all_events")
-                        .unwrap_or(false)
+                    && !zel_options::typed::BuildInvocationOptions::from_parsed(&parsed)
+                        .ui_debug_all_events
                     && crate::live::is_active();
                 let _stream = streaming.then(|| {
                     zel_query::format::set_stream_sink(Some(Box::new(|c: &[u8]| {
@@ -303,9 +306,8 @@ impl ServerRuntime {
                     }
                     return exit_from_code(outcome.exit_code);
                 }
-                if parsed
-                    .get_bool("experimental_ui_debug_all_events")
-                    .unwrap_or(false)
+                if zel_options::typed::BuildInvocationOptions::from_parsed(&parsed)
+                    .ui_debug_all_events
                 {
                     writeln_bytes(stdout, "INFO <no location>: Transports announced:");
                     let text = String::from_utf8_lossy(&outcome.stdout);
@@ -454,7 +456,7 @@ pub(crate) fn emit_deprecation_warnings(command: &str, args: &[String], stderr: 
                     break 'cand;
                 }
             }
-            for d in ALL_COMMAND_OPTIONS.iter() {
+            for d in ALL_COMMAND_OPTIONS {
                 if !d.commands.contains(&command) {
                     continue;
                 }

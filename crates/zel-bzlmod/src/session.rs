@@ -56,7 +56,7 @@ pub struct BzlmodConfig {
     pub incompatible_no_implicit_watch_label: bool,
     pub incompatible_use_cc_configure_from_rules_cc: bool,
     /// `--incompatible_require_repo_extension_metadata` (`false`, `all` or `root`).
-    pub incompatible_require_repo_extension_metadata: String,
+    pub incompatible_require_repo_extension_metadata: crate::rt::RepoExtensionMetadataRequirement,
     pub credential_helpers: Vec<(String, PathBuf)>,
 }
 
@@ -671,11 +671,12 @@ impl BzlmodConfig {
             incompatible_use_cc_configure_from_rules_cc: parsed
                 .get_bool("incompatible_use_cc_configure_from_rules_cc")
                 .unwrap_or(false),
-            incompatible_require_repo_extension_metadata: parsed
-                .get_str("incompatible_require_repo_extension_metadata")
-                .filter(|v| matches!(*v, "all" | "root"))
-                .unwrap_or("false")
-                .to_string(),
+            incompatible_require_repo_extension_metadata:
+                crate::rt::RepoExtensionMetadataRequirement::from_flag(
+                    parsed
+                        .get_str("incompatible_require_repo_extension_metadata")
+                        .unwrap_or("false"),
+                ),
             credential_helpers,
         })
     }
@@ -861,9 +862,7 @@ impl BzlmodConfig {
             incompatible_no_implicit_watch_label: self.incompatible_no_implicit_watch_label,
             incompatible_use_cc_configure_from_rules_cc: self
                 .incompatible_use_cc_configure_from_rules_cc,
-            require_repo_extension_metadata: self
-                .incompatible_require_repo_extension_metadata
-                .clone(),
+            require_repo_extension_metadata: self.incompatible_require_repo_extension_metadata,
             credential_helpers: self.credential_helpers.clone(),
         }
     }
@@ -2540,7 +2539,7 @@ mod repo_env_tests {
         assert!(
             inside_err
                 .replace('\\', "/")
-                .contains(&expected_inside.to_string_lossy().replace('\\', "/"))
+                .contains(&zel_vfs::path_encoding::slash_separated(&expected_inside))
                 && inside_err.contains("is inside the main repo"),
             "{inside_err}"
         );

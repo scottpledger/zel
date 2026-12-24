@@ -343,20 +343,10 @@ fn resolve_selector(
             };
             match resolver.target_platform_has_constraint(cfg, &real_cv) {
                 Ok(m) => {
-                    let mut settings_vec = vec![Value::String(format!(
-                        "constraint:{}",
-                        real_cv.canonical_form()
-                    ))];
-                    if let Some(Value::List(refs)) = cv_fields.get("refines") {
-                        for r in &refs.lock().unwrap().elements {
-                            if let Value::Label(rl) = r {
-                                settings_vec.push(Value::String(format!(
-                                    "constraint:{}",
-                                    rl.canonical_form()
-                                )));
-                            }
-                        }
-                    }
+                    // Bazel's `ConstraintValueInfo.configMatchingProvider` carries no settings, flag
+                    // settings or constraint values, so any config_setting with a setting of its
+                    // own refines a bare constraint_value key and wins over it when both match.
+                    let settings_vec: Vec<Value> = Vec::new();
                     synthesized = crate::starlark_rule::provider_instance(
                         "ConfigMatchingProvider",
                         vec![

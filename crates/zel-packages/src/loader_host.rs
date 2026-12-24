@@ -415,7 +415,14 @@ impl PackageLoader {
             }
         }
         if name == "cc_internal.check_private_api" {
-            return zel_builtins::cc_internal::check_private_api_in(ctx, &pos, &kw)
+            return zel_builtins::cc_internal::check_private_api_in(ctx, &pos, &kw, &|| {
+                    self.cfg
+                        .lookup
+                        .resolver
+                        .root_module_repo_name()
+                        .into_iter()
+                        .collect()
+                })
                 .map_err(|e| herr(ctx, e.0));
         }
         if let Some(r) = zel_builtins::call(name, pos.clone(), kw.clone()) {
@@ -1472,7 +1479,7 @@ impl PackageLoader {
                 ));
             }
             let spec = PackageSpec::parse(&mapping, owner.repository(), raw)
-                .map_err(|e| herr(ctx, e))?;
+                .map_err(|e| herr(ctx, e.to_string()))?;
             if matches!(spec, PackageSpec::Negative(_)) {
                 return Err(herr(
                     ctx,
@@ -1583,7 +1590,12 @@ impl PackageLoader {
             .map(|m| if m.starts_with('@') { format!(":{m}") } else { m })
             .collect();
         matches.sort_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
-        Ok(mk_list(matches.into_iter().map(Value::String).collect()))
+        // `glob()` returns a fresh mutable list (`StarlarkList.copyOf(thread.mutability(), ..)`),
+        // so macros may `append`/`extend` it (e.g. rules_python's `distribution_filegroup`).
+        Ok(mk_mutable_list(
+            matches.into_iter().map(Value::String).collect(),
+            &ctx.mutability,
+        ))
     }
 
     fn run_glob(
@@ -1613,7 +1625,7 @@ impl PackageLoader {
         };
         let r = match glob::evaluate_checked(&gctx, include, exclude, op) {
             Ok(r) => r,
-            Err(glob::GlobEvalError::BadPattern(e)) => return Err(herr(ctx, e)),
+            Err(glob::GlobEvalError::BadPattern(e)) => return Err(herr(ctx, e.to_string())),
             Err(glob::GlobEvalError::IoError(e)) => {
                 let msg = format!(
                     "error globbing [{}]{} op={}: {e}",
@@ -1703,7 +1715,11 @@ impl PackageLoader {
         };
         let mut m = self.run_glob(ctx, st, &include, &exclude, GlobOp::Subpackages, allow_empty)?;
         m.sort_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
-        Ok(mk_list(m.into_iter().map(Value::String).collect()))
+        // Mutable like `glob()` (`StarlarkList.copyOf(thread.mutability(), ..)`).
+        Ok(mk_mutable_list(
+            m.into_iter().map(Value::String).collect(),
+            &ctx.mutability,
+        ))
     }
 
     fn native_package(
@@ -1804,7 +1820,7 @@ impl PackageLoader {
         let loc = fmt_loc(&ctx.last_call_loc);
         for f in files {
             if let Err(e) = zel_cmdline::validator::validate_target_name(&f) {
-                return Err(herr(ctx, e));
+                return Err(herr(ctx, e.to_string()));
             }
             match s.targets.get(&f) {
                 Some(Target::InputFile { .. }) => {
@@ -2078,7 +2094,23 @@ impl PackageLoader {
         st: &Arc<Mutex<PackageState>>,
         rc: &Arc<RuleClass>,
         pos: &[Value],
+        kw: BTreeMap<String, Value>,
+    ) -> HostResult {
+        self.instantiate_rule_with_private(ctx, st, rc, pos, kw, &BTreeSet::new())
+    }
+
+    /// `private_from_initializer` names the private (`_x`) attributes that a rule `initializer`
+    /// returned values for; unlike user-supplied keyword arguments, Bazel's
+    /// `StarlarkRuleClassFunctions` stores those under the private native name (`$x`) instead of
+    /// rejecting them.
+    fn instantiate_rule_with_private(
+        &self,
+        ctx: &mut EvalContext,
+        st: &Arc<Mutex<PackageState>>,
+        rc: &Arc<RuleClass>,
+        pos: &[Value],
         mut kw: BTreeMap<String, Value>,
+        private_from_initializer: &BTreeSet<String>,
     ) -> HostResult {
         if !pos.is_empty() {
             return Err(herr(ctx, format!("{}() accepts no positional arguments", rc.name)));
@@ -2148,7 +2180,7 @@ impl PackageLoader {
                 continue;
             }
             let attr = match rc.attr(k) {
-                Some(a) if !k.starts_with('_') => a.clone(),
+                Some(a) if !k.starts_with('_') || private_from_initializer.contains(k) => a.clone(),
                 Some(_) | None if rc.open && !k.starts_with('_') => {
                     infer_attribute(k, v, &rc.name).map_err(|e| herr(ctx, e))?
                 }
@@ -3101,6 +3133,41 @@ impl PackageLoader {
         for (k, v) in kw {
             fields.insert(k, v);
         }
+        // `StarlarkAttrModule.createAttribute`: a label default written as a string is resolved
+        // when `attr.label()` runs, against the repository of the .bzl evaluating it (the thread's
+        // `LabelConverter`), not later against whichever .bzl passes the attribute to `rule()`.
+        // E.g. rules_go's `attr.label(default = "//go/config:pure")` used from a rule defined in
+        // another repository must still mean `@io_bazel_rules_go//go/config:pure`.
+        if matches!(kind, "label" | "label_list") {
+            if let (Some(d), Some((pkg, mapping))) =
+                (fields.get("default").cloned(), ctx.current_label_ctx())
+            {
+                let cctx = ConvertCtx {
+                    pkg: &pkg,
+                    mapping: &mapping,
+                    rule_class: "attr",
+                };
+                let resolve = |v: &Value| match v {
+                    Value::String(sv) => convert_label(sv, &cctx).map(Value::Label).ok(),
+                    _ => None,
+                };
+                let resolved = match &d {
+                    Value::String(_) if kind == "label" => resolve(&d),
+                    Value::List(l) if kind == "label_list" => {
+                        let items = l.lock().unwrap().elements.clone();
+                        items
+                            .iter()
+                            .map(|i| resolve(i).or_else(|| Some(i.clone()).filter(|v| matches!(v, Value::Label(_)))))
+                            .collect::<Option<Vec<_>>>()
+                            .map(|out| Value::List(Arc::new(Mutex::new(zel_starlark::StarlarkList::new(out)))))
+                    }
+                    _ => None,
+                };
+                if let Some(r) = resolved {
+                    fields.insert("default".into(), r);
+                }
+            }
+        }
         Ok(register_attr_descriptor(fields))
     }
 }
@@ -3652,9 +3719,13 @@ impl PackageLoader {
                         ));
                     }
                     if let Some(allowed) = &attr.allowed_values {
+                        // `hasDefault` in `StarlarkRuleClassFunctions.aspect`: the implicit
+                        // defaults of `attr.string` (""), `attr.int` (0) and `attr.bool` (false)
+                        // do not count as a default, so they are not checked against `values`
+                        // (such a parameter is required on the command line instead).
                         let def_str = match &attr.default {
-                            Some(AttrValue::Str(s)) => Some(s.clone()),
-                            Some(AttrValue::Int(i)) => Some(i.to_string()),
+                            Some(AttrValue::Str(s)) if !s.is_empty() => Some(s.clone()),
+                            Some(AttrValue::Int(i)) if *i != 0 => Some(i.to_string()),
                             _ => None,
                         };
                         if let Some(ds) = def_str {
@@ -3669,14 +3740,6 @@ impl PackageLoader {
                             }
                         }
                     }
-                } else if !matches!(attr.ty, AttrType::Label | AttrType::LabelList) {
-                    return Err(herr(
-                        ctx,
-                        format!(
-                            "Aspect attribute '{k}' has unsupported type '{}'; private attributes must be label or label_list",
-                            attr.ty.name()
-                        ),
-                    ));
                 }
                 attrs.push(attr);
             }
@@ -4014,6 +4077,8 @@ impl PackageLoader {
             }
         }
         let mut initializers: Vec<Value> = Vec::new();
+        let mut initializer_owners: Vec<usize> = Vec::new();
+        let mut own_initializer = false;
         let mut parent_attrs: Vec<Attribute> = Vec::new();
         let mut parent_test = false;
         let mut parent_exec = false;
@@ -4057,10 +4122,19 @@ impl PackageLoader {
                 if flag("_materializer_rule") {
                     return Err(herr(ctx, "materializer rules cannot be parents"));
                 }
+                // Bazel 9 `StarlarkRuleClassFunctions.createRule`.
+                let Some(parent_name) = pr.name.clone() else {
+                    return Err(herr(
+                        ctx,
+                        "Please export the parent rule before extending it.",
+                    ));
+                };
                 if !pr.extendable {
                     return Err(herr(
                         ctx,
-                        "Cannot inherit from a rule that is not marked extendable = True",
+                        format!(
+                            "The rule '{parent_name}' is not extendable. Only Starlark rules not using deprecated features (like implicit outputs, output to genfiles) may be extended. Special rules like analysis tests or rules using build_settings cannot be extended."
+                        ),
                     ));
                 }
                 if pr.test && !own_test && kw.contains_key("test") {
@@ -4073,6 +4147,7 @@ impl PackageLoader {
                 parent_test = pr.test;
                 parent_exec = pr.executable;
                 initializers.extend(pr.initializers.iter().cloned());
+                initializer_owners.extend(pr.initializer_owners.iter().copied());
                 outputs.extend(pr.outputs.clone());
                 outputs_fn = pr.outputs_fn.clone();
                 parent_kwargs = pr.kwargs.clone();
@@ -4089,6 +4164,7 @@ impl PackageLoader {
                     ));
                 }
                 initializers.push(init.clone());
+                own_initializer = true;
             }
         }
         let mut rest_kwargs = kw.clone();
@@ -4487,7 +4563,10 @@ impl PackageLoader {
         }
         let can_extend = !build_setting && !analysis_test && !skylark_testable && !output_to_genfiles;
         let extendable = match raw_extendable {
-            None => false,
+            // `RuleClass.Builder.build`: a Starlark rule that can be extended at all (no
+            // build_setting, analysis_test, `_skylark_testable` or genfiles output) is
+            // extendable by default, subject to the default allowlist.
+            None => can_extend,
             Some(true) => {
                 if !can_extend {
                     return Err(herr(
@@ -4511,6 +4590,9 @@ impl PackageLoader {
             definition_stack.push((fmt_loc(&ctx.last_call_loc), last_func));
         }
         let mut reg = self.registry.lock().unwrap();
+        if own_initializer {
+            initializer_owners.push(reg.rules.len());
+        }
         reg.rules.push(RuleDef {
             name: None,
             explicit_name,
@@ -4523,6 +4605,7 @@ impl PackageLoader {
             build_setting_flag,
             extendable,
             initializers,
+            initializer_owners,
             class: None,
             implementation,
             parent_implementations,
@@ -4545,11 +4628,25 @@ impl PackageLoader {
         };
         pos.remove(0);
         let idx: usize = id.parse().unwrap_or(usize::MAX);
-        let (class, initializers) = {
+        let (class, initializers, mut initializer_labels) = {
             let reg = self.registry.lock().unwrap();
             match reg.rules.get(idx) {
-                Some(r) => (r.class.clone(), r.initializers.clone()),
-                None => (None, Vec::new()),
+                Some(r) => {
+                    // The definition label of the rule that declared each initializer.
+                    let labels: Vec<Option<String>> = r
+                        .initializer_owners
+                        .iter()
+                        .map(|o| {
+                            reg.rules
+                                .get(*o)
+                                .and_then(|d| d.class.as_ref())
+                                .and_then(|c| c.starlark.as_ref())
+                                .map(|s| s.defined_in.clone())
+                        })
+                        .collect();
+                    (r.class.clone(), r.initializers.clone(), labels)
+                }
+                None => (None, Vec::new(), Vec::new()),
             }
         };
         let Some(rc) = class else {
@@ -4576,6 +4673,10 @@ impl PackageLoader {
                 ),
             ));
         }
+        let mut initializer_private: BTreeSet<String> = BTreeSet::new();
+        // Private keys the caller supplied itself stay rejected even if an initializer echoes them.
+        let caller_private: BTreeSet<String> =
+            kw.keys().filter(|k| k.starts_with('_')).cloned().collect();
         if !initializers.is_empty() && pos.is_empty() {
             let attr_zero_default = |attr: &Attribute| -> Value {
                 if let Some(d) = &attr.default {
@@ -4598,7 +4699,8 @@ impl PackageLoader {
                     AttrType::Label | AttrType::Output => Value::None,
                 }
             };
-            for init_fn in initializers.into_iter().rev() {
+            initializer_labels.resize(initializers.len(), None);
+            for (init_fn, init_label) in initializers.into_iter().zip(initializer_labels).rev() {
                 let required_params: Vec<String> = match &init_fn {
                     Value::UserFunction(uf) => uf
                         .params
@@ -4629,6 +4731,19 @@ impl PackageLoader {
                             let Value::String(rk) = rk else {
                                 return Err(herr(ctx, "initializer return dict keys must be strings"));
                             };
+                            if rk.starts_with('_') && !caller_private.contains(&rk) {
+                                // `BuiltinRestriction.failIfLabelOutsideAllowlist(definitionLabel,
+                                // ALLOWLIST_RULE_EXTENSION_API_EXPERIMENTAL)`.
+                                if let Some(defined_in) = init_label.as_deref() {
+                                    if !initializer_private_keys_allowed(defined_in) {
+                                        return Err(herr(
+                                            ctx,
+                                            format!("file '{defined_in}' cannot use private API"),
+                                        ));
+                                    }
+                                }
+                                initializer_private.insert(rk.clone());
+                            }
                             if matches!(rv, Value::None) {
                                 kw.remove(&rk);
                             } else {
@@ -4648,7 +4763,7 @@ impl PackageLoader {
                 }
             }
         }
-        self.instantiate_rule(ctx, st, &rc, &pos, kw)
+        self.instantiate_rule_with_private(ctx, st, &rc, &pos, kw, &initializer_private)
     }
 
     fn define_macro(
@@ -5440,7 +5555,7 @@ impl PackageLoader {
         // Collect in-package label references from non-symbolic-macro rules and top-level macro
         // explicit attributes (`Package.java` / `TargetRecorder.java`).
         let mut refs: Vec<(Label, String)> = Vec::new();
-        for (target_name, t) in s.targets.iter() {
+        for (target_name, t) in &s.targets {
             if let Target::Rule(r) = t {
                 if s.lazy_target
                     .as_deref()
@@ -5886,6 +6001,31 @@ fn dedup_location(msg: &str) -> String {
         }
     }
     msg.to_string()
+}
+
+/// `StarlarkRuleClassFunctions.ALLOWLIST_RULE_EXTENSION_API_EXPERIMENTAL` together with the
+/// builtins-repository exemption of `BuiltinRestriction.isNotAllowed`: whether a rule defined in
+/// the `.bzl` file `defined_in` (a canonical label) may have its initializer set private
+/// attributes. Unparseable labels are allowed (no definition label to restrict).
+fn initializer_private_keys_allowed(defined_in: &str) -> bool {
+    let Ok(label) = Label::parse_canonical(defined_in) else {
+        return true;
+    };
+    let repo = label.repository().name();
+    if repo == "_builtins" {
+        return true;
+    }
+    let pkg = label.package_name();
+    let in_package = |prefix: &str| {
+        pkg == prefix || pkg.strip_prefix(prefix).is_some_and(|r| r.starts_with('/'))
+    };
+    if repo.is_empty() {
+        return in_package("initializer_testing/builtins")
+            || in_package("third_party/bazel_rules/rules_cc");
+    }
+    // Any version of `rules_cc` and the repositories its extensions generate (`rules_cc+`,
+    // `rules_cc+ext+x`), plus the bare name for repositories defined without Bzlmod.
+    repo == "rules_cc" || repo.starts_with("rules_cc+") || repo.starts_with("rules_cc~")
 }
 
 /// `AttributeProvider`: `<label>: no such attribute '<k>' in '<class>' rule` plus

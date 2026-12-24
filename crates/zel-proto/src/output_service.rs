@@ -132,7 +132,7 @@ mod tests {
             output_path_prefix: "/outputs".into(),
             output_path_aliases: vec![OutputPathAlias {
                 key: "/execroot/bazel-out".into(),
-                value: "".into(),
+                value: String::new(),
             }],
         };
         assert_eq!(

@@ -145,10 +145,12 @@ pub struct ActionConfig {
 }
 
 /// A string with `%{var}` references (`StringChunk`s).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Chunk {
     Literal(String),
     Var(String),
+    /// `%{path:<exec path>}`: a literal relative exec path (Bazel's `RelativePathChunk`).
+    Path(String),
 }
 
 /// `CcToolchainFeatures`.
@@ -183,6 +185,22 @@ pub struct FeatureConfiguration {
 // ---------------------------------------------------------------------------------------------
 // Parsing
 
+/// Mirrors `PathFragment.createForOs(path, OS.LINUX)` normalization: drops empty and `.` segments
+/// (repeated or trailing slashes), and collapses `a/..`; leading `..` segments are kept.
+fn normalize_exec_path(path: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in path.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." if parts.last().is_some_and(|l| *l != "..") => {
+                parts.pop();
+            }
+            other => parts.push(other),
+        }
+    }
+    parts.join("/")
+}
+
 pub fn parse_chunks(s: &str) -> Res<Vec<Chunk>> {
     let mut out = Vec::new();
     let mut lit = String::new();
@@ -210,7 +228,23 @@ pub fn parse_chunks(s: &str) -> Res<Vec<Chunk>> {
                             "Invalid toolchain configuration: empty variable name in '{s}'"
                         ));
                     }
-                    out.push(Chunk::Var(name));
+                    if let Some(path) = name.strip_prefix("path:") {
+                        if path.is_empty() {
+                            return err(format!(
+                                "Invalid toolchain configuration: expected path after 'path:' at position {} while parsing a flag containing '{s}'",
+                                i + 2
+                            ));
+                        }
+                        if path.starts_with('/') {
+                            return err(format!(
+                                "Invalid toolchain configuration: expected relative Unix-style path after 'path:' at position {} while parsing a flag containing '{s}'",
+                                i + 2
+                            ));
+                        }
+                        out.push(Chunk::Path(normalize_exec_path(path)));
+                    } else {
+                        out.push(Chunk::Var(name));
+                    }
                     i += 2 + end + 1;
                 }
                 _ => {
@@ -1085,6 +1119,7 @@ impl Scope<'_> {
             match c {
                 Chunk::Literal(l) => s.push_str(l),
                 Chunk::Var(v) => s.push_str(&string_value(v, &self.get(v, path_of)?)?),
+                Chunk::Path(p) => s.push_str(p),
             }
         }
         Ok(s)
@@ -1440,6 +1475,36 @@ mod tests {
     }
 
     #[test]
+    fn parses_path_chunks_as_literal_exec_paths() {
+        let chunks = parse_chunks("-f=%{path:bazel-out/bin/x.modulemap}:%{v}").unwrap();
+        assert_eq!(
+            chunks,
+            vec![
+                Chunk::Literal("-f=".into()),
+                Chunk::Path("bazel-out/bin/x.modulemap".into()),
+                Chunk::Literal(":".into()),
+                Chunk::Var("v".into()),
+            ]
+        );
+        assert_eq!(
+            parse_chunks("%{path:a//./b/../c/}").unwrap(),
+            vec![Chunk::Path("a/c".into())]
+        );
+        assert_eq!(
+            parse_chunks("%{path:../x}").unwrap(),
+            vec![Chunk::Path("../x".into())]
+        );
+        assert!(parse_chunks("%{path:}")
+            .unwrap_err()
+            .0
+            .contains("expected path after 'path:'"));
+        assert!(parse_chunks("%{path:/abs}")
+            .unwrap_err()
+            .0
+            .contains("expected relative Unix-style path"));
+    }
+
+    #[test]
     fn rejects_empty_vars_bad_names_empty_actions_and_mixed_flag_groups() {
         assert!(parse_chunks("a%{}b")
             .unwrap_err()
@@ -1615,7 +1680,7 @@ mod tests {
 
         let bad_ext = mk_struct(vec![
             ("category_name", Value::String("object_file".into())),
-            ("prefix", Value::String("".into())),
+            ("prefix", Value::String(String::new())),
             ("extension", Value::String(".bad".into())),
         ]);
         let e = ToolchainFeatures::new_with_os(&[], &[], &[bad_ext], "", Some("LINUX"), &|_| None)

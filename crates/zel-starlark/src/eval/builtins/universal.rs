@@ -120,7 +120,7 @@ pub fn dir_attrs(x: &Value) -> Vec<String> {
             attrs.extend(LABEL_FIELDS.iter().map(|s| (*s).to_string()));
             attrs.extend(LABEL_METHODS.iter().map(|s| (*s).to_string()));
         }
-        Value::Host(kind, _) => match kind.as_str() {
+        Value::Host(kind, id) => match kind.as_str() {
             "target" => attrs.extend(
                 [
                     "actions",
@@ -151,6 +151,10 @@ pub fn dir_attrs(x: &Value) -> Vec<String> {
                 .iter()
                 .map(|s| (*s).to_string()),
             ),
+            // `FragmentCollection.getFieldNames`: the id carries the comma-joined fragment names.
+            "fragments" => {
+                attrs.extend(id.split(',').filter(|n| !n.is_empty()).map(str::to_string));
+            }
             "dotted_version" => attrs.extend(
                 ["compare_to", "to_string", "version"]
                     .iter()
@@ -509,7 +513,7 @@ pub fn eval_universal_function_with_semantics(
             };
             let val = match x {
                 Value::Float(f) => *f,
-                Value::Int(i) => i.to_f64_checked().map_err(StarlarkError)?,
+                Value::Int(i) => i.to_f64_checked()?,
                 Value::Bool(b) => {
                     if *b {
                         1.0
@@ -829,9 +833,7 @@ pub fn eval_universal_function_with_semantics(
 
             let val = match x {
                 Value::Int(i) => i.clone(),
-                Value::Float(f) => {
-                    crate::bigint::finite_double_to_int_exact(*f).map_err(StarlarkError)?
-                }
+                Value::Float(f) => crate::bigint::finite_double_to_int_exact(*f)?,
                 Value::Bool(b) => BigInt::from_u64(if *b { 1 } else { 0 }),
                 Value::String(s) => parse_starlark_int_str(s, None)?,
                 other => {

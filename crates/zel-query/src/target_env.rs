@@ -45,8 +45,18 @@ pub struct QueryOpts {
     /// Whether `SkyQueryEnvironment` semantics apply: unordered/streamed output together with a
     /// (constant or inferred) universe scope. Enables `allrdeps`/`rbuildfiles` and strict scope.
     pub sky: bool,
-    /// `--experimental_graphless_query` (`TriState`): `Some(true)` = yes, `Some(false)` = no, `None` = auto.
-    pub graphless_query: Option<bool>,
+    /// `--experimental_graphless_query` (`TriState`).
+    pub graphless_query: GraphlessQuery,
+}
+
+/// `--experimental_graphless_query` (Bazel `TriState`): force graphless evaluation, forbid it, or
+/// choose automatically from the output format and order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GraphlessQuery {
+    #[default]
+    Auto,
+    Yes,
+    No,
 }
 
 impl Default for QueryOpts {
@@ -63,7 +73,7 @@ impl Default for QueryOpts {
             nodep_deps: true,
             aspect_deps: "conservative".into(),
             sky: false,
-            graphless_query: None,
+            graphless_query: GraphlessQuery::Auto,
         }
     }
 }
@@ -847,17 +857,17 @@ fn concat_values(vs: &[AttrValue]) -> Option<AttrValue> {
                 AttrValue::OutputList(a)
             }
             (AttrValue::IntList(mut a), AttrValue::IntList(b)) => {
-                a.extend(b.iter().cloned());
+                a.extend(b.iter().copied());
                 AttrValue::IntList(a)
             }
             (AttrValue::StrDict(mut a), AttrValue::StrDict(b)) => {
-                for (k, v) in b.iter() {
+                for (k, v) in b {
                     zel_packages::attr::dict_insert(&mut a, k.clone(), v.clone());
                 }
                 AttrValue::StrDict(a)
             }
             (AttrValue::StrListDict(mut a), AttrValue::StrListDict(b)) => {
-                for (k, v) in b.iter() {
+                for (k, v) in b {
                     zel_packages::attr::dict_insert(&mut a, k.clone(), v.clone());
                 }
                 AttrValue::StrListDict(a)

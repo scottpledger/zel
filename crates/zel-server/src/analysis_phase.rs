@@ -355,7 +355,7 @@ impl ServerRuntime {
                 let (file, name) = spec
                     .rsplit_once('%')
                     .ok_or_else(|| format!("Aspect '{spec}' is unknown"))?;
-                let label = Self::canonical_option_label(loader, file, &rel)?;
+                let label = Self::canonical_bzl_option_label(loader, file, &rel)?;
                 let value = loader.load_bzl_export(&label, name)?;
                 if zel_packages::aspect::aspect_of(&value).is_none() {
                     return Err(format!("'{spec}' is not an aspect"));
@@ -371,6 +371,44 @@ impl ServerRuntime {
         loader: &Arc<PackageLoader>,
         raw: &str,
         relative_dir: &zel_vfs::PathFragment,
+    ) -> Result<Label, String> {
+        Self::canonical_option_label_checked(loader, raw, relative_dir, true)
+    }
+
+    /// Whether `err` (from loading the aspect spec `spec`) is the loader's own
+    /// `cannot load '<aspect file>': no such file`, and not the same text for a nested load.
+    fn is_missing_top_level_bzl(
+        loader: &Arc<PackageLoader>,
+        spec: &str,
+        relative_dir: &zel_vfs::PathFragment,
+        err: &str,
+    ) -> bool {
+        let Some((file, _)) = spec.rsplit_once('%') else {
+            return false;
+        };
+        Self::canonical_bzl_option_label(loader, file, relative_dir)
+            .map(|l| {
+                err.lines().last()
+                    == Some(format!("cannot load '{}': no such file", l.canonical_form()).as_str())
+            })
+            .unwrap_or(false)
+    }
+
+    /// Like [`Self::canonical_option_label`] for a `.bzl` file label (`--aspects=//pkg:f.bzl%a`):
+    /// Bazel loads it through `BzlLoadValue`, which needs the package but not a declared target.
+    pub(crate) fn canonical_bzl_option_label(
+        loader: &Arc<PackageLoader>,
+        raw: &str,
+        relative_dir: &zel_vfs::PathFragment,
+    ) -> Result<Label, String> {
+        Self::canonical_option_label_checked(loader, raw, relative_dir, false)
+    }
+
+    fn canonical_option_label_checked(
+        loader: &Arc<PackageLoader>,
+        raw: &str,
+        relative_dir: &zel_vfs::PathFragment,
+        check_target: bool,
     ) -> Result<Label, String> {
         let mapping = loader
             .config()
@@ -412,11 +450,13 @@ impl ServerRuntime {
                 .error_message(label.package_identifier(), &lookup);
             return Err(format!("com.google.devtools.build.lib.packages.BuildFileNotFoundException: no such package '{}': {err}", label.package_name()));
         }
-        if let Ok(pkg) = loader.load_package(label.package_identifier()) {
-            if let Err(msg) = pkg.get_target(label.name(), &*loader.config().lookup.fs) {
-                return Err(format!(
-                    "com.google.devtools.build.lib.packages.NoSuchTargetException: {msg}"
-                ));
+        if check_target {
+            if let Ok(pkg) = loader.load_package(label.package_identifier()) {
+                if let Err(msg) = pkg.get_target(label.name(), &*loader.config().lookup.fs) {
+                    return Err(format!(
+                        "com.google.devtools.build.lib.packages.NoSuchTargetException: {msg}"
+                    ));
+                }
             }
         }
         Ok(label)
@@ -708,7 +748,7 @@ impl ServerRuntime {
                     value: zel_analysis::build_options::ConfigValue::List(aliases),
                 },
             );
-            for (n, s) in native.iter_mut() {
+            for (n, s) in &mut native {
                 if let Some(r) = key.options.get(n) {
                     s.raw = r.clone();
                 }
@@ -1097,7 +1137,11 @@ impl ServerRuntime {
                         .map(|l| format!("{l}: "))
                         .unwrap_or_default();
                     let l = r.label.canonical_form();
-                    if let Some((prefix, last)) = e.rsplit_once("\nERROR: ") {
+                    if e.starts_with("Misconfigured execution platforms: ") {
+                        // `RegisteredExecutionPlatformsCycleReporter` reports the cycle itself,
+                        // without a target location.
+                        writeln_bytes(stderr, &format!("ERROR: {e}"));
+                    } else if let Some((prefix, last)) = e.rsplit_once("\nERROR: ") {
                         writeln_bytes(stderr, prefix);
                         writeln_bytes(
                             stderr,
@@ -1135,8 +1179,13 @@ impl ServerRuntime {
         // `--aspects=//pkg:file.bzl%name,...` (top-level aspects) with `--aspects_parameters`.
         let rel = self.command_relative_dir(parsed);
         let mut aspects = Vec::new();
+        let mut deferred_aspect_error: Option<String> = None;
         let aspect_specs = top_level_aspect_specs(parsed);
         for spec in aspect_specs.iter().cloned() {
+            if deferred_aspect_error.is_some() {
+                // The first load failure is the one reported.
+                break;
+            }
             if spec == "ValidateTarget" {
                 aspects.push(zel_starlark::Value::Host("native_aspect".into(), spec));
                 continue;
@@ -1147,7 +1196,7 @@ impl ServerRuntime {
                         "Invalid aspect '{spec}': must be of the form //pkg:file.bzl%aspect_name"
                     )
                 })?;
-                let label = Self::canonical_option_label(loader, file, &rel)?;
+                let label = Self::canonical_bzl_option_label(loader, file, &rel)?;
                 loader.load_bzl_export(&label, name)
             })();
             match loaded {
@@ -1172,7 +1221,10 @@ impl ServerRuntime {
                     writeln_bytes(stderr, "ERROR: Build did NOT complete successfully");
                     return Err(ExitCode::BUILD_FAILURE);
                 }
-                Err(e) if e.contains("no such target") => {
+                Err(e)
+                    if e.contains("no such target")
+                        || Self::is_missing_top_level_bzl(loader, &spec, &rel, &e) =>
+                {
                     let file = spec.rsplit_once('%').map(|(f, _)| f).unwrap_or(&spec);
                     let all = aspect_specs.join(", ");
                     let on = roots
@@ -1226,12 +1278,11 @@ impl ServerRuntime {
                     return Err(ExitCode::BUILD_FAILURE);
                 }
                 Err(e) => {
-                    writeln_bytes(
-                        stderr,
-                        &format!("ERROR: Failed to load aspect '{spec}': {e}"),
-                    );
-                    writeln_bytes(stderr, "ERROR: Build did NOT complete successfully");
-                    return Err(ExitCode::BUILD_FAILURE);
+                    // Aspects are only evaluated on top of an analyzed target, so a problem with
+                    // the target (a cycle, a broken rule) is reported first; the load failure is
+                    // reported once the targets analyzed.
+                    deferred_aspect_error
+                        .get_or_insert(format!("ERROR: Failed to load aspect '{spec}': {e}"));
                 }
             }
         }
@@ -1427,6 +1478,10 @@ impl ServerRuntime {
                     }
                 }
             }
+        }
+        if deferred_aspect_error.is_some() {
+            // The build cannot succeed: never stream roots into execution.
+            hook = None;
         }
         if let Some(h) = hook.as_deref_mut() {
             let labels: Vec<String> = root_labels
@@ -2192,6 +2247,11 @@ impl ServerRuntime {
                 dirs.insert(ct.label.to_string(), ct.configuration.mnemonic());
             }
         }
+        if let Some(message) = deferred_aspect_error {
+            writeln_bytes(stderr, &message);
+            writeln_bytes(stderr, "ERROR: Build did NOT complete successfully");
+            return Err(ExitCode::BUILD_FAILURE);
+        }
         Ok(AnalysisOutcome {
             resolver,
             roots: out_roots,
@@ -2742,7 +2802,11 @@ pub(crate) fn select_actions(
             if let Some(e) = &ct.default_info.executable {
                 push_art(&mut work, e.exec_path.path_string());
             }
-            if (default_on && !explicit_non_modifying_groups) || require_test_files {
+            // Runfiles are only built for executable roots (their runfiles tree); a library's
+            // runfiles (for example the per-library DLLs on Windows) are not top-level outputs.
+            if ((default_on && !explicit_non_modifying_groups) || require_test_files)
+                && top_level_builds_runfiles(ct)
+            {
                 for a in ct
                     .default_info
                     .default_runfiles
@@ -2791,7 +2855,7 @@ pub(crate) fn select_actions(
     }
     let mut seen: HashSet<String> = HashSet::new();
     // Seed from manifest actions' inputs too.
-    for &(ti, ai) in needed.clone().iter() {
+    for &(ti, ai) in &needed.clone() {
         push_action_inputs(&mut work, &all[ti].actions[ai]);
     }
     while let Some(p) = work.pop() {
@@ -2873,6 +2937,13 @@ pub(crate) fn requested_output_group(parsed: &ParsedCommandOptions, group: &str)
     };
     (group == validation_group && crate::exec_phase::opt_bool(parsed, "run_validations", true))
         || selected_group(parsed, group)
+}
+
+/// Whether building `ct` as a top-level target also builds its runfiles. Bazel only builds them
+/// for executable roots (their runfiles tree); a library's runfiles, such as its per-library
+/// DLLs on Windows, are not top-level outputs.
+pub(crate) fn top_level_builds_runfiles(ct: &ConfiguredTarget) -> bool {
+    ct.default_info.executable.is_some() || ct.runfiles_support.is_some()
 }
 
 /// `--output_groups` selection (`BuildRequestOptions.outputGroups`): values without a `+`/`-`

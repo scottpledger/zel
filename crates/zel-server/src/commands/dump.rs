@@ -443,21 +443,32 @@ impl ServerRuntime {
             .evaluator
             .snapshot_values(&[SkyFunctionName::PACKAGE_LOAD]);
         let mut counts: BTreeMap<String, (usize, usize)> = BTreeMap::new(); // kind -> (rules, actions)
+        let mut live_targets: std::collections::HashSet<String> = std::collections::HashSet::new();
         for (_, val) in &snap {
             if let Some(Ok(pkg)) = val.downcast_ref::<PackageLoadValue>().map(|v| &v.0) {
-                for t in pkg.targets.values() {
+                for (name, t) in &pkg.targets {
+                    if let Ok(label) = zel_cmdline::Label::create(pkg.id.clone(), name) {
+                        live_targets.insert(label.canonical_form());
+                    }
                     if let zel_packages::Target::Rule(r) = t {
                         counts.entry(r.rule_class.clone()).or_default().0 += 1;
                     }
                 }
             }
         }
-        for (rule_class, n) in self
+        // Configured targets of rules that no longer exist in the loaded packages (deleted
+        // or renamed since they were analyzed) no longer count, as their Skyframe nodes are
+        // gone in Bazel.
+        for (key, (rule_class, n)) in self
             .rule_action_counts
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .values()
+            .iter()
         {
+            let label = key.rsplit_once('@').map_or(key.as_str(), |(l, _)| l);
+            if !live_targets.contains(label) {
+                continue;
+            }
             if let Some(e) = counts.get_mut(rule_class) {
                 e.1 += n;
             }
@@ -477,12 +488,18 @@ impl ServerRuntime {
 
         // Aspect values (`SkyframeStats.aspectStats`), keyed by aspect class.
         let mut aspects: BTreeMap<String, (usize, usize)> = BTreeMap::new();
-        for (name, actions) in self
+        for (key, (name, actions)) in self
             .aspect_action_counts
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .values()
+            .iter()
         {
+            // Keys are `label@config%aspect%path`; drop applications on deleted rules.
+            let head = key.split_once('%').map_or(key.as_str(), |(h, _)| h);
+            let label = head.rsplit_once('@').map_or(head, |(l, _)| l);
+            if !live_targets.contains(label) {
+                continue;
+            }
             let e = aspects.entry(name.clone()).or_default();
             e.0 += 1;
             e.1 += actions;
@@ -716,7 +733,7 @@ impl ServerRuntime {
             }
         }
         writeln_bytes(stderr, &format!("WARNING: {WARNING_MESSAGE}"));
-        let failure = ExitCode::SUCCESS;
+        let mut failure = ExitCode::SUCCESS;
         if flag("packages") {
             self.dump_packages(stdout);
             stdout.push(b'\n');
@@ -780,12 +797,24 @@ impl ServerRuntime {
                 writeln_bytes(stderr, "ERROR: No display mode specified");
                 return ExitCode::COMMAND_LINE_ERROR;
             }
-            // Native Rust values are not object graphs: nodes are accounted per SkyFunction, with
-            // the debug rendering length standing in for retained bytes.
-            let opts = crate::introspection::parse_memory_words(&mode);
-            let rows =
-                crate::introspection::memory_stats(&self.skyframe.evaluator, SKY_FUNCTIONS, &opts);
-            stdout.extend_from_slice(crate::introspection::render_memory(&rows, &opts).as_bytes());
+            let parsed = match crate::memory_dump::MemoryMode::parse(&mode) {
+                Ok(m) => m,
+                Err(e) => {
+                    writeln_bytes(stderr, &format!("ERROR: {e}"));
+                    return ExitCode::COMMAND_LINE_ERROR;
+                }
+            };
+            match crate::memory_dump::dump(&self.skyframe.evaluator, SKY_FUNCTIONS, &parsed) {
+                Ok(d) => {
+                    stdout.extend_from_slice(d.stdout.as_bytes());
+                    stderr.extend_from_slice(d.stderr.as_bytes());
+                }
+                Err(e) => {
+                    // `DumpCommand.dumpSkyframeMemory`: `SKYFRAME_MEMORY_DUMP_FAILED`.
+                    writeln_bytes(stderr, &format!("ERROR: {e}."));
+                    failure = ExitCode::ANALYSIS_FAILURE;
+                }
+            }
         }
         if skyframe != "off" {
             let filter_src = val("skykey_filter").unwrap_or_else(|| ".*".into());

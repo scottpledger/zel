@@ -405,6 +405,16 @@ impl WorkspaceStatusOptions {
     }
 }
 
+/// Whether `--explain` was given (any value, including empty).
+pub fn explain_requested(p: &ParsedCommandOptions) -> bool {
+    p.get_str("explain").is_some()
+}
+
+/// `--symlink_prefix`, if set.
+pub fn symlink_prefix(p: &ParsedCommandOptions) -> Option<&str> {
+    p.get_str("symlink_prefix")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -433,6 +443,7 @@ mod tests {
         assert_flags_exist("build", StarlarkDebugOptions::FLAGS);
         assert_flags_exist("build", StarlarkTypeOptions::FLAGS);
         assert_flags_exist("info", &["client_cwd"]);
+        assert_flags_exist("build", &["explain", "symlink_prefix"]);
         assert_flags_exist("build", BuildEventFileOptions::FLAGS);
         assert_flags_exist("build", CacheOptions::FLAGS);
         assert_flags_exist("build", WorkspaceStatusOptions::FLAGS);
@@ -478,6 +489,23 @@ mod tests {
         let c = CacheOptions::from_parsed(&p);
         assert!(c.any_configured());
         assert_eq!(c.disk_cache.as_deref(), Some("/tmp/dc"));
+    }
+
+    #[test]
+    fn explain_and_symlink_prefix_accessors() {
+        let p = ParsedCommandOptions::parse_for_command("build", &[]).unwrap();
+        assert!(!explain_requested(&p));
+        assert_eq!(symlink_prefix(&p), None);
+        let p = ParsedCommandOptions::parse_for_command(
+            "build",
+            &[
+                "--explain=/tmp/e.txt".to_string(),
+                "--symlink_prefix=x-".to_string(),
+            ],
+        )
+        .unwrap();
+        assert!(explain_requested(&p));
+        assert_eq!(symlink_prefix(&p), Some("x-"));
     }
 
     #[test]

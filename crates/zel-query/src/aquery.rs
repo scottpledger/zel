@@ -400,11 +400,17 @@ fn executable_actions(
             root_relative_path: zel_vfs::PathFragment::create(p),
             owner_label: label.clone(),
         };
+        // `TestActionBuilder`: Windows runs tests through the native wrapper and XML writer.
+        let (test_wrapper, xml_writer) = if cfg!(windows) {
+            ("tools/test/tw.exe", "tools/test/xml.exe")
+        } else {
+            ("tools/test/test-setup.sh", "tools/test/generate-xml.sh")
+        };
         let mut tr = Action::new(
             label.clone(),
             "TestRunner",
             ActionKind::Spawn {
-                executable: format!("{tools_prefix}/tools/test/test-setup.sh"),
+                executable: format!("{tools_prefix}/{test_wrapper}"),
                 arguments: vec![zel_analysis::CommandLineArgs {
                     deferred: None,
                     args: vec![short],
@@ -415,8 +421,8 @@ fn executable_actions(
         );
         tr.progress_message = Some(format!("Testing {}", label.canonical_form()));
         tr.inputs.push(tree_dir);
-        tr.inputs.push(tool("tools/test/test-setup.sh"));
-        tr.inputs.push(tool("tools/test/generate-xml.sh"));
+        tr.inputs.push(tool(test_wrapper));
+        tr.inputs.push(tool(xml_writer));
         for n in ["test.log", "test.xml", "test.cache_status"] {
             tr.outputs.push(out_art(n, false));
         }
@@ -724,7 +730,7 @@ fn collect(
                     if let Some(zel_packages::Target::Rule(r)) =
                         env.info_of(&n.label).map(|i| i.target.clone())
                     {
-                        for e in local.iter_mut() {
+                        for e in &mut local {
                             if e.synth == Synth::TestRunner && e.action.key_info.is_none() {
                                 e.action.key_info = Some(std::sync::Arc::new(
                                     zel_analysis::ActionKeyInfo::TestRunner(Box::new(
@@ -737,7 +743,7 @@ fn collect(
                 }
                 if let Some(rs) = &current_ct.runfiles_support {
                     let pkgs = env.tr.transitive_packages(&n.label, &cfg);
-                    for e in local.iter_mut() {
+                    for e in &mut local {
                         if e.action.mnemonic == "RepoMappingManifest" && e.action.key_info.is_none()
                         {
                             use zel_analysis::nested_set::{NSet, STABLE_ORDER};
@@ -845,6 +851,24 @@ fn describe_command(e: &Entry) -> String {
 /// The execution platform of the action's owner: the platform resolved during analysis, else the
 /// default host platform for target configurations and the (single) execution platform for exec
 /// configurations.
+/// `Action.getExecutionInfo()`: the owner's `exec_properties` (rule and execution platform) merged
+/// with the action's own execution requirements, the latter winning on conflict
+/// (`ActionAnalysisMetadata.mergeMaps`). Only spawn actions report the owner's properties; the
+/// file-write, symlink and runfiles-tree actions override `getExecProperties` to be empty.
+fn effective_execution_info(a: &zel_analysis::action::Action) -> BTreeMap<String, String> {
+    let mut m = if matches!(a.kind, ActionKind::Spawn { .. }) {
+        a.exec_properties.clone()
+    } else {
+        BTreeMap::new()
+    };
+    m.extend(
+        a.execution_requirements
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone())),
+    );
+    m
+}
+
 fn exec_platform(e: &Entry) -> Option<String> {
     // `ActionOwner.getExecutionPlatform`: the platform resolved for the action's toolchain or
     // exec group, when analysis recorded one.
@@ -946,9 +970,9 @@ fn write_text(
             }
         }
     }
-    if !a.execution_requirements.is_empty() {
-        let v: Vec<String> = a
-            .execution_requirements
+    let execution_info = effective_execution_info(a);
+    if !execution_info.is_empty() {
+        let v: Vec<String> = execution_info
             .iter()
             .map(|(k, v)| format!("{}: {}", java_shell_escape(k), java_shell_escape(v)))
             .collect();
@@ -1650,7 +1674,7 @@ fn proto_output(
                 m.rep(9, "output_ids", PbVal::Uint32(oid));
             }
         }
-        for (k, v) in &a.execution_requirements {
+        for (k, v) in &effective_execution_info(a) {
             m.rmsg(11, "execution_info", kv(k, v));
         }
         if popts.include_param_files {
@@ -1846,5 +1870,56 @@ mod exec_platform_tests {
             exec_platform(&entry(None)).as_deref(),
             Some("@@platforms//host:host")
         );
+    }
+}
+
+#[cfg(test)]
+mod execution_info_tests {
+    use super::*;
+
+    fn action(kind: ActionKind) -> Action {
+        let owner = zel_cmdline::Label::parse_canonical("//p:t").unwrap();
+        let mut a = Action::new(owner, "Genrule", kind);
+        a.exec_properties.insert("prop1".into(), "foo".into());
+        a.exec_properties.insert("prop2".into(), "bar".into());
+        a
+    }
+
+    fn spawn() -> ActionKind {
+        ActionKind::Spawn {
+            executable: "/bin/bash".into(),
+            arguments: Vec::new(),
+            shell_command: None,
+        }
+    }
+
+    #[test]
+    fn spawn_execution_info_includes_exec_properties_and_requirements_win() {
+        let mut a = action(spawn());
+        let info = effective_execution_info(&a);
+        assert_eq!(
+            info.iter()
+                .map(|(k, v)| format!("{k}: {v}"))
+                .collect::<Vec<_>>(),
+            ["prop1: foo", "prop2: bar"]
+        );
+        a.execution_requirements
+            .insert("prop2".into(), "override".into());
+        a.execution_requirements
+            .insert("no-sandbox".into(), "1".into());
+        let info = effective_execution_info(&a);
+        assert_eq!(info["prop1"], "foo");
+        assert_eq!(info["prop2"], "override");
+        assert_eq!(info["no-sandbox"], "1");
+    }
+
+    #[test]
+    fn non_spawn_actions_do_not_report_exec_properties() {
+        let a = action(ActionKind::Symlink {
+            target_file: None,
+            target_path: None,
+            is_executable: false,
+        });
+        assert!(effective_execution_info(&a).is_empty());
     }
 }

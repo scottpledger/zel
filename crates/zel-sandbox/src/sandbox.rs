@@ -336,6 +336,7 @@ fn is_private_owned_dir(path: &Path) -> bool {
     };
     md.is_dir()
         && !md.file_type().is_symlink()
+        // SAFETY: `geteuid` has no preconditions.
         && md.uid() == unsafe { geteuid() }
         && (md.mode() & 0o077) == 0
 }
@@ -347,6 +348,7 @@ fn create_private_dispatch_dir(target_exe: &Path) -> io::Result<PathBuf> {
     use std::os::unix::fs::DirBuilderExt;
 
     let base = std::env::temp_dir();
+    // SAFETY: `geteuid` has no preconditions.
     let uid = unsafe { geteuid() };
     let pid = std::process::id();
     for attempt in 0..32u32 {
@@ -386,6 +388,7 @@ fn self_dispatch_cache_dir(target_exe: &Path) -> io::Result<PathBuf> {
     }
     let dir = create_private_dispatch_dir(target_exe)?;
     map.insert(target_exe.to_path_buf(), dir.clone());
+    // SAFETY: `atexit` is given a plain `extern "C"`-compatible function with no captured state.
     SELF_DISPATCH_CLEANUP_REGISTERED.get_or_init(|| unsafe {
         atexit(cleanup_self_dispatch_private_dirs);
     });
@@ -778,31 +781,51 @@ fn trim_ascii_le_space(s: &str) -> &str {
     s.trim_matches(|c: char| (c as u32) <= 0x20)
 }
 
+/// Invalid Xcode dotted version (`DottedVersion.fromString`).
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum DottedVersionError {
+    #[error("Invalid Xcode version: empty string")]
+    Empty,
+    #[error("Invalid Xcode version '{version}': empty component")]
+    EmptyComponent { version: String },
+    #[error("Invalid Xcode version '{version}': component '{component}' must start with digits")]
+    MissingDigits { version: String, component: String },
+    #[error("Invalid Xcode version '{version}': numeric overflow in '{component}'")]
+    NumericOverflow { version: String, component: String },
+    #[error("Invalid Xcode version '{version}': invalid suffix in '{component}'")]
+    InvalidSuffix { version: String, component: String },
+}
+
 /// Validates a dotted version (`DottedVersion.fromString`): one or more `.`-separated components,
 /// each starting with a non-negative 32-bit integer followed by optional ASCII `[a-zA-Z0-9]*`.
-pub fn validate_dotted_version(version: &str) -> Result<(), String> {
+pub fn validate_dotted_version(version: &str) -> Result<(), DottedVersionError> {
     if version.is_empty() {
-        return Err("Invalid Xcode version: empty string".to_string());
+        return Err(DottedVersionError::Empty);
     }
     for comp in version.split('.') {
         if comp.is_empty() {
-            return Err(format!(
-                "Invalid Xcode version '{version}': empty component"
-            ));
+            return Err(DottedVersionError::EmptyComponent {
+                version: version.to_string(),
+            });
         }
         let digit_len = comp.bytes().take_while(u8::is_ascii_digit).count();
         if digit_len == 0 {
-            return Err(format!(
-                "Invalid Xcode version '{version}': component '{comp}' must start with digits"
-            ));
+            return Err(DottedVersionError::MissingDigits {
+                version: version.to_string(),
+                component: comp.to_string(),
+            });
         }
-        comp[..digit_len].parse::<i32>().map_err(|_| {
-            format!("Invalid Xcode version '{version}': numeric overflow in '{comp}'")
-        })?;
+        comp[..digit_len]
+            .parse::<i32>()
+            .map_err(|_| DottedVersionError::NumericOverflow {
+                version: version.to_string(),
+                component: comp.to_string(),
+            })?;
         if !comp[digit_len..].bytes().all(|b| b.is_ascii_alphanumeric()) {
-            return Err(format!(
-                "Invalid Xcode version '{version}': invalid suffix in '{comp}'"
-            ));
+            return Err(DottedVersionError::InvalidSuffix {
+                version: version.to_string(),
+                component: comp.to_string(),
+            });
         }
     }
     Ok(())
@@ -884,7 +907,7 @@ where
             developer_dir = version;
         } else {
             validate_dotted_version(&version)
-                .map_err(|m| io::Error::new(io::ErrorKind::InvalidInput, m))?;
+                .map_err(|m| io::Error::new(io::ErrorKind::InvalidInput, m.to_string()))?;
             developer_dir = locate_xcode(&version, client_env)?;
         }
         r.insert("DEVELOPER_DIR".to_string(), developer_dir.clone());
@@ -3117,6 +3140,7 @@ impl SandboxRunner {
                 )));
             }
             #[cfg(unix)]
+            // SAFETY: `getuid`/`getgid` have no preconditions.
             let (uid, gid) = unsafe { (u64::from(getuid()), u64::from(getgid())) };
             #[cfg(not(unix))]
             let (uid, gid) = (0u64, 0u64);
@@ -3740,7 +3764,8 @@ mod tests {
     #[test]
     fn force_allow_network_overrides_block_network() {
         let mut s = spawn("true", &[], &[]);
-        s.execution_info.insert("block-network".into(), "".into());
+        s.execution_info
+            .insert("block-network".into(), String::new());
         assert!(!requires_network(&s, true));
         let r = SandboxRunner::new(
             SandboxKind::ProcessWrapper,
@@ -4755,5 +4780,30 @@ fn collect_execroot_symlink_targets(dir: &Path, depth: usize, out: &mut Vec<Path
         } else if ft.is_dir() && !(depth == 0 && ent.file_name() == "bazel-out") {
             collect_execroot_symlink_targets(&path, depth + 1, out);
         }
+    }
+}
+
+#[cfg(test)]
+mod dotted_version_error_tests {
+    use super::*;
+
+    #[test]
+    fn dotted_version_messages_are_unchanged() {
+        let m = |v: &str| validate_dotted_version(v).unwrap_err().to_string();
+        assert_eq!(m(""), "Invalid Xcode version: empty string");
+        assert_eq!(m("1..2"), "Invalid Xcode version '1..2': empty component");
+        assert_eq!(
+            m("1.x"),
+            "Invalid Xcode version '1.x': component 'x' must start with digits"
+        );
+        assert_eq!(
+            m("99999999999"),
+            "Invalid Xcode version '99999999999': numeric overflow in '99999999999'"
+        );
+        assert_eq!(
+            m("1.2-b"),
+            "Invalid Xcode version '1.2-b': invalid suffix in '2-b'"
+        );
+        assert!(validate_dotted_version("11.2.1b3").is_ok());
     }
 }

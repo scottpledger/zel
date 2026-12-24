@@ -63,7 +63,8 @@ impl<'a> Opts<'a> {
 
     fn raw(&self, k: &str) -> Option<String> {
         if let Some(v) = self.cfg.options.get(k) {
-            return Some(v.clone());
+            // A transition reset the option to null.
+            return (v != crate::NULL_VALUE).then(|| v.clone());
         }
         if let Some(n) = self.cfg.native.get(k) {
             return match &n.value {
@@ -1744,7 +1745,10 @@ mod tests {
             "protocopt".into(),
             crate::NativeSetting {
                 raw: "--foo=a,b,".into(),
-                value: crate::build_options::ConfigValue::List(vec!["--foo=a,b".into(), "".into()]),
+                value: crate::build_options::ConfigValue::List(vec![
+                    "--foo=a,b".into(),
+                    String::new(),
+                ]),
             },
         );
         set_scalar(&mut cfg, "strict_proto_deps", "strict");
@@ -1840,7 +1844,10 @@ mod tests {
             "jvmopt".into(),
             crate::NativeSetting {
                 raw: "-Dfoo=a,b".into(),
-                value: crate::build_options::ConfigValue::List(vec!["-Dfoo=a,b".into(), "".into()]),
+                value: crate::build_options::ConfigValue::List(vec![
+                    "-Dfoo=a,b".into(),
+                    String::new(),
+                ]),
             },
         );
         set_scalar(&mut cfg, "java_deps", "false");

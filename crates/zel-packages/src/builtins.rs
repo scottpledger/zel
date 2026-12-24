@@ -290,6 +290,10 @@ impl RepoResolver for BuiltinsResolver {
         self.inner.module_name_and_version(repo)
     }
 
+    fn root_module_repo_name(&self) -> Option<String> {
+        self.inner.root_module_repo_name()
+    }
+
     fn autoload_module_repo(&self, module_name: &str, repo_name: &str) -> Option<RepositoryName> {
         self.inner.autoload_module_repo(module_name, repo_name)
     }
