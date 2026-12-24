@@ -592,9 +592,9 @@ rust_binary(
         ":zel_util",
         ":zel_vfs",
     ] + select({
-        # jemalloc is the global allocator everywhere but Windows (see zel-client/Cargo.toml).
-        "@platforms//os:windows": [],
-        "//conditions:default": ["@crates//:tikv-jemallocator"],
+        # jemalloc is the global allocator on Linux only (see zel-client/Cargo.toml).
+        "@platforms//os:linux": ["@crates//:tikv-jemallocator"],
+        "//conditions:default": [],
     }),
 )
 
