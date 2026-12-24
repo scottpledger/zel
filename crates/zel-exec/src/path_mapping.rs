@@ -51,8 +51,8 @@ pub fn path_mapper_for_action(
     for a in inputs.iter().chain(outputs.iter()) {
         if a.exec_path.segment_count() >= 3 {
             let group = groups.entry(a.exec_path.sub_fragment(2)).or_default();
-            if !group.contains(&&a.exec_path) {
-                group.push(&a.exec_path);
+            if !group.contains(&a.exec_path.as_fragment()) {
+                group.push(a.exec_path.as_fragment());
             }
         }
     }
@@ -68,8 +68,8 @@ pub fn path_mapper_for_action(
         mode,
         &primary_output.exec_path,
         inputs.iter().chain(outputs.iter()).map(|a| PathInput {
-            exec_path: &a.exec_path,
-            digest: digests.get(&a.exec_path).map(Vec::as_slice),
+            exec_path: a.exec_path.as_fragment(),
+            digest: digests.get(a.exec_path.as_fragment()).map(Vec::as_slice),
         }),
     )
 }

@@ -22,6 +22,7 @@ use std::fmt::Write as _;
 use std::sync::Arc;
 use zel_cmdline::Label;
 use zel_util::Fingerprint;
+use zel_vfs::typed_paths::{ExecPath, RootRelativePath};
 use zel_vfs::PathFragment;
 
 pub mod action;
@@ -1861,9 +1862,9 @@ pub struct ArtifactData {
     /// invalidate downstream actions.
     pub is_constant_metadata: bool,
     /// Path relative to `$EXECROOT/_main` (e.g. `src/main.rs` or `bazel-out/darwin_arm64-fastbuild/bin/src/app`).
-    pub exec_path: PathFragment,
+    pub exec_path: ExecPath,
     /// Path relative to the owning root (`src/main.rs` or `src/app`).
-    pub root_relative_path: PathFragment,
+    pub root_relative_path: RootRelativePath,
     pub owner_label: Label,
 }
 
@@ -1915,8 +1916,8 @@ impl Artifact {
             root: ArtifactRoot::Source,
             is_unresolved_symlink: false,
             is_constant_metadata: false,
-            exec_path,
-            root_relative_path,
+            exec_path: ExecPath::from_fragment(exec_path),
+            root_relative_path: RootRelativePath::from_fragment(root_relative_path),
             owner_label,
         })
     }
@@ -1991,8 +1992,8 @@ impl Artifact {
             root,
             is_unresolved_symlink: false,
             is_constant_metadata: false,
-            exec_path,
-            root_relative_path,
+            exec_path: ExecPath::from_fragment(exec_path),
+            root_relative_path: RootRelativePath::from_fragment(root_relative_path),
             owner_label,
         })
     }
@@ -2074,8 +2075,8 @@ impl Artifact {
             root,
             is_unresolved_symlink: false,
             is_constant_metadata: false,
-            exec_path,
-            root_relative_path,
+            exec_path: ExecPath::from_fragment(exec_path),
+            root_relative_path: RootRelativePath::from_fragment(root_relative_path),
             owner_label,
         })
     }
@@ -2108,7 +2109,7 @@ impl Artifact {
     pub fn repository_relative_path(&self) -> PathFragment {
         let repo = self.owner_label.repository();
         if repo.is_main() {
-            return self.root_relative_path.clone();
+            return self.root_relative_path.clone().into_fragment();
         }
         let rel = self.root_relative_path.path_string();
         let legacy_exact = format!("external/{}", repo.name());
@@ -2122,7 +2123,7 @@ impl Artifact {
         } else if let Some(s) = rel.strip_prefix(sib_prefix.as_str()) {
             PathFragment::create(s)
         } else {
-            self.root_relative_path.clone()
+            self.root_relative_path.clone().into_fragment()
         }
     }
 
@@ -2133,10 +2134,10 @@ impl Artifact {
             if sibling_repository_layout {
                 self.repository_relative_path()
             } else {
-                self.exec_path.clone()
+                self.exec_path.clone().into_fragment()
             }
         } else {
-            self.root_relative_path.clone()
+            self.root_relative_path.clone().into_fragment()
         }
     }
 
@@ -2215,7 +2216,7 @@ impl From<&Artifact> for OwnerlessArtifactWrapper {
             is_tree_artifact: a.is_tree_artifact,
             is_unresolved_symlink: a.is_unresolved_symlink,
             root: a.root,
-            exec_path: a.exec_path.clone(),
+            exec_path: a.exec_path.clone().into_fragment(),
         }
     }
 }
@@ -3609,12 +3610,12 @@ mod tests {
             (".bashrc", ".".to_string(), "")
         );
         // Bazel's extension search considers the full exec path, not just its basename.
-        a.exec_path = PathFragment::create("dir/.bashrc");
+        a.exec_path = ExecPath::from_fragment(PathFragment::create("dir/.bashrc"));
         assert_eq!(
             (a.basename(), a.dirname(), a.extension()),
             (".bashrc", "dir".to_string(), "bashrc")
         );
-        a.exec_path = PathFragment::create("/file.txt");
+        a.exec_path = ExecPath::from_fragment(PathFragment::create("/file.txt"));
         assert_eq!(
             (a.basename(), a.dirname(), a.extension()),
             ("file.txt", "/".to_string(), "txt")

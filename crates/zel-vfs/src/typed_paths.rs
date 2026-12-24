@@ -30,6 +30,13 @@ macro_rules! relative_path_newtype {
                 Ok(Self(fragment))
             }
 
+            /// Wraps a fragment without validating it, for call sites that carry over a fragment
+            /// already produced by Bazel-compatible path logic (some tests, like Bazel's own,
+            /// use absolute fragments). Use [`Self::new`] or [`Self::parse`] for new input.
+            pub fn from_fragment(fragment: PathFragment) -> Self {
+                Self(fragment)
+            }
+
             /// Normalizes `raw` and wraps it; fails if it is absolute.
             pub fn parse(raw: &str) -> Result<Self, String> {
                 Self::new(PathFragment::create(raw))
@@ -69,9 +76,45 @@ macro_rules! relative_path_newtype {
             }
         }
 
+        impl PartialEq<PathFragment> for $name {
+            fn eq(&self, other: &PathFragment) -> bool {
+                self.0 == *other
+            }
+        }
+
         impl fmt::Display for $name {
             fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
                 fmt::Display::fmt(&self.0, f)
+            }
+        }
+
+        /// Read-only access to the fragment's methods (`path_string`, `base_name`, ...). The
+        /// reverse conversion is explicit, so the kinds cannot be mixed up by assignment.
+        impl std::ops::Deref for $name {
+            type Target = PathFragment;
+
+            fn deref(&self) -> &PathFragment {
+                &self.0
+            }
+        }
+
+        impl zel_util::serialization::Encode for $name {
+            fn encode(
+                &self,
+                w: &mut zel_util::serialization::Writer,
+            ) -> zel_util::serialization::Result<()> {
+                self.0.encode(w)
+            }
+        }
+
+        impl zel_util::serialization::Decode for $name {
+            fn decode(
+                r: &mut zel_util::serialization::Reader<'_>,
+            ) -> zel_util::serialization::Result<Self> {
+                // Unchecked like `from_fragment`: decoding must round-trip whatever was encoded.
+                Ok(Self::from_fragment(
+                    <PathFragment as zel_util::serialization::Decode>::decode(r)?,
+                ))
             }
         }
 
@@ -110,6 +153,28 @@ impl RootRelativePath {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use zel_util::serialization::{Decode, Encode, Reader, Writer};
+
+    #[test]
+    fn codec_matches_path_fragment_wire_format() {
+        let frag = PathFragment::create("bazel-out/k8/bin/x");
+        let mut a = Writer::new();
+        frag.encode(&mut a).unwrap();
+        let mut b = Writer::new();
+        ExecPath::parse("bazel-out/k8/bin/x")
+            .unwrap()
+            .encode(&mut b)
+            .unwrap();
+        assert_eq!(a.into_bytes(), b.into_bytes());
+        // Round-trips even absolute fragments (`from_fragment` is unchecked).
+        let mut w = Writer::new();
+        ExecPath::from_fragment(PathFragment::create("/abs"))
+            .encode(&mut w)
+            .unwrap();
+        let bytes = w.into_bytes();
+        let back = ExecPath::decode(&mut Reader::new(&bytes)).unwrap();
+        assert_eq!(back.as_str(), "/abs");
+    }
 
     #[test]
     fn rejects_absolute() {

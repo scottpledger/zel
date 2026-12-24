@@ -19,6 +19,7 @@ use crate::objects::{artifact_of, file_value};
 use crate::{Artifact, CommandLineArgs, ParamFileFormat, ParamFileInfo};
 use std::collections::BTreeMap;
 use zel_starlark::{EvalContext, StarlarkError, Value};
+use zel_vfs::typed_paths::{ExecPath, RootRelativePath};
 
 /// Prefix of a command-line element that stands for the files of a tree artifact (directory):
 /// `\u{1}ZEL_TREE\u{1}<format_each>\u{1}<before_each>\u{1}<exec path of the directory>`.
@@ -252,9 +253,11 @@ impl DeferredArgs {
                         .strip_prefix(&format!("{path}/"))
                         .ok_or_else(|| format!("tree child '{child}' is not inside '{path}'"))?;
                     let mut artifact = input.clone();
-                    artifact.exec_path = input.exec_path.get_relative_str(relative);
-                    artifact.root_relative_path =
-                        input.root_relative_path.get_relative_str(relative);
+                    artifact.exec_path =
+                        ExecPath::from_fragment(input.exec_path.get_relative_str(relative));
+                    artifact.root_relative_path = RootRelativePath::from_fragment(
+                        input.root_relative_path.get_relative_str(relative),
+                    );
                     artifact.is_tree_artifact = false;
                     input_paths.insert(child.clone());
                     children.push(crate::objects::tree_file_value(
