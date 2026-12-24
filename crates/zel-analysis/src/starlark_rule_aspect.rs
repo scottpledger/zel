@@ -683,13 +683,6 @@ fn apply_aspect_path(
                 apply_aspect_path(inputs, dep, &prop, params)
             }
         };
-        let attr_retained = |a: &Attribute| -> bool {
-            !a.name.starts_with('_')
-                || applied_so_far.iter().any(|(_, d)| {
-                    let list = dynamic_attrs_map.get(&d.id).unwrap_or(&d.attr_aspects);
-                    list.iter().any(|x| aspect_attr_matches(x, &a.name))
-                })
-        };
         let build_aspect_exec_inputs =
             |asp_def: &zel_packages::aspect::AspectDef| -> Result<(AnalysisInputs, BTreeSet<String>), String> {
                 let mut ai = inputs.clone();
@@ -787,8 +780,7 @@ fn apply_aspect_path(
         }
 
         let mut seen_rule_attrs: BTreeSet<String> = rc.attrs.keys().cloned().collect();
-        let mut only_rule_attrs = rc.attrs.clone();
-        only_rule_attrs.retain(|_, a| attr_retained(a));
+        let only_rule_attrs = rc.attrs.clone();
         let mut rule_bundle = convert_rule_attrs(
             &rule,
             &only_rule_attrs,
@@ -804,7 +796,7 @@ fn apply_aspect_path(
         for (_, base_def) in &kept[..idx] {
             let mut base_asp_attrs: BTreeMap<String, Attribute> = BTreeMap::new();
             for a in &base_def.attrs {
-                if seen_rule_attrs.insert(a.name.clone()) && attr_retained(a) {
+                if seen_rule_attrs.insert(a.name.clone()) {
                     base_asp_attrs.insert(a.name.clone(), a.clone());
                 }
             }
