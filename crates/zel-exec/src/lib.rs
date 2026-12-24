@@ -1644,8 +1644,11 @@ fn delete_path_recursive(fs: &dyn FileSystem, path: &PathFragment) {
     if fs.delete(path).is_err() {
         // Bazel output directories are read-only (`0555`), so unlinking an entry fails until
         // the parent is writable again (`Path.deleteTree`'s `chmod` fallback).
+        // Only add the owner bits; keep group, other and special bits as they are.
         if let Some(parent) = path.parent_directory() {
-            let _ = fs.chmod(&parent, 0o700);
+            if let Ok(st) = fs.stat(&parent, false) {
+                let _ = fs.chmod(&parent, (st.permissions as u32 & 0o7777) | 0o700);
+            }
         }
         let _ = fs.delete(path);
     }
