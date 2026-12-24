@@ -23,6 +23,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
 pub mod action_cache;
+pub mod artifact_metadata;
 pub mod bin_tools;
 pub mod buildjar;
 pub mod digest;
@@ -161,6 +162,7 @@ pub struct ActionFailure {
 
 /// Builder for execution configuration (`ExecutorBuilder.java`).
 #[derive(Debug, Clone, Default)]
+#[must_use]
 pub struct ExecutorBuilder {
     action_execution_salt: Option<String>,
 }
@@ -187,6 +189,7 @@ impl ExecutorBuilder {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[must_use]
 pub struct ActionExecutionOutcome {
     pub cache_hit: bool,
     pub exit_code: i32,
@@ -1118,6 +1121,9 @@ pub struct ExecOptions {
     pub action_execution_salt: String,
     /// Per-build source / non-derived input metadata cache (`SingleBuildFileCache`).
     pub file_cache: Option<Arc<file_cache::SingleBuildFileCache<'static>>>,
+    /// Per-build digests of generated artifacts (`ActionOutputMetadataStore`); `None` disables
+    /// memoization.
+    pub output_metadata: Option<Arc<artifact_metadata::ArtifactMetadataStore>>,
 }
 
 /// Shared compiled `--output_filter` cache (`OutputFilter.RegexOutputFilter`).
@@ -1265,14 +1271,7 @@ pub fn resolve_spawn_env(
 /// `ShellEscaper.escape`: safe characters are ASCII alphanumerics and `@%-_+:,./`; `~` is safe
 /// except as the first character. `=` is not safe.
 fn shell_quote(s: &str) -> String {
-    let safe = |c: char| c.is_ascii_alphanumeric() || "@%-_+:,./".contains(c);
-    if s.is_empty() {
-        return "''".to_string();
-    }
-    if s.chars().all(safe) || (!s.starts_with('~') && s.chars().all(|c| safe(c) || c == '~')) {
-        return s.to_string();
-    }
-    format!("'{}'", s.replace('\'', "'\\''"))
+    zel_util::shell_escaper::escape_string(s)
 }
 
 /// Locates `name = "<target>"` in the package's BUILD file and returns Bazel's
@@ -1388,12 +1387,93 @@ fn describe_command(
     s
 }
 
-#[allow(clippy::type_complexity)]
-static COMPUTED_DIGEST_CACHE: std::sync::LazyLock<
-    std::sync::RwLock<
-        std::collections::HashMap<(DigestFunction, String), (u64, u64, u64, u64, Vec<u8>)>,
-    >,
-> = std::sync::LazyLock::new(|| std::sync::RwLock::new(std::collections::HashMap::new()));
+type DigestKey = (DigestFunction, String);
+type DigestEntry = (u64, u64, u64, u64, Vec<u8>);
+
+/// Bounded approximation of Bazel's Caffeine LRU digest cache: two generations, `young` and
+/// `old`. Inserts go to `young`; once `young` holds half the capacity it becomes `old` and the
+/// previous `old` is dropped. A hit in `old` is promoted back into `young`, so recently used
+/// entries survive while cold ones are evicted. The total never exceeds the capacity.
+#[derive(Default)]
+struct DigestCache {
+    young: std::collections::HashMap<DigestKey, DigestEntry>,
+    old: std::collections::HashMap<DigestKey, DigestEntry>,
+}
+
+impl DigestCache {
+    fn get(&mut self, key: &DigestKey, capacity: usize) -> Option<&DigestEntry> {
+        if !self.young.contains_key(key) {
+            let e = self.old.remove(key)?;
+            self.insert(key.clone(), e, capacity);
+        }
+        self.young.get(key)
+    }
+
+    fn insert(&mut self, key: DigestKey, entry: DigestEntry, capacity: usize) {
+        let half = (capacity / 2).max(1);
+        self.old.remove(&key);
+        if !self.young.contains_key(&key) && self.young.len() >= half {
+            self.old = std::mem::take(&mut self.young);
+        }
+        self.young.insert(key, entry);
+        // Capacity may have been lowered since entries were added.
+        if self.young.len() + self.old.len() > capacity {
+            self.old.clear();
+            if self.young.len() > capacity {
+                self.young.clear();
+            }
+        }
+    }
+
+    /// Enforces a lowered capacity immediately.
+    fn shrink(&mut self, capacity: usize) {
+        if self.young.len() + self.old.len() > capacity {
+            self.old.clear();
+        }
+        if self.young.len() > capacity {
+            self.young.clear();
+        }
+    }
+
+    fn clear(&mut self) {
+        self.young.clear();
+        self.old.clear();
+    }
+
+    fn remove(&mut self, key: &DigestKey) {
+        self.young.remove(key);
+        self.old.remove(key);
+    }
+
+    fn retain(&mut self, mut f: impl FnMut(&DigestKey) -> bool) {
+        self.young.retain(|k, _| f(k));
+        self.old.retain(|k, _| f(k));
+    }
+}
+
+static COMPUTED_DIGEST_CACHE: std::sync::LazyLock<std::sync::RwLock<DigestCache>> =
+    std::sync::LazyLock::new(|| std::sync::RwLock::new(DigestCache::default()));
+
+/// `--cache_computed_file_digests` default (Bazel: 50,000).
+pub const DEFAULT_COMPUTED_DIGEST_CACHE_CAPACITY: usize = 50_000;
+
+static COMPUTED_DIGEST_CACHE_CAPACITY: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(DEFAULT_COMPUTED_DIGEST_CACHE_CAPACITY);
+
+/// Applies `--cache_computed_file_digests`: the maximum number of cached digests used by
+/// [`path_digest`]. `0` disables the cache.
+pub fn set_computed_digest_cache_capacity(max_entries: usize) {
+    COMPUTED_DIGEST_CACHE_CAPACITY.store(max_entries, std::sync::atomic::Ordering::Relaxed);
+    if max_entries == 0 {
+        clear_computed_digests();
+    } else if let Ok(mut w) = COMPUTED_DIGEST_CACHE.write() {
+        w.shrink(max_entries);
+    }
+}
+
+fn computed_digest_cache_capacity() -> usize {
+    COMPUTED_DIGEST_CACHE_CAPACITY.load(std::sync::atomic::Ordering::Relaxed)
+}
 
 /// Drops every entry of the process-wide computed digest cache (`clean --expunge`).
 pub fn clear_computed_digests() {
@@ -1420,7 +1500,7 @@ pub fn invalidate_computed_digests_under_prefix(prefix: &str) {
     }
     let with_slash = format!("{trimmed}/");
     if let Ok(mut w) = COMPUTED_DIGEST_CACHE.write() {
-        w.retain(|(_, key_path), _| {
+        w.retain(|(_, key_path)| {
             let norm = key_path.replace('\\', "/");
             if cfg!(windows) {
                 let lower = norm.to_ascii_lowercase();
@@ -1453,9 +1533,10 @@ pub(crate) fn cached_file_digest_bytes(
         && st.last_modified_time_ms != 0
         && now_ms.saturating_sub(st.last_modified_time_ms) >= 2000;
     if cacheable {
-        if let Ok(r) = COMPUTED_DIGEST_CACHE.read() {
+        // A write lock is needed because a hit refreshes the entry's recency.
+        if let Ok(mut r) = COMPUTED_DIGEST_CACHE.write() {
             if let Some((nid, sz, mt, ct, cached)) =
-                r.get(&(digest, path.path_string().to_string()))
+                r.get(&(digest, path.path_string().to_string()), max_entries)
             {
                 if *nid == st.node_id
                     && *sz == st.size
@@ -1471,18 +1552,17 @@ pub(crate) fn cached_file_digest_bytes(
     let sum = digest.hash(&bytes);
     if cacheable {
         if let Ok(mut w) = COMPUTED_DIGEST_CACHE.write() {
-            if w.len() < max_entries {
-                w.insert(
-                    (digest, path.path_string().to_string()),
-                    (
-                        st.node_id,
-                        st.size,
-                        st.last_modified_time_ms,
-                        st.last_change_time_ms,
-                        sum.clone(),
-                    ),
-                );
-            }
+            w.insert(
+                (digest, path.path_string().to_string()),
+                (
+                    st.node_id,
+                    st.size,
+                    st.last_modified_time_ms,
+                    st.last_change_time_ms,
+                    sum.clone(),
+                ),
+                max_entries,
+            );
         }
     }
     Ok(sum)
@@ -1729,7 +1809,7 @@ fn collect_tree_children(
 ) -> io::Result<()> {
     visit_tree_artifact(fs, base_abs, |rel, ev| {
         if matches!(ev, TreeVisitEvent::File(_)) {
-            let child_art = Artifact {
+            let child_art = Artifact::from(zel_analysis::ArtifactData {
                 is_source: false,
                 is_tree_artifact: false,
                 root: parent_art.root,
@@ -1742,7 +1822,7 @@ fn collect_tree_children(
                     parent_art.root_relative_path.get_relative_str(rel),
                 ),
                 owner_label: owner.clone(),
-            };
+            });
             out.push((rel.to_string(), child_art));
         }
         Ok(())
@@ -1757,6 +1837,7 @@ pub fn path_digest(
     path: &PathFragment,
 ) -> Option<String> {
     let st = fs.stat(path, true).ok()?;
+    let cache_capacity = computed_digest_cache_capacity();
     if st.is_directory {
         let mut buf = Vec::new();
         visit_tree_artifact(fs, path, |rel, ev| {
@@ -1766,9 +1847,13 @@ pub fn path_digest(
                     buf.extend_from_slice(slash_rel.as_bytes());
                     buf.push(0);
                     if let Ok(fst) = fs.stat(resolved_path, true) {
-                        if let Ok(d) =
-                            cached_file_digest_bytes(digest, fs, resolved_path, &fst, 100_000)
-                        {
+                        if let Ok(d) = cached_file_digest_bytes(
+                            digest,
+                            fs,
+                            resolved_path,
+                            &fst,
+                            cache_capacity,
+                        ) {
                             buf.extend_from_slice(zel_util::to_hex(&d).as_bytes());
                         }
                     } else if let Ok(b) = fs.read_file(resolved_path) {
@@ -1793,7 +1878,7 @@ pub fn path_digest(
     if !st.is_file {
         return None;
     }
-    cached_file_digest_bytes(digest, fs, path, &st, 100_000)
+    cached_file_digest_bytes(digest, fs, path, &st, cache_capacity)
         .ok()
         .map(|d| zel_util::to_hex(&d))
 }
@@ -2117,10 +2202,14 @@ fn hybrid_path_digest(
     rel: &str,
     remote: Option<&zel_remote::spawn_runner::RemoteSpawnRunner>,
     check_ttl: bool,
+    store: Option<&artifact_metadata::ArtifactMetadataStore>,
 ) -> Option<String> {
     let abs_path = execroot.get_relative_str(rel);
     let Some(r) = remote else {
-        return path_digest(digest, fs, &abs_path);
+        return match store {
+            Some(st) => st.get_or_compute(rel, || path_digest(digest, fs, &abs_path)),
+            None => path_digest(digest, fs, &abs_path),
+        };
     };
 
     let (canon_rel, canon_abs) = match canonicalize_in_execroot(fs, execroot, &abs_path) {
@@ -2781,8 +2870,40 @@ pub fn execute_action_with(
     )
 }
 
+/// Runs `execute_action_inner`, then drops every memoized artifact digest if the action ran or
+/// failed (it may have rewritten outputs, including ones reachable through symlinks or nested
+/// inside tree artifacts). Up-to-date actions touch nothing, so a warm build keeps its store.
 #[allow(clippy::too_many_arguments)]
-fn execute_action_with_rewind(
+pub(crate) fn execute_action_with_rewind(
+    action: &ActionAnalysisMetadata,
+    execroot: &PathFragment,
+    fs: &dyn FileSystem,
+    action_cache: &CompactPersistentActionCache,
+    reporter: &Reporter,
+    opts: &ExecOptions,
+    force_rewind: bool,
+    implicit_generated_input: Option<&PathFragment>,
+) -> io::Result<ActionExecutionOutcome> {
+    let result = execute_action_inner(
+        action,
+        execroot,
+        fs,
+        action_cache,
+        reporter,
+        opts,
+        force_rewind,
+        implicit_generated_input,
+    );
+    if let Some(store) = opts.output_metadata.as_deref() {
+        if !matches!(&result, Ok(o) if o.cache_hit) {
+            store.invalidate_all();
+        }
+    }
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_action_inner(
     action: &ActionAnalysisMetadata,
     execroot: &PathFragment,
     fs: &dyn FileSystem,
@@ -3012,9 +3133,23 @@ fn execute_action_with_rewind(
         }
         missing
     };
+    // Cleared once the action is committed to running: from then on its own sub-actions and
+    // post-execution digests (discovered inputs) must observe the filesystem, not the store.
+    let memoize_inputs = std::cell::Cell::new(true);
     let input_digest_with = |p: &str, check_ttl: bool| -> Option<String> {
-        let lookup_hybrid =
-            || hybrid_path_digest(digest, fs, execroot, p, remote_runner, check_ttl);
+        let lookup_hybrid = || {
+            hybrid_path_digest(
+                digest,
+                fs,
+                execroot,
+                p,
+                remote_runner,
+                check_ttl,
+                opts.output_metadata
+                    .as_deref()
+                    .filter(|_| memoize_inputs.get()),
+            )
+        };
         if constant_metadata_paths.contains(p) || p == "bazel-out/volatile-status.txt" {
             let target = execroot.get_relative_str(p);
             fs.exists(&target, true)
@@ -3126,7 +3261,7 @@ fn execute_action_with_rewind(
                 .ok()
                 .map(|t| digest.hex_unresolved_symlink(&t))
         } else {
-            hybrid_path_digest(digest, fs, execroot, rel, remote_runner, check_ttl)
+            hybrid_path_digest(digest, fs, execroot, rel, remote_runner, check_ttl, None)
         }
     };
     let out_digest = |o: &Artifact| -> Option<String> { out_digest_with(o, true) };
@@ -3175,7 +3310,7 @@ fn execute_action_with_rewind(
                             outputs.iter().map(|o| o.exec_path.path_string()),
                         );
                         let mut changed = false;
-                        for (p, o) in e.remote_outputs.iter_mut() {
+                        for (p, o) in &mut e.remote_outputs {
                             if let Some(f) = fresh.get(p) {
                                 if f.hash == o.hash && f.expires_at_ms > o.expires_at_ms {
                                     o.expires_at_ms = f.expires_at_ms;
@@ -3314,6 +3449,12 @@ fn execute_action_with_rewind(
     // `ActionCacheChecker.getTokenIfNeedToExecute`: on a miss, evict the stale entry (under every
     // output key) before execution starts, so an interrupted run cannot leave it behind.
     action_cache.remove_all(outputs.iter().map(|o| o.exec_path.path_string()));
+    // The action will (re)write outputs: drop memoized digests and stop memoizing for the rest of
+    // this execution (sub-actions, discovered inputs) until the wrapper clears the store again.
+    if let Some(store) = opts.output_metadata.as_deref() {
+        store.invalidate_all();
+    }
+    memoize_inputs.set(false);
 
     let owner = action.owner();
     let loc = build_file_location(opts.workspace_dir.as_ref(), owner);
@@ -5345,11 +5486,9 @@ fn validate_and_chmod_tree_artifact(
                         return Err("Too many levels of symbolic links".to_string());
                     }
                     Err(_) => {
-                        let rel = child
-                            .strip_prefix(root)
-                            .unwrap_or(&child)
-                            .to_string_lossy()
-                            .replace('\\', "/");
+                        let rel = zel_vfs::path_encoding::slash_separated(
+                            child.strip_prefix(root).unwrap_or(&child),
+                        );
                         return Err(format!("child {rel} is a dangling symbolic link"));
                     }
                 }
@@ -5563,6 +5702,49 @@ fn execute_builtin_ijar(
 
 #[cfg(test)]
 mod tests {
+    fn digest_entry(n: u64) -> DigestEntry {
+        (n, 1, 1, 1, vec![n as u8])
+    }
+
+    #[test]
+    fn digest_cache_evicts_oldest_and_never_exceeds_capacity() {
+        let mut c = DigestCache::default();
+        let key = |i: u64| (DigestFunction::Sha256, format!("f{i}"));
+        for i in 0..100 {
+            c.insert(key(i), digest_entry(i), 10);
+            assert!(c.young.len() + c.old.len() <= 10);
+        }
+        // Newest entries are retained (inserting keeps working past the limit) and old ones go.
+        assert!(c.get(&key(99), 10).is_some());
+        assert!(c.get(&key(0), 10).is_none());
+    }
+
+    #[test]
+    fn digest_cache_odd_capacity_keeps_full_capacity_and_shrink_applies() {
+        let mut c = DigestCache::default();
+        let key = |i: u64| (DigestFunction::Sha256, format!("f{i}"));
+        for i in 0..7 {
+            c.insert(key(i), digest_entry(i), 7);
+        }
+        assert!(c.young.len() + c.old.len() >= 4);
+        c.shrink(2);
+        assert!(c.young.len() + c.old.len() <= 2);
+    }
+
+    #[test]
+    fn digest_cache_hit_refreshes_recency() {
+        let mut c = DigestCache::default();
+        let key = |i: u64| (DigestFunction::Sha256, format!("f{i}"));
+        for i in 0..10 {
+            c.insert(key(i), digest_entry(i), 10);
+        }
+        // Keep touching f0 while inserting many others; it must survive.
+        for i in 10..40 {
+            assert!(c.get(&key(0), 10).is_some(), "f0 evicted at {i}");
+            c.insert(key(i), digest_entry(i), 10);
+        }
+    }
+
     #[test]
     fn shell_quote_matches_shell_escaper() {
         assert_eq!(super::shell_quote(""), "''");
@@ -5640,7 +5822,7 @@ mod tests {
                 .iter()
                 .map(|input| input.exec_path.clone().into_fragment())
                 .collect(),
-            tool_inputs: vec![tool.exec_path.into_fragment()],
+            tool_inputs: vec![tool.exec_path.clone().into_fragment()],
             ..Default::default()
         };
         prune_scanned_include_inputs(&mut spawn, Some(&reachable));
@@ -6236,7 +6418,7 @@ mod tests {
                 let mut acts = Vec::new();
                 for (rel, in_art) in discovered_children.get("src").into_iter().flatten() {
                     let out_rel = format!("{rel}.out");
-                    let out_art = Artifact {
+                    let out_art = Artifact::from(zel_analysis::ArtifactData {
                         is_source: false,
                         is_tree_artifact: false,
                         root: self.out_dir.root,
@@ -6249,7 +6431,7 @@ mod tests {
                             self.out_dir.root_relative_path.get_relative_str(&out_rel),
                         ),
                         owner_label: self.owner.clone(),
-                    };
+                    });
                     let env = BTreeMap::from([
                         ("ZEL_SUB_MAPPER_MODE".to_string(), "1".to_string()),
                         ("ZEL_SUB_MAPPER_REL".to_string(), rel.clone()),

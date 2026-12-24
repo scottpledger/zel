@@ -2620,6 +2620,197 @@ child_rule = rule(
         Some(AttrValue::Str("hi!".to_string()))
     );
 
+    // 2b. An initializer may set private (`_x`) attributes (rules_cc's `_alwayslink_explicitly_set`
+    // in `objc_library`), which user-supplied keyword arguments may not.
+    let ws_priv = Ws::new(&[
+        (
+            "BUILD",
+            "load('//third_party/bazel_rules/rules_cc:r.bzl', 'r')\nr(name = 'with', alwayslink = True)\nr(name = 'without')",
+        ),
+        ("third_party/bazel_rules/rules_cc/BUILD", ""),
+        (
+            "third_party/bazel_rules/rules_cc/r.bzl",
+            r#"
+def _init(**kwargs):
+    if "alwayslink" in kwargs:
+        kwargs["_alwayslink_explicitly_set"] = True
+    return kwargs
+
+r = rule(
+    implementation = lambda ctx: [],
+    attrs = {
+        "alwayslink": attr.bool(default = False),
+        "_alwayslink_explicitly_set": attr.bool(default = False),
+    },
+    initializer = _init,
+)
+"#,
+        ),
+    ]);
+    let p_priv = ws_priv.load("");
+    assert!(!p_priv.contains_errors, "{:?}", errors(&p_priv));
+    assert_eq!(
+        rule(&p_priv, "with").attr_or_default("_alwayslink_explicitly_set"),
+        Some(AttrValue::Bool(true))
+    );
+    assert_eq!(
+        rule(&p_priv, "without").attr_or_default("_alwayslink_explicitly_set"),
+        Some(AttrValue::Bool(false))
+    );
+
+    // The `dynamic_deps_initializer` shape from rules_cc's cc_shared_library: `kwargs | {...}`
+    // introducing a private label_list attribute (llvm-project's `cc_binary`).
+    let ws_priv_dyn = Ws::new(&[
+        (
+            "BUILD",
+            "load('//third_party/bazel_rules/rules_cc:r.bzl', 'r')\nfilegroup(name = 'd')\nr(name = 'b', deps = [':d'], dyn = [':d'])",
+        ),
+        ("third_party/bazel_rules/rules_cc/BUILD", ""),
+        (
+            "third_party/bazel_rules/rules_cc/r.bzl",
+            r#"
+def _init(**kwargs):
+    if "dyn" in kwargs:
+        return kwargs | {"_analyzed": kwargs.get("deps", [])}
+    return kwargs
+
+r = rule(
+    implementation = lambda ctx: [],
+    attrs = {
+        "deps": attr.label_list(),
+        "dyn": attr.label_list(),
+        "_analyzed": attr.label_list(),
+    },
+    initializer = _init,
+)
+"#,
+        ),
+    ]);
+    let p_priv_dyn = ws_priv_dyn.load("");
+    assert!(!p_priv_dyn.contains_errors, "{:?}", errors(&p_priv_dyn));
+    assert!(
+        matches!(
+            rule(&p_priv_dyn, "b").attr_or_default("_analyzed"),
+            Some(AttrValue::LabelList(l)) if l.len() == 1 && l[0].name() == "d"
+        ),
+        "the initializer's private `_analyzed` list should hold `:d`"
+    );
+
+    // A caller-supplied private attribute stays rejected even when the initializer echoes it.
+    let ws_priv_user = Ws::new(&[
+        (
+            "BUILD",
+            "load('//third_party/bazel_rules/rules_cc:r.bzl', 'r')\nr(name = 'a', _alwayslink_explicitly_set = True)",
+        ),
+        ("third_party/bazel_rules/rules_cc/BUILD", ""),
+        (
+            "third_party/bazel_rules/rules_cc/r.bzl",
+            r#"
+def _init(**kwargs):
+    return kwargs
+
+r = rule(
+    implementation = lambda ctx: [],
+    attrs = {"_alwayslink_explicitly_set": attr.bool(default = False)},
+    initializer = _init,
+)
+"#,
+        ),
+    ]);
+    let p_priv_user = ws_priv_user.load("");
+    assert!(
+        errors(&p_priv_user)
+            .join("\n")
+            .contains("no such attribute '_alwayslink_explicitly_set' in 'r' rule"),
+        "{:?}",
+        errors(&p_priv_user)
+    );
+
+    // Outside the allowlist (`ALLOWLIST_RULE_EXTENSION_API_EXPERIMENTAL`), an initializer may
+    // not set private attributes.
+    let ws_priv_denied = Ws::new(&[
+        (
+            "BUILD",
+            "load(':r.bzl', 'r')\nr(name = 'a', alwayslink = True)",
+        ),
+        (
+            "r.bzl",
+            r#"
+def _init(**kwargs):
+    kwargs["_alwayslink_explicitly_set"] = True
+    return kwargs
+
+r = rule(
+    implementation = lambda ctx: [],
+    attrs = {
+        "alwayslink": attr.bool(default = False),
+        "_alwayslink_explicitly_set": attr.bool(default = False),
+    },
+    initializer = _init,
+)
+"#,
+        ),
+    ]);
+    let p_priv_denied = ws_priv_denied.load("");
+    assert!(
+        errors(&p_priv_denied)
+            .join("\n")
+            .contains("cannot use private API"),
+        "{:?}",
+        errors(&p_priv_denied)
+    );
+
+    // The allowlist applies to the rule that declared the initializer, not to the child.
+    let base_bzl = r#"
+def _init(**kwargs):
+    kwargs["_p"] = True
+    return kwargs
+
+base = rule(
+    implementation = lambda ctx: [],
+    attrs = {"_p": attr.bool(default = False)},
+    initializer = _init,
+    extendable = True,
+)
+"#;
+    let child_bzl = r#"
+load("%BASE%", "base")
+child = rule(implementation = lambda ctx: [], parent = base)
+"#;
+    // Allowlisted parent, non-allowlisted child: allowed.
+    let ws_inh_ok = Ws::new(&[
+        ("BUILD", "load(':child.bzl', 'child')\nchild(name = 'c')"),
+        ("third_party/bazel_rules/rules_cc/BUILD", ""),
+        ("third_party/bazel_rules/rules_cc/base.bzl", base_bzl),
+        (
+            "child.bzl",
+            &child_bzl.replace("%BASE%", "//third_party/bazel_rules/rules_cc:base.bzl"),
+        ),
+    ]);
+    let p_inh_ok = ws_inh_ok.load("");
+    assert!(!p_inh_ok.contains_errors, "{:?}", errors(&p_inh_ok));
+    // Non-allowlisted parent, allowlisted child: denied.
+    let ws_inh_bad = Ws::new(&[
+        (
+            "BUILD",
+            "load('//third_party/bazel_rules/rules_cc:child.bzl', 'child')\nchild(name = 'c')",
+        ),
+        ("base.bzl", base_bzl),
+        ("third_party/bazel_rules/rules_cc/BUILD", ""),
+        (
+            "third_party/bazel_rules/rules_cc/child.bzl",
+            &child_bzl.replace("%BASE%", "//:base.bzl"),
+        ),
+    ]);
+    let p_inh_bad = ws_inh_bad.load("");
+    assert!(
+        errors(&p_inh_bad)
+            .join("\n")
+            .contains("cannot use private API"),
+        "{:?}",
+        errors(&p_inh_bad)
+    );
+
     // 3. Synchronous symbolic macros, `finalizer = True`, `existing_rules()`, recursion,
     // `inherit_attrs`, and macro-scoped default visibility.
     let ws_fin = Ws::new(&[
@@ -3509,8 +3700,11 @@ r(
     );
 }
 
+/// `Attribute.Builder` accepts `mandatory = True` together with a `default` (rules_ml_toolchain's
+/// pywrap rule declares `attr.int(mandatory = True, default = 1)`): the definition loads, and
+/// every rule instance must still set the attribute explicitly.
 #[test]
-fn attr_mandatory_with_non_empty_default_rejected() {
+fn attr_mandatory_with_non_empty_default_is_accepted_but_still_mandatory() {
     let cases = [
         (
             "sl",
@@ -3551,20 +3745,21 @@ fn attr_mandatory_with_non_empty_default_rejected() {
         let bzl = format!(
             "def _impl(ctx): pass\nr = rule(implementation = _impl, attrs = {{'{attr_name}': {attr_expr}}})\n"
         );
-        let ws = Ws::new(&[("defs.bzl", &bzl), ("BUILD", "load('//:defs.bzl', 'r')\n")]);
-        let err = ws.try_load("").expect_err(&format!(
-            "expected error for mandatory attribute '{attr_name}' with non-empty default ({attr_expr})"
-        ));
-        let errs = err
-            .events
-            .iter()
-            .map(super::lookup::PackageEvent::render)
-            .collect::<Vec<_>>()
-            .join("\n");
-        let expected = format!("attribute '{attr_name}' has mandatory=True and a default value");
+        let ws = Ws::new(&[
+            ("defs.bzl", &bzl),
+            ("BUILD", "load('//:defs.bzl', 'r')\nr(name = 't')\n"),
+        ]);
+        let pkg = ws.load("");
+        let errs = errors(&pkg).join("\n");
         assert!(
-            errs.contains(&expected),
-            "for '{attr_name}' ({attr_expr}), expected '{expected}', got: {errs}"
+            errs.contains(&format!(
+                "missing value for mandatory attribute '{attr_name}' in 'r' rule"
+            )),
+            "for '{attr_name}' ({attr_expr}), expected the attribute to stay mandatory, got: {errs}"
+        );
+        assert!(
+            !errs.contains("a default value"),
+            "for '{attr_name}' ({attr_expr}): {errs}"
         );
     }
 }
@@ -3905,4 +4100,52 @@ filegroup(name = "root", srcs = [":wanted_child"])
     crate::metrics::set_listener(None);
     assert!(full.targets.contains_key("unused_child"));
     assert_eq!(seen.lock().unwrap().len(), 1);
+}
+
+/// `RuleClass.Builder.build`: a Starlark rule that does not set `extendable` is extendable by
+/// default; `extendable = False` opts out, and rules that cannot be extended (build settings)
+/// are rejected as parents.
+#[test]
+fn rule_without_extendable_can_be_a_parent_by_default() {
+    let ws = Ws::new(&[
+        (
+            "BUILD",
+            "load(':r.bzl', 'child_rule')\nchild_rule(name = 'c')",
+        ),
+        (
+            "r.bzl",
+            r#"
+base_rule = rule(implementation = lambda ctx: [])
+child_rule = rule(implementation = lambda ctx: [], parent = base_rule)
+"#,
+        ),
+    ]);
+    let p = ws.load("");
+    assert!(!p.contains_errors, "{:?}", errors(&p));
+
+    let closed = Ws::new(&[
+        ("BUILD", "load(':r.bzl', 'child_rule')"),
+        (
+            "r.bzl",
+            r#"
+base_rule = rule(implementation = lambda ctx: [], extendable = False)
+child_rule = rule(implementation = lambda ctx: [], parent = base_rule)
+"#,
+        ),
+    ]);
+    let e = load_errors(&closed, "").join("\n");
+    assert!(e.contains("is not extendable"), "{e}");
+
+    let setting = Ws::new(&[
+        ("BUILD", "load(':r.bzl', 'child_rule')"),
+        (
+            "r.bzl",
+            r#"
+base_rule = rule(implementation = lambda ctx: [], build_setting = config.string())
+child_rule = rule(implementation = lambda ctx: [], parent = base_rule)
+"#,
+        ),
+    ]);
+    let e = load_errors(&setting, "").join("\n");
+    assert!(e.contains("is not extendable"), "{e}");
 }

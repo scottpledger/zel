@@ -16,7 +16,7 @@
 
 use crate::format::{FormatOpts, OrderOutput};
 use crate::post_analysis::{run_post_analysis, PostOpts, PostOutcome};
-use crate::target_env::QueryOpts;
+use crate::target_env::{GraphlessQuery, QueryOpts};
 use crate::{run_query, QueryOutcome};
 use std::fmt::Write as _;
 use std::sync::Arc;
@@ -591,7 +591,7 @@ fn no_lexicographical_auto_disables_graphless_query() {
     assert_eq!(crate::format::order_nodes(&env, &nodes, &fmt, false), nodes);
 
     let result = q(&ws, "//app:app", |q, f| {
-        q.graphless_query = Some(true);
+        q.graphless_query = GraphlessQuery::Yes;
         f.incompatible_lexicographical_output = false;
     });
     assert_eq!(result.exit_code, 2);
@@ -601,7 +601,7 @@ fn no_lexicographical_auto_disables_graphless_query() {
         .any(|e| e.contains("requires --order_output")));
 
     let result = q(&ws, "//app:app", |q, f| {
-        q.graphless_query = Some(true);
+        q.graphless_query = GraphlessQuery::Yes;
         f.incompatible_lexicographical_output = false;
         f.order = OrderOutput::No;
     });

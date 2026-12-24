@@ -25,6 +25,7 @@ mod install_base_gc;
 mod introspection;
 pub mod live;
 mod loading;
+mod memory_dump;
 mod network_metrics;
 mod observability;
 mod package_metrics;
@@ -331,6 +332,9 @@ pub struct ServerRuntime {
     /// `last_resolver_gen` matches `state_generation`.
     pub(crate) state_generation: std::sync::atomic::AtomicU64,
     pub(crate) last_resolver_gen: std::sync::atomic::AtomicU64,
+    /// Why `invalidate_analysis_cache`/`bump_state_generation` ran since the last resolver reuse
+    /// decision, reported by `ZEL_EXPLAIN_ANALYSIS_REUSE` (#825).
+    pub(crate) analysis_invalidation_reasons: Mutex<Vec<String>>,
     /// The previous analysis' top-level `BuildOptions` (`SkyframeBuildView.originalConfigurationOptions`)
     /// and whether it asked to discard the analysis cache (`skyframeAnalysisWasDiscarded`).
     pub last_build_options: Mutex<Option<analysis_phase::AnalysisCacheState>>,
@@ -339,15 +343,19 @@ pub struct ServerRuntime {
     pub(crate) thread_dumper: introspection::ThreadDumper,
     /// Most recent `UpdateTerminalSize` applied by the daemon.
     pub last_terminal_size: Mutex<Option<TerminalSizeUpdate>>,
+    /// `DebugLoggerConfigurator.currentVerbosityLevel`: the `--logging` level (0..=6) the server
+    /// log was last configured to, `None` until the first command.
+    pub log_verbosity: Mutex<Option<u8>>,
     /// Skyframe's in-memory action nodes: the configuration fingerprint of the last execution
     /// phase and the outputs of the actions that completed under it (such actions are not
     /// re-evaluated, so they do not count in the `INFO: N processes` summary).
     pub(crate) eval_memo: Mutex<(String, std::collections::HashSet<String>, bool)>,
 }
 
-/// `clean` does not write a command log (otherwise it could not delete the output base), and
-/// `--nowrite_command_log` disables it.
-fn command_log_enabled(startup: &[String], command: &str) -> bool {
+/// Whether the command does output base bookkeeping (the server log and `command.log`'s
+/// directory layout). `clean` does not (otherwise it could not delete the output base), and the
+/// client's `--nowrite_command_log` (sent with its own `shutdown`) disables it.
+fn output_base_bookkeeping_enabled(startup: &[String], command: &str) -> bool {
     !startup.iter().any(|o| {
         o == "--nowrite_command_log"
             || matches!(
@@ -355,6 +363,31 @@ fn command_log_enabled(startup: &[String], command: &str) -> bool {
                 Some("false" | "0" | "no" | "f" | "n")
             )
     }) && command != "clean"
+}
+
+/// `CommandLogModule.getOutputListener`: `command.log` is written only for the command option
+/// `--write_command_log` (default false in Bazel 9), never for `clean`. The deprecated startup
+/// option of the same name is accepted by the client and ignored by the server.
+fn command_log_enabled(parsed: Option<&ParsedCommandOptions>, command: &str) -> bool {
+    command != "clean"
+        && parsed
+            .and_then(|p| p.get_bool("write_command_log"))
+            .unwrap_or(false)
+}
+
+/// `Converters.LogLevelConverter.LEVELS`.
+const LOG_LEVELS: [&str; 7] = [
+    "OFF", "SEVERE", "WARNING", "INFO", "FINE", "FINER", "FINEST",
+];
+
+/// The `--logging` level of a command (default 3 = `INFO`).
+fn logging_level(parsed: Option<&ParsedCommandOptions>) -> u8 {
+    parsed
+        .and_then(|p| p.parsed_options.get("logging"))
+        .and_then(|d| d.raw_values.last())
+        .and_then(|v| v.parse::<u8>().ok())
+        .filter(|l| usize::from(*l) < LOG_LEVELS.len())
+        .unwrap_or(3)
 }
 
 thread_local! {
@@ -460,7 +493,7 @@ fn filter_prevent_sleep_flag(
 }
 
 #[cfg(target_os = "macos")]
-type SleepPreventionGuard = zel_ffi_bridge::native::system::SleepPreventionGuard;
+type SleepPreventionGuard = zel_sys::native::system::SleepPreventionGuard;
 #[cfg(not(target_os = "macos"))]
 #[allow(dead_code)]
 struct SleepPreventionGuard;
@@ -471,7 +504,7 @@ fn acquire_sleep_prevention(enabled: bool) -> Result<Option<SleepPreventionGuard
     }
     #[cfg(target_os = "macos")]
     {
-        zel_ffi_bridge::native::system::prevent_sleep()
+        zel_sys::native::system::prevent_sleep()
             .map(Some)
             .map_err(|error| format!("Cannot prevent host sleep: {error}"))
     }
@@ -627,10 +660,12 @@ impl ServerRuntime {
             top_level_output_dirs: Mutex::new(BTreeMap::new()),
             state_generation: std::sync::atomic::AtomicU64::new(1),
             last_resolver_gen: std::sync::atomic::AtomicU64::new(0),
+            analysis_invalidation_reasons: Mutex::new(Vec::new()),
             last_build_options: Mutex::new(None),
             focus_state: Mutex::new(introspection::FocusState::default()),
             thread_dumper: introspection::ThreadDumper::new(),
             last_terminal_size: Mutex::new(None),
+            log_verbosity: Mutex::new(None),
             eval_memo: Mutex::new((String::new(), Default::default(), false)),
         }
     }
@@ -659,8 +694,35 @@ impl ServerRuntime {
         )
     }
 
-    pub(crate) fn bump_state_generation(&self) {
+    /// `ZEL_EXPLAIN_ANALYSIS_REUSE=1` (client or server environment) makes every analysis report
+    /// whether the previous resolver was reused and, if not, why.
+    pub(crate) fn explain_analysis_reuse(&self) -> bool {
+        let on = |v: &str| !v.is_empty() && v != "0";
+        self.client_env()
+            .get("ZEL_EXPLAIN_ANALYSIS_REUSE")
+            .is_some_and(|v| on(v))
+            || std::env::var("ZEL_EXPLAIN_ANALYSIS_REUSE").is_ok_and(|v| on(&v))
+    }
+
+    /// Records that `last_resolver` reflects the current state generation, which also absorbs
+    /// the invalidation reasons recorded so far.
+    pub(crate) fn mark_resolver_current(&self) {
+        self.last_resolver_gen.store(
+            self.state_generation.load(Ordering::SeqCst),
+            Ordering::SeqCst,
+        );
+        self.analysis_invalidation_reasons
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+    }
+
+    pub(crate) fn bump_state_generation(&self, reason: impl Into<String>) {
         self.state_generation.fetch_add(1, Ordering::SeqCst);
+        self.analysis_invalidation_reasons
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(reason.into());
     }
 
     /// `--experimental_skylark_debug`: opens the Starlark debug server (once per server process),
@@ -697,13 +759,13 @@ impl ServerRuntime {
         }
         if debug_opts.reset_analysis {
             self.skyframe.discard_analysis_cache();
-            self.invalidate_analysis_cache();
+            self.invalidate_analysis_cache("Starlark debugger reset_analysis");
         }
         Ok(())
     }
 
-    pub(crate) fn invalidate_analysis_cache(&self) {
-        self.bump_state_generation();
+    pub(crate) fn invalidate_analysis_cache(&self, reason: impl Into<String>) {
+        self.bump_state_generation(reason);
         *self.last_resolver.lock().unwrap() = None;
         self.rule_action_counts
             .lock()
@@ -878,9 +940,46 @@ impl ServerRuntime {
             .invocation_policy
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = req.invocation_policy.clone();
-        if command_log_enabled(&startup, command) {
-            let ob = std::path::Path::new(self.dirs.output_base.path_string());
-            live::start_command_log(&ob.join("command.log"));
+        // Bazel sets up logging and the command log only once the command's options (and the
+        // invocation policy) have parsed: a command that fails option parsing neither deletes the
+        // previous `command.log` nor changes the log level.
+        let parsed_for_logs = ParsedCommandOptions::parse_for_command(command, cmd_args)
+            .ok()
+            .filter(|_| {
+                req.invocation_policy.is_empty()
+                    || zel_options::InvocationPolicy::parse(&req.invocation_policy).is_ok()
+            });
+        let write_command_log = command_log_enabled(parsed_for_logs.as_ref(), command);
+        let ob_for_logs = std::path::Path::new(self.dirs.output_base.path_string());
+        if write_command_log {
+            live::start_command_log(&ob_for_logs.join("command.log"));
+        } else if parsed_for_logs.is_some() {
+            // `CommandLogModule` deletes the previous command's log before every command.
+            let _ = std::fs::remove_file(ob_for_logs.join("command.log"));
+        }
+        // `DebugLoggerConfigurator.setupLogging`: a changed `--logging` level is announced in
+        // the server log.
+        if let Some(parsed) = parsed_for_logs.as_ref() {
+            let level = logging_level(Some(parsed));
+            let mut current = self
+                .log_verbosity
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if *current != Some(level) {
+                *current = Some(level);
+                if output_base_bookkeeping_enabled(&startup, command) {
+                    let _ = zel_exec::layout::ensure_output_base_layout(
+                        ob_for_logs,
+                        Some(std::path::Path::new(self.dirs.install_base.path_string())),
+                    );
+                    let _ = zel_exec::layout::append_server_log(
+                        ob_for_logs,
+                        self.server_pid,
+                        zel_exec::layout::server_start_secs(),
+                        &format!("I Log level: {}", LOG_LEVELS[usize::from(level)]),
+                    );
+                }
+            }
         }
         match zel_exec::digest::digest_function_from_startup_options(&startup) {
             Ok(f) => {
@@ -1095,7 +1194,7 @@ impl ServerRuntime {
                 zel_exec::invalidate_computed_digests_under_prefix(
                     self.dirs.output_base.path_string(),
                 );
-                self.invalidate_analysis_cache();
+                self.invalidate_analysis_cache("repository invalidated this command");
             }
         } else {
             *self
@@ -1312,7 +1411,9 @@ impl ServerRuntime {
             self.skyframe.evaluator.clear();
             self.skyframe.reset_diff_awareness();
             self.repo_resolver.invalidate_cache();
-            self.invalidate_analysis_cache();
+            self.invalidate_analysis_cache(
+                "server state not kept after command (keep_state_after_build off)",
+            );
             *self.last_build_options.lock().unwrap() = None;
             *self.eval_memo.lock().unwrap() = (String::new(), Default::default(), false);
         }
@@ -1325,13 +1426,14 @@ impl ServerRuntime {
             stdout = merged;
         }
 
-        // Output base bookkeeping: `command.log` (output of the last command) and the server log
-        // analog of `java.log`.
-        // `clean` does not write a command log (otherwise it could not delete the output base),
-        // and `--nowrite_command_log` disables it.
-        let write_command_log = command_log_enabled(&startup, command);
+        // Output base bookkeeping: `command.log` (output of the last command, only with
+        // `--write_command_log`) and the server log analog of `java.log`.
+        // `clean` writes neither (otherwise it could not delete the output base). The client's
+        // `--nowrite_command_log` (sent with its own `shutdown`) only disables the server log; a
+        // startup option never decides about `command.log`.
+        let ob = std::path::Path::new(self.dirs.output_base.path_string());
+        let bookkeeping = output_base_bookkeeping_enabled(&startup, command);
         if write_command_log {
-            let ob = std::path::Path::new(self.dirs.output_base.path_string());
             let _ = zel_exec::layout::ensure_output_base_layout(
                 ob,
                 Some(std::path::Path::new(self.dirs.install_base.path_string())),
@@ -1344,6 +1446,12 @@ impl ServerRuntime {
                 log_err.extend_from_slice(&stderr);
                 let _ = zel_exec::layout::write_command_log(ob, &log_out, &log_err);
             }
+        }
+        if bookkeeping {
+            let _ = zel_exec::layout::ensure_output_base_layout(
+                ob,
+                Some(std::path::Path::new(self.dirs.install_base.path_string())),
+            );
             let _ = zel_exec::layout::append_server_log(
                 ob,
                 self.server_pid,
@@ -1529,7 +1637,7 @@ impl ServerRuntime {
         let ws = std::path::PathBuf::from(self.dirs.workspace_dir.path_string());
         let ob = std::path::PathBuf::from(self.dirs.output_base.path_string());
         self.repo_resolver.invalidate_cache();
-        self.invalidate_analysis_cache();
+        self.invalidate_analysis_cache("mod/fetch/vendor command");
         crate::query_cmd::emit_deprecation_warnings(command, args, stderr);
         let out = zel_bzlmod::commands::run_bzlmod_command_with_env(
             command,
@@ -1861,9 +1969,6 @@ impl ServerRuntime {
             &self.client_env(),
         )
         .ok()?;
-        if prep.runtime.as_ref().is_some_and(|rt| rt.remote.is_some()) {
-            return None;
-        }
         reporter.defer_action_events();
         let executor = skymeld::StreamingExecutor::start(
             prep.jobs,
@@ -2154,7 +2259,7 @@ impl ServerRuntime {
             fn drop(&mut self) {
                 if self.1 {
                     self.0.skyframe.discard_analysis_cache();
-                    self.0.invalidate_analysis_cache();
+                    self.0.invalidate_analysis_cache("--discard_analysis_cache");
                 }
             }
         }
@@ -2863,10 +2968,7 @@ impl ServerRuntime {
             }
         };
         *self.last_resolver.lock().unwrap() = Some(analysis.resolver.clone());
-        self.last_resolver_gen.store(
-            self.state_generation.load(Ordering::SeqCst),
-            Ordering::SeqCst,
-        );
+        self.mark_resolver_current();
         if analysis.dump_frontier_manifest_only {
             for line in &analysis.frontier_manifest {
                 writeln_bytes(stdout, line);
@@ -3129,7 +3231,7 @@ impl ServerRuntime {
         // Action events of the overlapped execution were held until analysis was reported.
         reporter.flush_deferred_action_events();
 
-        let explain_present = parsed.get_str("explain").is_some();
+        let explain_present = zel_options::typed::explain_requested(&parsed);
         let mut printed_test_targets_count = false;
         if explain_present && (command == "test" || command == "coverage") {
             writeln_bytes(
@@ -3148,7 +3250,9 @@ impl ServerRuntime {
         }
 
         let total_targets_count = valid_roots.len();
-        if command == "run" || (command == "build" && parsed.get_str("explain").is_some()) {
+        if command == "run"
+            || (command == "build" && zel_options::typed::explain_requested(&parsed))
+        {
             writeln_bytes(
                 stderr,
                 &format!(
@@ -3381,8 +3485,21 @@ impl ServerRuntime {
                 _ => None,
             };
             let out = match streamed {
-                Some((prep, prep_stderr, sched)) => {
+                Some((mut prep, prep_stderr, mut sched)) => {
                     stderr.extend_from_slice(&prep_stderr);
+                    // The streamed preparation ran before any target was analyzed, so the outputs
+                    // `--remote_download_toplevel` must keep are known only now.
+                    prep.requested_remote_outputs = exec_phase::requested_remote_outputs(
+                        prep.runtime.as_deref(),
+                        &configured_targets,
+                        &top_level_set,
+                    );
+                    zel_exec::materialize_requested_outputs(
+                        &mut sched,
+                        &execroot,
+                        &prep.opts,
+                        &prep.requested_remote_outputs,
+                    );
                     // An action lost an input: only the batch scheduler rewinds. The actions that
                     // already ran are cache hits, and their events are reported a second time.
                     let lost_inputs = sched.actions.iter().any(|a| {
@@ -3626,7 +3743,7 @@ impl ServerRuntime {
                     "bin"
                 }
             ));
-            let prefix = parsed.get_str("symlink_prefix");
+            let prefix = zel_options::typed::symlink_prefix(&parsed);
             let mode = exec_phase::opt_last(&parsed, "experimental_convenience_symlinks")
                 .and_then(|v| {
                     v.parse::<zel_exec::symlinks::ConvenienceSymlinksMode>()
@@ -4027,7 +4144,7 @@ impl ServerRuntime {
         }
 
         if command == "build"
-            && parsed.get_str("explain").is_none()
+            && !zel_options::typed::explain_requested(&parsed)
             && build_out.success
             && !analysis_failed
         {
@@ -6421,6 +6538,14 @@ fn handle_client_stream(
     Ok(())
 }
 
+/// Unpacks the bundled `@_builtins` Starlark tree into `install_base` (as Bazel does with its
+/// embedded files) instead of the system temp directory. Called by the real server entry points
+/// only (not by `create_default_runtime`, which tests also use): it is process-wide, so tests that build many runtimes with short-lived install bases
+/// must not register one.
+pub fn register_builtins_install_base(install_base: &PathFragment) {
+    zel_packages::builtins::set_install_base(std::path::Path::new(install_base.path_string()));
+}
+
 pub fn create_default_runtime(
     workspace_dir: PathFragment,
     output_base: PathFragment,
@@ -6556,15 +6681,7 @@ fn redact_run_residue(argv: &[Vec<u8>], residue: &[String]) -> Vec<Vec<u8>> {
 /// `VAR=val` argv words cannot be interpreted as shell variable assignments), leading `~`, or
 /// characters outside `@%+:,./-_~` and ASCII alphanumerics.
 fn shell_escape_word(s: &str) -> String {
-    if !s.is_empty()
-        && !s.starts_with('~')
-        && s.chars()
-            .all(|c| c.is_ascii_alphanumeric() || "@%+:,./-_~".contains(c))
-    {
-        s.to_string()
-    } else {
-        format!("'{}'", s.replace('\'', "'\\''"))
-    }
+    zel_util::shell_escaper::escape_string(s)
 }
 
 #[cfg(test)]
@@ -6788,18 +6905,15 @@ genrule(
         assert_eq!(code, 0, "{err}");
         let (code, out, _) = run(&rt, &["dump", "--memory=full,count"]);
         assert_eq!(code, 0);
-        assert!(
-            out.lines().any(|l| l
-                .trim_start()
-                .chars()
-                .next()
-                .is_some_and(|c| c.is_ascii_digit())),
-            "{out}"
-        );
-        let (_, needle, _) = run(&rt, &["dump", "--memory=full,count,needle=no-such-key"]);
-        assert!(needle.trim().is_empty(), "{needle}");
+        // `SkyframeMemoryDumper.dumpFull`: a JSON map keyed by canonical node names.
+        assert!(out.trim_start().starts_with('{'), "{out}");
+        assert!(out.contains("\"PACKAGE:src\": {"), "{out}");
+        // A needle only prints the paths that reach it (to stderr); the dump is unchanged.
+        let (_, needle, err) = run(&rt, &["dump", "--memory=full,count,needle=no-such-class"]);
+        assert!(needle.contains("\"PACKAGE:src\": {"), "{needle}");
+        assert!(!err.contains("Needle reached by path:"), "{err}");
         let (_, bytes, _) = run(&rt, &["dump", "--memory=full,bytes"]);
-        assert!(!bytes.trim().is_empty());
+        assert!(bytes.contains("\"PACKAGE:src\": {"), "{bytes}");
     }
 
     #[test]

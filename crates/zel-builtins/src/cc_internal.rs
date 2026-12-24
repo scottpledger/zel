@@ -95,7 +95,7 @@ fn variables_from_dict(
 ) -> Result<Value, StarlarkError> {
     let mut map = BTreeMap::new();
     if let Value::Dict(d) = v {
-        for (k, val) in d.lock().unwrap().entries.iter() {
+        for (k, val) in &d.lock().unwrap().entries {
             let Value::String(k) = k else {
                 return err("cc_toolchain_variables: keys must be strings");
             };
@@ -110,7 +110,7 @@ pub fn features_method(m: &str, pos: Vec<Value>, kw: Kwargs) -> Result<Value, St
     let recv = pos.first().cloned().unwrap_or(Value::None);
     let tf = cc_features::lookup::<std::sync::Arc<cc_features::ToolchainFeatures>>(
         &recv,
-        cc_features::KIND_FEATURES,
+        cc_features::CcHostKind::ToolchainFeatures,
     )
     .ok_or_else(|| StarlarkError("invalid CcToolchainFeatures".into()))?;
     let tf: std::sync::Arc<cc_features::ToolchainFeatures> = (*tf).clone();
@@ -133,7 +133,7 @@ pub fn features_method(m: &str, pos: Vec<Value>, kw: Kwargs) -> Result<Value, St
                 .collect();
             let fc = tf.configure(&names)?;
             Ok(cc_features::register(
-                cc_features::KIND_FEATURE_CONFIGURATION,
+                cc_features::CcHostKind::FeatureConfiguration,
                 fc,
             ))
         }
@@ -158,7 +158,7 @@ pub fn feature_configuration_method(
     let recv = pos.first().cloned().unwrap_or(Value::None);
     let fc = cc_features::lookup::<cc_features::FeatureConfiguration>(
         &recv,
-        cc_features::KIND_FEATURE_CONFIGURATION,
+        cc_features::CcHostKind::FeatureConfiguration,
     )
     .ok_or_else(|| StarlarkError("invalid FeatureConfiguration".into()))?;
     let feature = match kw.get("feature").or_else(|| pos.get(1)) {
@@ -297,7 +297,7 @@ fn compute_transitive_headers(
 
 /// Looks up the native `HeaderInfoData` backing a `HeaderInfo` Starlark value.
 pub fn get_header_info(v: &Value) -> Option<Arc<HeaderInfoData>> {
-    cc_features::lookup::<HeaderInfoData>(v, "HeaderInfo")
+    cc_features::lookup::<HeaderInfoData>(v, cc_features::CcHostKind::HeaderInfo)
 }
 
 /// Resolves Starlark field access (`header_info.<field>`) on `HeaderInfo`.
@@ -329,7 +329,7 @@ pub fn call(name: &str, pos: Vec<Value>, kw: Kwargs) -> Result<Value, StarlarkEr
             Ok(match &v {
                 Value::Dict(d) => {
                     let mut nd = StarlarkDict::new();
-                    for (k, val) in d.lock().unwrap().entries.iter() {
+                    for (k, val) in &d.lock().unwrap().entries {
                         nd.insert(k.clone(), val.clone())?;
                     }
                     nd.freeze();
@@ -435,7 +435,10 @@ pub fn call(name: &str, pos: Vec<Value>, kw: Kwargs) -> Result<Value, StarlarkEr
                 transitive_headers: Vec::new(),
             };
             data.transitive_headers = data.direct_modular_headers();
-            Ok(cc_features::register("HeaderInfo", data))
+            Ok(cc_features::register(
+                cc_features::CcHostKind::HeaderInfo,
+                data,
+            ))
         }
         "create_header_info_with_deps" => {
             for k in kw.keys() {
@@ -507,7 +510,10 @@ pub fn call(name: &str, pos: Vec<Value>, kw: Kwargs) -> Result<Value, StarlarkEr
             };
             let direct_modular = data.direct_modular_headers();
             data.transitive_headers = compute_transitive_headers(&direct_modular, &data.deps);
-            Ok(cc_features::register("HeaderInfo", data))
+            Ok(cc_features::register(
+                cc_features::CcHostKind::HeaderInfo,
+                data,
+            ))
         }
         "is_tree_artifact" => {
             if let Some(v) = pos.first() {
@@ -597,7 +603,7 @@ pub fn call(name: &str, pos: Vec<Value>, kw: Kwargs) -> Result<Value, StarlarkEr
                 &|v| crate::artifact_path(v),
             )?;
             Ok(cc_features::register(
-                cc_features::KIND_FEATURES,
+                cc_features::CcHostKind::ToolchainFeatures,
                 std::sync::Arc::new(tf),
             ))
         }
@@ -610,7 +616,7 @@ pub fn call(name: &str, pos: Vec<Value>, kw: Kwargs) -> Result<Value, StarlarkEr
                 .and_then(|f| {
                     cc_features::lookup::<std::sync::Arc<cc_features::ToolchainFeatures>>(
                         &f,
-                        cc_features::KIND_FEATURES,
+                        cc_features::CcHostKind::ToolchainFeatures,
                     )
                 })
                 .ok_or_else(|| {
@@ -931,13 +937,16 @@ if not (v1 < v2) or v1.compare_to(v2) >= 0:
 /// in a package or subpackage of an `allowlist` entry. `allowlist` is a sequence of
 /// `(repo, package_prefix)` tuples as in `BuiltinRestriction.allowlistFromStarlark`.
 ///
-/// Deviation: the root module's `repo_name` is not known here, so a non-empty entry never
-/// matches a `.bzl` in the main repository.
+/// `main_repo_names` yields the apparent names of the main repository (the root module's
+/// `repo_name`, `AllowlistEntry.matchesRepository`'s `moduleRepoName`): when the root module is
+/// itself an allowlisted ruleset (e.g. protobuf's `//bazel/private`), its own `.bzl` files match
+/// the entry with that name.
 pub fn check_private_api(
     allowlist: &Value,
     repo: &str,
     package: &str,
     bzl_label: &str,
+    main_repo_names: &dyn Fn() -> Vec<String>,
 ) -> Result<(), StarlarkError> {
     let entries = zel_starlark::eval::builtins::value_to_sequence(allowlist)
         .map_err(|_| StarlarkError("parameter 'allowlist': expected sequence of tuples".into()))?;
@@ -954,7 +963,7 @@ pub fn check_private_api(
         let repo_matches = if entry_repo.is_empty() {
             repo.is_empty()
         } else if repo.is_empty() {
-            false
+            main_repo_names().iter().any(|n| n == &entry_repo)
         } else if repo == "bazel_tools" {
             entry_repo == "bazel_tools"
         } else {
@@ -1013,6 +1022,32 @@ mod private_api_tests {
         Value::List(Arc::new(Mutex::new(StarlarkList::new(items))))
     }
 
+    fn no_names() -> Vec<String> {
+        Vec::new()
+    }
+
+    #[test]
+    fn root_module_repo_name_matches_its_own_files() {
+        let al = list(&[("protobuf", "bazel/private"), ("rules_cc", "")]);
+        let names = || vec!["protobuf".to_string()];
+        assert!(
+            check_private_api(&al, "", "bazel/private", "//bazel/private:x.bzl", &names).is_ok()
+        );
+        assert!(check_private_api(
+            &al,
+            "",
+            "bazel/private/sub",
+            "//bazel/private/sub:x.bzl",
+            &names
+        )
+        .is_ok());
+        assert!(check_private_api(&al, "", "bazel/other", "//bazel/other:x.bzl", &names).is_err());
+        assert!(
+            check_private_api(&al, "", "bazel/private", "//bazel/private:x.bzl", &no_names)
+                .is_err()
+        );
+    }
+
     #[test]
     fn matches_repo_and_package_prefix() {
         let al = list(&[
@@ -1020,17 +1055,20 @@ mod private_api_tests {
             ("rules_cc", ""),
             ("rules_java", "java"),
         ]);
-        assert!(check_private_api(&al, "", "third_party/rules/x", "//a:b.bzl").is_ok());
-        assert!(check_private_api(&al, "", "third_party/rules", "//a:b.bzl").is_ok());
-        assert!(check_private_api(&al, "rules_cc+", "cc/private", "//a:b.bzl").is_ok());
-        assert!(check_private_api(&al, "rules_java+", "java/common", "//a:b.bzl").is_ok());
-        assert!(check_private_api(&al, "_builtins", "anything", "//a:b.bzl").is_ok());
-        let e = check_private_api(&al, "", "third_party/rulesx", "//t:f.bzl").unwrap_err();
+        assert!(check_private_api(&al, "", "third_party/rules/x", "//a:b.bzl", &no_names).is_ok());
+        assert!(check_private_api(&al, "", "third_party/rules", "//a:b.bzl", &no_names).is_ok());
+        assert!(check_private_api(&al, "rules_cc+", "cc/private", "//a:b.bzl", &no_names).is_ok());
+        assert!(
+            check_private_api(&al, "rules_java+", "java/common", "//a:b.bzl", &no_names).is_ok()
+        );
+        assert!(check_private_api(&al, "_builtins", "anything", "//a:b.bzl", &no_names).is_ok());
+        let e =
+            check_private_api(&al, "", "third_party/rulesx", "//t:f.bzl", &no_names).unwrap_err();
         assert_eq!(e.0, "file '//t:f.bzl' cannot use private API");
-        assert!(check_private_api(&al, "rules_java+", "other", "//a:b.bzl").is_err());
-        assert!(check_private_api(&al, "rules_cc", "cc/private", "//a:b.bzl").is_ok());
-        assert!(check_private_api(&al, "evil", "cc", "//a:b.bzl").is_err());
-        assert!(check_private_api(&al, "rules_ccx", "cc", "//a:b.bzl").is_err());
+        assert!(check_private_api(&al, "rules_java+", "other", "//a:b.bzl", &no_names).is_err());
+        assert!(check_private_api(&al, "rules_cc", "cc/private", "//a:b.bzl", &no_names).is_ok());
+        assert!(check_private_api(&al, "evil", "cc", "//a:b.bzl", &no_names).is_err());
+        assert!(check_private_api(&al, "rules_ccx", "cc", "//a:b.bzl", &no_names).is_err());
     }
 }
 
@@ -1042,6 +1080,7 @@ pub fn check_private_api_in(
     ctx: &zel_starlark::EvalContext,
     pos: &[Value],
     kw: &Kwargs,
+    main_repo_names: &dyn Fn() -> Vec<String>,
 ) -> Result<Value, StarlarkError> {
     let allowlist = kwarg(pos, kw, usize::MAX, "allowlist")
         .ok_or_else(|| StarlarkError("check_private_api() missing argument: allowlist".into()))?;
@@ -1065,6 +1104,6 @@ pub fn check_private_api_in(
     };
     let repo = pkg.repository().name().to_string();
     let package = pkg.package_fragment().path_string().to_string();
-    check_private_api(&allowlist, &repo, &package, &label)?;
+    check_private_api(&allowlist, &repo, &package, &label, main_repo_names)?;
     Ok(Value::None)
 }

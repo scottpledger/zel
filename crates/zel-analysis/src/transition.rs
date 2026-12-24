@@ -162,6 +162,15 @@ pub fn setting_value(cfg: &BuildConfigurationKey, key: &str) -> Value {
                 }
             }
             other => match cfg.options.get(other) {
+                // A reset (or literal `null`) on a null-default option reads as unset.
+                Some(v)
+                    if v == crate::NULL_VALUE
+                        || (v == "null"
+                            && crate::build_options::find_option(other)
+                                .is_some_and(|(_, o)| o.default == "null")) =>
+                {
+                    Value::String(String::new())
+                }
                 Some(v) => Value::String(v.clone()),
                 None => match cfg.build_options().get(other) {
                     Some(crate::build_options::ConfigValue::Scalar(s)) => Value::String(s.clone()),
@@ -310,6 +319,50 @@ pub fn set_setting(
         (Value::String(s), Some(_)) if s.is_empty() && !native_list => None,
         (b, _) => Some(render_java(b, native_list)?),
     };
+    // `FunctionTransitionUtil.applyAndValidate` converts `None` for a native option to Java
+    // `null`, which resets an option whose default is `null` (e.g. `fdo_optimize`).
+    if let (Some(name), Value::None) = (name, value) {
+        let null_default = crate::build_options::find_option(name)
+            .is_some_and(|(_, o)| o.default == "null" && !crate::build_options::is_list_option(o));
+        if !null_default {
+            return Err(format!(
+                "cannot use value of type '{}' as a build setting value",
+                value.type_name()
+            ));
+        }
+        if before_java.is_none() && cfg.options.get(name).is_none_or(|v| v == crate::NULL_VALUE) {
+            // Already unset: no change to record.
+            return Ok(());
+        }
+        if before_java.is_some()
+            && cfg
+                .option_str("experimental_output_directory_naming_scheme")
+                .is_some_and(|v| v.eq_ignore_ascii_case("legacy"))
+        {
+            cfg.affected_by_starlark_transition.insert(key.to_string());
+        }
+        cfg.options
+            .insert(name.to_string(), crate::NULL_VALUE.to_string());
+        if cfg.is_exec {
+            cfg.post_exec
+                .insert(name.to_string(), crate::NULL_VALUE.to_string());
+        }
+        if EXPLICIT_IN_OUTPUT_PATH.contains(&key) {
+            return Ok(());
+        }
+        let baseline = cfg
+            .transition_baseline
+            .entry(key.to_string())
+            .or_insert(before_java)
+            .clone();
+        if baseline.is_none() {
+            cfg.transition_changes.remove(key);
+        } else {
+            cfg.transition_changes
+                .insert(key.to_string(), crate::NULL_VALUE.to_string());
+        }
+        return Ok(());
+    }
     let s = stringify(value)?;
     let new_java = render_java(value, native_list)?;
     if let Some(name) = name {
@@ -457,7 +510,7 @@ pub fn transition_setting_names(t: &Value) -> Vec<String> {
     };
     let mut out = Vec::new();
     if let Some(Value::List(chain)) = s.fields.get("_composed_transitions") {
-        for step in chain.lock().unwrap().elements.iter() {
+        for step in &chain.lock().unwrap().elements {
             out.extend(transition_setting_names(step));
         }
     }
@@ -1417,6 +1470,41 @@ mod tests {
     }
 
     #[test]
+    fn none_resets_null_default_native_option() {
+        let key = "//command_line_option:fdo_optimize";
+        // Unset already: None is a no-op.
+        let mut c = BuildConfigurationKey::target("k8", "fastbuild");
+        let before = c.mnemonic();
+        set_setting(&mut c, key, &Value::None).unwrap();
+        assert_eq!(c.mnemonic(), before);
+        // Set then reset: back to the baseline.
+        set_setting(&mut c, key, &Value::String("//a:profile".into())).unwrap();
+        assert_ne!(c.mnemonic(), before);
+        set_setting(&mut c, key, &Value::None).unwrap();
+        assert_eq!(c.mnemonic(), before);
+        // The sentinel does not leak into reads.
+        set_setting(&mut c, key, &Value::String("//a:profile".into())).unwrap();
+        set_setting(&mut c, key, &Value::None).unwrap();
+        assert_eq!(setting_value(&c, key), Value::String(String::new()));
+        // A literal "null" stored on a null-default option is already unset: no legacy marking.
+        let mut l = BuildConfigurationKey::target("k8", "fastbuild");
+        l.options.insert("fdo_optimize".into(), "null".into());
+        l.options.insert(
+            "experimental_output_directory_naming_scheme".into(),
+            "legacy".into(),
+        );
+        set_setting(&mut l, key, &Value::None).unwrap();
+        assert!(l.affected_by_starlark_transition.is_empty());
+        // Non-null-default options still reject None.
+        let err = set_setting(
+            &mut c,
+            "//command_line_option:copt_nonexistent",
+            &Value::None,
+        );
+        assert!(err.is_err());
+    }
+
+    #[test]
     fn exec_config_has_bazels_real_st_hash() {
         // Bazel 9 (`SkyframeExecutor.setBaselineConfiguration`): the exec baseline is the exec
         // transition on the host platform, so a default exec configuration has no ST suffix
@@ -1528,7 +1616,7 @@ mod tests {
                 }),
                 setting_ctx: None,
             };
-            let value = to_list_value(vec!["a,b".into(), "".into()]);
+            let value = to_list_value(vec!["a,b".into(), String::new()]);
             let mut cfg = BuildConfigurationKey::default();
             set_setting_with_spec(&mut cfg, "//p:flag", &value, Some(&spec), None).unwrap();
             assert_eq!(cfg.flag_list_values["//p:flag"], vec!["a,b", ""]);
@@ -1539,7 +1627,7 @@ mod tests {
             };
             assert_eq!(
                 items,
-                vec![Value::String("a,b".into()), Value::String("".into())]
+                vec![Value::String("a,b".into()), Value::String(String::new())]
             );
         }
     }
@@ -1568,7 +1656,7 @@ mod tests {
         set_setting_with_spec(
             &mut singleton,
             "//p:flag",
-            &to_list_value(vec!["".into()]),
+            &to_list_value(vec![String::new()]),
             Some(&spec),
             None,
         )

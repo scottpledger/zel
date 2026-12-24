@@ -65,6 +65,10 @@ impl RepoResolver for SlotRepoResolver {
         self.slot.get()?.module_name_and_version(repo)
     }
 
+    fn root_module_repo_name(&self) -> Option<String> {
+        self.slot.get()?.root_module_repo_name()
+    }
+
     fn autoload_module_repo(&self, module_name: &str, repo_name: &str) -> Option<RepositoryName> {
         if let Some(r) = self.slot.get() {
             return r.autoload_module_repo(module_name, repo_name);
@@ -250,6 +254,11 @@ impl ServerRuntime {
         cfg.semantics.max_computation_steps = u64::try_from(max_steps).unwrap_or(0);
         cfg.semantics.nested_set_depth_limit =
             parsed.get_int("nested_set_depth_limit").unwrap_or(3500);
+        // `BuildLanguageOptions`: `--internal_starlark_flag_test_canary` sets
+        // `StarlarkSemantics.PRINT_TEST_MARKER`.
+        cfg.semantics.print_test_marker = parsed
+            .get_bool("internal_starlark_flag_test_canary")
+            .unwrap_or(false);
         let builtins_path = parsed
             .get_str("experimental_builtins_bzl_path")
             .unwrap_or("%bundled%");
@@ -346,6 +355,7 @@ impl ServerRuntime {
             ),
             format!("max_steps={}", cfg.semantics.max_computation_steps),
             format!("depset_depth={}", cfg.semantics.nested_set_depth_limit),
+            format!("print_test_marker={}", cfg.semantics.print_test_marker),
             format!(
                 "builtins_path={}",
                 cfg.semantics.experimental_builtins_bzl_path
@@ -436,9 +446,14 @@ impl ServerRuntime {
         if synced.as_ref() == Some(&(seq, sig.clone())) {
             return;
         }
-        let (_report, any_changed) = self.skyframe.sync_and_detect_changes(&sig);
+        let (report, any_changed) = self.skyframe.sync_and_detect_changes(&sig);
         if any_changed {
-            self.invalidate_analysis_cache();
+            self.invalidate_analysis_cache(format!(
+                "changes detected during loading ({} modified keys via {}; {})",
+                report.modified_keys,
+                report.diff,
+                report.change_causes.join(", ")
+            ));
         }
         *self.last_sync_option_parts.lock().unwrap() = Some(option_parts.to_vec());
         *synced = Some((seq, sig));

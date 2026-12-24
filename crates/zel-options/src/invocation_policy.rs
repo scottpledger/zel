@@ -244,36 +244,34 @@ pub fn flag_policy_text(f: &FlagPolicy) -> String {
 // ---------------------------------------------------------------------------
 
 pub fn base64_decode(input: &str) -> Result<Vec<u8>, String> {
+    use base64::engine::general_purpose::{GeneralPurpose, GeneralPurposeConfig};
+    use base64::Engine as _;
+    // Padding-free, tolerant of non-canonical trailing bits.
+    const LENIENT: GeneralPurpose = GeneralPurpose::new(
+        &base64::alphabet::STANDARD,
+        GeneralPurposeConfig::new()
+            .with_encode_padding(false)
+            .with_decode_padding_mode(base64::engine::DecodePaddingMode::RequireNone)
+            .with_decode_allow_trailing_bits(true),
+    );
     let clean: String = input.chars().filter(|c| !c.is_whitespace()).collect();
-    if clean.is_empty() {
-        return Ok(Vec::new());
+    // Everything from the first `=` on is ignored.
+    let body = clean.split('=').next().unwrap_or("");
+    if let Some(c) = body
+        .chars()
+        .find(|c| !(c.is_ascii_alphanumeric() || *c == '+' || *c == '/'))
+    {
+        return Err(format!("Invalid base64 character: '{c}'"));
     }
-
-    let mut out = Vec::with_capacity(clean.len() * 3 / 4);
-    let mut buf = 0u32;
-    let mut bits = 0;
-
-    for c in clean.chars() {
-        if c == '=' {
-            break;
-        }
-        let val = match c {
-            'A'..='Z' => (c as u8 - b'A') as u32,
-            'a'..='z' => (c as u8 - b'a' + 26) as u32,
-            '0'..='9' => (c as u8 - b'0' + 52) as u32,
-            '+' => 62,
-            '/' => 63,
-            _ => return Err(format!("Invalid base64 character: '{c}'")),
-        };
-        buf = (buf << 6) | val;
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push((buf >> bits) as u8);
-            buf &= (1 << bits) - 1;
-        }
-    }
-    Ok(out)
+    // A single trailing sextet carries fewer than 8 bits and yields no byte.
+    let body = if body.len() % 4 == 1 {
+        &body[..body.len() - 1]
+    } else {
+        body
+    };
+    LENIENT
+        .decode(body)
+        .map_err(|_| "Invalid base64 input".to_string())
 }
 
 /// Guava `BaseEncoding.base64().decode(CharMatcher.whitespace().removeFrom(input))`: padding is
@@ -1246,4 +1244,70 @@ pub fn scoped_dispatch_policy(policy: &str) -> DispatchPolicyGuard {
 /// empty string.
 pub fn dispatch_policy() -> String {
     DISPATCH_POLICY.with(|slot| slot.borrow().clone())
+}
+
+#[cfg(test)]
+mod base64_equivalence_tests {
+    use super::*;
+
+    /// The hand-written decoder this module used before it moved to the `base64` crate.
+    fn reference_base64_decode(input: &str) -> Result<Vec<u8>, String> {
+        let clean: String = input.chars().filter(|c| !c.is_whitespace()).collect();
+        if clean.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::with_capacity(clean.len() * 3 / 4);
+        let mut buf = 0u32;
+        let mut bits = 0;
+        for c in clean.chars() {
+            if c == '=' {
+                break;
+            }
+            let val = match c {
+                'A'..='Z' => (c as u8 - b'A') as u32,
+                'a'..='z' => (c as u8 - b'a' + 26) as u32,
+                '0'..='9' => (c as u8 - b'0' + 52) as u32,
+                '+' => 62,
+                '/' => 63,
+                _ => return Err(format!("Invalid base64 character: '{c}'")),
+            };
+            buf = (buf << 6) | val;
+            bits += 6;
+            if bits >= 8 {
+                bits -= 8;
+                out.push((buf >> bits) as u8);
+                buf &= (1 << bits) - 1;
+            }
+        }
+        Ok(out)
+    }
+
+    #[test]
+    fn matches_reference_decoder_exhaustively() {
+        // Covers every alphabet class, padding, whitespace, URL-safe and non-ASCII characters.
+        let alphabet = ['A', 'Z', 'g', '9', '+', '/', '=', '-', '_', ' ', 'é', '\n'];
+        let mut cases = vec![String::new()];
+        let mut frontier = vec![String::new()];
+        for _ in 0..6 {
+            let mut next = Vec::new();
+            for s in &frontier {
+                for c in alphabet {
+                    let mut t = s.clone();
+                    t.push(c);
+                    next.push(t);
+                }
+            }
+            cases.extend(next.iter().cloned());
+            frontier = next;
+        }
+        for s in &cases {
+            let got = base64_decode(s);
+            let want = reference_base64_decode(s);
+            match (&got, &want) {
+                (Ok(a), Ok(b)) => assert_eq!(a, b, "input {s:?}"),
+                (Err(a), Err(b)) => assert_eq!(a, b, "input {s:?}"),
+                _ => panic!("input {s:?}: got {got:?}, want {want:?}"),
+            }
+        }
+    }
 }

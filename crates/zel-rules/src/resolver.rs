@@ -565,6 +565,35 @@ fn misconfigured_toolchain_types(t: &Target) -> Option<Vec<Label>> {
 }
 
 impl LoaderExpander {
+    /// The alias chain (the registered target first) ending in a rule that requires toolchains,
+    /// with the toolchain types it requires. Only plain-label `actual`s are followed.
+    fn misconfigured_platform_chain(&self, t: &Target) -> Option<(Vec<Label>, Vec<Label>)> {
+        use zel_packages::attr::AttrValue;
+        let mut chain = vec![t.label().clone()];
+        let mut cur = t.clone();
+        for _ in 0..16 {
+            if let Some(types) = misconfigured_toolchain_types(&cur) {
+                return Some((chain, types));
+            }
+            let Target::Rule(r) = &cur else { return None };
+            if r.rule_class != "alias" {
+                return None;
+            }
+            let Some(AttrValue::Label(Some(next))) = r.attr_or_default("actual") else {
+                return None;
+            };
+            let pkg = self.loader.load_package(next.package_identifier()).ok()?;
+            cur = pkg.targets.get(next.name())?.clone();
+            if chain.contains(cur.label()) {
+                return None;
+            }
+            chain.push(cur.label().clone());
+        }
+        None
+    }
+}
+
+impl LoaderExpander {
     fn expand_one(
         &self,
         p: &str,
@@ -697,6 +726,28 @@ impl LoaderExpander {
                         let _ = write!(msg, "\n|   toolchain type {}", ty.canonical_form());
                     }
                     msg.push_str("\n`-- RegisteredToolchains");
+                    return Err(msg);
+                }
+                _ if explicit
+                    && rule_class == "platform"
+                    && let Some((chain, types)) = self.misconfigured_platform_chain(&t) =>
+                {
+                    // `RegisteredExecutionPlatformsCycleReporter`: a registered platform target
+                    // (or an alias chain ending in one) that itself requires toolchain
+                    // resolution.
+                    let joined = types
+                        .iter()
+                        .map(Label::canonical_form)
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let mut msg = format!(
+                        "Misconfigured execution platforms: {} is declared as a platform but has inappropriate dependencies. Execution platforms should not have dependencies that themselves require toolchain resolution.\n.-> toolchain types {joined}\n|   RegisteredExecutionPlatforms",
+                        chain[0].canonical_form()
+                    );
+                    for label in &chain {
+                        let _ = write!(msg, "\n|   {}", label.canonical_form());
+                    }
+                    let _ = write!(msg, "\n`-- toolchain types {joined}");
                     return Err(msg);
                 }
                 _ if explicit => {
@@ -850,7 +901,11 @@ impl TargetResolver {
         if let Some(p) = self.packages.lock().unwrap().get(id) {
             return Ok(p.clone());
         }
-        let pkg = self.loader.load_package(id).map_err(|e| {
+        let load = {
+            let _t = zel_util::phase_timing::span("package_load");
+            self.loader.load_package(id)
+        };
+        let pkg = load.map_err(|e| {
             // The events (with locations and Starlark tracebacks) precede the summary message.
             let mut lines: Vec<String> = e
                 .events
@@ -1375,6 +1430,9 @@ impl TargetResolver {
         label: &Label,
         cfg: &BuildConfigurationKey,
     ) -> Result<Arc<ConfiguredTarget>, String> {
+        // Everything up to the cache lookup runs on every call, including cache hits; its count
+        // is the number of dependency lookups and its self time is the cost of the hit path.
+        let mut prologue = Some(zel_util::phase_timing::span("analyze_lookup"));
         let loaded_target = self
             .package(label.package_identifier())
             .ok()
@@ -1585,7 +1643,11 @@ impl TargetResolver {
             st.push(k.clone());
             self.stack_cfg.lock().unwrap().push(cfg.clone());
         }
-        let r = self.analyze_uncached(label, cfg);
+        prologue.take();
+        let r = {
+            let _t = zel_util::phase_timing::span("analyze_target");
+            self.analyze_uncached(label, cfg)
+        };
         // A failed analysis must not leave staged warnings for a later analysis of this target.
         self.edge_warnings.lock().unwrap().remove(&k);
         self.stack.lock().unwrap().pop();
@@ -2137,12 +2199,20 @@ impl TargetResolver {
                 label.canonical_form(), macro_name
             ));
         }
-        let mut ct = analyze_target_with(
-            &target,
-            cfg,
-            self.me() as Arc<dyn DepResolver>,
-            &self.config,
-        )?;
+        let mut ct = {
+            let _t = zel_util::phase_timing::span(match &target {
+                Target::Rule(_) => "analyze_with:rule",
+                Target::InputFile { .. } => "analyze_with:input_file",
+                Target::OutputFile { .. } => "analyze_with:output_file",
+                _ => "analyze_with:other",
+            });
+            analyze_target_with(
+                &target,
+                cfg,
+                self.me() as Arc<dyn DepResolver>,
+                &self.config,
+            )?
+        };
         match &target {
             Target::Rule(_) => self.attach_transitive_visibility(label, cfg, &pkg, &mut ct)?,
             // A generated file carries its generating rule's requirement.
@@ -2963,6 +3033,10 @@ impl DepResolver for TargetResolver {
         Some(seen.len())
     }
 
+    fn root_module_repo_name(&self) -> Option<String> {
+        self.loader.config().lookup.resolver.root_module_repo_name()
+    }
+
     fn repo_mapping_entries(&self, repo: &str) -> Vec<(String, String)> {
         let owner = if repo.is_empty() {
             zel_cmdline::RepositoryName::main()
@@ -3542,7 +3616,10 @@ impl DepResolver for TargetResolver {
         if dep_is_testonly
             && output_file_testonly_enabled
             && !consumer.testonly
-            && consumer.rule_class != "alias"
+            && !matches!(
+                consumer.rule_class.as_str(),
+                "alias" | "label_flag" | "label_setting"
+            )
         {
             let head = if attr.starts_with('$') {
                 let loc = consumer
@@ -3688,7 +3765,7 @@ mod reuse_tests {
         ]);
         let target = BTreeMap::from([
             ("shared".into(), "target".into()),
-            ("remove".into(), "".into()),
+            ("remove".into(), String::new()),
             ("worker.shared".into(), "target-group".into()),
         ]);
         assert_eq!(

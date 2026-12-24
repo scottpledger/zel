@@ -34,6 +34,7 @@ pub enum NetworkNamespace {
 }
 
 #[derive(Debug, Clone, Default)]
+#[must_use]
 pub struct LinuxSandboxCommandLineBuilder {
     pub linux_sandbox_path: String,
     pub hermetic_sandbox_path: Option<String>,

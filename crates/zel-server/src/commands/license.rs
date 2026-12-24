@@ -163,7 +163,7 @@ fn push_replacement(o: &mut String, r: &Option<ReplacementValue>, nv: &str, ud: 
 fn policy_for_command(p: &InvocationPolicy, command: &str) -> InvocationPolicy {
     let defs = super::help::command_options(command);
     let mut flag_policies: Vec<FlagPolicy> = Vec::new();
-    for f in p.flag_policies.iter() {
+    for f in &p.flag_policies {
         if !InvocationPolicy::applies_to_command(&f.commands, command) {
             continue;
         }

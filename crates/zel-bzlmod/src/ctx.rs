@@ -424,7 +424,7 @@ fn get_urls(
     }
     let mut out = vec![];
     for u in list {
-        let parsed = crate::download::Url::parse(&u)
+        let parsed = str::parse::<crate::download::Url>(&u)
             .map_err(|_| StarlarkError(format!("java.io.IOException: Bad URL: {u}")))?;
         if !matches!(
             parsed.scheme.to_ascii_lowercase().as_str(),
@@ -1472,7 +1472,7 @@ pub(crate) fn facts_op(name: &str, pos: &[Value]) -> Result<Value, StarlarkError
     let Some(Value::Host(_, id)) = pos.first() else {
         return err("missing receiver");
     };
-    let j = crate::json::Json::parse(id).unwrap_or(crate::json::Json::Null);
+    let j = str::parse::<crate::json::Json>(id).unwrap_or(crate::json::Json::Null);
     let dict = crate::json::json_to_starlark_facts(&j);
     if name.starts_with("debugprint:") {
         return Ok(str_value(format!("Facts({})", dict.repr())));
@@ -3071,7 +3071,7 @@ fn errno_text(e: &std::io::Error) -> String {
 }
 
 /// Start of the private-use block that carries bytes which are not valid UTF-8.
-const RAW_BYTE_BASE: u32 = 0xF700;
+use zel_starlark::eval::builtins::string_methods::RAW_BYTE_BASE;
 
 /// Decodes file bytes for `rctx.read()`. Valid UTF-8 passes through; every byte that is not part of a
 /// valid sequence becomes `U+F700 + byte` so that [`encode_file_string`] restores the exact bytes
@@ -4004,7 +4004,7 @@ mod tests {
             file_inputs: Arc::new(Mutex::new(BTreeMap::new())),
             rec: Arc::new(Mutex::new(Vec::new())),
             label_repo: "test_repo".into(),
-            label_pkg: "".into(),
+            label_pkg: String::new(),
             reproducible: Arc::new(Mutex::new(false)),
             facts: Value::None,
             is_isolated: false,
@@ -4080,7 +4080,7 @@ mod tests {
             file_inputs: Arc::new(Mutex::new(BTreeMap::new())),
             rec: Arc::new(Mutex::new(Vec::new())),
             label_repo: "test_copy".into(),
-            label_pkg: "".into(),
+            label_pkg: String::new(),
             reproducible: Arc::new(Mutex::new(false)),
             facts: Value::None,
             is_isolated: false,
@@ -4135,7 +4135,7 @@ mod tests {
             file_inputs: Arc::new(Mutex::new(BTreeMap::new())),
             rec: Arc::new(Mutex::new(Vec::new())),
             label_repo: "ext".into(),
-            label_pkg: "".into(),
+            label_pkg: String::new(),
             reproducible: Arc::new(Mutex::new(false)),
             facts: dict_value(vec![(
                 str_value("persisted_key"),

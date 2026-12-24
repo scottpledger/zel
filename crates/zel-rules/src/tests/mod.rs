@@ -586,6 +586,42 @@ r = rule(implementation = _i, attrs = {"srcs": attr.label_list(allow_files = Tru
     );
 }
 
+/// `LocationExpander.buildLocationMap`: `ctx.expand_location` resolves the rule's own declared
+/// outputs and its `srcs`/`tools` attributes even when `targets` is omitted (`run_binary` relies
+/// on this for `$(location libfoo.a)`).
+#[test]
+fn expand_location_resolves_own_outputs_and_srcs_without_targets() {
+    let ws = Ws::new(&[
+        (
+            "p/defs.bzl",
+            r#"
+def _i(ctx):
+    out = ctx.outputs.outs[0]
+    cmd = ctx.expand_location("$(location o.txt) $(location :src)")
+    ctx.actions.write(out, cmd)
+    return [DefaultInfo(files = depset([out]))]
+r = rule(implementation = _i, attrs = {
+    "srcs": attr.label_list(allow_files = True),
+    "outs": attr.output_list(),
+})
+"#,
+        ),
+        (
+            "p/BUILD",
+            "load(\":defs.bzl\", \"r\")\nr(name = \"r\", srcs = [\":src\"], outs = [\"o.txt\"])\nfilegroup(name = \"src\", srcs = [\"s.txt\"])\n",
+        ),
+        ("p/s.txt", "s"),
+    ]);
+    let ct = ws.analyze("//p:r").unwrap();
+    let ActionKind::FileWrite { content, .. } = &ct.typed_actions[0].kind else {
+        panic!()
+    };
+    assert_eq!(
+        String::from_utf8(content.render()).unwrap(),
+        "bazel-out/k8-fastbuild/bin/p/o.txt p/s.txt"
+    );
+}
+
 #[test]
 fn select_resolution_with_config_setting_and_error_text() {
     let ws = Ws::new(&[
@@ -1029,6 +1065,16 @@ fn visibility_and_testonly_enforced() {
     ws.analyze("//b:good").unwrap();
     let e = ws.analyze("//b:bad_to").unwrap_err();
     assert!(e.contains("non-test target '//b:bad_to' depends on testonly target '//a:to' and doesn't have testonly attribute set"), "{e}");
+}
+
+#[test]
+fn label_flag_may_depend_on_testonly_target() {
+    // `LabelBuildSettings` rules `canHaveAnyProvider()`, so the testonly check is skipped for them.
+    let ws = Ws::new(&[(
+        "a/BUILD",
+        "filegroup(name = \"to\", srcs = [], testonly = True, visibility = [\"//visibility:public\"])\nlabel_flag(name = \"flag\", build_setting_default = \":to\")\n",
+    )]);
+    ws.analyze("//a:flag").unwrap();
 }
 
 #[test]
@@ -2083,7 +2129,10 @@ def _asp(target, ctx):
 asp = aspect(implementation = _asp, attr_aspects = ["deps"], required_providers = [Marker])
 def _marked(ctx):
     return [Marker()]
-marked = rule(implementation = _marked, attrs = {"deps": attr.label_list()})
+marked = rule(implementation = _marked, attrs = {"deps": attr.label_list()}, provides = [Marker])
+def _unadvertised(ctx):
+    return [Marker()]
+unadvertised = rule(implementation = _unadvertised, attrs = {"deps": attr.label_list()})
 def _plain(ctx):
     return []
 plain = rule(implementation = _plain, attrs = {"deps": attr.label_list()})
@@ -2099,14 +2148,158 @@ top = rule(implementation = _top, attrs = {"deps": attr.label_list(aspects = [as
         ),
         (
             "BUILD",
-            "load(\":defs.bzl\", \"marked\", \"plain\", \"top\")\nmarked(name = \"m\")\nplain(name = \"p\")\ntop(name = \"t\", deps = [\":m\", \":p\"])\n",
+            "load(\":defs.bzl\", \"marked\", \"plain\", \"top\", \"unadvertised\")\nmarked(name = \"m\")\nplain(name = \"p\")\nunadvertised(name = \"u\")\ntop(name = \"t\", deps = [\":m\", \":p\", \":u\"])\n",
         ),
     ]);
     let ct = ws.analyze("//:t").unwrap();
     let ActionKind::FileWrite { content, .. } = &ct.typed_actions[0].kind else {
         panic!()
     };
-    assert_eq!(content.render(), b"True,False");
+    // `required_providers` are matched against the rule class's advertised providers
+    // (`provides`), so a rule that returns `Marker` without advertising it is skipped too.
+    assert_eq!(content.render(), b"True,False,False");
+}
+
+#[test]
+fn aspect_reads_aspect_hints_of_the_target_it_decorates() {
+    let ws = Ws::new(&[
+        (
+            "defs.bzl",
+            r#"
+HintInfo = provider(fields = ["n"])
+SeenInfo = provider(fields = ["n"])
+def _hint(ctx):
+    return [HintInfo(n = ctx.attr.n)]
+hint = rule(implementation = _hint, attrs = {"n": attr.int()})
+def _asp(target, ctx):
+    total = 0
+    for h in ctx.rule.attr.aspect_hints:
+        total += h[HintInfo].n
+    return [SeenInfo(n = total)]
+asp = aspect(implementation = _asp, attr_aspects = ["deps"])
+def _leaf(ctx):
+    return []
+leaf = rule(implementation = _leaf, attrs = {"deps": attr.label_list()})
+def _top(ctx):
+    out = ctx.actions.declare_file("o")
+    ctx.actions.write(out, ",".join([str(d[SeenInfo].n) for d in ctx.attr.deps]))
+    return [DefaultInfo(files = depset([out]))]
+top = rule(implementation = _top, attrs = {"deps": attr.label_list(aspects = [asp])})
+"#,
+        ),
+        (
+            "BUILD",
+            "load(\":defs.bzl\", \"hint\", \"leaf\", \"top\")\nhint(name = \"h1\", n = 2)\nhint(name = \"h2\", n = 20)\nleaf(name = \"a\", aspect_hints = [\":h1\", \":h2\"])\nleaf(name = \"b\")\ntop(name = \"t\", deps = [\":a\", \":b\"])\n",
+        ),
+    ]);
+    let ct = ws.analyze("//:t").unwrap();
+    let ActionKind::FileWrite { content, .. } = &ct.typed_actions[0].kind else {
+        panic!()
+    };
+    assert_eq!(content.render(), b"22,0");
+}
+
+#[test]
+fn aspect_default_info_files_join_the_targets_files() {
+    let ws = Ws::new(&[
+        (
+            "defs.bzl",
+            r#"
+def _asp(target, ctx):
+    f = ctx.actions.declare_file("from_aspect_" + target.label.name)
+    ctx.actions.write(f, "hi")
+    return [DefaultInfo(files = depset([f]))]
+asp = aspect(implementation = _asp)
+def _leaf(ctx):
+    f = ctx.actions.declare_file("from_rule_" + ctx.label.name)
+    ctx.actions.write(f, "hi")
+    return [DefaultInfo(files = depset([f]))]
+leaf = rule(implementation = _leaf)
+def _top(ctx):
+    out = ctx.actions.declare_file("o")
+    names = sorted([f.basename for f in ctx.attr.dep[DefaultInfo].files.to_list()])
+    ctx.actions.write(out, ",".join(names))
+    return [DefaultInfo(files = depset([out]))]
+top = rule(implementation = _top, attrs = {"dep": attr.label(aspects = [asp])})
+"#,
+        ),
+        (
+            "BUILD",
+            "load(\":defs.bzl\", \"leaf\", \"top\")\nleaf(name = \"a\")\ntop(name = \"t\", dep = \":a\")\n",
+        ),
+    ]);
+    let ct = ws.analyze("//:t").unwrap();
+    let ActionKind::FileWrite { content, .. } = &ct.typed_actions[0].kind else {
+        panic!()
+    };
+    assert_eq!(content.render(), b"from_aspect_a,from_rule_a");
+}
+
+#[test]
+fn aspect_default_info_files_reach_the_alias_files() {
+    let ws = Ws::new(&[
+        (
+            "defs.bzl",
+            r#"
+def _asp(target, ctx):
+    f = ctx.actions.declare_file("from_aspect_" + target.label.name)
+    ctx.actions.write(f, "hi")
+    return [DefaultInfo(files = depset([f]))]
+asp = aspect(implementation = _asp)
+def _leaf(ctx):
+    f = ctx.actions.declare_file("from_rule_" + ctx.label.name)
+    ctx.actions.write(f, "hi")
+    return [DefaultInfo(files = depset([f]))]
+leaf = rule(implementation = _leaf)
+def _top(ctx):
+    out = ctx.actions.declare_file("o")
+    ctx.actions.write(out, ",".join(sorted([f.basename for f in ctx.files.dep])))
+    return [DefaultInfo(files = depset([out]))]
+top = rule(implementation = _top, attrs = {"dep": attr.label(aspects = [asp])})
+"#,
+        ),
+        (
+            "BUILD",
+            "load(\":defs.bzl\", \"leaf\", \"top\")\nleaf(name = \"a\")\nalias(name = \"al\", actual = \":a\")\ntop(name = \"t\", dep = \":al\")\n",
+        ),
+    ]);
+    let ct = ws.analyze("//:t").unwrap();
+    let ActionKind::FileWrite { content, .. } = &ct.typed_actions[0].kind else {
+        panic!()
+    };
+    assert_eq!(content.render(), b"from_aspect_a,from_rule_a");
+}
+
+#[test]
+fn omitted_values_parameter_without_default_is_a_missing_mandatory_attribute() {
+    let ws = Ws::new(&[
+        (
+            "defs.bzl",
+            r#"
+def _asp(target, ctx):
+    return []
+asp = aspect(
+    implementation = _asp,
+    attrs = {"suffix": attr.string(values = ["txt", "log"])},
+)
+"#,
+        ),
+        ("BUILD", "filegroup(name = \"fg\")\n"),
+    ]);
+    let r = ws.resolver();
+    let asp = r
+        .loader()
+        .load_bzl_export(&Label::parse_canonical("//:defs.bzl").unwrap(), "asp")
+        .unwrap();
+    let cfg = BuildConfigurationKey::target("k8", "fastbuild");
+    let l = Label::parse_canonical("//:fg").unwrap();
+    let e = r
+        .analyze_with_aspects(&l, &cfg, std::slice::from_ref(&asp), &Default::default())
+        .unwrap_err();
+    assert!(
+        e.contains("Missing mandatory attribute 'suffix' for aspect '//:defs.bzl%asp'."),
+        "{e}"
+    );
 }
 
 #[test]
@@ -2181,6 +2374,91 @@ asp = aspect(
         e.contains("has to be one of 'txt', 'log' instead of 'bad'"),
         "{e}"
     );
+}
+
+#[test]
+fn command_line_aspect_parameters_reach_required_aspects() {
+    let ws = Ws::new(&[
+        (
+            "defs.bzl",
+            r#"
+BaseInfo = provider(fields = ["p"])
+def _base(target, ctx):
+    return [BaseInfo(p = ctx.attr.p)]
+base = aspect(implementation = _base, attrs = {"p": attr.int(values = [3, 4])})
+def _top(target, ctx):
+    out = ctx.actions.declare_file("result")
+    ctx.actions.write(out, "p=" + str(target[BaseInfo].p))
+    return [OutputGroupInfo(report = depset([out]))]
+top = aspect(implementation = _top, requires = [base])
+def _r(ctx):
+    return []
+r = rule(implementation = _r)
+"#,
+        ),
+        ("BUILD", "load(':defs.bzl', 'r')\nr(name = 'r')\n"),
+    ]);
+    let r = ws.resolver();
+    let asp = r
+        .loader()
+        .load_bzl_export(&Label::parse_canonical("//:defs.bzl").unwrap(), "top")
+        .unwrap();
+    let cfg = BuildConfigurationKey::target("k8", "fastbuild");
+    let label = Label::parse_canonical("//:r").unwrap();
+    // The parameter belongs to the required aspect, not to the one named on the command line.
+    let params = [("p".to_string(), "4".to_string())].into_iter().collect();
+    let ct = r
+        .analyze_with_aspects(&label, &cfg, std::slice::from_ref(&asp), &params)
+        .unwrap();
+    let ActionKind::FileWrite { content, .. } = &ct.typed_actions.last().unwrap().kind else {
+        panic!()
+    };
+    assert_eq!(content.render(), b"p=4");
+}
+
+#[test]
+fn command_line_aspect_parameter_shared_with_a_required_aspect_must_agree() {
+    let ws = Ws::new(&[
+        (
+            "defs.bzl",
+            r#"
+def _base(target, ctx):
+    return []
+base = aspect(implementation = _base, attrs = {"p": attr.int(values = [3, 4])})
+def _top(target, ctx):
+    return []
+top = aspect(implementation = _top, requires = [base], attrs = {"p": attr.string()})
+def _bad(target, ctx):
+    return []
+bad = aspect(implementation = _bad, requires = [base])
+def _r(ctx):
+    return []
+r = rule(implementation = _r)
+"#,
+        ),
+        ("BUILD", "load(':defs.bzl', 'r')\nr(name = 'r')\n"),
+    ]);
+    let cfg = BuildConfigurationKey::target("k8", "fastbuild");
+    let label = Label::parse_canonical("//:r").unwrap();
+    let analyze = |aspect: &str, value: &str| {
+        let r = ws.resolver();
+        let asp = r
+            .loader()
+            .load_bzl_export(&Label::parse_canonical("//:defs.bzl").unwrap(), aspect)
+            .unwrap();
+        let params = [("p".to_string(), value.to_string())].into_iter().collect();
+        r.analyze_with_aspects(&label, &cfg, std::slice::from_ref(&asp), &params)
+    };
+    // `top` declares `p` as a string and the required `base` as an integer: the value cannot be
+    // typed both ways.
+    let e = analyze("top", "4").unwrap_err();
+    assert!(
+        e.contains("aspect parameter 'p' is declared with different types"),
+        "{e}"
+    );
+    // A value the required aspect rejects is an error even though nothing else declares `p`.
+    let e = analyze("bad", "9").unwrap_err();
+    assert!(e.contains("has to be one of"), "{e}");
 }
 
 #[test]
@@ -2342,6 +2620,42 @@ consumer = rule(implementation = _consumer, attrs = {
 }
 
 #[test]
+fn aspect_private_attributes_may_have_any_type() {
+    // Bazel's `aspect()` only restricts the types of public (parameter) attributes; implicit
+    // underscore attributes may be any type that has a default (jax uses `_extensions = list(string)`).
+    let ws = Ws::new(&[
+        (
+            "defs.bzl",
+            r#"
+def _a(target, ctx):
+    got = ",".join(ctx.attr._extensions) + "|" + str(ctx.attr._level) + "|" + ctx.attr._tag
+    if got != ".cc,.h|3|t":
+        fail("unexpected private attribute values: " + got)
+    out = ctx.actions.declare_file(ctx.label.name + ".ext")
+    ctx.actions.write(out, got)
+    return [OutputGroupInfo(ext = depset([out]))]
+a = aspect(implementation = _a, attrs = {
+    "_extensions": attr.string_list(default = [".cc", ".h"]),
+    "_level": attr.int(default = 3),
+    "_tag": attr.string(default = "t"),
+})
+def _r(ctx):
+    return []
+r = rule(implementation = _r, attrs = {"dep": attr.label(aspects = [a])})
+def _p(ctx):
+    return []
+p = rule(implementation = _p)
+"#,
+        ),
+        (
+            "BUILD",
+            "load(':defs.bzl', 'p', 'r')\np(name = 'd')\nr(name = 'x', dep = ':d')\n",
+        ),
+    ]);
+    ws.analyze("//:x").unwrap();
+}
+
+#[test]
 fn validate_target_promotes_validation_outputs() {
     let ws = Ws::new(&[
         (
@@ -2402,6 +2716,25 @@ p = rule(implementation = _p)
     ]);
     let e = ws.analyze("//:nothing").unwrap_err();
     assert!(e.contains("Aspect parameter attribute 'x' must have type 'bool', 'int' or 'string' and use the 'values' restriction."), "{e}");
+    // The implicit defaults ("", 0) of `attr.string` / `attr.int` are not checked against `values`
+    // (`hasDefault` in `StarlarkRuleClassFunctions.aspect`); an explicit default still is.
+    let ws = Ws::new(&[
+        (
+            "defs.bzl",
+            "def _a(target, ctx):\n    return []\nok = aspect(implementation = _a, attrs = {\"s\": attr.string(values = [\"a\", \"b\"]), \"i\": attr.int(values = [3, 4])})\n",
+        ),
+        ("BUILD", "load(':defs.bzl', 'ok')\nfilegroup(name = 'nothing')\n"),
+    ]);
+    ws.analyze("//:nothing").unwrap();
+    let ws = Ws::new(&[
+        (
+            "defs.bzl",
+            "def _a(target, ctx):\n    return []\nbad = aspect(implementation = _a, attrs = {\"s\": attr.string(default = \"c\", values = [\"a\", \"b\"])})\n",
+        ),
+        ("BUILD", "load(':defs.bzl', 'bad')\n"),
+    ]);
+    let e = ws.analyze("//:nothing").unwrap_err();
+    assert!(e.contains("Aspect parameter attribute 's' has a bad default value: has to be one of 'a', 'b' instead of 'c'"), "{e}");
     let ws = Ws::new(&[
         ("defs.bzl", "P = provider()\ndef _a(target, ctx):\n    return []\nbad = aspect(implementation = _a, apply_to_generating_rules = True, required_providers = [P])\n"),
         ("BUILD", "load(':defs.bzl', 'bad')\n"),
@@ -2941,7 +3274,14 @@ use = rule(implementation = _use, attrs = {"tool": attr.label(cfg = config.exec(
         .executable
         .clone()
         .expect("analysis test executable");
-    assert_eq!(exe.exec_path.to_string(), "bazel-out/k8-fastbuild/bin/t");
+    assert_eq!(
+        exe.exec_path.to_string(),
+        if cfg!(windows) {
+            "bazel-out/k8-fastbuild/bin/t.cmd"
+        } else {
+            "bazel-out/k8-fastbuild/bin/t"
+        }
+    );
     let ActionKind::FileWrite {
         content,
         is_executable,
@@ -2954,7 +3294,11 @@ use = rule(implementation = _use, attrs = {"tool": attr.label(cfg = config.exec(
     // (`AnalysisTestActionBuilder`).
     assert_eq!(
         String::from_utf8(content.render()).unwrap(),
-        "#!/bin/sh\necho \\b\\a\\d\\ \\p\\a\\t\\h\\:\\ \\b\\a\\z\\e\\l\\-\\o\\u\\t\\/\\k\\8\\-\\o\\p\\t\\/\\b\\i\\n\\/\\l\\.\\t\\x\\t\nexit 0"
+        if cfg!(windows) {
+            "@echo off\necho bad path: bazel-out/k8-opt/bin/l.txt\nexit /b 0"
+        } else {
+            "#!/bin/sh\necho \\b\\a\\d\\ \\p\\a\\t\\h\\:\\ \\b\\a\\z\\e\\l\\-\\o\\u\\t\\/\\k\\8\\-\\o\\p\\t\\/\\b\\i\\n\\/\\l\\.\\t\\x\\t\nexit 0"
+        }
     );
     // Late-bound default from the configuration option.
     let mut cfg = BuildConfigurationKey::target("k8", "fastbuild");
@@ -3613,6 +3957,100 @@ c_top(name = "ct", deps = [":cr"])
 }
 
 #[test]
+fn required_aspect_with_provides_and_required_providers_is_visible_to_the_requiring_aspect() {
+    // protobuf's upb C aspect `requires` the minitable aspect, lists its provider in
+    // `required_aspect_providers` and reads `target[MinitableInfo]` and `dep[MinitableInfo]`;
+    // both aspects declare `provides` and `required_providers`.
+    let ws = Ws::new(&[
+        (
+            "defs.bzl",
+            r#"
+PInfo = provider(fields = ["n"])
+MiniInfo = provider(fields = ["n"])
+WrapInfo = provider(fields = ["vals"])
+
+def _mini_impl(target, ctx):
+    n = 1
+    for d in ctx.rule.attr.deps:
+        n += d[MiniInfo].n
+    return [MiniInfo(n = n)]
+
+mini_asp = aspect(
+    implementation = _mini_impl,
+    provides = [MiniInfo],
+    attr_aspects = ["deps"],
+    required_providers = [PInfo],
+)
+
+def _wrap_impl(target, ctx):
+    vals = [target[MiniInfo].n]
+    for d in ctx.rule.attr.deps:
+        vals.append(d[MiniInfo].n)
+        vals.extend(d[WrapInfo].vals)
+    return [WrapInfo(vals = vals)]
+
+wrap_asp = aspect(
+    implementation = _wrap_impl,
+    requires = [mini_asp],
+    required_aspect_providers = [MiniInfo],
+    provides = [WrapInfo],
+    attr_aspects = ["deps"],
+    required_providers = [PInfo],
+)
+
+def _proto(ctx):
+    return [DefaultInfo(), PInfo(n = 0)]
+proto = rule(implementation = _proto, attrs = {"deps": attr.label_list(providers = [PInfo])}, provides = [PInfo])
+
+def _top(ctx):
+    out = ctx.actions.declare_file("out.txt")
+    vals = []
+    for d in ctx.attr.deps:
+        vals.extend(d[WrapInfo].vals)
+    ctx.actions.write(out, ",".join([str(v) for v in vals]))
+    return [DefaultInfo(files = depset([out]))]
+top = rule(
+    implementation = _top,
+    attrs = {"deps": attr.label_list(aspects = [wrap_asp], allow_rules = ["proto"], providers = [PInfo])},
+)
+
+def _both(ctx):
+    return [DefaultInfo()]
+both = rule(
+    implementation = _both,
+    attrs = {
+        "mini": attr.label_list(aspects = [mini_asp], providers = [PInfo]),
+        "wrap": attr.label_list(aspects = [wrap_asp], providers = [PInfo]),
+        "a_wrap": attr.label_list(aspects = [wrap_asp], providers = [PInfo]),
+        "z_mini": attr.label_list(aspects = [mini_asp], providers = [PInfo]),
+        "z_both": attr.label_list(aspects = [mini_asp, wrap_asp], providers = [PInfo]),
+    },
+)
+"#,
+        ),
+        (
+            "BUILD",
+            r#"
+load(":defs.bzl", "both", "proto", "top")
+proto(name = "a")
+proto(name = "b", deps = [":a"])
+top(name = "t", deps = [":b", ":a"])
+both(name = "both", mini = [":b"], wrap = [":b"], a_wrap = [":b", ":a"], z_mini = [":a"], z_both = [":b"])
+"#,
+        ),
+    ]);
+    let ct = ws.analyze("//:t").unwrap();
+    let ActionKind::FileWrite { content, .. } = &ct.typed_actions[0].kind else {
+        panic!()
+    };
+    assert_eq!(String::from_utf8(content.render()).unwrap(), "2,1,1,1");
+    // `aspects = [mini_asp, wrap_asp]` on one attribute applies the required aspect first, so
+    // the requiring aspect must still propagate it to the dependencies; and the same targets are
+    // reached through each aspect alone and through both.
+    ws.analyze("//:both").unwrap();
+}
+
+#[test]
 fn output_file_executable_and_platform_exec_properties() {
     let ws = Ws::new(&[
         (
@@ -3844,6 +4282,89 @@ genrule(
 }
 
 #[test]
+fn starlark_rule_var_includes_template_variables_of_toolchains_attribute() {
+    // `cc_args(toolchains = [...])` reads such variables (apple_support's `{ARCH}`) via `ctx.var`.
+    let ws = Ws::new(&[
+        (
+            "defs.bzl",
+            r##"
+def _tv_impl(ctx):
+    return [platform_common.TemplateVariableInfo({"ARCH": "arm64"})]
+tv_rule = rule(implementation = _tv_impl)
+
+def _user_impl(ctx):
+    out = ctx.actions.declare_file(ctx.label.name + ".out")
+    ctx.actions.run_shell(
+        outputs = [out],
+        command = "echo " + ctx.var["ARCH"] + " > " + out.path,
+    )
+    return [DefaultInfo(files = depset([out]))]
+user_rule = rule(implementation = _user_impl)
+"##,
+        ),
+        (
+            "BUILD",
+            r#"
+load(":defs.bzl", "tv_rule", "user_rule")
+tv_rule(name = "tv")
+user_rule(name = "u", toolchains = [":tv"])
+user_rule(name = "s", toolchains = select({"//conditions:default": [":tv"]}))
+"#,
+        ),
+    ]);
+    let cfg = BuildConfigurationKey::target("k8", "fastbuild");
+    let (r, cfg) = ws.resolver_with(cfg, AnalysisConfig::new());
+    let ct = r
+        .analyze(&Label::parse_canonical("//:u").unwrap(), &cfg)
+        .unwrap();
+    let (_, argv, _, _) = spawn_of(&ct, 0);
+    assert!(argv[2].starts_with("echo arm64 > "), "{argv:?}");
+    let ct = r
+        .analyze(&Label::parse_canonical("//:s").unwrap(), &cfg)
+        .unwrap();
+    let (_, argv, _, _) = spawn_of(&ct, 0);
+    assert!(argv[2].starts_with("echo arm64 > "), "{argv:?}");
+}
+
+#[test]
+fn starlark_output_attributes_are_labels_in_ctx_attr() {
+    // `StarlarkAttributesCollection` keeps non-dependency attributes as `Label`s; the Files are
+    // in `ctx.outputs`.
+    let ws = Ws::new(&[
+        (
+            "defs.bzl",
+            r##"
+def _impl(ctx):
+    out = ctx.outputs.out
+    ctx.actions.run_shell(
+        outputs = [out] + ctx.outputs.outs,
+        command = "echo " + ctx.attr.out.name + " " + ctx.attr.outs[0].name + " > " + out.path + " && touch " + ctx.outputs.outs[0].path,
+    )
+    return [DefaultInfo(files = depset([out]))]
+r = rule(
+    implementation = _impl,
+    attrs = {"out": attr.output(), "outs": attr.output_list()},
+)
+"##,
+        ),
+        (
+            "BUILD",
+            r#"
+load(":defs.bzl", "r")
+r(name = "t", out = "a.txt", outs = ["sub/b.txt"])
+"#,
+        ),
+    ]);
+    let cfg = BuildConfigurationKey::target("k8", "fastbuild");
+    let (r, cfg) = ws.resolver_with(cfg, AnalysisConfig::new());
+    let ct = r
+        .analyze(&Label::parse_canonical("//:t").unwrap(), &cfg)
+        .unwrap();
+    let (_, argv, _, _) = spawn_of(&ct, 0);
+    assert!(argv[2].starts_with("echo a.txt sub/b.txt > "), "{argv:?}");
+}
+
+#[test]
 fn external_bzl_helper_rule_resolves_toolchains_in_defining_repo() {
     let fs = Arc::new(InMemoryFileSystem::default());
     let main_root = PathFragment::create("/ws");
@@ -3946,6 +4467,69 @@ current_launcher_binary(name = "launcher")
             .path_string(),
         "external/bazel_tools/tools/launcher/launcher"
     );
+}
+
+#[test]
+fn string_label_attr_default_resolves_in_the_repo_that_created_the_attribute() {
+    // rules_go declares `attr.label(default = "//go/config:pure")` in its own `.bzl`; a rule that
+    // merges those attrs in another repository (gvisor's `nogo_objdump`) must still get
+    // `@dep//go/config:pure`, not a package of the main repository.
+    let fs = Arc::new(InMemoryFileSystem::default());
+    let main_root = PathFragment::create("/ws");
+    let dep_root = PathFragment::create("/dep");
+    for d in ["/ws", "/dep/go/config"] {
+        fs.create_directory_and_parents(&PathFragment::create(d))
+            .unwrap();
+    }
+    fs.write_file(&PathFragment::create("/dep/BUILD"), b"")
+        .unwrap();
+    fs.write_file(
+        &PathFragment::create("/dep/go/config/BUILD"),
+        b"package(default_visibility = ['//visibility:public'])\nfilegroup(name = 'pure')\n",
+    )
+    .unwrap();
+    fs.write_file(
+        &PathFragment::create("/dep/defs.bzl"),
+        br#"
+ATTRS = {
+    "_pure": attr.label(default = "//go/config:pure"),
+    "_pures": attr.label_list(default = ["//go/config:pure"]),
+}
+"#,
+    )
+    .unwrap();
+    fs.write_file(
+        &PathFragment::create("/ws/defs.bzl"),
+        br#"
+load("@dep//:defs.bzl", "ATTRS")
+
+def _impl(ctx):
+    for l in [ctx.attr._pure.label] + [t.label for t in ctx.attr._pures]:
+        if l.workspace_name != "dep" or l.package != "go/config":
+            fail("unexpected label " + str(l))
+    return []
+
+r = rule(implementation = _impl, attrs = dict(ATTRS))
+"#,
+    )
+    .unwrap();
+    fs.write_file(
+        &PathFragment::create("/ws/BUILD"),
+        b"load(':defs.bzl', 'r')\nr(name = 'x')\n",
+    )
+    .unwrap();
+    let mut repo_resolver = SimpleRepoResolver::new(main_root);
+    repo_resolver.external.insert("dep".into(), dep_root);
+    repo_resolver
+        .apparent
+        .insert("dep".into(), RepositoryName::create("dep").unwrap());
+    let lc = LoaderConfig::new(fs, Arc::new(repo_resolver));
+    let r = TargetResolver::new(PackageLoader::new(lc), AnalysisConfig::new());
+    r.analyze(
+        &Label::parse_canonical("//:x").unwrap(),
+        &BuildConfigurationKey::target("k8", "fastbuild"),
+    )
+    .unwrap();
 }
 
 #[test]
@@ -6530,7 +7114,10 @@ failure_test(name = "check_failure", target_under_test = ":wrap")
         panic!("expected analysis test script");
     };
     let script = String::from_utf8(content.render()).unwrap();
-    assert!(script.contains("exit 0"), "{script}");
+    assert!(
+        script.contains(if cfg!(windows) { "exit /b 0" } else { "exit 0" }),
+        "{script}"
+    );
 }
 
 #[test]
@@ -9551,7 +10138,10 @@ failure_test(name = "test_transitive_fail", target_under_test = ":depends_on_fai
             panic!("expected FileWrite script for {test_target}");
         };
         let script = String::from_utf8(content.render()).unwrap();
-        assert!(script.contains("exit 0"), "{test_target}:\n{script}");
+        assert!(
+            script.contains(if cfg!(windows) { "exit /b 0" } else { "exit 0" }),
+            "{test_target}:\n{script}"
+        );
     }
 
     // Without allow_analysis_failures, mandatory provider validation still rejects missing providers.
@@ -9560,652 +10150,6 @@ failure_test(name = "test_transitive_fail", target_under_test = ":depends_on_fai
         err.contains("does not have mandatory providers: 'MyInfo'"),
         "{err}"
     );
-}
-
-#[test]
-fn starlark_doc_extract_emits_binaryproto_and_textproto_and_extracts_symbols() {
-    let ws = Ws::new(&[
-        ("pkg/BUILD", r#"exports_files(["defs.bzl"])"#),
-        (
-            "pkg/defs.bzl",
-            r#""""Module summary docstring.
-
-    More module details.
-"""
-
-def _private_helper():
-    """Should not be exported."""
-    pass
-
-def greet(who, greeting = "hello", *args, loud = False, **kwargs):
-    """Greets someone.
-
-    Args:
-        who: The recipient name.
-        greeting: Greeting prefix.
-        loud: Whether to shout.
-        *args: Extra positional args.
-        **kwargs: Extra keyword args.
-
-    Returns:
-        The formatted greeting string.
-
-    Deprecated:
-        Use greet_v2 instead.
-    """
-    pass
-
-MyInfo = provider(
-    doc = "Carries build metadata.",
-    fields = {
-        "files": "Output files.",
-        "tag": "Optional tag.",
-    },
-)
-
-my_test = rule(
-    implementation = _private_helper,
-    doc = "Runs a custom test.",
-    test = True,
-    provides = [MyInfo],
-    attrs = {
-        "srcs": attr.label_list(doc = "Source files.", mandatory = True),
-        "mode": attr.string(doc = "Execution mode.", default = "fast", values = ["fast", "full"]),
-        "verbose": attr.bool(doc = "Enable verbose logging."),
-        "out": attr.output(doc = "Explicit output."),
-        "_tool": attr.label(default = "//pkg:defs.bzl"),
-    },
-)
-
-my_aspect = aspect(
-    implementation = _private_helper,
-    doc = "Collects metadata across deps.",
-    attr_aspects = ["deps", "srcs"],
-    attrs = {
-        "flag": attr.int(doc = "Numeric flag.", default = 7),
-    },
-)
-
-my_repo = repository_rule(
-    implementation = _private_helper,
-    doc = "Fetches an external archive.",
-    environ = ["MY_ENV_VAR"],
-    attrs = {
-        "url": attr.string(doc = "Download URL.", mandatory = True),
-    },
-)
-
-my_ext = module_extension(
-    implementation = _private_helper,
-    doc = "Configures toolchains.",
-    tag_classes = {
-        "install": tag_class(
-            doc = "Installs a version.",
-            attrs = {
-                "version": attr.string(doc = "Tool version.", mandatory = True),
-            },
-        ),
-    },
-)
-
-my_macro = macro(
-    implementation = _private_helper,
-    doc = "Wraps my_test.",
-    finalizer = True,
-    attrs = {
-        "extra": attr.string_list(doc = "Extra tags."),
-    },
-)
-
-#: Default timeout in seconds.
-DEFAULT_TIMEOUT = 30
-"#,
-        ),
-        (
-            "docs/BUILD",
-            r#"
-starlark_doc_extract(
-    name = "api.extract",
-    src = "//pkg:defs.bzl",
-)
-"#,
-        ),
-    ]);
-
-    let r = ws.resolver();
-    let cfg = BuildConfigurationKey::target("k8", "fastbuild");
-    let ct = r
-        .analyze(&Label::parse_canonical("//docs:api.extract").unwrap(), &cfg)
-        .unwrap();
-
-    // DefaultInfo.files contains only %{name}.binaryproto (matching StarlarkDocExtract.java).
-    assert_eq!(ct.default_info.files.len(), 1);
-    assert!(
-        ct.default_info.files[0]
-            .root_relative_path
-            .path_string()
-            .ends_with("docs/api.extract.binaryproto"),
-        "unexpected default output: {:?}",
-        ct.default_info.files[0].root_relative_path
-    );
-    assert_eq!(ct.output_groups.groups["binaryproto"].len(), 1);
-    assert_eq!(ct.output_groups.groups["textproto"].len(), 1);
-    assert!(ct.output_groups.groups["textproto"][0]
-        .root_relative_path
-        .path_string()
-        .ends_with("docs/api.extract.textproto"));
-
-    // Both implicit output file targets resolve cleanly through Target::OutputFile.
-    let bin_ct = r
-        .analyze(
-            &Label::parse_canonical("//docs:api.extract.binaryproto").unwrap(),
-            &cfg,
-        )
-        .unwrap();
-    assert_eq!(bin_ct.default_info.files.len(), 1);
-    let txt_ct = r
-        .analyze(
-            &Label::parse_canonical("//docs:api.extract.textproto").unwrap(),
-            &cfg,
-        )
-        .unwrap();
-    assert_eq!(txt_ct.default_info.files.len(), 1);
-
-    // Extract the binaryproto and textproto payloads from the registered FileWrite actions.
-    let bin_bytes = ct
-        .typed_actions
-        .iter()
-        .find_map(|a| {
-            if a.outputs
-                .iter()
-                .any(|o| o.root_relative_path.path_string().ends_with(".binaryproto"))
-            {
-                if let ActionKind::FileWrite {
-                    content: zel_analysis::FileContent::Bytes(b),
-                    ..
-                } = &a.kind
-                {
-                    return Some(b.clone());
-                }
-            }
-            None
-        })
-        .expect("missing binaryproto FileWrite action");
-
-    let txt_str = ct
-        .typed_actions
-        .iter()
-        .find_map(|a| {
-            if a.outputs
-                .iter()
-                .any(|o| o.root_relative_path.path_string().ends_with(".textproto"))
-            {
-                if let ActionKind::FileWrite {
-                    content: zel_analysis::FileContent::Literal(s),
-                    ..
-                } = &a.kind
-                {
-                    return Some(s.clone());
-                }
-            }
-            None
-        })
-        .expect("missing textproto FileWrite action");
-
-    let decoded = zel_proto::dynamic::Msg::decode("stardoc_output.ModuleInfo", &bin_bytes).unwrap();
-    assert_eq!(decoded.to_text(), txt_str);
-    assert_eq!(decoded.get_str("file"), "//pkg:defs.bzl");
-    assert_eq!(
-        decoded.get_str("module_docstring"),
-        "Module summary docstring.\n\nMore module details."
-    );
-
-    // Function check (private helper excluded; params ordered ordinary -> kw_only -> *args -> **kwargs).
-    let funcs = decoded.get_msgs("func_info");
-    assert_eq!(funcs.len(), 1);
-    assert_eq!(funcs[0].get_str("function_name"), "greet");
-    assert_eq!(funcs[0].get_str("doc_string"), "Greets someone.");
-    assert_eq!(
-        funcs[0].get_msg("return").unwrap().get_str("doc_string"),
-        "The formatted greeting string."
-    );
-    assert_eq!(
-        funcs[0]
-            .get_msg("deprecated")
-            .unwrap()
-            .get_str("doc_string"),
-        "Use greet_v2 instead."
-    );
-    let params = funcs[0].get_msgs("parameter");
-    let param_summary: Vec<(&str, &str, bool, String)> = params
-        .iter()
-        .map(|p| {
-            (
-                p.get_str("name"),
-                p.get_str("default_value"),
-                p.get_bool("mandatory"),
-                p.get_enum_name("role"),
-            )
-        })
-        .collect();
-    assert_eq!(
-        param_summary,
-        vec![
-            ("who", "", true, "PARAM_ROLE_ORDINARY".to_string()),
-            (
-                "greeting",
-                "\"hello\"",
-                false,
-                "PARAM_ROLE_ORDINARY".to_string()
-            ),
-            (
-                "loud",
-                "False",
-                false,
-                "PARAM_ROLE_KEYWORD_ONLY".to_string()
-            ),
-            ("args", "", false, "PARAM_ROLE_VARARGS".to_string()),
-            ("kwargs", "", false, "PARAM_ROLE_KWARGS".to_string()),
-        ]
-    );
-    assert_eq!(params[0].get_str("doc_string"), "The recipient name.");
-
-    // Rule check (private _tool excluded; implicit name attr first; test=true implies executable=true).
-    let rules = decoded.get_msgs("rule_info");
-    assert_eq!(rules.len(), 1);
-    assert_eq!(rules[0].get_str("rule_name"), "my_test");
-    assert_eq!(rules[0].get_str("doc_string"), "Runs a custom test.");
-    assert!(rules[0].get_bool("test"));
-    assert!(rules[0].get_bool("executable"));
-    let attrs = rules[0].get_msgs("attribute");
-    let attr_names: Vec<&str> = attrs.iter().map(|a| a.get_str("name")).collect();
-    assert_eq!(attr_names, vec!["name", "srcs", "mode", "verbose", "out"]);
-    assert_eq!(attrs[0].get_enum_name("type"), "NAME");
-    assert!(attrs[0].get_bool("natively_defined"));
-    assert_eq!(attrs[1].get_enum_name("type"), "LABEL_LIST");
-    assert!(attrs[1].get_bool("mandatory"));
-    assert_eq!(attrs[2].get_enum_name("type"), "STRING");
-    assert_eq!(attrs[2].get_str("default_value"), "\"fast\"");
-    assert_eq!(attrs[3].get_enum_name("type"), "BOOLEAN");
-    assert_eq!(attrs[3].get_str("default_value"), "False");
-    assert_eq!(attrs[4].get_enum_name("type"), "OUTPUT");
-    assert!(attrs[4].get_bool("nonconfigurable"));
-
-    // Provider check.
-    let provs = decoded.get_msgs("provider_info");
-    assert_eq!(provs.len(), 1);
-    assert_eq!(provs[0].get_str("provider_name"), "MyInfo");
-    assert_eq!(provs[0].get_str("doc_string"), "Carries build metadata.");
-    let pfields = provs[0].get_msgs("field_info");
-    assert_eq!(pfields.len(), 2);
-    assert_eq!(pfields[0].get_str("name"), "files");
-    assert_eq!(pfields[0].get_str("doc_string"), "Output files.");
-
-    // Aspect check.
-    let aspects = decoded.get_msgs("aspect_info");
-    assert_eq!(aspects.len(), 1);
-    assert_eq!(aspects[0].get_str("aspect_name"), "my_aspect");
-    assert_eq!(aspects[0].values("aspect_attribute").len(), 2);
-
-    // Repository rule, module extension, macro, and other-symbol doc comment checks.
-    let repo_rules = decoded.get_msgs("repository_rule_info");
-    assert_eq!(repo_rules.len(), 1);
-    assert_eq!(repo_rules[0].get_str("rule_name"), "my_repo");
-    assert_eq!(repo_rules[0].values("environ").len(), 1);
-
-    let exts = decoded.get_msgs("module_extension_info");
-    assert_eq!(exts.len(), 1);
-    assert_eq!(exts[0].get_str("extension_name"), "my_ext");
-    assert_eq!(exts[0].get_msgs("tag_class").len(), 1);
-    assert_eq!(
-        exts[0].get_msgs("tag_class")[0].get_str("tag_name"),
-        "install"
-    );
-
-    let macros = decoded.get_msgs("macro_info");
-    assert_eq!(macros.len(), 1);
-    assert_eq!(macros[0].get_str("macro_name"), "my_macro");
-    assert!(macros[0].get_bool("finalizer"));
-
-    let others = decoded.get_msgs("starlark_other_symbol_info");
-    assert_eq!(others.len(), 1);
-    assert_eq!(others[0].get_str("name"), "DEFAULT_TIMEOUT");
-    assert_eq!(others[0].get_str("doc"), "Default timeout in seconds.");
-    assert_eq!(others[0].get_str("type_name"), "int");
-}
-
-#[test]
-fn starlark_doc_extract_symbol_names_and_render_main_repo_name() {
-    let ws = Ws::new(&[
-        ("pkg/BUILD", r#"exports_files(["defs.bzl"])"#),
-        (
-            "pkg/defs.bzl",
-            r#""Public API"
-
-def alpha():
-    """Alpha doc."""
-    pass
-
-def beta():
-    """Beta doc."""
-    pass
-
-def _secret():
-    """Secret doc."""
-    pass
-"#,
-        ),
-        (
-            "docs/BUILD",
-            r#"
-starlark_doc_extract(
-    name = "filtered",
-    src = "//pkg:defs.bzl",
-    symbol_names = ["alpha", "_secret"],
-    render_main_repo_name = True,
-)
-"#,
-        ),
-    ]);
-
-    let mut repo_resolver = SimpleRepoResolver::new(ws.root.clone());
-    repo_resolver
-        .apparent
-        .insert("my_rules".to_string(), RepositoryName::main());
-    let lc = LoaderConfig::new(ws.fs, Arc::new(repo_resolver));
-    let r = TargetResolver::new(PackageLoader::new(lc), AnalysisConfig::new());
-    let cfg = BuildConfigurationKey::target("k8", "fastbuild");
-
-    let ct = r
-        .analyze(&Label::parse_canonical("//docs:filtered").unwrap(), &cfg)
-        .unwrap();
-    let bin_bytes = ct
-        .typed_actions
-        .iter()
-        .find_map(|a| match &a.kind {
-            ActionKind::FileWrite {
-                content: zel_analysis::FileContent::Bytes(b),
-                ..
-            } => Some(b.clone()),
-            _ => None,
-        })
-        .unwrap();
-
-    let decoded = zel_proto::dynamic::Msg::decode("stardoc_output.ModuleInfo", &bin_bytes).unwrap();
-    assert_eq!(decoded.get_str("file"), "@my_rules//pkg:defs.bzl");
-    let func_names: Vec<&str> = decoded
-        .get_msgs("func_info")
-        .iter()
-        .map(|f| f.get_str("function_name"))
-        .collect();
-    assert_eq!(func_names, vec!["_secret", "alpha"]);
-    assert_eq!(
-        decoded.get_msgs("func_info")[1]
-            .get_msg("origin_key")
-            .unwrap()
-            .get_str("file"),
-        "@my_rules//pkg:defs.bzl"
-    );
-}
-
-#[test]
-fn starlark_doc_extract_reexports_and_downstream_consumer() {
-    let ws = Ws::new(&[
-        ("pkg/BUILD", r#"exports_files(["defs.bzl", "impl.bzl"])"#),
-        (
-            "pkg/impl.bzl",
-            r#"
-def _impl(ctx):
-    pass
-
-impl_rule = rule(
-    implementation = _impl,
-    doc = "Rule defined in impl.bzl.",
-)
-
-def impl_fn(x):
-    """Function defined in impl.bzl."""
-    pass
-"#,
-        ),
-        (
-            "pkg/defs.bzl",
-            r#""Re-exports."
-load(":impl.bzl", _impl_fn = "impl_fn", _impl_rule = "impl_rule")
-
-public_rule = _impl_rule
-api = struct(fn = _impl_fn)
-"#,
-        ),
-        (
-            "docs/render.bzl",
-            r#"
-def _render_impl(ctx):
-    out = ctx.actions.declare_file(ctx.label.name + ".md")
-    ctx.actions.run_shell(
-        inputs = [ctx.file.src],
-        outputs = [out],
-        command = "cp $1 $2",
-        arguments = [ctx.file.src.path, out.path],
-    )
-    return [DefaultInfo(files = depset([out]))]
-
-render_docs = rule(
-    implementation = _render_impl,
-    attrs = {
-        "src": attr.label(allow_single_file = True, mandatory = True),
-    },
-)
-"#,
-        ),
-        (
-            "docs/BUILD",
-            r#"
-load(":render.bzl", "render_docs")
-
-starlark_doc_extract(
-    name = "rules.extract",
-    src = "//pkg:defs.bzl",
-)
-
-render_docs(
-    name = "rules",
-    src = ":rules.extract.binaryproto",
-)
-"#,
-        ),
-    ]);
-
-    let r = ws.resolver();
-    let cfg = BuildConfigurationKey::target("k8", "fastbuild");
-
-    // Downstream rule depending on `:rules.extract.binaryproto` succeeds in analysis!
-    let render_ct = r
-        .analyze(&Label::parse_canonical("//docs:rules").unwrap(), &cfg)
-        .unwrap();
-    assert_eq!(render_ct.default_info.files.len(), 1);
-    assert_eq!(render_ct.typed_actions.len(), 1);
-    assert!(render_ct.typed_actions[0].inputs.iter().any(|i| i
-        .root_relative_path
-        .path_string()
-        .ends_with("docs/rules.extract.binaryproto")));
-
-    // Re-exported rule and struct-nested function preserve their origin_key from impl.bzl.
-    let extract_ct = r
-        .analyze(
-            &Label::parse_canonical("//docs:rules.extract").unwrap(),
-            &cfg,
-        )
-        .unwrap();
-    let bin_bytes = extract_ct
-        .typed_actions
-        .iter()
-        .find_map(|a| match &a.kind {
-            ActionKind::FileWrite {
-                content: zel_analysis::FileContent::Bytes(b),
-                ..
-            } => Some(b.clone()),
-            _ => None,
-        })
-        .unwrap();
-    let decoded = zel_proto::dynamic::Msg::decode("stardoc_output.ModuleInfo", &bin_bytes).unwrap();
-    let rules = decoded.get_msgs("rule_info");
-    assert_eq!(rules.len(), 1);
-    assert_eq!(rules[0].get_str("rule_name"), "public_rule");
-    assert_eq!(
-        rules[0].get_msg("origin_key").unwrap().get_str("name"),
-        "impl_rule"
-    );
-    assert_eq!(
-        rules[0].get_msg("origin_key").unwrap().get_str("file"),
-        "//pkg:impl.bzl"
-    );
-
-    let funcs = decoded.get_msgs("func_info");
-    assert_eq!(funcs.len(), 1);
-    assert_eq!(funcs[0].get_str("function_name"), "api.fn");
-    assert_eq!(
-        funcs[0].get_msg("origin_key").unwrap().get_str("name"),
-        "impl_fn"
-    );
-    assert_eq!(
-        funcs[0].get_msg("origin_key").unwrap().get_str("file"),
-        "//pkg:impl.bzl"
-    );
-}
-
-#[test]
-fn starlark_doc_extract_generated_src_handled_gracefully() {
-    let ws = Ws::new(&[(
-        "docs/BUILD",
-        r#"
-genrule(
-    name = "gen_bzl",
-    outs = ["generated.bzl"],
-    cmd = "echo 'def f(): pass' > $@",
-)
-
-starlark_doc_extract(
-    name = "gen.extract",
-    src = ":generated.bzl",
-)
-"#,
-    )]);
-
-    let r = ws.resolver();
-    let cfg = BuildConfigurationKey::target("k8", "fastbuild");
-    let ct = r
-        .analyze(&Label::parse_canonical("//docs:gen.extract").unwrap(), &cfg)
-        .unwrap();
-    assert_eq!(ct.default_info.files.len(), 1);
-    assert_eq!(ct.typed_actions.len(), 2);
-    let bin_bytes = ct
-        .typed_actions
-        .iter()
-        .find_map(|a| match &a.kind {
-            ActionKind::FileWrite {
-                content: zel_analysis::FileContent::Bytes(b),
-                ..
-            } => Some(b.clone()),
-            _ => None,
-        })
-        .unwrap();
-    let decoded = zel_proto::dynamic::Msg::decode("stardoc_output.ModuleInfo", &bin_bytes).unwrap();
-    assert_eq!(decoded.get_str("file"), "//docs:generated.bzl");
-}
-
-#[test]
-fn starlark_doc_extract_dedupes_loaded_struct_symbols_reexported_doc_comments_and_unicode_indent() {
-    let ws = Ws::new(&[
-        (
-            "pkg/BUILD",
-            r#"
-exports_files(["impl.bzl", "api.bzl"])
-starlark_doc_extract(
-    name = "api.extract",
-    src = "api.bzl",
-    symbol_names = ["ns.a", "ns.b", "ns.UNRELATED", "ALIASED_CONST", "UNDOC_REEXPORT", "unicode_doc"],
-)
-"#,
-        ),
-        (
-            "pkg/impl.bzl",
-            r#"
-def _a():
-    """Function A."""
-    pass
-
-def _b():
-    """Function B."""
-    pass
-
-#: Top-level constant that must NOT bleed into struct field `ns.UNRELATED`.
-UNRELATED = 1
-
-#: Unrelated symbol in impl.bzl sharing the name of an external re-export.
-UNDOC_REEXPORT = 2
-
-UNDOC_ORIG = 3
-
-ns = struct(
-    a = _a,
-    b = _b,
-    UNRELATED = 99,
-)
-
-#: Original documented constant.
-ORIG_CONST = 42
-"#,
-        ),
-        (
-            "pkg/api.bzl",
-            "load(\"//pkg:impl.bzl\", \"ns\", ALIASED_CONST = \"ORIG_CONST\", UNDOC_REEXPORT = \"UNDOC_ORIG\")\n\ndef unicode_doc():\n    \"\"\"Header.\n\u{3000}Body line 1.\n    Body line 2.\n    \"\"\"\n    pass\n",
-        ),
-    ]);
-
-    let r = ws.resolver();
-    let cfg = BuildConfigurationKey::target("k8", "fastbuild");
-    let ct = r
-        .analyze(&Label::parse_canonical("//pkg:api.extract").unwrap(), &cfg)
-        .unwrap();
-    let bin_bytes = ct
-        .typed_actions
-        .iter()
-        .find_map(|a| match &a.kind {
-            ActionKind::FileWrite {
-                content: zel_analysis::FileContent::Bytes(b),
-                ..
-            } => Some(b.clone()),
-            _ => None,
-        })
-        .unwrap();
-    let decoded = zel_proto::dynamic::Msg::decode("stardoc_output.ModuleInfo", &bin_bytes).unwrap();
-
-    // Multiple dotted symbol_names under the same loaded struct (`ns.a`, `ns.b`) must not duplicate entries.
-    let func_names: Vec<&str> = decoded
-        .get_msgs("func_info")
-        .iter()
-        .map(|f| f.get_str("function_name"))
-        .collect();
-    assert_eq!(func_names, vec!["ns.a", "ns.b", "unicode_doc"]);
-
-    // Unicode whitespace indentation must not panic and should strip cleanly.
-    let unicode_fn = decoded
-        .get_msgs("func_info")
-        .into_iter()
-        .find(|f| f.get_str("function_name") == "unicode_doc")
-        .unwrap();
-    assert!(
-        unicode_fn.get_str("doc_string").contains("Body line 1."),
-        "doc_string={}",
-        unicode_fn.get_str("doc_string")
-    );
-
-    // Re-exported `#:` doc comment is found via origin name (`ORIG_CONST`) under export name (`ALIASED_CONST`).
-    let others = decoded.get_msgs("starlark_other_symbol_info");
-    assert_eq!(others.len(), 1);
-    assert_eq!(others[0].get_str("name"), "ALIASED_CONST");
-    assert_eq!(others[0].get_str("doc"), "Original documented constant.");
 }
 
 #[test]
@@ -10466,3 +10410,5 @@ use_tc = rule(implementation = _use, toolchains = ["//dbgtc:tt"])
         "ToolchainResolution: Target platform @@platforms//host:host: Selected execution platform @@platforms//host:host, type //dbgtc:tt -> toolchain //dbgtc:impl"
     );
 }
+
+mod doc_extract;

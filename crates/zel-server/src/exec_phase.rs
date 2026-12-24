@@ -68,6 +68,16 @@ pub(crate) fn opt_last(p: &ParsedCommandOptions, name: &str) -> Option<String> {
     opt_all(p, name).pop()
 }
 
+/// `--cache_computed_file_digests`: maximum number of cached file digests (default 50,000;
+/// zero or negative disables the cache).
+fn computed_digest_cache_size(p: &ParsedCommandOptions) -> usize {
+    opt_last(p, "cache_computed_file_digests")
+        .and_then(|v| zel_options::converters::convert_long(&v).ok())
+        .map_or(zel_exec::DEFAULT_COMPUTED_DIGEST_CACHE_CAPACITY, |n| {
+            n.max(0) as usize
+        })
+}
+
 /// `--experimental_cpu_load_scheduling_window_size` (default 5s).
 fn cpu_load_window_size(p: &ParsedCommandOptions) -> std::time::Duration {
     opt_last(p, "experimental_cpu_load_scheduling_window_size")
@@ -1439,7 +1449,54 @@ pub(crate) struct PreparedExecution {
     fatal: Option<i32>,
     pub(crate) opts: ExecOptions,
     pub(crate) fs: Arc<dyn FileSystem>,
-    requested_remote_outputs: Vec<String>,
+    pub(crate) requested_remote_outputs: Vec<String>,
+}
+
+/// The runfiles artifacts that building `ct` as a top-level target requires: those of executable
+/// roots only (see `analysis_phase::top_level_builds_runfiles`).
+fn top_level_runfile_artifacts(
+    ct: &ConfiguredTarget,
+) -> impl Iterator<Item = &zel_analysis::Artifact> {
+    let built = crate::analysis_phase::top_level_builds_runfiles(ct);
+    ct.default_info
+        .default_runfiles
+        .iter()
+        .chain(ct.default_info.data_runfiles.iter())
+        .filter(move |_| built)
+}
+
+/// The outputs `--remote_download_toplevel` must materialize: the files, executables and
+/// runfiles of every top-level target, plus its output groups.
+pub(crate) fn requested_remote_outputs(
+    runtime: Option<&ExecRuntime>,
+    targets: &[ConfiguredTarget],
+    top_level: &HashSet<String>,
+) -> Vec<String> {
+    let mut requested = Vec::new();
+    if runtime
+        .and_then(|rt| rt.remote.as_ref())
+        .is_some_and(|remote| remote.opts.download_mode == DownloadMode::TopLevel)
+    {
+        for ct in targets
+            .iter()
+            .filter(|ct| top_level.contains(&ct.label.canonical_form()))
+        {
+            requested.extend(
+                ct.default_info
+                    .files
+                    .iter()
+                    .chain(ct.default_info.executable.iter())
+                    .chain(ct.default_info.default_runfiles.iter())
+                    .chain(ct.default_info.data_runfiles.iter())
+                    .chain(ct.output_groups.groups.values().flatten())
+                    .filter(|a| !a.is_source)
+                    .map(|a| a.exec_path.path_string().to_string()),
+            );
+        }
+        requested.sort();
+        requested.dedup();
+    }
+    requested
 }
 
 /// Sets up execution. `Err` is the finished outcome of a build that runs no actions (`--nobuild`,
@@ -1644,9 +1701,11 @@ pub(crate) fn prepare_execution(
         .and_then(|v| v.parse().ok())
         .unwrap_or(20),
         experimental_precise_rewinding: opt_bool(parsed, "experimental_precise_rewinding", false),
-        cache_computed_file_digests: opt_last(parsed, "cache_computed_file_digests")
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(50000),
+        cache_computed_file_digests: {
+            let n = computed_digest_cache_size(parsed);
+            zel_exec::set_computed_digest_cache_capacity(n);
+            n
+        },
         experimental_cpu_load_scheduling: opt_bool(
             parsed,
             "experimental_cpu_load_scheduling",
@@ -1687,6 +1746,9 @@ pub(crate) fn prepare_execution(
         output_paths_mode: output_paths_mode(parsed),
         tool_runfiles: Default::default(),
         action_execution_salt: action_execution_salt(parsed),
+        output_metadata: Some(Arc::new(
+            zel_exec::artifact_metadata::ArtifactMetadataStore::new(),
+        )),
         file_cache: Some(Arc::new(
             zel_exec::file_cache::SingleBuildFileCache::new_owned(
                 execroot.clone(),
@@ -1695,11 +1757,7 @@ pub(crate) fn prepare_execution(
                 Arc::new(zel_vfs::LocalFileSystem::default()),
                 server_digest_function(),
             )
-            .with_computed_digest_cache(
-                opt_last(parsed, "cache_computed_file_digests")
-                    .and_then(|v| v.parse().ok())
-                    .unwrap_or(50000),
-            ),
+            .with_computed_digest_cache(computed_digest_cache_size(parsed)),
         )),
     };
     register_execution_targets(&opts, parsed, targets);
@@ -1712,31 +1770,7 @@ pub(crate) fn prepare_execution(
     {
         fs = Arc::new(remote.action_filesystem(execroot.clone(), base_fs.clone()));
     }
-    let mut requested_remote_outputs = Vec::new();
-    if runtime
-        .as_ref()
-        .and_then(|rt| rt.remote.as_ref())
-        .is_some_and(|remote| remote.opts.download_mode == DownloadMode::TopLevel)
-    {
-        for ct in targets
-            .iter()
-            .filter(|ct| top_level.contains(&ct.label.canonical_form()))
-        {
-            requested_remote_outputs.extend(
-                ct.default_info
-                    .files
-                    .iter()
-                    .chain(ct.default_info.executable.iter())
-                    .chain(ct.default_info.default_runfiles.iter())
-                    .chain(ct.default_info.data_runfiles.iter())
-                    .chain(ct.output_groups.groups.values().flatten())
-                    .filter(|a| !a.is_source)
-                    .map(|a| a.exec_path.path_string().to_string()),
-            );
-        }
-        requested_remote_outputs.sort();
-        requested_remote_outputs.dedup();
-    }
+    let requested_remote_outputs = requested_remote_outputs(runtime.as_deref(), targets, top_level);
     Ok(PreparedExecution {
         started,
         runtime,
@@ -2023,8 +2057,7 @@ pub(crate) fn finish_execution(
                 .default_info
                 .files
                 .iter()
-                .chain(ct.default_info.default_runfiles.iter())
-                .chain(ct.default_info.data_runfiles.iter())
+                .chain(top_level_runfile_artifacts(ct))
                 .all(|o| sched.output_ok(o.exec_path.path_string()).unwrap_or(true));
         if ok {
             let mut missing_sources = Vec::new();
@@ -2032,8 +2065,7 @@ pub(crate) fn finish_execution(
                 .default_info
                 .files
                 .iter()
-                .chain(ct.default_info.default_runfiles.iter())
-                .chain(ct.default_info.data_runfiles.iter())
+                .chain(top_level_runfile_artifacts(ct))
                 .chain(
                     ct.runfiles_support
                         .iter()
@@ -3221,7 +3253,7 @@ fn display_label(label: &str, mapping: &zel_cmdline::RepositoryMapping) -> Strin
 /// A derived artifact at an arbitrary exec path (the `_coverage` tree is not under a configuration
 /// output directory).
 fn coverage_artifact(exec_path: &str, owner: &zel_cmdline::Label) -> Artifact {
-    Artifact {
+    Artifact::from(zel_analysis::ArtifactData {
         is_source: false,
         is_tree_artifact: false,
         root: zel_analysis::ArtifactRoot::Bin,
@@ -3232,7 +3264,7 @@ fn coverage_artifact(exec_path: &str, owner: &zel_cmdline::Label) -> Artifact {
             PathFragment::create(exec_path),
         ),
         owner_label: owner.clone(),
-    }
+    })
 }
 
 /// Exec path of a test's `InstrumentedFileManifestAction` output
@@ -3300,6 +3332,9 @@ fn run_coverage_actions(
         tool_runfiles: tool_runfiles.into(),
         action_execution_salt: action_execution_salt(parsed),
         output_paths_mode: output_paths_mode(parsed),
+        output_metadata: Some(Arc::new(
+            zel_exec::artifact_metadata::ArtifactMetadataStore::new(),
+        )),
         file_cache: Some(Arc::new(
             zel_exec::file_cache::SingleBuildFileCache::new_owned(
                 input.execroot.clone(),
@@ -3454,6 +3489,20 @@ fn target_runs_per_test(label: &str, parsed: &ParsedCommandOptions) -> u32 {
     resolved
 }
 
+/// Writes a prebuilt tool of the embedded `@bazel_tools` repository (e.g. `tools/test/tw.exe`) to
+/// `dest` unless it already has the right contents.
+fn install_embedded_test_tool(dest: &std::path::Path, embedded: &str) -> std::io::Result<()> {
+    let bytes = zel_bazel_tools::read(embedded)
+        .ok_or_else(|| std::io::Error::other(format!("{embedded} is not embedded")))?;
+    if std::fs::read(dest).is_ok_and(|c| c == bytes) {
+        return Ok(());
+    }
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(dest, bytes)
+}
+
 /// Runs the tests, prints live test output to `live_out` and the summary to `summary_out`.
 pub(crate) fn run_tests(
     input: &TestPhaseInput,
@@ -3463,11 +3512,23 @@ pub(crate) fn run_tests(
 ) -> TestPhaseOutput {
     let parsed = input.parsed;
     let is_streamed = parsed.test_output == "streamed";
-    let setup = PathBuf::from(input.output_base.path_string())
-        .join("install/embedded_tools/tools/test/test-setup.sh");
-    let _ = install_test_setup(&setup);
-    let xml_generator = setup.with_file_name("generate-xml.sh");
-    let _ = zel_exec::test_runner::install_xml_generator(&xml_generator);
+    let test_tools_dir =
+        PathBuf::from(input.output_base.path_string()).join("install/embedded_tools/tools/test");
+    // `TestActionBuilder`: tests executed on Windows run through the native test wrapper
+    // (`tw.exe`) and XML writer (`xml.exe`) instead of `test-setup.sh` / `generate-xml.sh`.
+    let (setup, xml_generator) = if cfg!(windows) {
+        let setup = test_tools_dir.join("tw.exe");
+        let xml_generator = test_tools_dir.join("xml.exe");
+        let _ = install_embedded_test_tool(&setup, "tools/test/tw.exe");
+        let _ = install_embedded_test_tool(&xml_generator, "tools/test/xml.exe");
+        (setup, xml_generator)
+    } else {
+        let setup = test_tools_dir.join("test-setup.sh");
+        let _ = install_test_setup(&setup);
+        let xml_generator = test_tools_dir.join("generate-xml.sh");
+        let _ = zel_exec::test_runner::install_xml_generator(&xml_generator);
+        (setup, xml_generator)
+    };
     // Coverage mode: Bazel's collect_coverage.sh (verbatim) and the LCOV merger, overridden by flags if set.
     let coverage_tools = if input.coverage {
         let custom_support = opt_last(parsed, "coverage_support").and_then(|s| {
@@ -3624,6 +3685,8 @@ pub(crate) fn run_tests(
     struct Job {
         label: String,
         config_checksum: String,
+        rule_class: String,
+        execution_platform: Option<String>,
         spec: TestSpec,
         key: String,
         no_cache: bool,
@@ -3995,6 +4058,12 @@ pub(crate) fn run_tests(
                 }
             }
         }
+        // `TestRunnerAction.getExecProperties`: the target's and platform's `exec_properties` for
+        // the `test` exec group reach the test spawn's platform.
+        for (k, v) in &ct.test_exec_properties {
+            info.entry(format!("exec-property:{k}"))
+                .or_insert_with(|| v.clone());
+        }
         let test_strat = opt_last(parsed, "test_strategy");
         let is_exclusive_tag = attrs.tags.iter().any(|t| t == "exclusive");
         let is_exclusive_if_local = attrs.tags.iter().any(|t| t == "exclusive-if-local");
@@ -4062,6 +4131,8 @@ pub(crate) fn run_tests(
         };
         jobs.push(Job {
             config_checksum: ct.configuration.checksum(),
+            rule_class: ct.actual_rule_class_name().to_string(),
+            execution_platform: ct.test_execution_platform.clone(),
             inputs,
             info,
             resources,
@@ -4621,6 +4692,8 @@ pub(crate) fn run_tests(
                     resources: j.resources.clone(),
                     announce_subcommands: parsed.subcommands,
                     config_checksum: j.config_checksum.clone(),
+                    rule_class: j.rule_class.clone(),
+                    execution_platform: j.execution_platform.clone(),
                     cache_results,
                     exclusive: j.exclusive,
                     xml_generator: Some(xml_generator.clone()),
@@ -5266,7 +5339,7 @@ pub(crate) fn run_tests(
     // FAILED TO BUILD (NO STATUS without `--keep_going`) in the console summary only; the BEP
     // events keep the real status.
     let bep_results = results.clone();
-    for (label, status, result) in results.iter_mut() {
+    for (label, status, result) in &mut results {
         if input.validation_failed.contains(label) && *status != TestStatus::NoStatus {
             *status = if !parsed.keep_going {
                 TestStatus::NoStatus
@@ -6501,7 +6574,7 @@ pub(crate) fn collect_test_attempt_outputs(
                     dirs_to_visit.push_back(child);
                 } else if md.is_file() {
                     if let Ok(rel) = child.strip_prefix(&outputs_dir) {
-                        let rel_s = rel.to_string_lossy().replace('\\', "/");
+                        let rel_s = zel_vfs::path_encoding::slash_separated(rel);
                         outputs.push((format!("test.outputs/{rel_s}"), uri(&child)));
                     }
                 }
@@ -6588,10 +6661,7 @@ mod test_bep_outputs_tests {
         std::fs::write(dir.join("test.infrastructure_failure"), b"").unwrap();
 
         let rel_uri = |p: &std::path::Path| {
-            p.strip_prefix(&dir)
-                .unwrap()
-                .to_string_lossy()
-                .replace('\\', "/")
+            zel_vfs::path_encoding::slash_separated(p.strip_prefix(&dir).unwrap())
         };
 
         // 1. `--nozip_undeclared_test_outputs` (Bazel default): `test.outputs/<rel>` with slashes,

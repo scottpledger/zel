@@ -606,6 +606,7 @@ fn convert_rule_attrs(
     wrap: &dyn Fn(String) -> String,
     hook: Option<&AspectHook>,
 ) -> Result<AttrBundle, String> {
+    let _timing = zel_util::phase_timing::span("convert_rule_attrs");
     let mut attr_fields: BTreeMap<String, Value> = BTreeMap::new();
     let mut file_fields: BTreeMap<String, Value> = BTreeMap::new();
     let mut files_fields: BTreeMap<String, Value> = BTreeMap::new();
@@ -638,7 +639,8 @@ fn convert_rule_attrs(
     });
     for name in attr_order {
         let attr = &attrs[name];
-        if HIDDEN_ATTRS.contains(&name.as_str()) {
+        // Aspects (the `hook` callers) see `aspect_hints` in `ctx.rule.attr`; rules do not.
+        if HIDDEN_ATTRS.contains(&name.as_str()) && !(name == "aspect_hints" && hook.is_some()) {
             continue;
         }
         let explicit = if name == "name" {
@@ -738,6 +740,9 @@ fn convert_rule_attrs(
             && name != "exec_group_compatible_with"
             && is_valid_starlark_ident(&skyname)
             && !attr_fields.contains_key(&skyname);
+        // Output attributes are `Label`s in `ctx.attr` (`StarlarkAttributesCollection` converts
+        // only dependency attributes); `ctx.outputs` has the Files.
+        let mut attr_override: Option<Value> = None;
         match attr.ty {
             AttrType::Label | AttrType::LabelList | AttrType::LabelKeyedStringDict | AttrType::StringKeyedLabelDict | AttrType::LabelListDict => {
                 let files = files_of_deps(&conv.deps);
@@ -802,6 +807,13 @@ fn convert_rule_attrs(
                 if expose_starlark {
                     outputs_fields.insert(skyname.clone(), conv.value.clone());
                 }
+                attr_override = match &av {
+                    AttrValue::Output(Some(l)) => Some(Value::Label(l.clone())),
+                    AttrValue::OutputList(ls) => {
+                        Some(mk_list(ls.iter().map(|l| Value::Label(l.clone())).collect()))
+                    }
+                    _ => None,
+                };
                 for v in sequence(&conv.value).unwrap_or_else(|| vec![conv.value.clone()]) {
                     if let Some(a) = artifact_of(&v) {
                         predeclared.push(a);
@@ -814,7 +826,7 @@ fn convert_rule_attrs(
             if let Some(sv) = &conv.split {
                 split_fields.insert(skyname.clone(), sv.clone());
             }
-            attr_fields.insert(skyname, conv.value);
+            attr_fields.insert(skyname, attr_override.unwrap_or(conv.value));
         }
     }
     Ok(AttrBundle { attr_fields, file_fields, files_fields, exe_fields, outputs_fields, deps_by_attr, predeclared, split_fields, attr_errors })
@@ -1220,7 +1232,12 @@ pub fn analyze_starlark_rule(
         Some(Artifact::derived_in_root_with_layout(
             &cfg.mnemonic(),
             out_root,
-            pkg_dir.get_relative_str(label.name()),
+            // `createOutputArtifactScriptForAnalysisTest`: `.cmd` on a Windows execution platform.
+            pkg_dir.get_relative_str(&if is_analysis_test && cfg!(windows) {
+                format!("{}.cmd", label.name())
+            } else {
+                label.name().to_string()
+            }),
             label.clone(),
             inputs.sibling_repository_layout,
         ))
@@ -1262,6 +1279,12 @@ pub fn analyze_starlark_rule(
         executable_struct: Value::Struct(Arc::new(StructValue::new(exe_fields))),
         outputs_struct: Value::Struct(Arc::new(StructValue::new(outputs_fields))),
         predeclared,
+        label_list_attrs: rc
+            .attrs
+            .iter()
+            .filter(|(_, a)| matches!(a.ty, AttrType::LabelList))
+            .map(|(n, _)| n.clone())
+            .collect(),
         default_executable,
         default_executable_accessed: Mutex::new(false),
         actions: Mutex::new(Vec::new()),
@@ -1328,6 +1351,11 @@ pub fn analyze_starlark_rule(
         .map(|loader| loader.config().incompatible_enable_deprecated_label_apis)
         .unwrap_or(true);
     ectx.semantics.incompatible_enable_deprecated_label_apis = deprecated_label_apis;
+    let print_test_marker = st.inputs.resolver.package_loader()
+        .map(|loader| loader.config().semantics.print_test_marker)
+        .unwrap_or(false);
+    ectx.semantics.print_test_marker = print_test_marker;
+    ectx.thread.semantics.print_test_marker = print_test_marker;
     ectx.thread.semantics.incompatible_enable_deprecated_label_apis = deprecated_label_apis;
     let stop_build_file_path = st
         .cfg
@@ -1341,8 +1369,10 @@ pub fn analyze_starlark_rule(
     let st2 = st.clone();
     ectx.host = Some(Arc::new(move |c, n, p, k| dispatch(&st2, c, n, p, k)));
     crate::debug_lines::install_print_handler(&mut ectx);
-    let ret = ectx
-        .call_value(spec.implementation.clone(), vec![Value::Host("ctx".into(), st.ctx_id.clone())], BTreeMap::new());
+    let ret = {
+        let _timing = zel_util::phase_timing::span("starlark_rule_impl");
+        ectx.call_value(spec.implementation.clone(), vec![Value::Host("ctx".into(), st.ctx_id.clone())], BTreeMap::new())
+    };
     // `StarlarkRuleContext.close()`: an extended rule's implementation must call `ctx.super()`.
     if ret.is_ok()
         && !is_analysis_test
@@ -1567,10 +1597,8 @@ fn finish_target(
             }
         };
         let exe = st.default_executable.clone().ok_or("analysis test rules must be executable")?;
-        // Bazel writes a `.bat` script for a Windows execution platform and runs it through its
-        // native test wrapper. Zel runs every test through `test-setup.sh` under bash and does
-        // not suffix the executable, so the `sh` form is the one that runs on all hosts.
-        let script = analysis_test_script(&message, success, false);
+        // A `.cmd` script for a Windows execution platform (run through `tw.exe`), `sh` elsewhere.
+        let script = analysis_test_script(&message, success, cfg!(windows));
         let mut a = Action::new(
             label.clone(),
             "FileWrite",
@@ -2015,6 +2043,15 @@ fn finish_target(
     ct.testonly = rule.testonly;
     ct.is_test = rc.is_test;
     ct.test_exec_group = test_exec_group;
+    if rc.is_test {
+        let platform = test_execution_platform
+            .clone()
+            .or_else(|| st.inputs.exec_platform.clone());
+        ct.test_exec_properties = st
+            .inputs
+            .resolver
+            .execution_properties(rule, cfg, platform.as_deref(), ct.test_exec_group.as_deref().or(Some("test")))?;
+    }
     ct.test_execution_platform = test_execution_platform;
     ct.required_defines = st.required_defines.lock().unwrap().clone();
     ct.warnings = rule_warnings;

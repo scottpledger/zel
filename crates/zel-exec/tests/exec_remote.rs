@@ -215,7 +215,7 @@ fn rewinds_evicted_remote_executable_symlink_target() {
     };
     let symlink = ActionAnalysisMetadata::SymlinkAction {
         owner,
-        input_path: target.exec_path.into_fragment(),
+        input_path: target.exec_path.clone().into_fragment(),
         output: link.clone(),
         is_executable: true,
         progress_message: None,
@@ -708,6 +708,8 @@ fn coverage_artifacts_are_materialized_in_minimal_download_mode() {
         cache_results: false,
         exclusive: false,
         xml_generator: None,
+        rule_class: String::new(),
+        execution_platform: None,
         streamed_out: None,
     };
 

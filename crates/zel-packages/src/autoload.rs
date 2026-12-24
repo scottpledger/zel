@@ -20,6 +20,27 @@
 use std::collections::{BTreeSet, HashSet};
 use zel_cmdline::RepositoryName;
 
+/// Invalid `--incompatible_autoload_externally` configuration; `Display` matches Bazel's text.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum AutoloadError {
+    #[error("Duplicated symbol '{0}' in --incompatible_autoload_externally")]
+    DuplicatedSymbol(String),
+    #[error("Undefined symbol in --incompatible_autoload_externally: {0}")]
+    UndefinedSymbol(String),
+    #[error(
+        "Symbol in 'ProtoInfo' can't be removed, because it's still used by: 'proto_common_do_not_use'"
+    )]
+    ProtoInfoStillUsed,
+    #[error("Symbol '{symbol}' can't be removed, because it's still used by: {used_by}")]
+    StillUsed { symbol: String, used_by: String },
+}
+
+impl From<AutoloadError> for String {
+    fn from(e: AutoloadError) -> String {
+        e.to_string()
+    }
+}
+
 /// Predeclared `.bzl` symbols removed in Bazel 9.3.2 that emit a guarded removal diagnostic
 /// (`BaseRuleClasses.createEmptySymbol`, registered in `CcRules.init`).
 pub const REMOVED_BZL_SYMBOLS: &[(&str, &str)] = &[
@@ -442,7 +463,7 @@ impl AutoloadSymbols {
         entries: &[String],
         repos_without_autoloads: &[String],
         disable_in_main_repo: bool,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, AutoloadError> {
         let non_empty: Vec<&str> = entries
             .iter()
             .map(String::as_str)
@@ -489,14 +510,10 @@ impl AutoloadSymbols {
                 .or_else(|| item.strip_prefix('-'))
                 .unwrap_or(item.as_str());
             if !seen.insert(sym.to_string()) {
-                return Err(format!(
-                    "Duplicated symbol '{sym}' in --incompatible_autoload_externally"
-                ));
+                return Err(AutoloadError::DuplicatedSymbol(sym.to_string()));
             }
             if lookup(sym).is_none() {
-                return Err(format!(
-                    "Undefined symbol in --incompatible_autoload_externally: {sym}"
-                ));
+                return Err(AutoloadError::UndefinedSymbol(sym.to_string()));
             }
         }
 
@@ -549,7 +566,7 @@ impl AutoloadSymbols {
     pub fn validate_rdeps(
         &self,
         remaining_without_autoloads: &BTreeSet<String>,
-    ) -> Result<(), String> {
+    ) -> Result<(), AutoloadError> {
         if !self.enabled || self.partially_removed_symbols.is_empty() {
             return Ok(());
         }
@@ -562,10 +579,7 @@ impl AutoloadSymbols {
                 .iter()
                 .any(|s| s == "proto_common_do_not_use")
         {
-            return Err(
-                "Symbol in 'ProtoInfo' can't be removed, because it's still used by: 'proto_common_do_not_use'"
-                    .to_string(),
-            );
+            return Err(AutoloadError::ProtoInfoStillUsed);
         }
         for sym in &self.partially_removed_symbols {
             if let Some(redirect) = lookup(sym) {
@@ -576,10 +590,10 @@ impl AutoloadSymbols {
                     .filter(|rdep| remaining_without_autoloads.contains(*rdep))
                     .collect();
                 if !still_used.is_empty() {
-                    return Err(format!(
-                        "Symbol '{sym}' can't be removed, because it's still used by: {}",
-                        still_used.join(", ")
-                    ));
+                    return Err(AutoloadError::StillUsed {
+                        symbol: sym.clone(),
+                        used_by: still_used.join(", "),
+                    });
                 }
             }
         }
@@ -665,15 +679,31 @@ mod tests {
     }
 
     #[test]
+    fn rdeps_error_messages_are_unchanged() {
+        assert_eq!(
+            AutoloadError::ProtoInfoStillUsed.to_string(),
+            "Symbol in 'ProtoInfo' can't be removed, because it's still used by: 'proto_common_do_not_use'"
+        );
+        assert_eq!(
+            AutoloadError::StillUsed {
+                symbol: "CcInfo".into(),
+                used_by: "a, b".into()
+            }
+            .to_string(),
+            "Symbol 'CcInfo' can't be removed, because it's still used by: a, b"
+        );
+    }
+
+    #[test]
     fn rejects_duplicate_and_undefined_symbols() {
         let dup = AutoloadSymbols::parse(&["+cc_library".into(), "-cc_library".into()], &[], true);
         assert_eq!(
-            dup.unwrap_err(),
+            dup.unwrap_err().to_string(),
             "Duplicated symbol 'cc_library' in --incompatible_autoload_externally"
         );
         let undef = AutoloadSymbols::parse(&["+ProtozzzInfo".into()], &[], true);
         assert_eq!(
-            undef.unwrap_err(),
+            undef.unwrap_err().to_string(),
             "Undefined symbol in --incompatible_autoload_externally: ProtozzzInfo"
         );
     }

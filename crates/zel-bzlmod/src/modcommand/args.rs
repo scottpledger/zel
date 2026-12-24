@@ -493,7 +493,7 @@ mod tests {
         );
         assert_eq!(
             str::parse::<ModuleArg>("@@").unwrap(),
-            ModuleArg::CanonicalRepoName("".into())
+            ModuleArg::CanonicalRepoName(String::new())
         );
         let k = ModuleKey::new("foo", Version::parse("1.2").unwrap());
         assert_eq!(
