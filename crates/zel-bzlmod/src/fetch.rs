@@ -1092,21 +1092,33 @@ impl Rt {
                 return Ok(());
             }
             if !shared_fresh {
-                // Build the tree beside the install base entry and swap it in, so a server that
-                // is already reading `@bazel_tools` never sees a half-written tree and files of
-                // another version don't linger.
+                // The install base is keyed by the server build, so the tree normally appears
+                // once: build it beside the install base entry under a unique name and rename it
+                // in, so a reader never sees a half-written tree and the loser of a race simply
+                // discards its copy. A tree left by an interrupted or older write is rewritten in
+                // place instead of being deleted under active readers.
                 let _ = std::fs::remove_file(&shared_marker);
-                let tmp = ib.join(format!("embedded_tools.tmp-{}", std::process::id()));
-                let _ = remove_any(&tmp);
-                write_bazel_tools_dir(&tmp)?;
-                let _ = remove_any(&shared);
-                if let Err(e) = std::fs::rename(&tmp, &shared) {
-                    let _ = remove_any(&tmp);
-                    if !shared.join("MODULE.bazel").exists() {
-                        return Err(e.to_string());
+                if shared.exists() {
+                    write_bazel_tools_dir(&shared)?;
+                } else {
+                    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                    let nanos = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |d| d.as_nanos());
+                    let tmp = ib.join(format!(
+                        "embedded_tools.tmp-{}-{nanos}-{}",
+                        std::process::id(),
+                        SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                    ));
+                    write_bazel_tools_dir(&tmp)?;
+                    if std::fs::rename(&tmp, &shared).is_err() {
+                        let _ = remove_any(&tmp);
+                        if !shared.join("MODULE.bazel").exists() {
+                            write_bazel_tools_dir(&shared)?;
+                        }
                     }
                 }
-                let _ = std::fs::write(&shared_marker, format!("{digest}\n"));
+                std::fs::write(&shared_marker, format!("{digest}\n")).map_err(|e| e.to_string())?;
             }
             let _ = remove_any(dir);
             let _ = std::fs::remove_file(&marker);
