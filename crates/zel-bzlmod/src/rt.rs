@@ -881,9 +881,9 @@ impl Rt {
             // changed (and cleared the cache) while the mapping was being computed.
             let mut st = self.state.lock().unwrap();
             let stable = static_owner
-                || ext_id.as_ref().is_some_and(|id| {
-                    st.ext_results.contains_key(id) && !st.evaluating_exts.contains(id)
-                });
+                || ext_id
+                    .as_ref()
+                    .is_some_and(|id| st.ext_results.contains_key(id));
             if stable && st.mapping_epoch == epoch {
                 st.mapping_cache
                     .insert(canonical.to_string(), mapping.clone());
