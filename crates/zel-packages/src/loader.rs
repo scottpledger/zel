@@ -2322,7 +2322,7 @@ impl PackageLoader {
             return true;
         }
         matches!(
-            self.cfg.lookup.lookup(l.package_identifier()),
+            self.cfg.lookup.lookup_memoized(l.package_identifier()),
             PackageLookup::Found { .. }
         ) && self.cfg.lookup.label_crossing_subpackage_error(l).is_none()
     }
@@ -2357,7 +2357,7 @@ impl PackageLoader {
             message,
             observed_files: Vec::new(),
         };
-        let lookup = self.cfg.lookup.lookup(pkg);
+        let lookup = self.cfg.lookup.lookup_memoized(pkg);
         let root = match &lookup {
             PackageLookup::Found { build_file } => build_file
                 .parent_directory()

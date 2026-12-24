@@ -431,7 +431,10 @@ pub struct PackageLookupConfig {
 pub struct SubpackageMemo {
     roots: Vec<PathFragment>,
     deleted: BTreeSet<PackageIdentifier>,
-    entries: std::collections::HashMap<PackageIdentifier, (bool, Option<zel_vfs::Observations>)>,
+    entries: std::collections::HashMap<
+        PackageIdentifier,
+        (PackageLookup, Option<zel_vfs::Observations>),
+    >,
 }
 
 impl PackageLookupConfig {
@@ -647,9 +650,12 @@ impl PackageLookupConfig {
         Some(message)
     }
 
-    /// Whether `id` is a package, for the subpackage-crossing check; memoized per loader config.
-    /// Only stable answers (`Found`, `NoBuildFile`) are remembered, never errors.
-    fn probe_directory_is_package(&self, id: &PackageIdentifier) -> bool {
+    /// [`lookup`](Self::lookup) memoized per loader config, for callers that look the same package
+    /// up many times (every `.bzl` load checks its package, subpackage probes, ...). Only stable
+    /// answers (`Found`, `NoBuildFile`) are remembered, never errors. A hit replays the reads the
+    /// real lookup made into a dependency-recording file system, so the package being loaded still
+    /// depends on those `BUILD` files.
+    pub fn lookup_memoized(&self, id: &PackageIdentifier) -> PackageLookup {
         {
             let mut memo = self.subpackage_memo.lock().unwrap();
             if memo.roots != self.package_roots || memo.deleted != self.deleted_packages {
@@ -657,18 +663,17 @@ impl PackageLookupConfig {
                 memo.deleted = self.deleted_packages.clone();
                 memo.entries.clear();
             }
-            if let Some((is_package, observed)) = memo.entries.get(id) {
+            if let Some((result, observed)) = memo.entries.get(id) {
                 if let Some(observed) = observed {
                     self.fs.replay_observations(observed);
                 }
-                return *is_package;
+                return result.clone();
             }
         }
         // Computed outside the lock: lookup does file system work.
         self.fs.begin_observation_capture();
         let result = self.lookup(id);
         let observed = self.fs.end_observation_capture();
-        let is_package = matches!(result, PackageLookup::Found { .. });
         let stable = matches!(
             result,
             PackageLookup::Found { .. } | PackageLookup::NoBuildFile
@@ -678,10 +683,15 @@ impl PackageLookupConfig {
         if stable && (observed.is_some() || !self.fs.records_dependencies()) {
             let mut memo = self.subpackage_memo.lock().unwrap();
             if memo.roots == self.package_roots && memo.deleted == self.deleted_packages {
-                memo.entries.insert(id.clone(), (is_package, observed));
+                memo.entries.insert(id.clone(), (result.clone(), observed));
             }
         }
-        is_package
+        result
+    }
+
+    /// Whether `id` is a package, for the subpackage-crossing check.
+    fn probe_directory_is_package(&self, id: &PackageIdentifier) -> bool {
+        matches!(self.lookup_memoized(id), PackageLookup::Found { .. })
     }
 
     /// For a label `l`, finds the deepest enclosing sub-package that makes the label cross a
@@ -898,6 +908,35 @@ mod tests {
         assert!(cfg.label_crossing_subpackage_error(&label).is_none());
         cfg.deleted_packages.remove(&sub);
         assert!(cfg.label_crossing_subpackage_error(&label).is_some());
+    }
+
+    #[test]
+    fn memoized_lookup_matches_lookup_and_follows_deleted_packages() {
+        let fs = Arc::new(InMemoryFileSystem::default());
+        touch(&fs, "/ws/a/BUILD");
+        let mut cfg = PackageLookupConfig {
+            fs,
+            resolver: Arc::new(TwoRepoResolver),
+            deleted_packages: BTreeSet::new(),
+            package_roots: Vec::new(),
+            subpackage_memo: Default::default(),
+        };
+        let a =
+            PackageIdentifier::create(RepositoryName::main(), PathFragment::create("a")).unwrap();
+        let b =
+            PackageIdentifier::create(RepositoryName::main(), PathFragment::create("b")).unwrap();
+        for id in [&a, &b] {
+            // Twice: the second answer comes from the memo.
+            assert_eq!(cfg.lookup_memoized(id), cfg.lookup(id));
+            assert_eq!(cfg.lookup_memoized(id), cfg.lookup(id));
+        }
+        assert!(matches!(
+            cfg.lookup_memoized(&a),
+            PackageLookup::Found { .. }
+        ));
+        assert_eq!(cfg.lookup_memoized(&b), PackageLookup::NoBuildFile);
+        cfg.deleted_packages.insert(a.clone());
+        assert!(matches!(cfg.lookup_memoized(&a), PackageLookup::Deleted(_)));
     }
 
     #[test]
