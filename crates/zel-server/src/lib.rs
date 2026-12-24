@@ -799,11 +799,11 @@ impl ServerRuntime {
     /// Starlark-visible analysis objects that would otherwise keep its configured targets alive.
     pub(crate) fn discard_last_resolver(&self) {
         let old = self.last_resolver.lock().unwrap().take();
-        if old.is_some() {
-            // The process-wide object table holds `Args` snapshots (and configured targets) that
-            // in turn hold the resolver, so it has to be emptied before the resolver can go.
-            zel_analysis::objects::clear_all();
-        }
+        // Cleared even without a stored resolver: an analysis that failed never became
+        // `last_resolver`, but it still filled the table.
+        // The process-wide table holds `Args` snapshots (and configured targets) that in turn hold
+        // the resolver, so it has to be emptied before the resolver can go.
+        zel_analysis::objects::clear_all();
         if let Some(old) = &old {
             old.release_analysis_state();
         }

@@ -270,6 +270,9 @@ impl ReleaseOnFailure {
 impl Drop for ReleaseOnFailure {
     fn drop(&mut self) {
         if let Some(r) = self.0.take() {
+            // The process-wide object table holds this analysis' configured targets and `Args`
+            // snapshots, which in turn hold the resolver.
+            zel_analysis::objects::clear_all();
             r.release_analysis_state();
             drop(r);
             crate::return_freed_memory_to_os();
