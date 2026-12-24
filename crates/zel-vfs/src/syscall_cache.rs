@@ -365,6 +365,24 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
+    fn a_remembered_directory_replaced_by_a_symlink_is_noticed_after_clear() {
+        let root = tmp("replace-root");
+        let outside = tmp("replace-outside");
+        let elsewhere = tmp("replace-elsewhere");
+        std::fs::create_dir_all(outside.join("cache")).unwrap();
+        let fs = make(&root);
+        let cache = PathFragment::create(outside.join("cache").to_str().unwrap());
+        assert!(fs.stat(&cache, false).unwrap().is_directory);
+        // A new command starts with `clear`, which is what bounds the remembered entries.
+        std::fs::remove_dir_all(outside.join("cache")).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, outside.join("cache")).unwrap();
+        fs.clear();
+        let st = fs.stat(&cache, false).unwrap();
+        assert!(st.is_symlink && !st.is_directory);
+    }
+
+    #[test]
     fn missing_file_error_matches_the_uncached_error() {
         let root = tmp("err");
         let fs = make(&root);
