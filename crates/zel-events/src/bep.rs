@@ -2506,17 +2506,24 @@ pub enum BesUploadMode {
 
 impl BesUploadMode {}
 
-impl std::str::FromStr for BesUploadMode {
-    type Err = String;
+/// Invalid `--bes_upload_mode` value.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("Cannot convert '{value}' to BesUploadMode; value must be one of [wait_for_upload_complete, nowait_for_upload_complete, fully_async]")]
+pub struct BesUploadModeError {
+    pub value: String,
+}
 
-    fn from_str(s: &str) -> Result<Self, String> {
+impl std::str::FromStr for BesUploadMode {
+    type Err = BesUploadModeError;
+
+    fn from_str(s: &str) -> Result<Self, BesUploadModeError> {
         match s.trim().to_ascii_lowercase().as_str() {
             "" | "wait_for_upload_complete" => Ok(Self::WaitForUploadComplete),
             "nowait_for_upload_complete" => Ok(Self::NoWaitForUploadComplete),
             "fully_async" => Ok(Self::FullyAsync),
-            _ => Err(format!(
-                "Cannot convert '{s}' to BesUploadMode; value must be one of [wait_for_upload_complete, nowait_for_upload_complete, fully_async]"
-            )),
+            _ => Err(BesUploadModeError {
+                value: s.to_string(),
+            }),
         }
     }
 }
@@ -2807,7 +2814,7 @@ impl BepOptions {
         let (bes_upload_mode, bes_upload_mode_error) = match get("bes_upload_mode") {
             Some(s) => match str::parse::<BesUploadMode>(&s) {
                 Ok(m) => (m, None),
-                Err(e) => (BesUploadMode::WaitForUploadComplete, Some(e)),
+                Err(e) => (BesUploadMode::WaitForUploadComplete, Some(e.to_string())),
             },
             None => (BesUploadMode::WaitForUploadComplete, None),
         };
@@ -3122,10 +3129,10 @@ mod tests {
         st.err_chunks.push("é€".to_string());
         let pairs = BuildEventStreamer::take_out_err(&mut st);
         let expected: Vec<(String, String)> = vec![
-            ("abcd".into(), "".into()),
-            ("efgh".into(), "".into()),
+            ("abcd".into(), String::new()),
+            ("efgh".into(), String::new()),
             ("ij".into(), "é".into()),
-            ("".into(), "€".into()),
+            (String::new(), "€".into()),
         ];
         assert_eq!(pairs, expected);
 

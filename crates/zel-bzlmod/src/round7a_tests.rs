@@ -137,7 +137,7 @@ fn downloader_config_files() {
     std::fs::write(d.join("bad.cfg"), "# c\nfrobnicate x\n").unwrap();
     assert!(UrlRewriter::from_config_paths(&d, &[]).unwrap().is_none());
     assert!(
-        UrlRewriter::from_config_paths(&d, &["a.cfg".into(), "".into()])
+        UrlRewriter::from_config_paths(&d, &["a.cfg".into(), String::new()])
             .unwrap()
             .is_none()
     );

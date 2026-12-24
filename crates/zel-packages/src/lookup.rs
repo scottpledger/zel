@@ -114,6 +114,12 @@ pub trait RepoResolver: Send + Sync {
     fn module_name_and_version(&self, _repo: &RepositoryName) -> Option<(String, String)> {
         None
     }
+    /// The root module's `repo_name` (its `module(repo_name = ...)`, defaulting to its name), the
+    /// only apparent name of the main repository that `BuiltinRestriction` allowlist entries
+    /// match (`moduleRepoName`). `None` without Bzlmod.
+    fn root_module_repo_name(&self) -> Option<String> {
+        None
+    }
     /// Resolves a Bzlmod module (by `module_name` and legacy `repo_name`, e.g. `"protobuf"` /
     /// `"com_google_protobuf"`, `"rules_cc"` / `"rules_cc"`) to its canonical repository name
     /// across the resolved dependency graph (`AutoloadSymbols.getLoadKeys`).
@@ -139,7 +145,7 @@ pub trait RepoResolver: Send + Sync {
 
 /// A per-runtime holder for the external repository resolver of the command currently running.
 ///
-/// Cloning shares the slot. The server owns one slot per `BlazeRuntime` and installs the
+/// Cloning shares the slot. The server owns one slot per `ServerRuntime` and installs the
 /// command's resolver (Bzlmod: fetch-on-demand into `<output_base>/external`) before the command
 /// runs; Skyframe functions registered for that runtime read it, so independent runtimes in one
 /// process never observe each other's resolver.

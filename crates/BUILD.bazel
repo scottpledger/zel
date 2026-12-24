@@ -30,7 +30,10 @@ rust_library(
     compile_data = glob(["zel-proto/protos/**/*.proto"]),
     crate_name = "zel_proto",
     edition = "2021",
-    deps = ["@crates//:ruzstd"],
+    deps = [
+        "@crates//:base64",
+        "@crates//:ruzstd",
+    ],
 )
 
 rust_test(
@@ -44,7 +47,10 @@ rust_binary(
     srcs = ["zel-proto/src/bin/zel-flags-dump.rs"],
     crate_name = "zel_flags_dump",
     edition = "2021",
-    deps = [":zel_proto"],
+    deps = [
+        ":zel_proto",
+        "@crates//:base64",
+    ],
 )
 
 rust_binary(
@@ -78,11 +84,16 @@ rust_library(
     edition = "2021",
     deps = [
         ":zel_proto",
+        "@crates//:base64",
         "@crates//:blake3",
+        "@crates//:hex",
         "@crates//:libc",
         "@crates//:md-5",
+        "@crates//:miniz_oxide",
+        "@crates//:percent-encoding",
         "@crates//:sha1",
         "@crates//:sha2",
+        "@crates//:thiserror",
     ],
 )
 
@@ -118,6 +129,7 @@ rust_library(
         ":zel_util",
         ":zel_vfs",
         "@crates//:ruzstd",
+        "@crates//:thiserror",
     ],
 )
 
@@ -134,6 +146,7 @@ rust_library(
     deps = [
         ":zel_util",
         ":zel_vfs",
+        "@crates//:thiserror",
     ],
 )
 
@@ -152,6 +165,7 @@ rust_library(
         ":zel_proto",
         ":zel_util",
         ":zel_vfs",
+        "@crates//:base64",
     ],
 )
 
@@ -170,6 +184,7 @@ rust_library(
         ":zel_events",
         ":zel_util",
         ":zel_vfs",
+        "@crates//:thiserror",
     ],
 )
 
@@ -196,13 +211,17 @@ emit() {
     rel=$${rel%.zel_data}
     echo "    (\\"$$rel\\", include_bytes!(\\"$$up$$f\\")),"
     case "$$rel" in
-      tools/launcher/windows-x86_64/*.exe) arch=x86_64 ;;
-      tools/launcher/windows-arm64/*.exe) arch=aarch64 ;;
+      tools/launcher/windows-x86_64/*.exe) arch=x86_64; dir=tools/launcher ;;
+      tools/launcher/windows-arm64/*.exe) arch=aarch64; dir=tools/launcher ;;
+      tools/def_parser/windows-x86_64/*.exe) arch=x86_64; dir=tools/def_parser ;;
+      tools/test/windows-x86_64/*.exe) arch=x86_64; dir=tools/test ;;
+      tools/def_parser/windows-arm64/*.exe) arch=aarch64; dir=tools/def_parser ;;
+      tools/test/windows-arm64/*.exe) arch=aarch64; dir=tools/test ;;
       *) continue ;;
     esac
     base=$${rel##*/}
     echo "    #[cfg(target_arch = \\"$$arch\\")]"
-    echo "    (\\"tools/launcher/$$base\\", include_bytes!(\\"$$up$$f\\")),"
+    echo "    (\\"$$dir/$$base\\", include_bytes!(\\"$$up$$f\\")),"
   done
   echo "];"
 }
@@ -219,6 +238,7 @@ rust_library(
     ],
     crate_name = "zel_bazel_tools",
     edition = "2021",
+    deps = ["@crates//:thiserror"],
     rustc_env = {"OUT_DIR": "$${pwd}/$(BINDIR)/crates/zel-bazel-tools/gen"},
 )
 
@@ -250,6 +270,7 @@ rust_library(
     crate_name = "zel_packages",
     edition = "2021",
     deps = [
+        "@crates//:thiserror",
         ":zel_bazel_tools",
         ":zel_builtins",
         ":zel_cmdline",
@@ -370,6 +391,8 @@ rust_library(
         ":zel_proto",
         ":zel_util",
         ":zel_vfs",
+        "@crates//:thiserror",
+        "@crates//:base64",
     ],
 )
 
@@ -495,7 +518,7 @@ rust_library(
         ":zel_cmdline",
         ":zel_events",
         ":zel_exec",
-        ":zel_ffi_bridge_rlib",
+        ":zel_sys_rlib",
         ":zel_options",
         ":zel_packages",
         ":zel_proto",
@@ -593,9 +616,9 @@ alias(
 )
 
 rust_shared_library(
-    name = "zel_ffi_bridge",
-    srcs = glob(["zel-ffi-bridge/src/**/*.rs"]),
-    crate_name = "zel_ffi_bridge",
+    name = "zel_sys",
+    srcs = glob(["zel-sys/src/**/*.rs"]),
+    crate_name = "zel_sys",
     edition = "2021",
     deps = [
         ":zel_cmdline",
@@ -606,9 +629,9 @@ rust_shared_library(
 )
 
 rust_library(
-    name = "zel_ffi_bridge_rlib",
-    srcs = glob(["zel-ffi-bridge/src/**/*.rs"]),
-    crate_name = "zel_ffi_bridge",
+    name = "zel_sys_rlib",
+    srcs = glob(["zel-sys/src/**/*.rs"]),
+    crate_name = "zel_sys",
     edition = "2021",
     deps = [
         ":zel_cmdline",
@@ -619,6 +642,6 @@ rust_library(
 )
 
 rust_test(
-    name = "zel_ffi_bridge_test",
-    crate = ":zel_ffi_bridge",
+    name = "zel_sys_test",
+    crate = ":zel_sys",
 )

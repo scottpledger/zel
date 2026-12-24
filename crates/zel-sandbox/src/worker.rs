@@ -197,7 +197,7 @@ pub enum ProtocolFormat {
 pub struct WorkerKey {
     pub args: Vec<String>,
     pub env: BTreeMap<String, String>,
-    pub exec_root: String,
+    pub exec_root: PathBuf,
     pub mnemonic: String,
     /// Combined hash of tool inputs; kept out of pool identity so stale workers are invalidated
     /// and logged when tool files change on disk.
@@ -374,12 +374,19 @@ pub fn supports_worker_cancellation(info: &BTreeMap<String, String>) -> bool {
         .map(|v| v == "1")
         .unwrap_or(false)
 }
+/// `requires-worker-protocol` named a protocol other than `json` or `proto`.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{0} is not a supported worker protocol")]
+pub struct UnsupportedWorkerProtocol(pub String);
+
 /// `Spawns.getWorkerProtocolFormat`: `requires-worker-protocol` = `json` | `proto`.
-pub fn worker_protocol_format(info: &BTreeMap<String, String>) -> Result<ProtocolFormat, String> {
+pub fn worker_protocol_format(
+    info: &BTreeMap<String, String>,
+) -> Result<ProtocolFormat, UnsupportedWorkerProtocol> {
     match info.get("requires-worker-protocol").map(String::as_str) {
         None | Some("proto") => Ok(ProtocolFormat::Proto),
         Some("json") => Ok(ProtocolFormat::Json),
-        Some(o) => Err(format!("{o} is not a supported worker protocol")),
+        Some(o) => Err(UnsupportedWorkerProtocol(o.to_string())),
     }
 }
 
@@ -389,7 +396,7 @@ pub fn create_worker_key(
     spawn: &Spawn,
     worker_args: Vec<String>,
     env: BTreeMap<String, String>,
-    exec_root: &str,
+    exec_root: &Path,
     files_hash: String,
     opts: &WorkerOptions,
     dynamic: bool,
@@ -411,7 +418,7 @@ pub fn create_worker_key(
     WorkerKey {
         args: worker_args,
         env,
-        exec_root: exec_root.to_string(),
+        exec_root: exec_root.to_path_buf(),
         mnemonic,
         worker_files_hash: files_hash,
         worker_files_with_digests: BTreeMap::new(),
@@ -739,48 +746,35 @@ pub fn parse_json(s: &str) -> Result<Json, String> {
     Ok(v)
 }
 
-const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-
 pub fn base64_encode(data: &[u8]) -> String {
-    let mut o = String::new();
-    for ch in data.chunks(3) {
-        let n = ((ch[0] as u32) << 16)
-            | ((*ch.get(1).unwrap_or(&0) as u32) << 8)
-            | (*ch.get(2).unwrap_or(&0) as u32);
-        o.push(B64[(n >> 18) as usize & 63] as char);
-        o.push(B64[(n >> 12) as usize & 63] as char);
-        o.push(if ch.len() > 1 {
-            B64[(n >> 6) as usize & 63] as char
-        } else {
-            '='
-        });
-        o.push(if ch.len() > 2 {
-            B64[n as usize & 63] as char
-        } else {
-            '='
-        });
-    }
-    o
+    zel_util::base64_encode(data)
 }
 
+/// Lenient decoder for JSON `bytes` fields: standard alphabet, everything from the first `=` on
+/// ignored, a lone trailing sextet dropped, `None` on any other non-alphabet byte.
 pub fn base64_decode(s: &str) -> Option<Vec<u8>> {
-    let mut out = Vec::new();
-    let mut buf = 0u32;
-    let mut bits = 0;
-    for c in s.bytes() {
-        if c == b'=' {
-            break;
-        }
-        let v = B64.iter().position(|&x| x == c)? as u32;
-        buf = (buf << 6) | v;
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push((buf >> bits) as u8);
-            buf &= (1 << bits) - 1;
-        }
+    use base64::engine::general_purpose::{GeneralPurpose, GeneralPurposeConfig};
+    use base64::Engine as _;
+    const LENIENT: GeneralPurpose = GeneralPurpose::new(
+        &base64::alphabet::STANDARD,
+        GeneralPurposeConfig::new()
+            .with_encode_padding(false)
+            .with_decode_padding_mode(base64::engine::DecodePaddingMode::RequireNone)
+            .with_decode_allow_trailing_bits(true),
+    );
+    let body = s.split('=').next().unwrap_or("").as_bytes();
+    if !body
+        .iter()
+        .all(|c| c.is_ascii_alphanumeric() || *c == b'+' || *c == b'/')
+    {
+        return None;
     }
-    Some(out)
+    let body = if body.len() % 4 == 1 {
+        &body[..body.len() - 1]
+    } else {
+        body
+    };
+    LENIENT.decode(body).ok()
 }
 
 /// protobuf-JSON of a `WorkRequest` (`JsonFormat.printer().omittingInsignificantWhitespace()`,
@@ -970,6 +964,7 @@ fn poll_fd_ready(fd: std::os::unix::io::RawFd) -> io::Result<bool> {
         events: POLLIN,
         revents: 0,
     };
+    // SAFETY: `poll` reads one `pollfd` from the live local `pfd` and the count passed is 1.
     let rc = unsafe { poll(&mut pfd, 1, 0) };
     if rc < 0 {
         let e = io::Error::last_os_error();
@@ -1362,8 +1357,8 @@ fn hardened_command(
         mounts.push((target.clone(), source.clone()));
     }
     if !h.inaccessible_paths.is_empty() {
-        let file = crate::linux::get_inaccessible_helper_file(base).map_err(|e| e.to_string())?;
-        let dir = crate::linux::get_inaccessible_helper_dir(base).map_err(|e| e.to_string())?;
+        let file = crate::linux::inaccessible_helper_file(base).map_err(|e| e.to_string())?;
+        let dir = crate::linux::inaccessible_helper_dir(base).map_err(|e| e.to_string())?;
         for p in &h.inaccessible_paths {
             // Follows symlinks: bind-mount validation sees the target's type.
             let is_dir = std::fs::metadata(p).is_ok_and(|m| m.is_dir());
@@ -1500,7 +1495,7 @@ impl WorkerProcess {
             std::fs::create_dir_all(&p)?;
             // Pre-stage tool files in the sandboxed root before spawning the worker binary so a
             // relative tool argv[0] or tool runfile exists at process startup.
-            let real_er = Path::new(&key.exec_root);
+            let real_er = key.exec_root.as_path();
             for wf in key.worker_files_with_digests.keys() {
                 let src = real_er.join(wf.path_string());
                 let dst = p.join(wf.path_string());
@@ -1518,14 +1513,19 @@ impl WorkerProcess {
             }
             (p, Some(base))
         } else {
-            (PathBuf::from(&key.exec_root), None)
+            (key.exec_root.clone(), None)
         };
         let log = std::fs::File::create(&log_file)?;
         let mut args = key.args.clone();
+        // The rebased argv[0], kept as a `PathBuf` so a non-UTF-8 exec root is launched byte-exactly
+        // (`args` is `String`-typed and only carries a lossy copy of it).
+        let mut rebased_arg0: Option<PathBuf> = None;
         if let Some(arg0) = args.first_mut() {
             let p = Path::new(arg0.as_str());
             if !p.is_absolute() && p.parent().is_some_and(|par| !par.as_os_str().is_empty()) {
-                *arg0 = exec_root.join(p).to_string_lossy().into_owned();
+                let joined = exec_root.join(p);
+                *arg0 = joined.to_string_lossy().into_owned();
+                rebased_arg0 = Some(joined);
             }
         }
         // `VirtualCgroupFactory.create(workerId)`: one cgroup per worker, only if something is
@@ -1547,11 +1547,16 @@ impl WorkerProcess {
             let base = work_dir_root.clone().unwrap_or_else(|| exec_root.clone());
             args = hardened_command(h, &exec_root, &base, cgroup.as_deref(), &args)
                 .map_err(std::io::Error::other)?;
+            rebased_arg0 = None;
         }
         #[cfg(windows)]
         let prog = crate::process_wrapper::normalize_windows_argv0(&args[0]);
         #[cfg(not(windows))]
-        let prog = args[0].clone();
+        let prog: std::ffi::OsString = rebased_arg0
+            .map(PathBuf::into_os_string)
+            .unwrap_or_else(|| args[0].clone().into());
+        #[cfg(windows)]
+        let _ = &rebased_arg0;
         let mut cmd = Command::new(&prog);
         cmd.args(&args[1..])
             .current_dir(&exec_root)
@@ -2061,6 +2066,9 @@ pub struct WorkerMetricsRow {
     pub mnemonic: String,
     pub key_hash: u64,
     pub worker_id: u64,
+    /// Sorted worker ids of the process: one per `WorkerProxy` for a multiplex worker, else just
+    /// `worker_id` (`WorkerMetrics.worker_ids`).
+    pub worker_ids: Vec<u64>,
     pub actions_executed: u64,
     /// Start of the latest action in ms since the epoch, if the worker ran any.
     pub last_action_start_ms: Option<u64>,
@@ -2078,6 +2086,10 @@ struct KeyPool {
     shrunk: usize,
     /// Multiplex: the single shared process.
     shared: Option<Arc<WorkerProcess>>,
+    /// Multiplex: ids of every `WorkerProxy` created for `shared` (all proxies share one process).
+    proxy_ids: Vec<u64>,
+    /// Multiplex: proxies of `shared` not currently borrowed.
+    proxy_free: Vec<u64>,
     /// FIFO borrowing (`GenericKeyedObjectPool` fairness): the next ticket to hand out, and the
     /// ticket whose holder may try to borrow.
     next_ticket: u64,
@@ -2139,6 +2151,9 @@ pub struct WorkerPool {
 
 pub struct Borrowed {
     pub worker: Arc<WorkerProcess>,
+    /// Multiplex: the proxy handed out for this borrow (`WorkerProxy.getWorkerId`); otherwise the
+    /// worker's own id.
+    pub proxy_id: u64,
 }
 
 fn now_epoch_ms() -> u64 {
@@ -2150,11 +2165,33 @@ fn now_epoch_ms() -> u64 {
 impl Borrowed {
     /// Hands out `worker`, recording the acquisition as its latest action start. `fetch_max`
     /// keeps concurrent multiplex acquisitions from moving the time backwards.
-    fn acquire(worker: Arc<WorkerProcess>) -> Self {
+    fn acquire(worker: Arc<WorkerProcess>, proxy_id: u64) -> Self {
         worker
             .last_action_start_ms
             .fetch_max(now_epoch_ms(), Ordering::Relaxed);
-        Borrowed { worker }
+        Borrowed { worker, proxy_id }
+    }
+}
+
+impl KeyPool {
+    /// Replaces the shared multiplex process, dropping the proxies of the old one.
+    fn set_shared(&mut self, shared: Option<Arc<WorkerProcess>>) {
+        self.shared = shared;
+        self.proxy_ids.clear();
+        self.proxy_free.clear();
+    }
+
+    /// Hands out an idle proxy of the shared process or creates one (`WorkerFactory.create`).
+    fn take_proxy(&mut self) -> u64 {
+        if let Some(id) = self.proxy_free.pop() {
+            return id;
+        }
+        let id = match (&self.shared, self.proxy_ids.is_empty()) {
+            (Some(w), true) => w.id,
+            _ => WORKER_IDS.fetch_add(1, Ordering::SeqCst),
+        };
+        self.proxy_ids.push(id);
+        id
     }
 }
 
@@ -2218,6 +2255,8 @@ impl WorkerPool {
                 acquired: 0,
                 shrunk: 0,
                 shared: None,
+                proxy_ids: Vec::new(),
+                proxy_free: Vec::new(),
                 next_ticket: 0,
                 serving: 0,
                 epoch: self.key_epochs.fetch_add(1, Ordering::SeqCst),
@@ -2242,7 +2281,8 @@ impl WorkerPool {
                         if w.is_alive() {
                             if w.key.worker_files_hash == key.worker_files_hash {
                                 kp.borrowed.push(w.clone());
-                                return Ok(Borrowed::acquire(w));
+                                let proxy = kp.take_proxy();
+                                return Ok(Borrowed::acquire(w, proxy));
                             }
                             let diff = format_worker_files_diff(&w.key, key);
                             eprintln!(
@@ -2250,9 +2290,9 @@ impl WorkerPool {
                                 w.key.mnemonic, w.id
                             );
                             w.destroy();
-                            kp.shared = None;
+                            kp.set_shared(None);
                         } else {
-                            kp.shared = None;
+                            kp.set_shared(None);
                         }
                     }
                     // Started under the pool lock so concurrent borrowers share one process.
@@ -2264,9 +2304,10 @@ impl WorkerPool {
                     ) {
                         Ok(w) => {
                             self.started.fetch_add(1, Ordering::SeqCst);
-                            kp.shared = Some(w.clone());
+                            kp.set_shared(Some(w.clone()));
                             kp.borrowed.push(w.clone());
-                            Ok(Borrowed::acquire(w))
+                            let proxy = kp.take_proxy();
+                            Ok(Borrowed::acquire(w, proxy))
                         }
                         Err(e) => {
                             kp.acquired = kp.acquired.saturating_sub(1);
@@ -2283,7 +2324,8 @@ impl WorkerPool {
                         if w.key.worker_files_hash == key.worker_files_hash {
                             kp.acquired += 1;
                             kp.borrowed.push(w.clone());
-                            return Ok(Borrowed::acquire(w));
+                            let id = w.id;
+                            return Ok(Borrowed::acquire(w, id));
                         }
                         let diff = format_worker_files_diff(&w.key, key);
                         eprintln!(
@@ -2308,7 +2350,8 @@ impl WorkerPool {
                         if let Some(kp2) = st2.get_mut(key) {
                             kp2.borrowed.push(w.clone());
                         }
-                        Ok(Borrowed::acquire(w))
+                        let id = w.id;
+                        Ok(Borrowed::acquire(w, id))
                     }
                     Err(e) => {
                         let mut st2 = self.state.lock().unwrap();
@@ -2335,6 +2378,10 @@ impl WorkerPool {
                 // Postponed memory-pressure eviction: kill on return and shrink the key's pool.
                 kp.shrunk = kp.shrunk.saturating_add(1);
                 b.worker.destroy();
+            } else if b.worker.key.multiplex {
+                if kp.shared.as_ref().is_some_and(|s| s.id == b.worker.id) {
+                    kp.proxy_free.push(b.proxy_id);
+                }
             } else if !b.worker.key.multiplex {
                 if b.worker.is_alive() {
                     kp.idle.push(b.worker);
@@ -2365,7 +2412,7 @@ impl WorkerPool {
                 kp.shrunk = kp.shrunk.saturating_add(1);
             }
             if key.multiplex && kp.shared.as_ref().is_some_and(|s| s.id == wid) {
-                kp.shared = None;
+                kp.set_shared(None);
             }
         }
         self.cv.notify_all();
@@ -2420,7 +2467,14 @@ impl WorkerPool {
                 if !w.is_alive() || !seen.insert(w.id) {
                     continue;
                 }
+                let mut worker_ids = if key.multiplex && !kp.proxy_ids.is_empty() {
+                    kp.proxy_ids.clone()
+                } else {
+                    vec![w.id]
+                };
+                worker_ids.sort_unstable();
                 rows.push(WorkerMetricsRow {
+                    worker_ids,
                     pid: w.pid(),
                     mnemonic: key.mnemonic.clone(),
                     key_hash: worker_key_hash(key),
@@ -3002,7 +3056,7 @@ impl WorkerSpawnRunner {
         };
         let protocol = match worker_protocol_format(&spawn.execution_info) {
             Ok(p) => p,
-            Err(m) => return Ok(fail(SpawnStatus::ExecutionFailed, 1, m + "\n")),
+            Err(m) => return Ok(fail(SpawnStatus::ExecutionFailed, 1, m.to_string() + "\n")),
         };
 
         // Update runfiles trees for tool runfiles inputs (and spawn runfiles trees) before borrowing.
@@ -3053,7 +3107,7 @@ impl WorkerSpawnRunner {
             spawn,
             worker_args,
             env.clone(),
-            &self.exec_root.to_string_lossy(),
+            &self.exec_root,
             hash,
             &opts,
             is_dynamic,
@@ -3377,7 +3431,7 @@ mod tests {
                 s,
                 vec![],
                 BTreeMap::new(),
-                "/er",
+                Path::new("/er"),
                 "h".into(),
                 o,
                 dynamic,
@@ -3465,7 +3519,7 @@ mod tests {
         let key = |n: &str| WorkerKey {
             args: vec![script.to_string_lossy().into_owned(), n.into()],
             env: BTreeMap::new(),
-            exec_root: d.join("er").to_string_lossy().into_owned(),
+            exec_root: d.join("er"),
             mnemonic: "Javac".into(),
             worker_files_hash: "h".into(),
             worker_files_with_digests: BTreeMap::new(),
@@ -3520,7 +3574,7 @@ mod tests {
         let key = WorkerKey {
             args: vec![script.to_string_lossy().into_owned()],
             env: BTreeMap::new(),
-            exec_root: d.join("er").to_string_lossy().into_owned(),
+            exec_root: d.join("er"),
             mnemonic: "Javac".into(),
             worker_files_hash: "h".into(),
             worker_files_with_digests: BTreeMap::new(),
@@ -3574,7 +3628,7 @@ mod tests {
         let key = WorkerKey {
             args: vec![script.to_string_lossy().into_owned()],
             env: BTreeMap::new(),
-            exec_root: d.join("er").to_string_lossy().into_owned(),
+            exec_root: d.join("er"),
             mnemonic: "Javac".into(),
             worker_files_hash: "h".into(),
             worker_files_with_digests: BTreeMap::new(),
@@ -3717,7 +3771,7 @@ mod tests {
                 s,
                 vec![],
                 BTreeMap::new(),
-                "/er",
+                Path::new("/er"),
                 "h".into(),
                 o,
                 false,
@@ -3743,20 +3797,62 @@ mod tests {
 
     #[test]
     fn instances_flag_parsing() {
-        assert_eq!(parse_instances_flag("3").unwrap(), ("".to_string(), 3));
+        assert_eq!(parse_instances_flag("3").unwrap(), (String::new(), 3));
         assert_eq!(
             parse_instances_flag("Javac=2").unwrap(),
             ("Javac".to_string(), 2)
         );
         assert!(parse_instances_flag("x").is_err());
         let o = WorkerOptions {
-            max_instances: vec![("".into(), 6), ("Javac".into(), 2)],
+            max_instances: vec![(String::new(), 6), ("Javac".into(), 2)],
             ..Default::default()
         };
         assert_eq!(o.max_instances_for("Javac"), 2);
         assert_eq!(o.max_instances_for("Other"), 6);
         assert_eq!(WorkerOptions::default().max_instances_for("X"), 4);
         assert_eq!(WorkerOptions::default().max_multiplex_instances_for("X"), 8);
+    }
+
+    #[test]
+    fn base64_decode_matches_hand_rolled_reference() {
+        fn reference(s: &str) -> Option<Vec<u8>> {
+            const T: &[u8; 64] =
+                b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            let mut out = Vec::new();
+            let mut buf = 0u32;
+            let mut bits = 0;
+            for c in s.bytes() {
+                if c == b'=' {
+                    break;
+                }
+                let v = T.iter().position(|&x| x == c)? as u32;
+                buf = (buf << 6) | v;
+                bits += 6;
+                if bits >= 8 {
+                    bits -= 8;
+                    out.push((buf >> bits) as u8);
+                    buf &= (1 << bits) - 1;
+                }
+            }
+            Some(out)
+        }
+        let alphabet = ['A', 'Z', 'g', '9', '+', '/', '=', '-', '_', ' ', 'é'];
+        let mut frontier = vec![String::new()];
+        for _ in 0..6 {
+            let mut next = Vec::new();
+            for s in &frontier {
+                for c in alphabet {
+                    let mut t = s.clone();
+                    t.push(c);
+                    next.push(t);
+                }
+            }
+            for s in &next {
+                assert_eq!(base64_decode(s), reference(s), "input {s:?}");
+            }
+            frontier = next;
+        }
+        assert_eq!(base64_decode(""), Some(vec![]));
     }
 
     #[test]
@@ -3863,7 +3959,7 @@ mod tests {
         let key = WorkerKey {
             args: vec![script.to_string_lossy().into_owned()],
             env: BTreeMap::new(),
-            exec_root: d.join("er").to_string_lossy().into_owned(),
+            exec_root: d.join("er"),
             mnemonic: "Javac".into(),
             worker_files_hash: "h".into(),
             worker_files_with_digests: BTreeMap::new(),
@@ -3965,5 +4061,20 @@ mod tests {
         expand_argument(&d, &declared, "--flagfile=a.flags", &mut out).unwrap();
         assert_eq!(out, vec!["--one", "--two"]);
         let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+#[cfg(test)]
+mod protocol_error_tests {
+    use super::*;
+
+    #[test]
+    fn unsupported_protocol_message_is_unchanged() {
+        let mut info = BTreeMap::new();
+        info.insert("requires-worker-protocol".to_string(), "xml".to_string());
+        assert_eq!(
+            worker_protocol_format(&info).unwrap_err().to_string(),
+            "xml is not a supported worker protocol"
+        );
     }
 }

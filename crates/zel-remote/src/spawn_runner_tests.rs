@@ -242,11 +242,13 @@ fn upload_and_accept_flags_and_execution_requirements() {
     let mut tagged = s.clone();
     tagged
         .execution_info
-        .insert("no-remote-cache".into(), "".into());
+        .insert("no-remote-cache".into(), String::new());
     run(&r, &tagged, &ws);
     assert_eq!(server.ac_count(), 0, "no-remote-cache must not upload");
     let mut tagged = s.clone();
-    tagged.execution_info.insert("no-cache".into(), "".into());
+    tagged
+        .execution_info
+        .insert("no-cache".into(), String::new());
     run(&r, &tagged, &ws);
     assert_eq!(server.ac_count(), 0);
     assert_eq!(
@@ -396,7 +398,7 @@ fn lazy_outputs_toplevel_mode_and_materialization() {
         &["mid.txt"],
         &["copy.txt"],
     );
-    s3.execution_info.insert("local".into(), "".into());
+    s3.execution_info.insert("local".into(), String::new());
     let res = run(&r, &s3, &ws);
     assert_eq!(
         res.status,
@@ -711,7 +713,7 @@ fn no_cache_tag_sets_do_not_cache_and_missing_input_goes_to_local() {
     std::fs::write(ws.join("i"), "x").unwrap();
     let r = runner(&server, true, &[], counting());
     let mut s = spawn(&["t"], &["i"], &[]);
-    s.execution_info.insert("no-cache".into(), "".into());
+    s.execution_info.insert("no-cache".into(), String::new());
     run(&r, &s, &ws);
     assert_eq!(*seen.lock().unwrap(), vec![true]);
     assert_eq!(server.ac_count(), 0);
@@ -777,7 +779,9 @@ fn local_spawns_bypass_cache_nonzero_cache_entries_ignored_and_reapi_v2_range() 
         fb.clone(),
     );
     let mut local_spawn = spawn(&["sh", "-c", "echo v > out.txt"], &["in.txt"], &["out.txt"]);
-    local_spawn.execution_info.insert("local".into(), "".into());
+    local_spawn
+        .execution_info
+        .insert("local".into(), String::new());
     assert!(!crate::spawn_runner::may_be_cached(&local_spawn));
     assert_eq!(run(&r, &local_spawn, &ws).runner_name, "local");
     assert_eq!(run(&r, &local_spawn, &ws).runner_name, "local");

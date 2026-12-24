@@ -29,6 +29,7 @@ pub struct CriticalPathEntry {
 }
 
 #[derive(Debug)]
+#[must_use]
 pub struct ScheduleResult {
     /// One entry per *unique* action (deduplicated by first output), in input order.
     pub actions: Vec<ActionResult>,
@@ -254,6 +255,15 @@ impl<A: Borrow<ActionAnalysisMetadata> + Clone> ActionSubmitter<'_, A> {
         }
     }
 
+    /// Stops scheduling new actions, as after a failure without `--keep_going`: running actions
+    /// finish, everything queued or submitted later stays `NotRun`. Has no effect on a
+    /// `--keep_going` schedule, which keeps running independent actions.
+    pub fn stop(&self) {
+        let mut st = self.state.lock().unwrap();
+        st.stop = true;
+        self.cv.notify_all();
+    }
+
     /// True once the build stopped scheduling new actions (a failure without `--keep_going`).
     pub fn stopped(&self) -> bool {
         let st = self.state.lock().unwrap();
@@ -345,6 +355,77 @@ pub fn execute_actions(
     )
 }
 
+/// Downloads the remote outputs the build must leave on disk (`--remote_download_toplevel`).
+/// A lost output fails its producing action with a lost-input failure so the caller can rewind
+/// it; any other failure becomes `materialization_error`.
+pub fn materialize_requested_outputs(
+    result: &mut ScheduleResult,
+    execroot: &PathFragment,
+    opts: &ExecOptions,
+    materialize_paths: &[String],
+) {
+    if result.cycle.is_none() && !materialize_paths.is_empty() {
+        if let Some(remote) = opts.runtime.as_ref().and_then(|r| r.remote.as_ref()) {
+            let ready_paths: Vec<String> = materialize_paths
+                .iter()
+                .filter(|path| {
+                    result
+                        .actions
+                        .iter()
+                        .flat_map(|action| {
+                            action.outputs.iter().map(move |output| (action, output))
+                        })
+                        .filter(|(_, output)| {
+                            path.as_str() == output.as_str()
+                                || path.starts_with(&format!("{output}/"))
+                        })
+                        .max_by_key(|(_, output)| output.len())
+                        .is_none_or(|(action, _)| action.state == ActionState::Succeeded)
+                })
+                .cloned()
+                .collect();
+            if let Err(error) = remote
+                .materialize_with_lost(&ready_paths, std::path::Path::new(execroot.path_string()))
+            {
+                if let Some(path) = error.lost_path {
+                    let index = result
+                        .actions
+                        .iter()
+                        .enumerate()
+                        .flat_map(|(i, action)| {
+                            action.outputs.iter().map(move |output| (i, output))
+                        })
+                        .filter(|(_, output)| {
+                            path == **output || path.starts_with(&format!("{output}/"))
+                        })
+                        .max_by_key(|(_, output)| output.len())
+                        .map(|(i, _)| i);
+                    if let Some(index) = index {
+                        let action = &mut result.actions[index];
+                        action.state = ActionState::Failed;
+                        let outcome = action.outcome.as_mut().expect("completed action");
+                        outcome.exit_code = 39;
+                        outcome.failure = Some(crate::ActionFailure {
+                            messages: vec![format!("ERROR: {}", error.message)],
+                            exit_code: 39,
+                            catastrophic: false,
+                            lost_inputs: if opts.rewind_lost_inputs {
+                                vec![path]
+                            } else {
+                                Vec::new()
+                            },
+                        });
+                    } else {
+                        result.materialization_error = Some(error.message);
+                    }
+                } else {
+                    result.materialization_error = Some(error.message);
+                }
+            }
+        }
+    }
+}
+
 /// Executes the graph and materializes requested remote outputs within the same rewind loop.
 #[allow(clippy::too_many_arguments)]
 pub fn execute_actions_with_materialization(
@@ -377,67 +458,7 @@ pub fn execute_actions_with_materialization(
             &retained_failures,
         );
         forced.clear();
-        if result.cycle.is_none() && !materialize_paths.is_empty() {
-            if let Some(remote) = opts.runtime.as_ref().and_then(|r| r.remote.as_ref()) {
-                let ready_paths: Vec<String> = materialize_paths
-                    .iter()
-                    .filter(|path| {
-                        result
-                            .actions
-                            .iter()
-                            .flat_map(|action| {
-                                action.outputs.iter().map(move |output| (action, output))
-                            })
-                            .filter(|(_, output)| {
-                                path.as_str() == output.as_str()
-                                    || path.starts_with(&format!("{output}/"))
-                            })
-                            .max_by_key(|(_, output)| output.len())
-                            .is_none_or(|(action, _)| action.state == ActionState::Succeeded)
-                    })
-                    .cloned()
-                    .collect();
-                if let Err(error) = remote.materialize_with_lost(
-                    &ready_paths,
-                    std::path::Path::new(execroot.path_string()),
-                ) {
-                    if let Some(path) = error.lost_path {
-                        let index = result
-                            .actions
-                            .iter()
-                            .enumerate()
-                            .flat_map(|(i, action)| {
-                                action.outputs.iter().map(move |output| (i, output))
-                            })
-                            .filter(|(_, output)| {
-                                path == **output || path.starts_with(&format!("{output}/"))
-                            })
-                            .max_by_key(|(_, output)| output.len())
-                            .map(|(i, _)| i);
-                        if let Some(index) = index {
-                            let action = &mut result.actions[index];
-                            action.state = ActionState::Failed;
-                            let outcome = action.outcome.as_mut().expect("completed action");
-                            outcome.exit_code = 39;
-                            outcome.failure = Some(crate::ActionFailure {
-                                messages: vec![format!("ERROR: {}", error.message)],
-                                exit_code: 39,
-                                catastrophic: false,
-                                lost_inputs: if opts.rewind_lost_inputs {
-                                    vec![path]
-                                } else {
-                                    Vec::new()
-                                },
-                            });
-                        } else {
-                            result.materialization_error = Some(error.message);
-                        }
-                    } else {
-                        result.materialization_error = Some(error.message);
-                    }
-                }
-            }
-        }
+        materialize_requested_outputs(&mut result, execroot, opts, materialize_paths);
         for (index, action) in result.actions.iter_mut().enumerate() {
             if action.state == ActionState::Succeeded {
                 if let Some(outcome) = &mut action.outcome {
@@ -1733,6 +1754,27 @@ mod tests {
             .iter()
             .all(|a| a.state == ActionState::Succeeded));
         assert!(res.cycle.is_none());
+    }
+
+    #[test]
+    fn streaming_stop_leaves_later_submissions_unrun() {
+        let r = root("stream-stop");
+        let a = sh(
+            "echo a > bazel-out/k8-fastbuild/bin/pkg/s.out",
+            vec![],
+            vec![out("bazel-out/k8-fastbuild/bin/pkg/s.out")],
+        );
+        let path =
+            std::path::Path::new(r.path_string()).join("bazel-out/k8-fastbuild/bin/pkg/s.out");
+        let res = stream(&r, 2, false, |sub| {
+            sub.release();
+            sub.stop();
+            assert!(sub.stopped());
+            sub.submit(vec![std::sync::Arc::new(a)]);
+        });
+        assert_eq!(res.actions[0].state, ActionState::NotRun);
+        assert!(!path.exists());
+        assert!(res.cycle.is_none(), "{:?}", res.cycle);
     }
 
     #[test]

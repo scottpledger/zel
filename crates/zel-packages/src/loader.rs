@@ -274,6 +274,9 @@ struct RuleDef {
     build_setting_flag: bool,
     extendable: bool,
     initializers: Vec<Value>,
+    /// Registry index of the rule that declared each entry of `initializers` (inherited ones
+    /// point at the parent), for the private-attribute allowlist check.
+    initializer_owners: Vec<usize>,
     class: Option<Arc<RuleClass>>,
     implementation: Value,
     /// Implementations of the `parent` chain, nearest parent first (`ctx.super()`).
@@ -353,7 +356,7 @@ pub struct PackageLoader {
     /// `exported_toplevels` of `@_builtins//:exports.bzl` (computed on first use).
     builtin_toplevels: Mutex<BuiltinToplevels>,
     /// Parsed `--incompatible_autoload_externally` configuration (or validation error).
-    autoload_symbols: Result<crate::autoload::AutoloadSymbols, String>,
+    autoload_symbols: Result<crate::autoload::AutoloadSymbols, crate::autoload::AutoloadError>,
     /// Lazily loaded autoloaded symbol values from external ruleset repositories.
     autoload_values: Mutex<AutoloadValues>,
     /// Notifies concurrent threads waiting on an in-flight `autoload_values` load.
@@ -616,6 +619,15 @@ fn mk_list(v: Vec<Value>) -> Value {
     val
 }
 
+/// A list owned by the evaluating thread's mutability, so it stays mutable during that
+/// evaluation and is frozen with it (`StarlarkList.copyOf(thread.mutability(), ..)`).
+fn mk_mutable_list(v: Vec<Value>, mutability: &Arc<zel_starlark::Mutability>) -> Value {
+    Value::List(Arc::new(Mutex::new(StarlarkList::new_in(
+        v,
+        Arc::clone(mutability),
+    ))))
+}
+
 fn mk_dict(items: Vec<(Value, Value)>) -> Value {
     let val = Value::Dict(Arc::new(Mutex::new(
         StarlarkDict::from_entries(items).unwrap_or_default(),
@@ -740,8 +752,8 @@ impl PackageLoader {
     }
 
     /// Validation error from `--incompatible_autoload_externally`, if any.
-    pub fn autoload_error(&self) -> Option<&str> {
-        self.autoload_symbols.as_ref().err().map(String::as_str)
+    pub fn autoload_error(&self) -> Option<&crate::autoload::AutoloadError> {
+        self.autoload_symbols.as_ref().err()
     }
 
     pub fn config(&self) -> &LoaderConfig {
@@ -2168,7 +2180,7 @@ impl PackageLoader {
             return Err("exports.bzl does not define exported_toplevels".into());
         };
         let mut out = BTreeMap::new();
-        for (k, v) in d.lock().unwrap().entries.iter() {
+        for (k, v) in &d.lock().unwrap().entries {
             if let Value::String(name) = k {
                 out.insert(name.clone(), v.clone());
             }
@@ -2367,7 +2379,7 @@ impl PackageLoader {
                 _ => BTreeMap::new(),
             }
         };
-        for (k, v) in d.lock().unwrap().entries.iter() {
+        for (k, v) in &d.lock().unwrap().entries {
             if let Value::String(name) = k {
                 let Some(n) = self.builtin_symbol(name) else {
                     continue;
@@ -2594,7 +2606,7 @@ impl PackageLoader {
     ) -> Result<(), String> {
         let autoloads = match &self.autoload_symbols {
             Ok(a) => a,
-            Err(e) => return Err(e.clone()),
+            Err(e) => return Err(e.to_string()),
         };
         if !autoloads.is_enabled() {
             return Ok(());

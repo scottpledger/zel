@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use zel_proto::command_server::RunRequest;
-use zel_server::{write_server_status_files, BlazeDirectories, BlazeRuntime};
+use zel_server::{write_server_status_files, ServerDirectories, ServerRuntime};
 use zel_vfs::{FileSystem, LocalFileSystem, PathFragment};
 
 fn local_registry() -> PathBuf {
@@ -31,7 +31,7 @@ fn local_registry() -> PathBuf {
 struct Ws {
     ws: PathBuf,
     ob: PathBuf,
-    rt: BlazeRuntime,
+    rt: ServerRuntime,
 }
 
 fn make_ws(name: &str) -> Ws {
@@ -51,7 +51,7 @@ fn make_ws(name: &str) -> Ws {
     .unwrap();
     std::fs::write(ws.join("BUILD"), "").unwrap();
     let fs: Arc<dyn FileSystem> = Arc::new(LocalFileSystem::default());
-    let dirs = BlazeDirectories {
+    let dirs = ServerDirectories {
         workspace_dir: PathFragment::create(ws.to_str().unwrap()),
         output_base: PathFragment::create(ob.to_str().unwrap()),
         install_base: PathFragment::create(root.join("ib").to_str().unwrap()),
@@ -60,7 +60,7 @@ fn make_ws(name: &str) -> Ws {
     Ws {
         ws,
         ob,
-        rt: BlazeRuntime::new(dirs, fs, 1234),
+        rt: ServerRuntime::new(dirs, fs, 1234),
     }
 }
 

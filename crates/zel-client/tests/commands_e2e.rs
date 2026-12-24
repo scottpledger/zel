@@ -306,6 +306,62 @@ inspect(name = "override_order", src = ":override")
 }
 
 #[test]
+fn dump_rules_lists_aspect_table_after_an_aspect_build() {
+    let e = Env::new("dump-rules-aspects");
+    fs::write(
+        e.ws.join("defs.bzl"),
+        "def _impl(target, ctx):\n    return []\n\nmy_aspect = aspect(implementation = _impl)\n",
+    )
+    .unwrap();
+    fs::write(
+        e.ws.join("BUILD"),
+        "exports_files([\"defs.bzl\"])\nfilegroup(name = \"t\", srcs = [\"a.txt\"])\n",
+    )
+    .unwrap();
+    fs::write(e.ws.join("a.txt"), "").unwrap();
+    let b = e.run(&[], &["build", "--aspects=//:defs.bzl%my_aspect", "//:t"]);
+    assert!(b.status.success(), "{}", s(&b.stderr));
+    let d = e.run(&[], &["dump", "--rules"]);
+    let out = s(&d.stdout);
+    let _ = e.run(&[], &["shutdown"]);
+    assert!(d.status.success(), "{}", s(&d.stderr));
+    assert!(out.starts_with("RULE"), "{out}");
+    let aspects = out.split("\n\n").nth(1).unwrap_or_default();
+    assert!(aspects.starts_with("ASPECT"), "{out}");
+    assert!(
+        aspects
+            .lines()
+            .nth(1)
+            .is_some_and(|l| l.starts_with("my_aspect")),
+        "{out}"
+    );
+}
+
+#[test]
+fn dump_rules_forgets_actions_of_deleted_targets() {
+    let e = Env::new("dump-rules-deleted");
+    let rule =
+        |n: &str| format!("genrule(name = \"{n}\", outs = [\"{n}.txt\"], cmd = \"echo > $@\")\n");
+    fs::write(e.ws.join("BUILD"), format!("{}{}", rule("a"), rule("b"))).unwrap();
+    let b = e.run(&[], &["build", "//:a", "//:b"]);
+    assert!(b.status.success(), "{}", s(&b.stderr));
+    let genrule_row = |out: &str| {
+        out.lines()
+            .find(|l| l.starts_with("genrule"))
+            .map(|l| l.split_whitespace().skip(1).collect::<Vec<_>>().join(" "))
+            .unwrap_or_default()
+    };
+    let before = s(&e.run(&[], &["dump", "--rules"]).stdout);
+    assert_eq!(genrule_row(&before), "2 2", "{before}");
+    fs::write(e.ws.join("BUILD"), rule("a")).unwrap();
+    let b = e.run(&[], &["build", "//:a"]);
+    assert!(b.status.success(), "{}", s(&b.stderr));
+    let after = s(&e.run(&[], &["dump", "--rules"]).stdout);
+    let _ = e.run(&[], &["shutdown"]);
+    assert_eq!(genrule_row(&after), "1 1", "{after}");
+}
+
+#[test]
 fn dump_packages_lists_rule_attributes_and_only_file_targets() {
     let e = Env::new("dump-packages");
     fs::create_dir_all(e.ws.join("foo/bar")).unwrap();
@@ -1235,4 +1291,64 @@ fn test_zel_embed_label_does_not_affect_bazel_compatibility_or_rc_version() {
         s(&q_env.stdout),
         s(&q_env.stderr)
     );
+}
+
+#[test]
+fn dump_memory_follows_bazel_output_formats() {
+    let e = Env::new("dump-memory");
+    fs::create_dir_all(e.ws.join("a")).unwrap();
+    fs::create_dir_all(e.ws.join("b")).unwrap();
+    fs::write(
+        e.ws.join("a/BUILD"),
+        "filegroup(name=\"a\", srcs=[\"//b:b\"])\n",
+    )
+    .unwrap();
+    fs::write(e.ws.join("b/BUILD"), "filegroup(name=\"b\")\n").unwrap();
+    let q = e.run(&[], &["query", "deps(//a:a)"]);
+    assert!(q.status.success(), "{}", s(&q.stderr));
+    let dump = |mode: &str| e.run(&[], &["dump", &format!("--memory={mode}")]);
+
+    // `test_memory_summary`: `N objects, M bytes retained`.
+    let o = dump("deep,summary:package://a");
+    assert!(o.status.success(), "{}", s(&o.stderr));
+    let out = s(&o.stdout);
+    assert!(
+        out.contains(" objects, ") && out.trim_end().ends_with(" bytes retained"),
+        "{out}"
+    );
+
+    // `test_memory_full`: per-node results keyed by canonical node names.
+    let o = dump("full,summary");
+    let out = s(&o.stdout);
+    assert!(out.contains("\"PACKAGE:a\":"), "{out}");
+    assert!(out.contains("\"PACKAGE:b\":"), "{out}");
+    assert!(out.contains("{ \"objects\": "), "{out}");
+    let o = dump("full,count");
+    let out = s(&o.stdout);
+    assert_eq!(
+        out.matches("\"com.google.devtools.build.lib.skyframe.PackageValue\": 1")
+            .count(),
+        2,
+        "{out}"
+    );
+
+    // `test_memory_needle`: a reached needle prints its path.
+    let o = dump("shallow,count,needle=com.google.devtools.build.lib.packages.Package:package://a");
+    assert!(
+        s(&o.stderr).contains("Needle reached by path:"),
+        "{}",
+        s(&o.stderr)
+    );
+    let o = dump("shallow,count,needle=com.google.devtools.build.lib.packages.Nope:package://a");
+    assert!(!s(&o.stderr).contains("Needle reached by path:"));
+
+    // A node that is not in the graph fails the dump.
+    let o = dump("shallow,count:package://nope");
+    assert_eq!(o.status.code(), Some(7), "{}", s(&o.stderr));
+    assert!(
+        s(&o.stderr).contains("The requested node is not present"),
+        "{}",
+        s(&o.stderr)
+    );
+    let _ = e.run(&[], &["shutdown"]);
 }

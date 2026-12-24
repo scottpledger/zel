@@ -456,6 +456,12 @@ fn packages_are_cached_across_commands_and_invalidated_by_file_changes() {
     l1.load_package(&pkg("b")).unwrap();
     assert!(a1.targets.contains_key("a"));
     assert_eq!(exec.package_loads(), 2);
+    assert_eq!(exec.take_successful_package_loads(), 2);
+    assert_eq!(
+        exec.take_successful_package_loads(),
+        0,
+        "reading clears the count"
+    );
 
     // Command 2 (fresh loader, like a new command): nothing changed => zero loads.
     let r = exec.sync("opts-v1");
@@ -464,6 +470,11 @@ fn packages_are_cached_across_commands_and_invalidated_by_file_changes() {
     l2.load_package(&pkg("a")).unwrap();
     l2.load_package(&pkg("b")).unwrap();
     assert_eq!(exec.package_loads(), 2, "served from the graph");
+    assert_eq!(
+        exec.take_successful_package_loads(),
+        0,
+        "nothing was reloaded"
+    );
 
     // Edit one BUILD file (size changes), run command 3: only that package is reloaded.
     std::fs::write(
@@ -478,6 +489,7 @@ fn packages_are_cached_across_commands_and_invalidated_by_file_changes() {
     l3.load_package(&pkg("b")).unwrap();
     assert!(a3.targets.contains_key("a2"));
     assert_eq!(exec.package_loads(), 3, "only package a reloaded");
+    assert_eq!(exec.take_successful_package_loads(), 1);
 
     // Deleting the BUILD file turns the package into an error; restoring it recovers.
     std::fs::remove_file(dir.join("b").join("BUILD")).unwrap();
@@ -1211,18 +1223,14 @@ fn repository_directory_value_is_not_comparable_and_marks_dependents_dirty() {
         Environment, RepositoryDirectoryValue, SkyFunction, SkyFunctionError, SkyFunctionName,
         SkyValue,
     };
-    use std::any::Any;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use zel_cmdline::RepositoryName;
 
     #[derive(Debug, PartialEq, Eq)]
     struct CounterVal(usize);
     impl SkyValue for CounterVal {
-        fn as_any(&self) -> &dyn Any {
-            self
-        }
         fn eq_value(&self, other: &dyn SkyValue) -> bool {
-            other.as_any().downcast_ref::<Self>() == Some(self)
+            sky_eq(self, other)
         }
     }
 
@@ -2124,6 +2132,11 @@ fn watchfs_reconciles_preexisting_nodes_when_attached_late_and_upgrades_missing_
     let dir = tmpdir("watchfs_late_attach");
     std::fs::write(dir.join("a.txt"), "v1").unwrap();
     std::fs::write(dir.join("b.txt"), "b1").unwrap();
+    // Fixtures must not be racily clean: `is_dirty` treats a file observed within
+    // `RACY_WINDOW_MS` of its mtime as dirty, so a late FSEvents report for the pre-attach
+    // writes would otherwise leak `a.txt`/`b.txt` into the final diff.
+    backdate(&dir.join("a.txt"));
+    backdate(&dir.join("b.txt"));
 
     let ws = PathFragment::create(&dir.to_string_lossy());
     let fs: Arc<dyn FileSystem> = Arc::new(LocalFileSystem::default());
@@ -2139,6 +2152,8 @@ fn watchfs_reconciles_preexisting_nodes_when_attached_late_and_upgrades_missing_
 
     // Edit `a.txt` BEFORE attaching WatchFsDiffAwareness.
     std::fs::write(dir.join("a.txt"), "v2-edited-before-watch").unwrap();
+    // The size change still reveals the edit; the old mtime keeps it from looking racy later.
+    backdate(&dir.join("a.txt"));
 
     // Attach WatchFsDiffAwareness to the non-empty graph, then evaluate `b.txt` (which calls
     // `prepare_watch` on `ws` BEFORE `sync()` runs!).

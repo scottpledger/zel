@@ -22,13 +22,11 @@ fn dispatch(
     if name == "builtins.get_flag" {
         return zel_builtins::natives::get_flag(&pos, &kw, &|f| st.cfg.option_str(f));
     }
+    // `BazelCcModule.checkExperimentalCcSharedLibrary`: returns the semantic flag's value; it
+    // never fails (`cc_shared_library` only forbids its no-op `static_deps` when it is false).
     if name == "builtins.cc_common.check_experimental_cc_shared_library" {
         let enabled = crate::fragments::Opts::new(&st.cfg).b("experimental_cc_shared_library", false);
-        return if enabled {
-            Ok(Value::None)
-        } else {
-            err("Target/Rule requires --experimental_cc_shared_library to be enabled")
-        };
+        return Ok(Value::Bool(enabled));
     }
     // `_builtins.internal.*` semantic-flag natives read the active configuration (Bazel 9 defaults).
     if let Some((key, default)) = match name {
@@ -53,7 +51,9 @@ fn dispatch(
         return r;
     }
     if name == "cc_internal.check_private_api" {
-        return zel_builtins::cc_internal::check_private_api_in(ctx, &pos, &kw);
+        return zel_builtins::cc_internal::check_private_api_in(ctx, &pos, &kw, &|| {
+            st.inputs.resolver.root_module_repo_name().into_iter().collect()
+        });
     }
     zel_builtins::set_artifact_path_resolver(|v| artifact_of(v).map(|a| a.exec_path.path_string().to_string()));
     // Native part of Bazel's builtins (`cc_internal`, `_builtins.internal.*`, DottedVersion).
@@ -1053,6 +1053,15 @@ fn is_alias_override_provider(ct: &ConfiguredTarget, pk: &str) -> bool {
     (ct.is_alias() || ct.is_late_bound_alias) && ALIAS_CLASS_OVERRIDES.contains(&pk)
 }
 
+/// `ConfiguredTarget.getProvider` of an alias: the aliased target's providers (aspects applied to
+/// the alias are merged into the aliased target, see `apply_aspect_path`).
+fn provider_of<'a>(ct: &'a ConfiguredTarget, pk: &str) -> Option<&'a Value> {
+    if is_alias_override_provider(ct, pk) {
+        return None;
+    }
+    ct.get_actual().providers.get(pk)
+}
+
 fn action_attr(act: &Arc<Action>, attr: &str) -> HostResult {
     match attr {
         "mnemonic" => Ok(Value::String(act.mnemonic.clone())),
@@ -1086,13 +1095,7 @@ fn action_attr(act: &Arc<Action>, attr: &str) -> HostResult {
             ActionKind::Spawn { arguments, .. } => {
                 let mut list = Vec::with_capacity(arguments.len());
                 for ca in arguments {
-                    let b = ArgsBuilder {
-                        args: ca.args.clone(),
-                        param_file: ca.param_file.clone(),
-                        format: ca.param_file.as_ref().map(|p| p.format),
-                        ..Default::default()
-                    };
-                    list.push(args_value(b));
+                    list.push(args_value(ArgsBuilder::from_command_line(ca)));
                 }
                 Ok(mk_list(list))
             }
@@ -1197,11 +1200,7 @@ pub(crate) fn target_provider_lookup(recv: &Value, key: &Value) -> HostResult {
         ))
     })?;
     let actual = ct.get_actual();
-    let found = if is_alias_override_provider(&ct, &pk) {
-        None
-    } else {
-        actual.providers.get(&pk).cloned()
-    };
+    let found = provider_of(&ct, &pk).cloned();
     found.ok_or_else(|| {
         StarlarkError(format!(
             "<target {}> (rule '{}') doesn't contain declared provider '{}'",
@@ -1373,8 +1372,7 @@ fn host_contains(
             let ct = target_of(recv).ok_or_else(|| StarlarkError("invalid Target".into()))?;
             let pk = zel_packages::provider::provider_key_of(key)
                 .ok_or_else(|| StarlarkError("'in <target>' requires a provider as left operand".into()))?;
-            let has = !is_alias_override_provider(&ct, &pk)
-                && ct.get_actual().providers.contains_key(&pk);
+            let has = provider_of(&ct, &pk).is_some();
             Ok(Value::Bool(has))
         }
         "constraint_collection" => {
@@ -1547,7 +1545,18 @@ fn ctx_attr(st: &Arc<CtxState>, attr: &str) -> HostResult {
             }
             var
         }
-        "fragments" => Value::Host("fragments".into(), "0".into()),
+        // `FragmentCollection.getFieldNames`: the declared fragments that the configuration
+        // actually has, so `"apple" in dir(ctx.fragments)` works (apple_support's
+        // `read_possibly_native_flag` branches on it). Carried in the host value's id.
+        "fragments" => {
+            let mut names: Vec<String> = declared_fragments(st)
+                .into_iter()
+                .filter(|n| matches!(crate::fragments::fragment(n, &st.cfg), Ok(Some(_))))
+                .collect();
+            names.sort();
+            names.dedup();
+            Value::Host("fragments".into(), names.join(","))
+        }
         // `StarlarkRuleContext.getFeatures` returns a Java `ImmutableList`, which
         // `Starlark.fromJava` copies into a list owned by the calling thread's `Mutability`: the
         // result is mutable (rules_cc `cc_binary` does `ctx.features.append(...)`), so it must
@@ -1697,13 +1706,13 @@ fn build_setting_value(st: &Arc<CtxState>) -> HostResult {
     let (ty, allow_multiple) = match spec.kwargs.get("build_setting") {
         Some(Value::Struct(s)) => {
             let t = match s.fields.get("_build_setting") {
-                Some(Value::String(t)) => t.clone(),
-                _ => "string".to_string(),
+                Some(Value::String(t)) => BuildSettingType::from_decl(t),
+                _ => BuildSettingType::String,
             };
             let mult = matches!(s.fields.get("allow_multiple"), Some(Value::Bool(true)));
             (t, mult)
         }
-        _ => ("string".to_string(), false),
+        _ => (BuildSettingType::String, false),
     };
     let key = st.label.canonical_form();
     if let Some(raw) = st.cfg.flag_values.get(&key) {
@@ -1712,14 +1721,14 @@ fn build_setting_value(st: &Arc<CtxState>) -> HostResult {
                 .iter()
                 .map(|part| {
                     if allow_multiple {
-                        convert_flag_value(&ty, part)
+                        convert_flag_value(ty, part)
                     } else {
                         Ok(Value::String(part.clone()))
                     }
                 })
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(StarlarkError)?;
-            if ty == "string_set" && !allow_multiple {
+            if ty == BuildSettingType::StringSet && !allow_multiple {
                 let set = zel_starlark::StarlarkSet::from_elements(values)?;
                 let value = Value::Set(Arc::new(Mutex::new(set)));
                 value.freeze();
@@ -1730,11 +1739,11 @@ fn build_setting_value(st: &Arc<CtxState>) -> HostResult {
         if allow_multiple {
             let mut items = Vec::new();
             for part in raw.split(',').filter(|s| !s.is_empty()) {
-                items.push(convert_flag_value(&ty, part).map_err(StarlarkError)?);
+                items.push(convert_flag_value(ty, part).map_err(StarlarkError)?);
             }
             return Ok(mk_list(items));
         }
-        return convert_flag_value(&ty, raw).map_err(StarlarkError);
+        return convert_flag_value(ty, raw).map_err(StarlarkError);
     }
     match st.attr_struct {
         Value::Struct(ref s) => {
@@ -1743,7 +1752,7 @@ fn build_setting_value(st: &Arc<CtxState>) -> HostResult {
                 .get("build_setting_default")
                 .cloned()
                 .ok_or_else(|| StarlarkError("build setting has no default".into()))?;
-            if ty == "string_set" {
+            if ty == BuildSettingType::StringSet {
                 if let Some(items) = sequence(&def) {
                     let set = zel_starlark::StarlarkSet::from_elements(items)?;
                     let v = Value::Set(Arc::new(Mutex::new(set)));
@@ -1753,7 +1762,7 @@ fn build_setting_value(st: &Arc<CtxState>) -> HostResult {
             }
             if allow_multiple {
                 Ok(mk_list(vec![def]))
-            } else if ty == "string_set" && !matches!(def, Value::Set(_)) {
+            } else if ty == BuildSettingType::StringSet && !matches!(def, Value::Set(_)) {
                 let mut set = zel_starlark::StarlarkSet::new();
                 if let Ok(seq) = zel_starlark::eval::builtins::value_to_sequence(&def) {
                     for x in seq {
@@ -1772,21 +1781,21 @@ fn build_setting_value(st: &Arc<CtxState>) -> HostResult {
 }
 
 /// The `config.<type>` of a build-setting rule (`string`, `bool`, `int`, `string_list`, ...), if `rule` is one.
-pub fn build_setting_type_of(rule: &zel_packages::RuleInstance) -> Option<String> {
+pub fn build_setting_type_of(rule: &zel_packages::RuleInstance) -> Option<BuildSettingType> {
     let rc = rule.extra.rule_class.as_ref()?;
     if !rc.build_setting {
         return None;
     }
     if rule.rule_class == "label_flag" || rule.rule_class == "label_setting" {
-        return Some("label".to_string());
+        return Some(BuildSettingType::Label);
     }
     let spec = rc.starlark.as_ref()?;
     Some(match spec.kwargs.get("build_setting") {
         Some(Value::Struct(s)) => match s.fields.get("_build_setting") {
-            Some(Value::String(t)) => t.clone(),
-            _ => "string".to_string(),
+            Some(Value::String(t)) => BuildSettingType::from_decl(t),
+            _ => BuildSettingType::String,
         },
-        _ => "string".to_string(),
+        _ => BuildSettingType::String,
     })
 }
 
@@ -1802,16 +1811,16 @@ fn parse_bazel_bool(raw: &str) -> Option<bool> {
 
 /// Java `toString` of a command-line value of a build setting of type `ty` (what `BuildOptions`' Starlark
 /// options map holds): `[a, b]` for lists, canonical integers/booleans, the raw text otherwise.
-pub fn render_flag_value(ty: &str, raw: &str) -> String {
+pub fn render_flag_value(ty: BuildSettingType, raw: &str) -> String {
     match ty {
-        "int" => raw.parse::<i64>().map(|i| i.to_string()).unwrap_or_else(|_| raw.to_string()),
-        "bool" => parse_bazel_bool(raw)
+        BuildSettingType::Int => raw.parse::<i64>().map(|i| i.to_string()).unwrap_or_else(|_| raw.to_string()),
+        BuildSettingType::Bool => parse_bazel_bool(raw)
             .map(|b| b.to_string())
             .unwrap_or_else(|| raw.to_string()),
-        "string_list" | "string_set" => {
+        BuildSettingType::StringList | BuildSettingType::StringSet => {
             if raw.is_empty() {
                 "[]".to_string()
-            } else if ty == "string_set" {
+            } else if ty == BuildSettingType::StringSet {
                 let mut seen = Vec::new();
                 for s in raw.split(',') {
                     if !seen.contains(&s) {
@@ -1828,9 +1837,9 @@ pub fn render_flag_value(ty: &str, raw: &str) -> String {
 }
 
 /// Converts a command-line flag value for a build setting of type `ty` (`config.<ty>`).
-pub fn convert_flag_value(ty: &str, raw: &str) -> Result<Value, String> {
+pub fn convert_flag_value(ty: BuildSettingType, raw: &str) -> Result<Value, String> {
     Ok(match ty {
-        "int" => {
+        BuildSettingType::Int => {
             let trimmed = raw.trim();
             let neg = trimmed.starts_with('-');
             let digits = trimmed.strip_prefix('-').or_else(|| trimmed.strip_prefix('+')).unwrap_or(trimmed);
@@ -1842,18 +1851,18 @@ pub fn convert_flag_value(ty: &str, raw: &str) -> Result<Value, String> {
                 .map_err(|_| format!("expected value of type 'int' for flag value '{raw}'"))?;
             Value::Int(bi)
         }
-        "bool" => Value::Bool(
+        BuildSettingType::Bool => Value::Bool(
             parse_bazel_bool(raw)
                 .ok_or_else(|| format!("expected a boolean for flag value '{raw}'"))?,
         ),
-        "string_list" => {
+        BuildSettingType::StringList => {
             if raw.is_empty() {
                 mk_list(vec![])
             } else {
                 mk_list(raw.split(',').map(|s| Value::String(s.to_string())).collect())
             }
         }
-        "string_set" => {
+        BuildSettingType::StringSet => {
             let items: Vec<Value> = if raw.is_empty() {
                 Vec::new()
             } else {

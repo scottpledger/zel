@@ -829,7 +829,7 @@ fn extensions_info_usages_repos_and_json() {
     let mut ex = ModExecutor::new(&insp, None, &opts);
     ex.graph(&[key("Y", "2.0")]);
     let out = ex.take_output();
-    let j = crate::json::Json::parse(&out).unwrap();
+    let j = str::parse::<crate::json::Json>(&out).unwrap();
     let y = &j.get("indirectDependencies").unwrap().as_arr().unwrap()[0];
     assert_eq!(y.get("key").unwrap().as_str(), Some("Y@2.0"));
     // Y@2.0 is not a dependency of <root> here, so the root refers to it by no name at all...
@@ -1356,7 +1356,7 @@ fn e2e_graphviz_and_json() {
         ..ModOptions::default()
     };
     let out = run(&res, "graph", &[], &oj).unwrap();
-    let j = crate::json::Json::parse(&out).unwrap();
+    let j = str::parse::<crate::json::Json>(&out).unwrap();
     assert_eq!(j.get("root").unwrap().as_bool(), Some(true));
     let deps = j.get("dependencies").unwrap().as_arr().unwrap();
     assert_eq!(deps.len(), 3);
@@ -2216,7 +2216,7 @@ fn show_repo_proto_uses_rule_schema_for_defaults_empties_and_label_types() {
     };
     let attr = |name: &str, kind: &str, default: Option<AttrVal>| RepoRuleAttr {
         name: name.into(),
-        kind: kind.into(),
+        kind: kind.parse().unwrap(),
         default,
     };
     let schema = vec![
@@ -2262,7 +2262,7 @@ fn show_repo_proto_schema_label_list_dict_with_empty_lists() {
     };
     let schema = vec![RepoRuleAttr {
         name: "d".into(),
-        kind: "label_list_dict".into(),
+        kind: crate::model::AttrKind::LabelListDict,
         default: None,
     }];
     let json = super::repo::print_streamed_jsonproto(&[("@r", &def)], "/tmp/ext", &|_| {
@@ -2282,7 +2282,7 @@ fn show_repo_proto_schema_coerces_integer_booleans() {
     };
     let schema = vec![RepoRuleAttr {
         name: "flag".into(),
-        kind: "bool".into(),
+        kind: crate::model::AttrKind::Bool,
         default: None,
     }];
     let json = super::repo::print_streamed_jsonproto(&[("@r", &def)], "/tmp/ext", &|_| {

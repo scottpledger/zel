@@ -650,6 +650,7 @@ fn ctx_method(
                     map.insert(key_label, expansion);
                 }
             }
+            add_implicit_location_entries(st, &mut map);
             // `short_paths` (keyword-only, undocumented): runfiles paths instead of exec paths.
             let mode = if arg(pos, kw, usize::MAX, "short_paths").map(zel_starlark::Value::is_truthy).unwrap_or(false) {
                 LocationMode::Runfiles
@@ -710,7 +711,7 @@ fn ctx_method(
             let mut map: BTreeMap<Label, Vec<Artifact>> = BTreeMap::new();
             let mut inputs: Vec<Artifact> = Vec::new();
             if let Some(Value::Dict(d)) = arg(pos, kw, 5, "label_dict") {
-                for (k, v) in d.lock().unwrap().entries.iter() {
+                for (k, v) in &d.lock().unwrap().entries {
                     let Value::Label(key_label) = k else {
                         return err(format!("invalid key {} in 'label_dict'", k.repr()));
                     };
@@ -2543,6 +2544,7 @@ fn fresh_execution_state(b: &CtxState) -> Arc<CtxState> {
         executable_struct: b.executable_struct.clone(),
         outputs_struct: b.outputs_struct.clone(),
         predeclared: Vec::new(),
+            label_list_attrs: BTreeSet::new(),
         default_executable: None,
         default_executable_accessed: Mutex::new(false),
         actions: Mutex::new(Vec::new()),
@@ -3211,4 +3213,62 @@ fn template_ctx_method(
     err(format!(
         "cannot call template_ctx.{method}() outside of a map_directory implementation"
     ))
+}
+
+/// `LocationExpander.buildLocationMap`: besides the explicit `targets`, `$(location)` also resolves
+/// the rule's own declared outputs (not in aspects), its `srcs` attribute (all labels of an
+/// alias chain, `FileProvider.getFilesToBuild`), and `deps` / `implementation_deps` / `tools`
+/// (the executable when there is one, else the files to build).
+fn add_implicit_location_entries(st: &CtxState, map: &mut BTreeMap<Label, Vec<Artifact>>) {
+    // Own outputs: `OutputFile.getLabel()` is `<package>:<path relative to the package dir>`.
+    let repo = st.label.package_identifier().repository();
+    let repo_prefix = if repo.is_main() || st.inputs.sibling_repository_layout {
+        String::new()
+    } else {
+        format!("external/{}/", repo.name())
+    };
+    let pkg_dir = st.pkg_dir.path_string();
+    for a in &st.predeclared {
+        let rel = a.root_relative_path.path_string();
+        let rel = rel.strip_prefix(repo_prefix.as_str()).unwrap_or(rel);
+        let name = if pkg_dir.is_empty() {
+            Some(rel)
+        } else {
+            rel.strip_prefix(pkg_dir).and_then(|r| r.strip_prefix('/'))
+        };
+        if let Some(Ok(l)) = name.map(|n| Label::create(st.label.package_identifier().clone(), n)) {
+            let files = map.entry(l).or_default();
+            if !files.contains(a) {
+                files.push(a.clone());
+            }
+        }
+    }
+    let mut add = |attr: &str, prefer_exe: bool| {
+        if !st.label_list_attrs.contains(attr) {
+            return;
+        }
+        for ct in st.deps.get(attr).into_iter().flatten() {
+            let files = target_files(ct);
+            let values = match (&ct.default_info.executable, prefer_exe) {
+                (Some(exe), true) => vec![exe.clone()],
+                _ => files,
+            };
+            let mut labels: Vec<Label> = ct.alias_chain.clone();
+            if !labels.contains(&ct.label) {
+                labels.push(ct.label.clone());
+            }
+            for l in labels {
+                let entry = map.entry(l).or_default();
+                for v in &values {
+                    if !entry.contains(v) {
+                        entry.push(v.clone());
+                    }
+                }
+            }
+        }
+    };
+    add("srcs", false);
+    add("deps", true);
+    add("implementation_deps", true);
+    add("tools", true);
 }

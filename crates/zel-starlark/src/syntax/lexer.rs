@@ -573,7 +573,7 @@ impl<'a> Lexer<'a> {
                         }
                     }
                     let val = BigInt::from_str_auto(&s).map_err(|e| LexerError {
-                        message: e,
+                        message: e.to_string(),
                         location: loc,
                     })?;
                     return Ok(TokenKind::Int(val));
@@ -590,7 +590,7 @@ impl<'a> Lexer<'a> {
                         }
                     }
                     let val = BigInt::from_str_auto(&s).map_err(|e| LexerError {
-                        message: e,
+                        message: e.to_string(),
                         location: loc,
                     })?;
                     return Ok(TokenKind::Int(val));
@@ -607,7 +607,7 @@ impl<'a> Lexer<'a> {
                         }
                     }
                     let val = BigInt::from_str_auto(&s).map_err(|e| LexerError {
-                        message: e,
+                        message: e.to_string(),
                         location: loc,
                     })?;
                     return Ok(TokenKind::Int(val));

@@ -1209,7 +1209,7 @@ pub fn write_dot(
         }
         let mut order: Vec<usize> = (0..classes.len()).collect();
         if sort {
-            for c in classes.iter_mut() {
+            for c in &mut classes {
                 c.sort_by(|&a, &b| cmp(&g.nodes[a], &g.nodes[b]));
             }
             // Order classes lexicographically by member labels for determinism.
@@ -1266,7 +1266,7 @@ pub fn write_dot(
             }
             buf
         };
-        for a in csucc.iter_mut() {
+        for a in &mut csucc {
             if sort {
                 a.sort_unstable();
             }
@@ -2057,30 +2057,6 @@ fn push_varint_bytes(buf: &mut Vec<u8>, mut n: usize) {
     }
 }
 
-fn base64_encode(bytes: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for chunk in bytes.chunks(3) {
-        let b0 = chunk[0] as u32;
-        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
-        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
-        let n = (b0 << 16) | (b1 << 8) | b2;
-        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
-        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
-        if chunk.len() > 1 {
-            out.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
-        } else {
-            out.push('=');
-        }
-        if chunk.len() > 2 {
-            out.push(TABLE[(n & 0x3f) as usize] as char);
-        } else {
-            out.push('=');
-        }
-    }
-    out
-}
-
 fn stardoc_attr_type(name: &str, ty: AttrType) -> (&'static str, i32) {
     if name == "name" {
         return ("NAME", 1);
@@ -2443,7 +2419,7 @@ pub fn try_target_proto_ex(
                 }
                 hash_buf.push(u8::from(info.pkg.contains_errors));
                 hash_buf.push(0);
-                let digest = base64_encode(&zel_util::sha256::digest(&hash_buf));
+                let digest = zel_util::base64_encode(&zel_util::sha256::digest(&hash_buf));
                 let mut sh = Msg::new();
                 sh.str(1, "name", "$internal_attr_hash");
                 sh.en(2, "type", disc::name(disc::STRING), disc::STRING);

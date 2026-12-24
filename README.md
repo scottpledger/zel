@@ -10,7 +10,7 @@ Zel is organized as a Rust workspace under `crates/` (one crate per row below). 
 | :--- | :--- |
 | `zel-proto` | Protobuf wire codecs (`CommandServer`, `FailureDetails`, BEP, REAPI v2, exec log) and gRPC framing |
 | `zel-util` | Hashing, exit codes, platform utilities, JSON, archive/jar/class-file helpers |
-| `zel-vfs` | `PathFragment`, `RootedPath`, `FileSystem` trait and implementations, digest utilities |
+| `zel-vfs` | `PathFragment`, `RootedPath`, `ExecPath`, `RootRelativePath`, `FileSystem` trait and implementations, digest utilities |
 | `zel-events` | `Reporter`/`EventBus`, terminal UI, Build Event Protocol, exec-log writers and profiler events |
 | `zel-cmdline` | `RepositoryName`, `PackageIdentifier`, `Label`, repository mapping and `TargetPattern` parsing |
 | `zel-options` | Startup and command option framework (flag tables generated from Bazel 9.3.2), `.bazelrc` processing, canonicalization, invocation policy |
@@ -28,7 +28,7 @@ Zel is organized as a Rust workspace under `crates/` (one crate per row below). 
 | `zel-skyframe` | Incremental evaluation graph: evaluator, dirty tracking, cycle detection, file watching |
 | `zel-server` | Persistent daemon, command dispatcher and the non-build commands |
 | `zel-client` | The `zel` CLI client: workspace discovery, server lifecycle, built-in Bazelisk launcher |
-| `zel-ffi-bridge` | C-ABI/JNI bridge exposing selected Rust crates (`zel-vfs`, `zel-cmdline`, `zel-skyframe`, `zel-util`) to Java callers |
+| `zel-sys` | Native system helpers (sleep prevention, system monitors, POSIX file services) for `zel-server`, plus a few C-ABI helpers over `zel-vfs`, `zel-cmdline` and `zel-util` |
 
 ## Installing a release
 

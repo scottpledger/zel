@@ -24,6 +24,7 @@
 //! `starlark_rule_driver.rs` (attribute conversion, implementation call, provider handling).
 
 use crate::args::{args_host_method, args_method, ArgsBuilder};
+use crate::build_setting_type::BuildSettingType;
 use crate::location::{
     expand_locations_with_mapping, expand_make_variables, expand_with_locations, shell_tokenize,
     LocationMode,
@@ -140,6 +141,12 @@ pub trait DepResolver: Send + Sync {
     /// `_repo_mapping` manifest (`RepoMappingManifestAction`).
     fn repo_mapping_entries(&self, _repo: &str) -> Vec<(String, String)> {
         Vec::new()
+    }
+
+    /// The root module's `repo_name` (`BuiltinRestriction`'s `moduleRepoName`); `None` without
+    /// Bzlmod.
+    fn root_module_repo_name(&self) -> Option<String> {
+        None
     }
 
     /// Canonical repository names of the packages transitively loaded by the configured target
@@ -476,6 +483,9 @@ struct CtxState {
     outputs_struct: Value,
     /// Artifacts predeclared by the rule class (`outputs`, `attr.output`).
     predeclared: Vec<Artifact>,
+    /// Names of the rule's `attr.label_list` attributes (`ctx.expand_location` only mixes in
+    /// `srcs`/`deps`/`implementation_deps`/`tools` when they are label lists).
+    label_list_attrs: BTreeSet<String>,
     default_executable: Option<Artifact>,
     default_executable_accessed: Mutex<bool>,
     actions: Mutex<Vec<Action>>,

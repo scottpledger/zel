@@ -977,14 +977,14 @@ mod tests {
         assert_eq!(msg(ne("a,")), want);
         assert_eq!(
             convert_custom("CommaSeparatedOptionSetConverter", "b,a,b,,c").unwrap(),
-            string_list(vec!["".into(), "a".into(), "b".into(), "c".into()])
+            string_list(vec![String::new(), "a".into(), "b".into(), "c".into()])
         );
         assert_eq!(
             convert_custom("ColonSeparatedOptionListConverter", "%workspace%:/x::y").unwrap(),
             string_list(vec![
                 "%workspace%".into(),
                 "/x".into(),
-                "".into(),
+                String::new(),
                 "y".into()
             ])
         );
@@ -998,7 +998,7 @@ mod tests {
         );
         assert_eq!(
             sl("local").unwrap(),
-            OptionValue::Entry("".into(), Box::new(string_list(vec!["local".into()])))
+            OptionValue::Entry(String::new(), Box::new(string_list(vec!["local".into()])))
         );
         assert_eq!(
             sl("G=").unwrap(),
@@ -1123,11 +1123,11 @@ mod tests {
         let mr = |s: &str| convert_multi_resource(s).unwrap();
         assert_eq!(
             mr("auto"),
-            OptionValue::Entry("".into(), Box::new(OptionValue::Void))
+            OptionValue::Entry(String::new(), Box::new(OptionValue::Void))
         );
         assert_eq!(
             mr("4"),
-            OptionValue::Entry("".into(), Box::new(OptionValue::Int(4)))
+            OptionValue::Entry(String::new(), Box::new(OptionValue::Int(4)))
         );
         assert_eq!(
             mr("Javac=2"),

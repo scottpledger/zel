@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Bazel Server runtime, `CommandDispatcher`, `BlazeDirectories`, and `CommandServer` RPC daemon.
+//! Bazel Server runtime, `CommandDispatcher`, `ServerDirectories`, and `CommandServer` RPC daemon.
 //! Mirrors `src/main/java/com/google/devtools/build/lib/server` and `build/lib/runtime`.
 
 mod analysis_phase;
@@ -25,6 +25,7 @@ mod install_base_gc;
 mod introspection;
 pub mod live;
 mod loading;
+mod memory_dump;
 mod network_metrics;
 mod observability;
 mod package_metrics;
@@ -113,14 +114,14 @@ pub fn version_product_prefix() -> &'static str {
 
 /// Directory layout for a Bazel server instance, matching `BlazeDirectories.java`.
 #[derive(Debug, Clone)]
-pub struct BlazeDirectories {
+pub struct ServerDirectories {
     pub workspace_dir: PathFragment,
     pub output_base: PathFragment,
     pub install_base: PathFragment,
     pub output_user_root: PathFragment,
 }
 
-impl BlazeDirectories {
+impl ServerDirectories {
     pub fn workspace_name(&self) -> &str {
         let base = self.workspace_dir.base_name();
         if base.is_empty() {
@@ -284,8 +285,9 @@ pub struct TerminalSizeUpdate {
     pub ui_width: Option<usize>,
 }
 
-pub struct BlazeRuntime {
-    pub dirs: BlazeDirectories,
+/// The server runtime (Bazel `BlazeRuntime.java`).
+pub struct ServerRuntime {
+    pub dirs: ServerDirectories,
     pub fs: Arc<dyn FileSystem>,
     /// Persistent incremental graph: package loading is memoized across commands and
     /// invalidated by per-command file-system diffs (see `loading.rs`).
@@ -319,6 +321,9 @@ pub struct BlazeRuntime {
     /// `label@config` -> (rule class, action count) of every analyzed configured target, for
     /// `dump --rules`. Cleared whenever the analysis cache is invalidated.
     pub(crate) rule_action_counts: Mutex<BTreeMap<String, (String, usize)>>,
+    /// `label@config%aspect` -> (aspect name, action count) of every aspect-decorated configured
+    /// target analyzed so far, for the ASPECT table of `dump --rules`.
+    pub(crate) aspect_action_counts: Mutex<BTreeMap<String, (String, usize)>>,
     /// Output directory name (`BuildConfigurationValue.getOutputDirectoryName`) of the most
     /// recently analyzed top-level configured target per label, for `mobile-install`.
     pub(crate) top_level_output_dirs: Mutex<BTreeMap<String, String>>,
@@ -335,15 +340,19 @@ pub struct BlazeRuntime {
     pub(crate) thread_dumper: introspection::ThreadDumper,
     /// Most recent `UpdateTerminalSize` applied by the daemon.
     pub last_terminal_size: Mutex<Option<TerminalSizeUpdate>>,
+    /// `DebugLoggerConfigurator.currentVerbosityLevel`: the `--logging` level (0..=6) the server
+    /// log was last configured to, `None` until the first command.
+    pub log_verbosity: Mutex<Option<u8>>,
     /// Skyframe's in-memory action nodes: the configuration fingerprint of the last execution
     /// phase and the outputs of the actions that completed under it (such actions are not
     /// re-evaluated, so they do not count in the `INFO: N processes` summary).
     pub(crate) eval_memo: Mutex<(String, std::collections::HashSet<String>, bool)>,
 }
 
-/// `clean` does not write a command log (otherwise it could not delete the output base), and
-/// `--nowrite_command_log` disables it.
-fn command_log_enabled(startup: &[String], command: &str) -> bool {
+/// Whether the command does output base bookkeeping (the server log and `command.log`'s
+/// directory layout). `clean` does not (otherwise it could not delete the output base), and the
+/// client's `--nowrite_command_log` (sent with its own `shutdown`) disables it.
+fn output_base_bookkeeping_enabled(startup: &[String], command: &str) -> bool {
     !startup.iter().any(|o| {
         o == "--nowrite_command_log"
             || matches!(
@@ -353,12 +362,37 @@ fn command_log_enabled(startup: &[String], command: &str) -> bool {
     }) && command != "clean"
 }
 
+/// `CommandLogModule.getOutputListener`: `command.log` is written only for the command option
+/// `--write_command_log` (default false in Bazel 9), never for `clean`. The deprecated startup
+/// option of the same name is accepted by the client and ignored by the server.
+fn command_log_enabled(parsed: Option<&ParsedCommandOptions>, command: &str) -> bool {
+    command != "clean"
+        && parsed
+            .and_then(|p| p.get_bool("write_command_log"))
+            .unwrap_or(false)
+}
+
+/// `Converters.LogLevelConverter.LEVELS`.
+const LOG_LEVELS: [&str; 7] = [
+    "OFF", "SEVERE", "WARNING", "INFO", "FINE", "FINER", "FINEST",
+];
+
+/// The `--logging` level of a command (default 3 = `INFO`).
+fn logging_level(parsed: Option<&ParsedCommandOptions>) -> u8 {
+    parsed
+        .and_then(|p| p.parsed_options.get("logging"))
+        .and_then(|d| d.raw_values.last())
+        .and_then(|v| v.parse::<u8>().ok())
+        .filter(|l| usize::from(*l) < LOG_LEVELS.len())
+        .unwrap_or(3)
+}
+
 thread_local! {
     /// Set while a command re-runs with the flags a project file applied.
     static PROJECT_FLAGS_APPLIED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-impl BlazeRuntime {
+impl ServerRuntime {
     fn command_uses_external_repos(&self, command: &str, args: &[String]) -> bool {
         matches!(
             command,
@@ -456,7 +490,7 @@ fn filter_prevent_sleep_flag(
 }
 
 #[cfg(target_os = "macos")]
-type SleepPreventionGuard = zel_ffi_bridge::native::system::SleepPreventionGuard;
+type SleepPreventionGuard = zel_sys::native::system::SleepPreventionGuard;
 #[cfg(not(target_os = "macos"))]
 #[allow(dead_code)]
 struct SleepPreventionGuard;
@@ -467,7 +501,7 @@ fn acquire_sleep_prevention(enabled: bool) -> Result<Option<SleepPreventionGuard
     }
     #[cfg(target_os = "macos")]
     {
-        zel_ffi_bridge::native::system::prevent_sleep()
+        zel_sys::native::system::prevent_sleep()
             .map(Some)
             .map_err(|error| format!("Cannot prevent host sleep: {error}"))
     }
@@ -500,7 +534,7 @@ fn emit_aspect_result_lines(
     }
 }
 
-impl BlazeRuntime {
+impl ServerRuntime {
     /// `PathPrettyPrinter` input: the convenience links in precedence order as
     /// `(link as seen from the client's working directory, target)`. Each link is prefixed with
     /// `../` per segment of `--client_cwd` below the workspace root. Empty when no links exist
@@ -519,7 +553,10 @@ impl BlazeRuntime {
         // Same parsing as `create_convenience_symlinks`: no links exist for `ignore` / `clean`
         // (in any accepted spelling) or for prefixes that create none.
         let mode = exec_phase::opt_last(parsed, "experimental_convenience_symlinks")
-            .and_then(|v| zel_exec::symlinks::ConvenienceSymlinksMode::parse(&v))
+            .and_then(|v| {
+                v.parse::<zel_exec::symlinks::ConvenienceSymlinksMode>()
+                    .ok()
+            })
             .unwrap_or_default();
         if matches!(
             mode,
@@ -560,8 +597,8 @@ impl BlazeRuntime {
     }
 }
 
-impl BlazeRuntime {
-    pub fn new(dirs: BlazeDirectories, fs: Arc<dyn FileSystem>, server_pid: u32) -> Self {
+impl ServerRuntime {
+    pub fn new(dirs: ServerDirectories, fs: Arc<dyn FileSystem>, server_pid: u32) -> Self {
         crate::remote_analysis_cache::prime_binary_identity();
         // The `genquery` rule evaluates its query with the query engine.
         zel_rules::set_genquery_hook(Box::new(|loader, expr, scope, strict, opts| {
@@ -616,6 +653,7 @@ impl BlazeRuntime {
             invocation_policy: Mutex::new(String::new()),
             last_resolver: Mutex::new(None),
             rule_action_counts: Mutex::new(BTreeMap::new()),
+            aspect_action_counts: Mutex::new(BTreeMap::new()),
             top_level_output_dirs: Mutex::new(BTreeMap::new()),
             state_generation: std::sync::atomic::AtomicU64::new(1),
             last_resolver_gen: std::sync::atomic::AtomicU64::new(0),
@@ -623,6 +661,7 @@ impl BlazeRuntime {
             focus_state: Mutex::new(introspection::FocusState::default()),
             thread_dumper: introspection::ThreadDumper::new(),
             last_terminal_size: Mutex::new(None),
+            log_verbosity: Mutex::new(None),
             eval_memo: Mutex::new((String::new(), Default::default(), false)),
         }
     }
@@ -663,9 +702,8 @@ impl BlazeRuntime {
         parsed: &ParsedCommandOptions,
         stderr: &mut Vec<u8>,
     ) -> Result<(), String> {
-        let port = parsed
-            .get_int("experimental_skylark_debug_server_port")
-            .unwrap_or(7300);
+        let debug_opts = zel_options::typed::StarlarkDebugOptions::from_parsed(parsed);
+        let port = debug_opts.server_port;
         let port = u16::try_from(port).map_err(|_| format!("invalid debug server port: {port}"))?;
         if let Some(active) = zel_starlark::debug::global_port() {
             writeln_bytes(
@@ -675,11 +713,7 @@ impl BlazeRuntime {
         } else {
             let server = zel_starlark::debug::DebugServer::bind(port)
                 .map_err(|e| format!("cannot open Starlark debug server on port {port}: {e}"))?;
-            server.set_verbose_logging(
-                parsed
-                    .get_bool("experimental_skylark_debug_verbose_logging")
-                    .unwrap_or(false),
-            );
+            server.set_verbose_logging(debug_opts.verbose_logging);
             writeln_bytes(
                 stderr,
                 &format!(
@@ -692,10 +726,7 @@ impl BlazeRuntime {
                 .map_err(|e| format!("Starlark debugger did not attach: {e}"))?;
             zel_starlark::debug::install_global(std::sync::Arc::new(server));
         }
-        if parsed
-            .get_bool("experimental_skylark_debug_reset_analysis")
-            .unwrap_or(false)
-        {
+        if debug_opts.reset_analysis {
             self.skyframe.discard_analysis_cache();
             self.invalidate_analysis_cache();
         }
@@ -706,6 +737,10 @@ impl BlazeRuntime {
         self.bump_state_generation();
         *self.last_resolver.lock().unwrap() = None;
         self.rule_action_counts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+        self.aspect_action_counts
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clear();
@@ -874,9 +909,46 @@ impl BlazeRuntime {
             .invocation_policy
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = req.invocation_policy.clone();
-        if command_log_enabled(&startup, command) {
-            let ob = std::path::Path::new(self.dirs.output_base.path_string());
-            live::start_command_log(&ob.join("command.log"));
+        // Bazel sets up logging and the command log only once the command's options (and the
+        // invocation policy) have parsed: a command that fails option parsing neither deletes the
+        // previous `command.log` nor changes the log level.
+        let parsed_for_logs = ParsedCommandOptions::parse_for_command(command, cmd_args)
+            .ok()
+            .filter(|_| {
+                req.invocation_policy.is_empty()
+                    || zel_options::InvocationPolicy::parse(&req.invocation_policy).is_ok()
+            });
+        let write_command_log = command_log_enabled(parsed_for_logs.as_ref(), command);
+        let ob_for_logs = std::path::Path::new(self.dirs.output_base.path_string());
+        if write_command_log {
+            live::start_command_log(&ob_for_logs.join("command.log"));
+        } else if parsed_for_logs.is_some() {
+            // `CommandLogModule` deletes the previous command's log before every command.
+            let _ = std::fs::remove_file(ob_for_logs.join("command.log"));
+        }
+        // `DebugLoggerConfigurator.setupLogging`: a changed `--logging` level is announced in
+        // the server log.
+        if let Some(parsed) = parsed_for_logs.as_ref() {
+            let level = logging_level(Some(parsed));
+            let mut current = self
+                .log_verbosity
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if *current != Some(level) {
+                *current = Some(level);
+                if output_base_bookkeeping_enabled(&startup, command) {
+                    let _ = zel_exec::layout::ensure_output_base_layout(
+                        ob_for_logs,
+                        Some(std::path::Path::new(self.dirs.install_base.path_string())),
+                    );
+                    let _ = zel_exec::layout::append_server_log(
+                        ob_for_logs,
+                        self.server_pid,
+                        zel_exec::layout::server_start_secs(),
+                        &format!("I Log level: {}", LOG_LEVELS[usize::from(level)]),
+                    );
+                }
+            }
         }
         match zel_exec::digest::digest_function_from_startup_options(&startup) {
             Ok(f) => {
@@ -1100,6 +1172,9 @@ impl BlazeRuntime {
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::clone(&client_env);
         }
 
+        // `SkyframeExecutor.sync` resets the loaded-package counter at the start of each command.
+        let _ = self.skyframe.take_successful_package_loads();
+
         // Bazel computes the main repository mapping (resolving the module graph) before any
         // loading/analysis: a failure there aborts the command with its own exit code.
         // For build-family commands inside a workspace, defer these checks until `BuildObserver`
@@ -1318,13 +1393,14 @@ impl BlazeRuntime {
             stdout = merged;
         }
 
-        // Output base bookkeeping: `command.log` (output of the last command) and the server log
-        // analog of `java.log`.
-        // `clean` does not write a command log (otherwise it could not delete the output base),
-        // and `--nowrite_command_log` disables it.
-        let write_command_log = command_log_enabled(&startup, command);
+        // Output base bookkeeping: `command.log` (output of the last command, only with
+        // `--write_command_log`) and the server log analog of `java.log`.
+        // `clean` writes neither (otherwise it could not delete the output base). The client's
+        // `--nowrite_command_log` (sent with its own `shutdown`) only disables the server log; a
+        // startup option never decides about `command.log`.
+        let ob = std::path::Path::new(self.dirs.output_base.path_string());
+        let bookkeeping = output_base_bookkeeping_enabled(&startup, command);
         if write_command_log {
-            let ob = std::path::Path::new(self.dirs.output_base.path_string());
             let _ = zel_exec::layout::ensure_output_base_layout(
                 ob,
                 Some(std::path::Path::new(self.dirs.install_base.path_string())),
@@ -1337,6 +1413,12 @@ impl BlazeRuntime {
                 log_err.extend_from_slice(&stderr);
                 let _ = zel_exec::layout::write_command_log(ob, &log_out, &log_err);
             }
+        }
+        if bookkeeping {
+            let _ = zel_exec::layout::ensure_output_base_layout(
+                ob,
+                Some(std::path::Path::new(self.dirs.install_base.path_string())),
+            );
             let _ = zel_exec::layout::append_server_log(
                 ob,
                 self.server_pid,
@@ -1620,9 +1702,8 @@ impl BlazeRuntime {
         stderr: &mut Vec<u8>,
     ) -> (observability::BuildObserver, bool) {
         let parsed = ParsedCommandOptions::parse_for_command_best_effort(command, args);
-        let debug_all_events = parsed
-            .get_bool("experimental_ui_debug_all_events")
-            .unwrap_or(false);
+        let debug_all_events =
+            zel_options::typed::BuildInvocationOptions::from_parsed(&parsed).ui_debug_all_events;
         let env_inv_id = self
             .client_env()
             .get("BAZEL_INTERNAL_INVOCATION_ID")
@@ -1838,9 +1919,8 @@ impl BlazeRuntime {
         zel_exec::layout::plant_external_repo_links_with_layout(
             &std::path::PathBuf::from(execroot.path_string()),
             &std::path::PathBuf::from(self.dirs.output_base.path_string()),
-            parsed
-                .get_bool("experimental_sibling_repository_layout")
-                .unwrap_or(false),
+            zel_options::typed::BuildInvocationOptions::from_parsed(parsed)
+                .sibling_repository_layout,
         )
         .ok()?;
         let mut prep_stderr = Vec::new();
@@ -1856,9 +1936,6 @@ impl BlazeRuntime {
             &self.client_env(),
         )
         .ok()?;
-        if prep.runtime.as_ref().is_some_and(|rt| rt.remote.is_some()) {
-            return None;
-        }
         reporter.defer_action_events();
         let executor = skymeld::StreamingExecutor::start(
             prep.jobs,
@@ -2047,19 +2124,14 @@ impl BlazeRuntime {
                 }
             }
             // `RemoteModule.beforeCommand` reports the invocation id once a cache/executor is set.
-            if ["remote_cache", "remote_executor", "disk_cache"]
-                .iter()
-                .any(|f| parsed.get_str(f).is_some_and(|v| !v.is_empty()))
-            {
+            let cache_opts = zel_options::typed::CacheOptions::from_parsed(&parsed);
+            if cache_opts.any_configured() {
                 writeln_bytes(
                     stderr,
                     &format!("INFO: Invocation ID: {}", obs.invocation_id()),
                 );
             }
-            if let Some(dc) = parsed
-                .get_str("disk_cache")
-                .filter(|s| !s.is_empty() && *s != ".")
-            {
+            if let Some(dc) = cache_opts.disk_cache.as_deref().filter(|s| *s != ".") {
                 let abs = if std::path::Path::new(dc).is_absolute() {
                     std::path::PathBuf::from(dc)
                 } else {
@@ -2097,21 +2169,9 @@ impl BlazeRuntime {
             writeln_bytes(stderr, "WARNING: --notrack_incremental_state was specified, but without --nokeep_state_after_build. Inmemory state from this build will not be reusable, but it will not get fully wiped until the beginning of the next build. Use --nokeep_state_after_build to clean up eagerly.");
         }
         // `BuildEventServiceModule`: an unwritable `--build_event_*_file` aborts the command.
-        for (flag, path) in [
-            (
-                "build_event_text_file",
-                parsed.get_str("build_event_text_file"),
-            ),
-            (
-                "build_event_binary_file",
-                parsed.get_str("build_event_binary_file"),
-            ),
-            (
-                "build_event_json_file",
-                parsed.get_str("build_event_json_file"),
-            ),
-        ] {
-            let Some(path) = path.filter(|p| !p.is_empty()) else {
+        let bep_files = zel_options::typed::BuildEventFileOptions::from_parsed(&parsed);
+        for (flag, path) in bep_files.named_files() {
+            let Some(path) = path else {
                 continue;
             };
             let abs = if std::path::Path::new(path).is_absolute() {
@@ -2161,7 +2221,7 @@ impl BlazeRuntime {
             writeln_bytes(stderr, "WARNING: Streamed test output requested. All tests will be run without sharding, one at a time");
         }
         // `--discard_analysis_cache`: drop analysis/execution nodes once this command is done.
-        struct DiscardAnalysisCache<'a>(&'a BlazeRuntime, bool);
+        struct DiscardAnalysisCache<'a>(&'a ServerRuntime, bool);
         impl Drop for DiscardAnalysisCache<'_> {
             fn drop(&mut self) {
                 if self.1 {
@@ -2174,10 +2234,7 @@ impl BlazeRuntime {
             self,
             parsed.get_bool("discard_analysis_cache").unwrap_or(false),
         );
-        if parsed
-            .get_bool("experimental_skylark_debug")
-            .unwrap_or(false)
-        {
+        if zel_options::typed::StarlarkDebugOptions::from_parsed(&parsed).enabled {
             if let Err(e) = self.start_starlark_debugger(&parsed, stderr) {
                 writeln_bytes(stderr, &format!("ERROR: {e}"));
                 return ExitCode::COMMAND_LINE_ERROR;
@@ -2311,9 +2368,15 @@ impl BlazeRuntime {
                 }
             }
         }
-        // `TargetPatternPhaseFunction.maybeReportDeprecation`.
+        // `TargetPatternPhaseFunction.maybeReportDeprecation` runs after the test determination,
+        // and `--build_tests_only` replaces the targets to build by their tests (a `test_suite`
+        // by the tests it represents), so only test rules are reported then.
+        let build_tests_only = crate::exec_phase::opt_bool(&parsed, "build_tests_only", false);
         for t in &resolved_targets {
             if let zel_packages::Target::Rule(r) = t {
+                if build_tests_only && (!r.is_test_rule() || r.rule_class == "test_suite") {
+                    continue;
+                }
                 // `Rule.isAttributeValueExplicitlySpecified`: a `package(default_deprecation=...)`
                 // value does not count.
                 if r.extra.pkg_default_attrs.iter().any(|a| a == "deprecation") {
@@ -2817,13 +2880,17 @@ impl BlazeRuntime {
             ) {
                 Ok(a) => a,
                 Err(code) => {
+                    // Failing after some roots were streamed (a conflict, an incompatible
+                    // explicit target): the running actions finish, their results are dropped.
+                    if let Some(s) = stream_session.as_mut() {
+                        s.abandon();
+                    }
                     // The workspace status action is a dependency of the whole build and fails
                     // first: without --keep_going its error replaces the analysis failure.
                     if code == ExitCode::BUILD_FAILURE
                         && !parsed.keep_going
-                        && !parsed
-                            .get_str("workspace_status_command")
-                            .unwrap_or("")
+                        && !zel_options::typed::WorkspaceStatusOptions::from_parsed(&parsed)
+                            .status_command
                             .is_empty()
                         && String::from_utf8_lossy(&stderr[pre_analysis_len..])
                             .contains("failed; build aborted")
@@ -2990,10 +3057,7 @@ impl BlazeRuntime {
         let analyzed_info_line;
         {
             // `UiStateTracker.analysisComplete`: "Analyzed N targets (X packages loaded, Y targets configured)."
-            let packages: std::collections::HashSet<String> = topo_targets
-                .iter()
-                .map(|t| t.label().package_name().to_string())
-                .collect();
+            let packages_loaded = self.skyframe.take_successful_package_loads();
             // With --keep_going and failed roots the loading-phase label count is reported
             // (failed roots included) and the line lands before the per-root WARNINGs; after a
             // dependency cycle bazel never completes the analysis phase, so there is no line.
@@ -3015,7 +3079,7 @@ impl BlazeRuntime {
             };
             let line = format!(
                 "INFO: Analyzed {what} ({} packages loaded, {} {} configured).",
-                zel_events::ui::format_count(packages.len() as u64),
+                zel_events::ui::format_count(packages_loaded as u64),
                 zel_events::ui::format_count(analysis.configured.len() as u64),
                 if analysis.configured.len() == 1 {
                     "target"
@@ -3137,7 +3201,7 @@ impl BlazeRuntime {
         // Action events of the overlapped execution were held until analysis was reported.
         reporter.flush_deferred_action_events();
 
-        let explain_present = parsed.get_str("explain").is_some();
+        let explain_present = zel_options::typed::explain_requested(&parsed);
         let mut printed_test_targets_count = false;
         if explain_present && (command == "test" || command == "coverage") {
             writeln_bytes(
@@ -3156,7 +3220,9 @@ impl BlazeRuntime {
         }
 
         let total_targets_count = valid_roots.len();
-        if command == "run" || (command == "build" && parsed.get_str("explain").is_some()) {
+        if command == "run"
+            || (command == "build" && zel_options::typed::explain_requested(&parsed))
+        {
             writeln_bytes(
                 stderr,
                 &format!(
@@ -3307,9 +3373,8 @@ impl BlazeRuntime {
             writeln_bytes(stderr, "ERROR: Build did NOT complete successfully");
             return ExitCode::BUILD_FAILURE;
         }
-        let debug_all_events = parsed
-            .get_bool("experimental_ui_debug_all_events")
-            .unwrap_or(false);
+        let debug_all_events =
+            zel_options::typed::BuildInvocationOptions::from_parsed(&parsed).ui_debug_all_events;
         let skip_early_pump = parsed.keep_going
             || debug_all_events
             || (parsed.subcommands
@@ -3335,9 +3400,8 @@ impl BlazeRuntime {
         if let Err(e) = zel_exec::layout::plant_external_repo_links_with_layout(
             &std::path::PathBuf::from(execroot.path_string()),
             &std::path::PathBuf::from(self.dirs.output_base.path_string()),
-            parsed
-                .get_bool("experimental_sibling_repository_layout")
-                .unwrap_or(false),
+            zel_options::typed::BuildInvocationOptions::from_parsed(&parsed)
+                .sibling_repository_layout,
         ) {
             writeln_bytes(
                 stderr,
@@ -3391,8 +3455,21 @@ impl BlazeRuntime {
                 _ => None,
             };
             let out = match streamed {
-                Some((prep, prep_stderr, sched)) => {
+                Some((mut prep, prep_stderr, mut sched)) => {
                     stderr.extend_from_slice(&prep_stderr);
+                    // The streamed preparation ran before any target was analyzed, so the outputs
+                    // `--remote_download_toplevel` must keep are known only now.
+                    prep.requested_remote_outputs = exec_phase::requested_remote_outputs(
+                        prep.runtime.as_deref(),
+                        &configured_targets,
+                        &top_level_set,
+                    );
+                    zel_exec::materialize_requested_outputs(
+                        &mut sched,
+                        &execroot,
+                        &prep.opts,
+                        &prep.requested_remote_outputs,
+                    );
                     // An action lost an input: only the batch scheduler rewinds. The actions that
                     // already ran are cache hits, and their events are reported a second time.
                     let lost_inputs = sched.actions.iter().any(|a| {
@@ -3636,9 +3713,12 @@ impl BlazeRuntime {
                     "bin"
                 }
             ));
-            let prefix = parsed.get_str("symlink_prefix");
+            let prefix = zel_options::typed::symlink_prefix(&parsed);
             let mode = exec_phase::opt_last(&parsed, "experimental_convenience_symlinks")
-                .and_then(|v| zel_exec::symlinks::ConvenienceSymlinksMode::parse(&v))
+                .and_then(|v| {
+                    v.parse::<zel_exec::symlinks::ConvenienceSymlinksMode>()
+                        .ok()
+                })
                 .unwrap_or_default();
             let skip_genfiles =
                 exec_phase::opt_bool(&parsed, "incompatible_skip_genfiles_symlink", true);
@@ -4034,7 +4114,7 @@ impl BlazeRuntime {
         }
 
         if command == "build"
-            && parsed.get_str("explain").is_none()
+            && !zel_options::typed::explain_requested(&parsed)
             && build_out.success
             && !analysis_failed
         {
@@ -5548,9 +5628,8 @@ impl BlazeRuntime {
         *stdout = build_stdout;
         // `RunCommand` posts the `ExecRequestEvent` unless `--script_path` is in effect.
         if let Some(req) = exec_request.as_ref().filter(|r| r.script_path.is_none()) {
-            let include_residue = parsed
-                .get_bool("experimental_run_bep_event_include_residue")
-                .unwrap_or(false);
+            let include_residue = zel_options::typed::BuildInvocationOptions::from_parsed(&parsed)
+                .run_bep_event_include_residue;
             let argv = if include_residue {
                 req.argv.clone()
             } else {
@@ -5598,8 +5677,9 @@ impl BlazeRuntime {
         parsed: &ParsedCommandOptions,
         output_path: &zel_vfs::PathFragment,
     ) -> Result<(), String> {
-        let embed_label = parsed.get_str("embed_label").unwrap_or("");
-        let status_cmd = parsed.get_str("workspace_status_command").unwrap_or("");
+        let status_opts = zel_options::typed::WorkspaceStatusOptions::from_parsed(parsed);
+        let embed_label = status_opts.embed_label.as_str();
+        let status_cmd = status_opts.status_command.as_str();
 
         let mut stable_map = std::collections::BTreeMap::new();
         let mut volatile_map = std::collections::BTreeMap::new();
@@ -6242,14 +6322,16 @@ pub enum RpcMethod {
     UpdateTerminalSize = 4,
 }
 
-impl RpcMethod {
-    pub fn from_u8(v: u8) -> Option<Self> {
+impl TryFrom<u8> for RpcMethod {
+    type Error = zel_util::invalid_value::InvalidValue;
+
+    fn try_from(v: u8) -> Result<Self, Self::Error> {
         match v {
-            1 => Some(Self::Run),
-            2 => Some(Self::Cancel),
-            3 => Some(Self::Ping),
-            4 => Some(Self::UpdateTerminalSize),
-            _ => None,
+            1 => Ok(Self::Run),
+            2 => Ok(Self::Cancel),
+            3 => Ok(Self::Ping),
+            4 => Ok(Self::UpdateTerminalSize),
+            _ => Err(zel_util::invalid_value::InvalidValue),
         }
     }
 }
@@ -6315,7 +6397,7 @@ pub fn cleanup_server_status_files(fs: &dyn FileSystem, server_dir: &PathFragmen
 /// Runs the `CommandServer` listener loop on a bound `TcpListener`.
 pub fn serve_command_server(
     listener: TcpListener,
-    runtime: Arc<BlazeRuntime>,
+    runtime: Arc<ServerRuntime>,
     request_cookie: String,
     response_cookie: String,
 ) -> io::Result<()> {
@@ -6345,7 +6427,7 @@ pub fn serve_command_server(
 
 fn handle_client_stream(
     stream: TcpStream,
-    runtime: &BlazeRuntime,
+    runtime: &ServerRuntime,
     request_cookie: &str,
     response_cookie: &str,
 ) -> io::Result<()> {
@@ -6359,7 +6441,7 @@ fn handle_client_stream(
         return Ok(());
     }
 
-    let method = RpcMethod::from_u8(frame[0]).unwrap_or(RpcMethod::Run);
+    let method = RpcMethod::try_from(frame[0]).unwrap_or(RpcMethod::Run);
     let payload = &frame[1..];
 
     match method {
@@ -6431,14 +6513,14 @@ pub fn create_default_runtime(
     output_base: PathFragment,
     install_base: PathFragment,
     output_user_root: PathFragment,
-) -> Arc<BlazeRuntime> {
-    let dirs = BlazeDirectories {
+) -> Arc<ServerRuntime> {
+    let dirs = ServerDirectories {
         workspace_dir,
         output_base,
         install_base,
         output_user_root,
     };
-    Arc::new(BlazeRuntime::new(
+    Arc::new(ServerRuntime::new(
         dirs,
         Arc::new(LocalFileSystem::default()),
         std::process::id(),
@@ -6561,15 +6643,7 @@ fn redact_run_residue(argv: &[Vec<u8>], residue: &[String]) -> Vec<Vec<u8>> {
 /// `VAR=val` argv words cannot be interpreted as shell variable assignments), leading `~`, or
 /// characters outside `@%+:,./-_~` and ASCII alphanumerics.
 fn shell_escape_word(s: &str) -> String {
-    if !s.is_empty()
-        && !s.starts_with('~')
-        && s.chars()
-            .all(|c| c.is_ascii_alphanumeric() || "@%+:,./-_~".contains(c))
-    {
-        s.to_string()
-    } else {
-        format!("'{}'", s.replace('\'', "'\\''"))
-    }
+    zel_util::shell_escaper::escape_string(s)
 }
 
 #[cfg(test)]
@@ -6625,7 +6699,7 @@ mod tests {
     use super::*;
     use zel_vfs::InMemoryFileSystem;
 
-    fn test_runtime() -> (Arc<InMemoryFileSystem>, BlazeRuntime) {
+    fn test_runtime() -> (Arc<InMemoryFileSystem>, ServerRuntime) {
         let fs = Arc::new(InMemoryFileSystem::default());
         let ws = PathFragment::create("/workspace");
         // The in-memory file system only backs the VFS; the profile writer and the source forest
@@ -6666,17 +6740,17 @@ genrule(
         )
         .unwrap();
 
-        let dirs = BlazeDirectories {
+        let dirs = ServerDirectories {
             workspace_dir: ws,
             output_base: ob,
             install_base: ib,
             output_user_root: ur,
         };
-        let rt = BlazeRuntime::new(dirs, Arc::clone(&fs) as Arc<dyn FileSystem>, 9999);
+        let rt = ServerRuntime::new(dirs, Arc::clone(&fs) as Arc<dyn FileSystem>, 9999);
         (fs, rt)
     }
 
-    fn run(rt: &BlazeRuntime, args: &[&str]) -> (i32, String, String) {
+    fn run(rt: &ServerRuntime, args: &[&str]) -> (i32, String, String) {
         let req = RunRequest {
             cookie: "req".to_string(),
             arg: args.iter().map(|a| a.as_bytes().to_vec()).collect(),
@@ -6793,18 +6867,15 @@ genrule(
         assert_eq!(code, 0, "{err}");
         let (code, out, _) = run(&rt, &["dump", "--memory=full,count"]);
         assert_eq!(code, 0);
-        assert!(
-            out.lines().any(|l| l
-                .trim_start()
-                .chars()
-                .next()
-                .is_some_and(|c| c.is_ascii_digit())),
-            "{out}"
-        );
-        let (_, needle, _) = run(&rt, &["dump", "--memory=full,count,needle=no-such-key"]);
-        assert!(needle.trim().is_empty(), "{needle}");
+        // `SkyframeMemoryDumper.dumpFull`: a JSON map keyed by canonical node names.
+        assert!(out.trim_start().starts_with('{'), "{out}");
+        assert!(out.contains("\"PACKAGE:src\": {"), "{out}");
+        // A needle only prints the paths that reach it (to stderr); the dump is unchanged.
+        let (_, needle, err) = run(&rt, &["dump", "--memory=full,count,needle=no-such-class"]);
+        assert!(needle.contains("\"PACKAGE:src\": {"), "{needle}");
+        assert!(!err.contains("Needle reached by path:"), "{err}");
         let (_, bytes, _) = run(&rt, &["dump", "--memory=full,bytes"]);
-        assert!(!bytes.trim().is_empty());
+        assert!(bytes.contains("\"PACKAGE:src\": {"), "{bytes}");
     }
 
     #[test]
@@ -6929,8 +7000,8 @@ genrule(
         )
         .unwrap();
         let real_fs = Arc::new(LocalFileSystem::new(zel_vfs::DigestHashFunction::Sha256));
-        let rt2 = BlazeRuntime::new(
-            BlazeDirectories {
+        let rt2 = ServerRuntime::new(
+            ServerDirectories {
                 workspace_dir: PathFragment::create(ws.to_str().unwrap()),
                 output_base: PathFragment::create(tmp.join("ob").to_str().unwrap()),
                 install_base: PathFragment::create(&tmp.join("ib").to_string_lossy()),
@@ -7078,13 +7149,13 @@ genrule(
         )
         .unwrap();
         let fs: Arc<dyn FileSystem> = Arc::new(LocalFileSystem::default());
-        let dirs = BlazeDirectories {
+        let dirs = ServerDirectories {
             workspace_dir: PathFragment::create(ws.to_str().unwrap()),
             output_base: PathFragment::create(root.join("ob").to_str().unwrap()),
             install_base: PathFragment::create(root.join("ib").to_str().unwrap()),
             output_user_root: PathFragment::create(root.join("ur").to_str().unwrap()),
         };
-        let rt = BlazeRuntime::new(dirs, fs, 1);
+        let rt = ServerRuntime::new(dirs, fs, 1);
         let run = |args: &[&str]| {
             let req = RunRequest {
                 cookie: "c".into(),

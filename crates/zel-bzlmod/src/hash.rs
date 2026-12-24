@@ -9,92 +9,26 @@ use std::fmt;
 
 /// Lowercase hex encoding.
 pub fn to_hex(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut s = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        s.push(HEX[(b >> 4) as usize] as char);
-        s.push(HEX[(b & 15) as usize] as char);
-    }
-    s
+    zel_util::to_hex(bytes)
 }
 
 /// Decode a hex string (either case). Returns `None` on odd length or bad digit.
 pub fn from_hex(s: &str) -> Option<Vec<u8>> {
-    let b = s.as_bytes();
-    if !b.len().is_multiple_of(2) {
-        return None;
-    }
-    let val = |c: u8| -> Option<u8> {
-        match c {
-            b'0'..=b'9' => Some(c - b'0'),
-            b'a'..=b'f' => Some(c - b'a' + 10),
-            b'A'..=b'F' => Some(c - b'A' + 10),
-            _ => None,
-        }
-    };
-    let mut out = Vec::with_capacity(b.len() / 2);
-    for pair in b.chunks(2) {
-        out.push((val(pair[0])? << 4) | val(pair[1])?);
-    }
-    Some(out)
+    zel_util::from_hex(s)
 }
 
 // ---------------------------------------------------------------------------
 // Base64
 // ---------------------------------------------------------------------------
 
-const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-
 /// Standard base64 encoding with padding.
 pub fn base64_encode(data: &[u8]) -> String {
-    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
-    for chunk in data.chunks(3) {
-        let n = ((chunk[0] as u32) << 16)
-            | ((*chunk.get(1).unwrap_or(&0) as u32) << 8)
-            | (*chunk.get(2).unwrap_or(&0) as u32);
-        out.push(B64[(n >> 18) as usize & 63] as char);
-        out.push(B64[(n >> 12) as usize & 63] as char);
-        out.push(if chunk.len() > 1 {
-            B64[(n >> 6) as usize & 63] as char
-        } else {
-            '='
-        });
-        out.push(if chunk.len() > 2 {
-            B64[n as usize & 63] as char
-        } else {
-            '='
-        });
-    }
-    out
+    zel_util::base64_encode(data)
 }
 
 /// Base64 decode; accepts standard or URL-safe alphabet, with or without padding.
 pub fn base64_decode(s: &str) -> Result<Vec<u8>, String> {
-    let s = s.trim_end_matches('=');
-    let mut out = Vec::with_capacity(s.len() * 3 / 4);
-    let mut acc: u32 = 0;
-    let mut bits = 0;
-    for c in s.bytes() {
-        let v = match c {
-            b'A'..=b'Z' => c - b'A',
-            b'a'..=b'z' => c - b'a' + 26,
-            b'0'..=b'9' => c - b'0' + 52,
-            b'+' | b'-' => 62,
-            b'/' | b'_' => 63,
-            _ => return Err(format!("invalid base64 character '{}'", c as char)),
-        };
-        acc = (acc << 6) | v as u32;
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push((acc >> bits) as u8);
-            acc &= (1 << bits) - 1;
-        }
-    }
-    if s.len() % 4 == 1 {
-        return Err("invalid base64 length".to_string());
-    }
-    Ok(out)
+    zel_util::base64_decode(s)
 }
 
 // ---------------------------------------------------------------------------
@@ -110,6 +44,23 @@ pub enum Algorithm {
     Sha384,
     Sha512,
     Blake3,
+}
+
+impl std::str::FromStr for Algorithm {
+    type Err = zel_util::invalid_value::InvalidValue;
+
+    /// Case-insensitive algorithm name (`sha256` or `sha-256`, ...).
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.to_ascii_lowercase().as_str() {
+            "md5" => Ok(Algorithm::Md5),
+            "sha1" | "sha-1" => Ok(Algorithm::Sha1),
+            "sha256" | "sha-256" => Ok(Algorithm::Sha256),
+            "sha384" | "sha-384" => Ok(Algorithm::Sha384),
+            "sha512" | "sha-512" => Ok(Algorithm::Sha512),
+            "blake3" | "blake-3" => Ok(Algorithm::Blake3),
+            _ => Err(zel_util::invalid_value::InvalidValue),
+        }
+    }
 }
 
 impl Algorithm {
@@ -131,17 +82,6 @@ impl Algorithm {
             Algorithm::Sha384 => 48,
             Algorithm::Sha512 => 64,
             Algorithm::Blake3 => 32,
-        }
-    }
-    pub fn from_name(s: &str) -> Option<Algorithm> {
-        match s.to_ascii_lowercase().as_str() {
-            "md5" => Some(Algorithm::Md5),
-            "sha1" | "sha-1" => Some(Algorithm::Sha1),
-            "sha256" | "sha-256" => Some(Algorithm::Sha256),
-            "sha384" | "sha-384" => Some(Algorithm::Sha384),
-            "sha512" | "sha-512" => Some(Algorithm::Sha512),
-            "blake3" | "blake-3" => Some(Algorithm::Blake3),
-            _ => None,
         }
     }
     pub fn digest(self, data: &[u8]) -> Vec<u8> {
@@ -270,15 +210,6 @@ impl Checksum {
         Checksum::parse_hex(s, Some(Algorithm::Sha256))
     }
 
-    /// Parse either an integrity string or a bare hex digest.
-    pub fn parse(s: &str) -> Result<Checksum, String> {
-        if s.contains('-') {
-            Checksum::parse_integrity(s)
-        } else {
-            Checksum::parse_hex(s, None)
-        }
-    }
-
     pub fn hex(&self) -> String {
         to_hex(&self.digest)
     }
@@ -302,6 +233,19 @@ impl Checksum {
                 to_hex(&actual),
                 self.hex()
             ))
+        }
+    }
+}
+
+impl std::str::FromStr for Checksum {
+    type Err = String;
+
+    /// Parse either an integrity string or a bare hex digest.
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        if s.contains('-') {
+            Checksum::parse_integrity(s)
+        } else {
+            Checksum::parse_hex(s, None)
         }
     }
 }
@@ -436,7 +380,7 @@ mod tests {
             let c = Checksum::parse_integrity(&s).unwrap();
             assert!(c.matches(b"hello"));
             assert!(!c.matches(b"hellO"));
-            assert_eq!(Checksum::parse(&s).unwrap(), c);
+            assert_eq!(str::parse::<Checksum>(&s).unwrap(), c);
         }
     }
 
@@ -491,14 +435,14 @@ mod tests {
     #[test]
     fn hex_parse() {
         let h = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
-        let c = Checksum::parse(h).unwrap();
+        let c = str::parse::<Checksum>(h).unwrap();
         assert_eq!(c.algorithm, Algorithm::Sha256);
         assert!(c.matches(b"abc"));
         assert!(Checksum::sha256_hex(&h.to_uppercase()).is_ok());
         assert!(Checksum::sha256_hex("abcd").is_err());
-        assert!(Checksum::parse("xyz").is_err());
+        assert!(str::parse::<Checksum>("xyz").is_err());
         assert_eq!(
-            Checksum::parse(&sha1_hex(b"a")).unwrap().algorithm,
+            str::parse::<Checksum>(&sha1_hex(b"a")).unwrap().algorithm,
             Algorithm::Sha1
         );
     }

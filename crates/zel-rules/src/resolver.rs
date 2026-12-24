@@ -565,6 +565,35 @@ fn misconfigured_toolchain_types(t: &Target) -> Option<Vec<Label>> {
 }
 
 impl LoaderExpander {
+    /// The alias chain (the registered target first) ending in a rule that requires toolchains,
+    /// with the toolchain types it requires. Only plain-label `actual`s are followed.
+    fn misconfigured_platform_chain(&self, t: &Target) -> Option<(Vec<Label>, Vec<Label>)> {
+        use zel_packages::attr::AttrValue;
+        let mut chain = vec![t.label().clone()];
+        let mut cur = t.clone();
+        for _ in 0..16 {
+            if let Some(types) = misconfigured_toolchain_types(&cur) {
+                return Some((chain, types));
+            }
+            let Target::Rule(r) = &cur else { return None };
+            if r.rule_class != "alias" {
+                return None;
+            }
+            let Some(AttrValue::Label(Some(next))) = r.attr_or_default("actual") else {
+                return None;
+            };
+            let pkg = self.loader.load_package(next.package_identifier()).ok()?;
+            cur = pkg.targets.get(next.name())?.clone();
+            if chain.contains(cur.label()) {
+                return None;
+            }
+            chain.push(cur.label().clone());
+        }
+        None
+    }
+}
+
+impl LoaderExpander {
     fn expand_one(
         &self,
         p: &str,
@@ -697,6 +726,28 @@ impl LoaderExpander {
                         let _ = write!(msg, "\n|   toolchain type {}", ty.canonical_form());
                     }
                     msg.push_str("\n`-- RegisteredToolchains");
+                    return Err(msg);
+                }
+                _ if explicit
+                    && rule_class == "platform"
+                    && let Some((chain, types)) = self.misconfigured_platform_chain(&t) =>
+                {
+                    // `RegisteredExecutionPlatformsCycleReporter`: a registered platform target
+                    // (or an alias chain ending in one) that itself requires toolchain
+                    // resolution.
+                    let joined = types
+                        .iter()
+                        .map(Label::canonical_form)
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let mut msg = format!(
+                        "Misconfigured execution platforms: {} is declared as a platform but has inappropriate dependencies. Execution platforms should not have dependencies that themselves require toolchain resolution.\n.-> toolchain types {joined}\n|   RegisteredExecutionPlatforms",
+                        chain[0].canonical_form()
+                    );
+                    for label in &chain {
+                        let _ = write!(msg, "\n|   {}", label.canonical_form());
+                    }
+                    let _ = write!(msg, "\n`-- toolchain types {joined}");
                     return Err(msg);
                 }
                 _ if explicit => {
@@ -1342,7 +1393,7 @@ impl TargetResolver {
                         match baseline {
                             Some((value, ty, items)) => {
                                 out.flag_values.insert(key.clone(), value.clone());
-                                out.flag_types.insert(key.clone(), ty.clone());
+                                out.flag_types.insert(key.clone(), *ty);
                                 if let Some(items) = items {
                                     out.flag_list_values.insert(key.clone(), items.clone());
                                 } else {
@@ -2255,6 +2306,13 @@ impl TargetResolver {
         match &target {
             Target::Rule(rule) => {
                 ct.created_in_symbolic_macro = rule.extra.macro_instance.is_some();
+                ct.for_dependency_resolution = rule
+                    .extra
+                    .rule_class
+                    .as_ref()
+                    .and_then(|rc| rc.starlark.as_ref())
+                    .and_then(|sp| sp.kwargs.get("dependency_resolution_rule"))
+                    .is_some_and(|v| matches!(v, zel_starlark::Value::Bool(true)));
             }
             Target::InputFile { .. } => {
                 ct.created_in_symbolic_macro = pkg.macro_created_sources.contains(label.name());
@@ -2956,6 +3014,10 @@ impl DepResolver for TargetResolver {
         Some(seen.len())
     }
 
+    fn root_module_repo_name(&self) -> Option<String> {
+        self.loader.config().lookup.resolver.root_module_repo_name()
+    }
+
     fn repo_mapping_entries(&self, repo: &str) -> Vec<(String, String)> {
         let owner = if repo.is_empty() {
             zel_cmdline::RepositoryName::main()
@@ -3535,7 +3597,10 @@ impl DepResolver for TargetResolver {
         if dep_is_testonly
             && output_file_testonly_enabled
             && !consumer.testonly
-            && consumer.rule_class != "alias"
+            && !matches!(
+                consumer.rule_class.as_str(),
+                "alias" | "label_flag" | "label_setting"
+            )
         {
             let head = if attr.starts_with('$') {
                 let loc = consumer
@@ -3681,7 +3746,7 @@ mod reuse_tests {
         ]);
         let target = BTreeMap::from([
             ("shared".into(), "target".into()),
-            ("remove".into(), "".into()),
+            ("remove".into(), String::new()),
             ("worker.shared".into(), "target-group".into()),
         ]);
         assert_eq!(

@@ -13,7 +13,7 @@
 // limitations under the License.
 
 //! Pure-Rust DEFLATE (RFC 1951) / gzip (RFC 1952): an LZ77 hash-chain compressor emitting
-//! fixed-Huffman blocks, and a complete inflater (stored, fixed and dynamic blocks).
+//! fixed-Huffman blocks, and and `inflate` / `gunzip` decoding backed by `miniz_oxide`.
 
 const LEN_BASE: [u16; 29] = [
     3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131,
@@ -191,196 +191,40 @@ pub fn gzip(data: &[u8]) -> Vec<u8> {
     out
 }
 
-struct BitReader<'a> {
-    data: &'a [u8],
-    pos: usize,
-    acc: u32,
-    n: u32,
-}
-
-impl BitReader<'_> {
-    fn bits(&mut self, count: u32) -> Result<u32, String> {
-        while self.n < count {
-            let b = *self
-                .data
-                .get(self.pos)
-                .ok_or("unexpected end of deflate stream")?;
-            self.pos += 1;
-            self.acc |= (b as u32) << self.n;
-            self.n += 8;
-        }
-        let v = if count == 32 {
-            self.acc
-        } else {
-            self.acc & ((1u32 << count) - 1)
-        };
-        self.acc = if count == 32 { 0 } else { self.acc >> count };
-        self.n -= count;
-        Ok(v)
-    }
-
-    fn align(&mut self) {
-        self.acc = 0;
-        self.n = 0;
-    }
-}
-
-struct Huffman {
-    counts: [u16; 16],
-    symbols: Vec<u16>,
-}
-
-impl Huffman {
-    fn new(lengths: &[u8]) -> Self {
-        let mut counts = [0u16; 16];
-        for &l in lengths {
-            counts[l as usize] += 1;
-        }
-        counts[0] = 0;
-        let mut offs = [0u16; 16];
-        for i in 1..16 {
-            offs[i] = offs[i - 1] + counts[i - 1];
-        }
-        let mut symbols = vec![0u16; lengths.len()];
-        for (s, &l) in lengths.iter().enumerate() {
-            if l != 0 {
-                symbols[offs[l as usize] as usize] = s as u16;
-                offs[l as usize] += 1;
-            }
-        }
-        Self { counts, symbols }
-    }
-
-    fn decode(&self, r: &mut BitReader) -> Result<u16, String> {
-        let (mut code, mut first, mut index) = (0i32, 0i32, 0i32);
-        for len in 1..16 {
-            code |= r.bits(1)? as i32;
-            let count = self.counts[len] as i32;
-            if code - count < first {
-                return Ok(self.symbols[(index + (code - first)) as usize]);
-            }
-            index += count;
-            first += count;
-            first <<= 1;
-            code <<= 1;
-        }
-        Err("invalid Huffman code".into())
-    }
-}
-
 /// Inflates a raw DEFLATE stream; returns the data and the number of input bytes consumed.
 pub fn inflate(data: &[u8]) -> Result<(Vec<u8>, usize), String> {
-    let mut r = BitReader {
-        data,
-        pos: 0,
-        acc: 0,
-        n: 0,
-    };
-    let mut out: Vec<u8> = Vec::new();
+    use miniz_oxide::inflate::core::{decompress, inflate_flags, DecompressorOxide};
+    use miniz_oxide::inflate::TINFLStatus;
+    let mut state = DecompressorOxide::new();
+    let mut out = vec![0u8; data.len().saturating_mul(4).max(4096)];
+    let (mut in_pos, mut out_pos) = (0usize, 0usize);
     loop {
-        let last = r.bits(1)? == 1;
-        match r.bits(2)? {
-            0 => {
-                r.align();
-                if r.pos + 4 > data.len() {
-                    return Err("truncated stored block".into());
-                }
-                let len = u16::from_le_bytes([data[r.pos], data[r.pos + 1]]) as usize;
-                r.pos += 4;
-                if r.pos + len > data.len() {
-                    return Err("truncated stored block".into());
-                }
-                out.extend_from_slice(&data[r.pos..r.pos + len]);
-                r.pos += len;
+        // No `HAS_MORE_INPUT`: `data` is the whole stream. The output buffer doubles as the
+        // history window, so it must never wrap.
+        let (status, consumed, written) = decompress(
+            &mut state,
+            &data[in_pos..],
+            &mut out,
+            out_pos,
+            inflate_flags::TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF,
+        );
+        in_pos += consumed;
+        out_pos += written;
+        match status {
+            TINFLStatus::Done => {
+                out.truncate(out_pos);
+                return Ok((out, in_pos));
             }
-            t @ (1 | 2) => {
-                let (lit, dist) = if t == 1 {
-                    let mut l = [0u8; 288];
-                    for (i, v) in l.iter_mut().enumerate() {
-                        *v = match i {
-                            0..=143 => 8,
-                            144..=255 => 9,
-                            256..=279 => 7,
-                            _ => 8,
-                        };
-                    }
-                    (Huffman::new(&l), Huffman::new(&[5u8; 30]))
-                } else {
-                    let hlit = r.bits(5)? as usize + 257;
-                    let hdist = r.bits(5)? as usize + 1;
-                    let hclen = r.bits(4)? as usize + 4;
-                    const ORDER: [usize; 19] = [
-                        16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
-                    ];
-                    let mut cl = [0u8; 19];
-                    for &o in ORDER.iter().take(hclen) {
-                        cl[o] = r.bits(3)? as u8;
-                    }
-                    let clh = Huffman::new(&cl);
-                    let mut lengths = vec![0u8; hlit + hdist];
-                    let mut i = 0;
-                    while i < hlit + hdist {
-                        let sym = clh.decode(&mut r)?;
-                        match sym {
-                            0..=15 => {
-                                lengths[i] = sym as u8;
-                                i += 1;
-                            }
-                            16 => {
-                                if i == 0 {
-                                    return Err("repeat with no previous length".into());
-                                }
-                                let prev = lengths[i - 1];
-                                for _ in 0..3 + r.bits(2)? {
-                                    if i < lengths.len() {
-                                        lengths[i] = prev;
-                                        i += 1;
-                                    }
-                                }
-                            }
-                            17 => i += 3 + r.bits(3)? as usize,
-                            _ => i += 11 + r.bits(7)? as usize,
-                        }
-                    }
-                    lengths.truncate(hlit + hdist);
-                    (
-                        Huffman::new(&lengths[..hlit]),
-                        Huffman::new(&lengths[hlit..]),
-                    )
-                };
-                loop {
-                    let sym = lit.decode(&mut r)? as usize;
-                    match sym {
-                        0..=255 => out.push(sym as u8),
-                        256 => break,
-                        257..=285 => {
-                            let s = sym - 257;
-                            let len = LEN_BASE[s] as usize + r.bits(LEN_EXTRA[s] as u32)? as usize;
-                            let ds = dist.decode(&mut r)? as usize;
-                            if ds >= 30 {
-                                return Err("bad distance symbol".into());
-                            }
-                            let d =
-                                DIST_BASE[ds] as usize + r.bits(DIST_EXTRA[ds] as u32)? as usize;
-                            if d > out.len() {
-                                return Err("distance too far back".into());
-                            }
-                            for _ in 0..len {
-                                let b = out[out.len() - d];
-                                out.push(b);
-                            }
-                        }
-                        _ => return Err("bad literal/length symbol".into()),
-                    }
-                }
+            TINFLStatus::HasMoreOutput => {
+                let grown = out.len().saturating_mul(2);
+                out.resize(grown, 0);
             }
-            _ => return Err("invalid deflate block type".into()),
-        }
-        if last {
-            break;
+            TINFLStatus::FailedCannotMakeProgress | TINFLStatus::NeedsMoreInput => {
+                return Err("truncated deflate stream".into())
+            }
+            other => return Err(format!("invalid deflate stream: {other:?}")),
         }
     }
-    Ok((out, r.pos))
 }
 
 /// Decompresses a gzip stream (single member), verifying CRC and length.
@@ -466,6 +310,42 @@ mod tests {
         // Stored block: "hello"
         let stored = [1u8, 5, 0, 0xfa, 0xff, b'h', b'e', b'l', b'l', b'o'];
         assert_eq!(inflate(&stored).unwrap().0, b"hello");
+    }
+
+    #[test]
+    fn inflate_reports_consumed_bytes_and_ignores_trailing_data() {
+        let stored = [1u8, 5, 0, 0xfa, 0xff, b'h', b'e', b'l', b'l', b'o', 9, 9, 9];
+        let (out, used) = inflate(&stored).unwrap();
+        assert_eq!(out, b"hello");
+        assert_eq!(used, 10);
+    }
+
+    #[test]
+    fn inflate_grows_output_for_highly_compressible_input() {
+        let big = vec![b'z'; 8 << 20];
+        let raw = deflate(&big);
+        assert!(raw.len() * 100 < big.len());
+        assert_eq!(inflate(&raw).unwrap(), (big, raw.len()));
+    }
+
+    #[test]
+    fn inflate_rejects_truncated_and_invalid_streams() {
+        let raw = deflate(&b"hello hello hello hello hello".repeat(50));
+        assert!(inflate(&raw[..raw.len() - 2]).is_err());
+        assert!(inflate(&[]).is_err());
+        // BTYPE 3 is reserved.
+        assert!(inflate(&[0b0000_0111]).is_err());
+        // A stored block whose LEN/NLEN do not match.
+        assert!(inflate(&[1, 5, 0, 0, 0, b'h', b'e', b'l', b'l', b'o']).is_err());
+    }
+
+    #[test]
+    fn gunzip_rejects_crc_mismatch_and_bad_header() {
+        let mut z = gzip(b"payload payload payload");
+        let n = z.len();
+        z[n - 8] ^= 1;
+        assert!(gunzip(&z).is_err());
+        assert!(gunzip(b"not gzip at all, not gzip at all").is_err());
     }
 
     #[test]

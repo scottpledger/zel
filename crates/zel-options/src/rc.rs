@@ -937,7 +937,7 @@ pub fn get_command_ancestry(command: &str) -> Vec<&'static str> {
         else {
             return;
         };
-        for base in inherits.iter() {
+        for base in *inherits {
             visit(base, acc);
         }
         acc.push(name);

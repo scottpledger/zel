@@ -266,7 +266,7 @@ fn worker_pool_quota_counts_borrowed_only_and_parse_instances_keywords() {
         &sp,
         vec![env!("CARGO_BIN_EXE_zel-test-worker").to_string()],
         BTreeMap::new(),
-        &exec_root.to_string_lossy(),
+        &exec_root,
         "00".repeat(32),
         &wopts,
         true,
@@ -281,7 +281,7 @@ fn worker_pool_quota_counts_borrowed_only_and_parse_instances_keywords() {
         &sp,
         vec![env!("CARGO_BIN_EXE_zel-test-worker").to_string()],
         BTreeMap::new(),
-        &exec_root.to_string_lossy(),
+        &exec_root,
         "00".repeat(32),
         &wopts,
         false,
@@ -426,4 +426,37 @@ fn sandbox_base_init_mount_validation_hermetic_input_and_xcode_env() {
     );
     let _ = runner.cleanup_sandbox_base();
     let _ = zel_sandbox::delete_tree(&root);
+}
+
+/// `XcodeLocalEnvProvider` on a real macOS host: the entry point shared by the sandbox runner and
+/// the worker runner resolves `DEVELOPER_DIR` from an absolute `XCODE_VERSION_OVERRIDE` and
+/// `SDKROOT` from `xcrun`, and keeps the override keys.
+#[cfg(target_os = "macos")]
+#[test]
+fn xcode_local_env_resolves_developer_dir_and_sdkroot_on_macos() {
+    use zel_sandbox::sandbox::rewrite_local_env_for_current_os;
+
+    let out = std::process::Command::new("/usr/bin/xcode-select")
+        .arg("-p")
+        .output()
+        .expect("xcode-select");
+    assert!(out.status.success(), "xcode-select -p failed");
+    let developer_dir = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    assert!(developer_dir.starts_with('/'), "{developer_dir}");
+
+    let mut env = BTreeMap::new();
+    env.insert("XCODE_VERSION_OVERRIDE".to_string(), developer_dir.clone());
+    env.insert("APPLE_SDK_PLATFORM".to_string(), "MacOSX".to_string());
+    let client = BTreeMap::new();
+    let r = rewrite_local_env_for_current_os(&env, &client, &BTreeMap::new()).expect("rewrite");
+    assert_eq!(r["DEVELOPER_DIR"], developer_dir);
+    assert!(r["SDKROOT"].ends_with(".sdk"), "{}", r["SDKROOT"]);
+    assert_eq!(r["XCODE_VERSION_OVERRIDE"], developer_dir);
+    assert_eq!(r["APPLE_SDK_PLATFORM"], "MacOSX");
+    assert!(r.contains_key("TMPDIR"));
+
+    // A spawn without Xcode keys only gets TMPDIR rewritten.
+    let plain = rewrite_local_env_for_current_os(&BTreeMap::new(), &client, &BTreeMap::new())
+        .expect("plain");
+    assert!(!plain.contains_key("DEVELOPER_DIR") && !plain.contains_key("SDKROOT"));
 }

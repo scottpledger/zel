@@ -14,7 +14,7 @@
 
 //! `license` (`LicenseCommand`) and `canonicalize-flags` (`CanonicalizeCommand`).
 
-use crate::{writeln_bytes, BlazeRuntime};
+use crate::{writeln_bytes, ServerRuntime};
 use std::fmt::Write as _;
 use zel_options::invocation_policy::{
     AllowValues, DisallowValues, FlagPolicy, InvocationPolicy, PolicyOperation, ReplacementValue,
@@ -163,7 +163,7 @@ fn push_replacement(o: &mut String, r: &Option<ReplacementValue>, nv: &str, ud: 
 fn policy_for_command(p: &InvocationPolicy, command: &str) -> InvocationPolicy {
     let defs = super::help::command_options(command);
     let mut flag_policies: Vec<FlagPolicy> = Vec::new();
-    for f in p.flag_policies.iter() {
+    for f in &p.flag_policies {
         if !InvocationPolicy::applies_to_command(&f.commands, command) {
             continue;
         }
@@ -206,7 +206,7 @@ fn walk_license_files(dir: &std::path::Path, file_names: &[&str], stdout: &mut V
     }
 }
 
-impl BlazeRuntime {
+impl ServerRuntime {
     /// The validation half of `InvocationPolicyEnforcer.getEffectivePolicies` / `applySetValueOperation`
     /// for the flag policies applicable to `command`; the first violation is returned as the
     /// message of the `OptionsParsingException` Bazel would throw.

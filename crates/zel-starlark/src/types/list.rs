@@ -27,6 +27,12 @@ impl std::fmt::Display for StarlarkError {
 
 impl std::error::Error for StarlarkError {}
 
+impl From<crate::bigint::BigIntError> for StarlarkError {
+    fn from(e: crate::bigint::BigIntError) -> Self {
+        StarlarkError(e.to_string())
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct StarlarkList {
     pub elements: Vec<Value>,

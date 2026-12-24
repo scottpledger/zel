@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Bazel Server runtime, `CommandDispatcher`, `BlazeDirectories`, and `CommandServer` RPC daemon.
+//! Bazel Server runtime, `CommandDispatcher`, `ServerDirectories`, and `CommandServer` RPC daemon.
 //! Mirrors `src/main/java/com/google/devtools/build/lib/server` and `build/lib/runtime`.
 
 //! Skyframe introspection: Skyfocus active-directory pruning (`SkyfocusExecutor`), the
@@ -273,21 +273,6 @@ pub fn memory_stats(
     rows
 }
 
-pub fn render_memory(rows: &BTreeMap<String, (usize, usize)>, opts: &MemoryDumpOptions) -> String {
-    use std::fmt::Write;
-    let mut s = String::new();
-    let mut sorted: Vec<(&String, &(usize, usize))> = rows.iter().collect();
-    sorted.sort_by(|a, b| b.1 .1.cmp(&a.1 .1).then(a.0.cmp(b.0)));
-    for (f, (n, b)) in sorted {
-        let _ = match (opts.count, opts.bytes) {
-            (true, false) => writeln!(s, "{n:>12} {f}"),
-            (false, true) => writeln!(s, "{b:>12} {f}"),
-            _ => writeln!(s, "{n:>12} {b:>12} {f}"),
-        };
-    }
-    s
-}
-
 /// `<output_base>/skyframe_memory.json` (`--experimental_skyframe_memory_dump=json`).
 pub fn write_memory_json(
     output_base: &Path,
@@ -505,7 +490,6 @@ mod tests {
         let p = write_memory_json(&dir, &rows).unwrap();
         let text = std::fs::read_to_string(p).unwrap();
         assert!(text.contains("\"function\": \"FILE\", \"count\": 2, \"bytes\": 40"));
-        assert!(render_memory(&rows, &o).contains("2 FILE"));
         let _ = std::fs::remove_dir_all(dir);
     }
 

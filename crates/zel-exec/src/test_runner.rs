@@ -132,6 +132,9 @@ pub struct TestSpec {
     pub check_sharding_support: bool,
     /// `--[no]test_runner_fail_fast`: exports `TESTBRIDGE_TEST_RUNNER_FAIL_FAST=1`.
     pub test_runner_fail_fast: bool,
+    /// Exec-root relative paths (below the runfiles tree) of the inputs that are unresolved
+    /// symlinks; the execution log records them as links instead of following them.
+    pub unresolved_symlink_inputs: std::collections::BTreeSet<String>,
 }
 
 /// The configuration-level environment layers of a test (`TestPolicy.computeTestEnvironment`).
@@ -331,6 +334,18 @@ fn callable_path_string(p: &PathFragment) -> String {
     }
 }
 
+/// `PathFragment.getCallablePathStringForOs`: [`callable_path_string`] with the execution OS's
+/// native separator (`OsPathPolicy.postProcessPathStringForExecution` turns `/` into `\` for
+/// Windows).
+fn callable_path_string_for_os(p: &PathFragment, windows: bool) -> String {
+    let callable = callable_path_string(p);
+    if windows {
+        callable.replace('/', "\\")
+    } else {
+        callable
+    }
+}
+
 /// Builds the environment `TestRunnerAction` + `StandaloneTestStrategy` give a test, for one
 /// shard/run/attempt (variables consumed by `test-setup.sh` and the test).
 pub fn build_test_env(
@@ -425,7 +440,10 @@ pub fn build_test_env_with_policy(
     };
     set(&mut env, "TEST_WORKSPACE", spec.workspace_name.clone());
     set(&mut env, "TEST_TARGET", spec.label.clone());
-    let binary = callable_path_string(&PathFragment::create(&spec.exe_runfiles_path));
+    let binary = callable_path_string_for_os(
+        &PathFragment::create(&spec.exe_runfiles_path),
+        cfg!(windows),
+    );
     set(&mut env, "TEST_BINARY", binary);
     set(&mut env, "TEST_SIZE", spec.size.clone());
     set(&mut env, "TEST_TIMEOUT", spec.timeout_secs.to_string());
@@ -724,7 +742,8 @@ pub fn synthesize_xml_bytes(
 /// Live tailer for `--test_output=streamed` (`StreamedTestOutput.java` +
 /// `TestLogHelper.FilterTestHeaderOutputStream`).
 pub struct StreamedTestOutput {
-    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Dropping the sender wakes the pump thread immediately so `close` never waits out a poll interval.
+    stop: Option<std::sync::mpsc::Sender<()>>,
     state: std::sync::Arc<std::sync::Mutex<StreamFilterState>>,
     handle: Option<std::thread::JoinHandle<()>>,
     log_path: PathBuf,
@@ -775,24 +794,28 @@ impl StreamedTestOutput {
         if !log_path.exists() {
             std::fs::File::create(&log_path)?;
         }
-        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (stop, stop_rx) = std::sync::mpsc::channel::<()>();
         let state = std::sync::Arc::new(std::sync::Mutex::new(StreamFilterState {
             offset: 0,
             seen_delimiter: false,
             line_buf: Vec::new(),
         }));
-        let stop_bg = stop.clone();
         let state_bg = state.clone();
         let path_bg = log_path.clone();
         let sink_bg = sink.clone();
         let handle = std::thread::spawn(move || {
-            while !stop_bg.load(std::sync::atomic::Ordering::SeqCst) {
+            // The log file is appended to by another process, so it is still polled on a timer,
+            // but the wait is a channel receive that returns as soon as `close` drops the sender.
+            loop {
                 Self::pump_available(&path_bg, &state_bg, sink_bg.as_ref());
-                std::thread::sleep(std::time::Duration::from_millis(100));
+                match stop_rx.recv_timeout(std::time::Duration::from_millis(100)) {
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                    _ => break,
+                }
             }
         });
         Ok(Self {
-            stop,
+            stop: Some(stop),
             state,
             handle: Some(handle),
             log_path,
@@ -825,7 +848,7 @@ impl StreamedTestOutput {
 
     pub fn close(mut self) -> std::io::Result<()> {
         use std::io::Read;
-        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        drop(self.stop.take());
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
@@ -870,8 +893,33 @@ pub struct TestExec<'a> {
     /// `test.xml` when the test did not write one (`StandaloneTestStrategy.createXmlGeneratingSpawn`).
     /// Without one the report is synthesized in-process.
     pub xml_generator: Option<PathBuf>,
+    /// Rule class of the test target (`cc_test`): the owner shown in `--subcommands`.
+    pub rule_class: String,
+    /// The execution platform the test action is registered with (`TestActionBuilder`'s
+    /// `getTestActionOwner`); `@@platforms//host:host` when unknown.
+    pub execution_platform: Option<String>,
     /// Live output sink when `--test_output=streamed` is active.
     pub streamed_out: Option<zel_sandbox::StreamOutHook>,
+}
+
+/// How `--subcommands` and the execution log name the wrapper script/binary of the embedded
+/// `@bazel_tools` repository (`tools/test/test-setup.sh` or the Windows `tw.exe`), whatever the
+/// host's separators in the installed path.
+fn bazel_tools_test_tool_path(installed: &str) -> Option<String> {
+    let normalized = installed.replace('\\', "/");
+    ["test-setup.sh", "tw.exe"]
+        .into_iter()
+        .find(|tool| normalized.ends_with(&format!("tools/test/{tool}")))
+        .map(|tool| format!("external/bazel_tools/tools/test/{tool}"))
+}
+
+/// File name of the XML generator (`generate-xml.sh`, or `xml.exe` on Windows).
+fn xml_tool_name(e: &TestExec) -> String {
+    e.xml_generator
+        .as_ref()
+        .and_then(|p| p.file_name())
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "generate-xml.sh".to_string())
 }
 
 /// Runs the XML generator as a real spawn (`StandaloneTestStrategy.createXmlGeneratingSpawn`):
@@ -899,7 +947,12 @@ fn run_xml_generator_spawn(
             .unwrap_or_else(|_| s(p))
     };
     let mut argv = Vec::new();
-    if cfg!(windows) {
+    // `xml.exe` (the Windows `$xml_writer`) is a native executable; only `generate-xml.sh` needs a shell.
+    if cfg!(windows)
+        && script
+            .extension()
+            .is_none_or(|ext| !ext.eq_ignore_ascii_case("exe"))
+    {
         argv.push(crate::windows_env::resolve_bazel_sh(
             None,
             &spec.base_env.client_env,
@@ -1129,6 +1182,15 @@ fn run_attempt(
                 "processwrapper-sandbox"
             };
             let cfg_hash = e.config_checksum.as_str();
+            let exec_platform = e
+                .execution_platform
+                .as_deref()
+                .unwrap_or("@@platforms//host:host");
+            let rule_class = if e.rule_class.is_empty() {
+                "test"
+            } else {
+                e.rule_class.as_str()
+            };
             let prefix = format!("{}/", s(&spec.exec_root));
             let mut sub_env = sp.env.clone();
             for v in sub_env.values_mut() {
@@ -1139,12 +1201,12 @@ fn run_attempt(
             }
             let mut sub_argv = sp.argv.clone();
             if let Some(a0) = sub_argv.first_mut() {
-                if a0.ends_with("tools/test/test-setup.sh") {
-                    *a0 = "external/bazel_tools/tools/test/test-setup.sh".to_string();
+                if let Some(shown) = bazel_tools_test_tool_path(a0) {
+                    *a0 = shown;
                 }
             }
             e.reporter.handle(zel_events::Event::subcommand(format!(
-                "# sh_test rule target {} [action 'Testing {}', configuration: {cfg_hash}, execution platform: @@platforms//host:host, mnemonic: TestRunner]\n{}\n# Configuration: {cfg_hash}\n# Execution platform: @@platforms//host:host\n# Runner: {runner}",
+                "# {rule_class} rule target {} [action 'Testing {}', configuration: {cfg_hash}, execution platform: {exec_platform}, mnemonic: TestRunner]\n{}\n# Configuration: {cfg_hash}\n# Execution platform: {exec_platform}\n# Runner: {runner}",
                 spec.label,
                 spec.label,
                 if crate::PRETTY_SUBCOMMANDS.load(std::sync::atomic::Ordering::Relaxed) {
@@ -1164,14 +1226,14 @@ fn run_attempt(
                 .replace("/test.xml", "/test.log");
             let xml_rel = xml_env.get("XML_OUTPUT_FILE").cloned().unwrap_or_default();
             let xml_argv = vec![
-                "external/bazel_tools/tools/test/generate-xml.sh".to_string(),
+                format!("external/bazel_tools/tools/test/{}", xml_tool_name(e)),
                 log_rel,
                 xml_rel,
                 "0".to_string(),
                 "0".to_string(),
             ];
             e.reporter.handle(zel_events::Event::subcommand(format!(
-                "# sh_test rule target {} [action 'Testing {}', configuration: {cfg_hash}, execution platform: @@platforms//host:host, mnemonic: TestRunner]\n{}\n# Configuration: {cfg_hash}\n# Execution platform: @@platforms//host:host\n# Runner: {runner}",
+                "# {rule_class} rule target {} [action 'Testing {}', configuration: {cfg_hash}, execution platform: {exec_platform}, mnemonic: TestRunner]\n{}\n# Configuration: {cfg_hash}\n# Execution platform: {exec_platform}\n# Runner: {runner}",
                 spec.label,
                 spec.label,
                 if crate::PRETTY_SUBCOMMANDS.load(std::sync::atomic::Ordering::Relaxed) {
@@ -1379,8 +1441,8 @@ fn run_attempt(
                 .collect();
                 let mut logged_argv = sp.argv.clone();
                 if let Some(a0) = logged_argv.first_mut() {
-                    if a0.ends_with("tools/test/test-setup.sh") {
-                        *a0 = "external/bazel_tools/tools/test/test-setup.sh".to_string();
+                    if let Some(shown) = bazel_tools_test_tool_path(a0) {
+                        *a0 = shown;
                     }
                 }
                 let info = zel_events::ActionInfo {
@@ -1402,7 +1464,7 @@ fn run_attempt(
                     tool_inputs: Default::default(),
                     symlink: None,
                     runfiles_trees: Vec::new(),
-                    unresolved_symlinks: Default::default(),
+                    unresolved_symlinks: spec.unresolved_symlink_inputs.clone(),
                 };
                 let res_info = zel_events::ActionResultInfo {
                     cache_hit: false,
@@ -1426,7 +1488,7 @@ fn run_attempt(
                         mnemonic: "TestRunner".into(),
                         progress_message: format!("Testing {}", spec.label),
                         argv: vec![
-                            "external/bazel_tools/tools/test/generate-xml.sh".into(),
+                            format!("external/bazel_tools/tools/test/{}", xml_tool_name(e)),
                             cwd_rel(&log_dir.join("test.log")),
                             cwd_rel(&log_dir.join("test.xml")),
                             (dur / 1000).to_string(),
@@ -1443,7 +1505,7 @@ fn run_attempt(
                         inputs: vec![
                             (cwd_rel(&log_dir.join("test.log")), false),
                             (
-                                "external/bazel_tools/tools/test/generate-xml.sh".to_string(),
+                                format!("external/bazel_tools/tools/test/{}", xml_tool_name(e)),
                                 false,
                             ),
                         ],
@@ -1952,14 +2014,16 @@ fn merge_coverage(spec: &TestSpec, files: &[PathBuf]) -> std::io::Result<()> {
             let Some(merger) = &spec.lcov_merger else {
                 return Ok(());
             };
-            let list = spec.test_log_dir.join("coverage_reports.tmp");
+            // The guard removes the list on every exit path, including a failed spawn (`?`).
+            let list =
+                zel_util::scratch::ScratchPath::new(spec.test_log_dir.join("coverage_reports.tmp"));
             let text: Vec<String> = files.iter().map(|f| s(f)).collect();
-            std::fs::write(&list, text.join("\n"))?;
+            std::fs::write(list.path(), text.join("\n"))?;
             let status = std::process::Command::new(merger)
-                .arg(format!("--reports_file={}", s(&list)))
+                .arg(format!("--reports_file={}", s(list.path())))
                 .arg(format!("--output_file={}", s(&out)))
                 .status()?;
-            let _ = std::fs::remove_file(&list);
+            drop(list);
             if !status.success() {
                 return Err(std::io::Error::other("lcov merger failed"));
             }
@@ -2405,9 +2469,16 @@ fn logged_test_inputs(spec: &TestSpec, dir: &Path) -> Vec<(String, bool)> {
     let mut files = Vec::new();
     walk(&spec.runfiles_dir, &mut files);
     let rel = |p: &Path| -> String {
-        p.strip_prefix(&spec.exec_root)
+        let s = p
+            .strip_prefix(&spec.exec_root)
             .map(|r| r.to_string_lossy().into_owned())
-            .unwrap_or_else(|_| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| p.to_string_lossy().into_owned());
+        // Exec paths are slash-separated whatever the platform.
+        if cfg!(windows) {
+            s.replace('\\', "/")
+        } else {
+            s
+        }
     };
     let mut v: Vec<String> = files
         .iter()
@@ -2516,7 +2587,21 @@ mod tests {
             test_tmpdir: None,
             check_sharding_support: false,
             test_runner_fail_fast: false,
+            unresolved_symlink_inputs: Default::default(),
         }
+    }
+
+    #[test]
+    fn merge_coverage_removes_reports_list_when_merger_cannot_spawn() {
+        let mut spec = setup("merge_cov_spawn_fail", "#!/bin/sh\nexit 0\n");
+        std::fs::create_dir_all(&spec.test_log_dir).unwrap();
+        spec.lcov_merger = Some(spec.test_log_dir.join("no_such_merger"));
+        let files = [
+            spec.test_log_dir.join("a.dat"),
+            spec.test_log_dir.join("b.dat"),
+        ];
+        assert!(merge_coverage(&spec, &files).is_err());
+        assert!(!spec.test_log_dir.join("coverage_reports.tmp").exists());
     }
 
     #[cfg(unix)]
@@ -2794,7 +2879,15 @@ mod tests {
         sp.coverage = true;
         let attempt_dir = sp.exec_root.join("bazel-out/testlogs/pkg/t/attempt");
         let env = build_test_env_with_policy(&sp, &attempt_dir, 0, 0, 1, &policy);
-        assert_eq!(env["TEST_BINARY"], "pkg/my_test");
+        // `getCallablePathStringForOs(executionOs)`: native separators on a Windows execution OS.
+        assert_eq!(
+            env["TEST_BINARY"],
+            if cfg!(windows) {
+                "pkg\\my_test"
+            } else {
+                "pkg/my_test"
+            }
+        );
         assert!(
             !env.contains_key("TEST_TOTAL_SHARDS"),
             "shard_count=1 is not sharded"
@@ -2817,9 +2910,49 @@ mod tests {
         sp.shard_count = 2;
         policy.runfiles_enabled = true;
         let env2 = build_test_env_with_policy(&sp, &attempt_dir, 1, 0, 1, &policy);
-        assert_eq!(env2["TEST_BINARY"], "./my_test");
+        assert_eq!(
+            env2["TEST_BINARY"],
+            if cfg!(windows) {
+                ".\\my_test"
+            } else {
+                "./my_test"
+            }
+        );
         assert_eq!(env2["TEST_TOTAL_SHARDS"], "2");
         assert_eq!(env2["TEST_SHARD_INDEX"], "1");
+    }
+
+    #[test]
+    fn test_tool_paths_are_shown_under_external_bazel_tools() {
+        for (installed, shown) in [
+            (
+                "/ob/install/embedded_tools/tools/test/test-setup.sh",
+                "test-setup.sh",
+            ),
+            (r"C:\ob\install\embedded_tools\tools\test\tw.exe", "tw.exe"),
+        ] {
+            assert_eq!(
+                bazel_tools_test_tool_path(installed),
+                Some(format!("external/bazel_tools/tools/test/{shown}"))
+            );
+        }
+        assert_eq!(bazel_tools_test_tool_path("/usr/bin/true"), None);
+    }
+
+    #[test]
+    fn callable_path_uses_the_execution_os_separator() {
+        let p = PathFragment::create("src/google/protobuf/any_test.exe");
+        assert_eq!(
+            callable_path_string_for_os(&p, true),
+            "src\\google\\protobuf\\any_test.exe"
+        );
+        assert_eq!(
+            callable_path_string_for_os(&p, false),
+            "src/google/protobuf/any_test.exe"
+        );
+        let single = PathFragment::create("my_test");
+        assert_eq!(callable_path_string_for_os(&single, true), ".\\my_test");
+        assert_eq!(callable_path_string_for_os(&single, false), "./my_test");
     }
 
     #[test]

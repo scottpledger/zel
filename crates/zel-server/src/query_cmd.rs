@@ -61,7 +61,7 @@ pub(crate) fn read_query(
     Err("missing query expression. Type 'bazel help query' for syntax and help".to_string())
 }
 
-impl BlazeRuntime {
+impl ServerRuntime {
     /// Option values shared by all three flavours.
     pub(crate) fn query_opts(&self, parsed: &ParsedCommandOptions) -> QueryOpts {
         QueryOpts {
@@ -92,9 +92,13 @@ impl BlazeRuntime {
                 .get("experimental_graphless_query")
                 .map(|d| &d.value)
             {
-                Some(zel_options::OptionValue::TriState(zel_options::TriState::Yes)) => Some(true),
-                Some(zel_options::OptionValue::TriState(zel_options::TriState::No)) => Some(false),
-                _ => None,
+                Some(zel_options::OptionValue::TriState(zel_options::TriState::Yes)) => {
+                    zel_query::target_env::GraphlessQuery::Yes
+                }
+                Some(zel_options::OptionValue::TriState(zel_options::TriState::No)) => {
+                    zel_query::target_env::GraphlessQuery::No
+                }
+                _ => zel_query::target_env::GraphlessQuery::Auto,
             },
         }
     }
@@ -276,9 +280,8 @@ impl BlazeRuntime {
                 // Streaming prints straight to the client: not with `--output_file` or the
                 // `--experimental_ui_debug_all_events` wrapper, which need the whole output.
                 let streaming = opened_file.is_none()
-                    && !parsed
-                        .get_bool("experimental_ui_debug_all_events")
-                        .unwrap_or(false)
+                    && !zel_options::typed::BuildInvocationOptions::from_parsed(&parsed)
+                        .ui_debug_all_events
                     && crate::live::is_active();
                 let _stream = streaming.then(|| {
                     zel_query::format::set_stream_sink(Some(Box::new(|c: &[u8]| {
@@ -303,9 +306,8 @@ impl BlazeRuntime {
                     }
                     return exit_from_code(outcome.exit_code);
                 }
-                if parsed
-                    .get_bool("experimental_ui_debug_all_events")
-                    .unwrap_or(false)
+                if zel_options::typed::BuildInvocationOptions::from_parsed(&parsed)
+                    .ui_debug_all_events
                 {
                     writeln_bytes(stdout, "INFO <no location>: Transports announced:");
                     let text = String::from_utf8_lossy(&outcome.stdout);
@@ -454,7 +456,7 @@ pub(crate) fn emit_deprecation_warnings(command: &str, args: &[String], stderr: 
                     break 'cand;
                 }
             }
-            for d in ALL_COMMAND_OPTIONS.iter() {
+            for d in ALL_COMMAND_OPTIONS {
                 if !d.commands.contains(&command) {
                     continue;
                 }
@@ -499,7 +501,7 @@ mod tests {
     use std::fmt::Write as _;
     use zel_vfs::InMemoryFileSystem;
 
-    fn runtime(files: &[(&str, &str)]) -> BlazeRuntime {
+    fn runtime(files: &[(&str, &str)]) -> ServerRuntime {
         let fs = Arc::new(InMemoryFileSystem::default());
         let ws = PathFragment::create("/workspace");
         // A private output base per runtime: tests run in parallel (and other cargo runs share /tmp).
@@ -522,13 +524,13 @@ mod tests {
                 .unwrap();
             fs.write_file(&path, c.as_bytes()).unwrap();
         }
-        let dirs = BlazeDirectories {
+        let dirs = ServerDirectories {
             workspace_dir: ws,
             output_base: ob,
             install_base: PathFragment::create(&format!("/tmp/ib-query-cmd-{uniq}")),
             output_user_root: PathFragment::create(&format!("/tmp/ur-query-cmd-{uniq}")),
         };
-        BlazeRuntime::new(dirs, fs as Arc<dyn FileSystem>, 1)
+        ServerRuntime::new(dirs, fs as Arc<dyn FileSystem>, 1)
     }
 
     struct Out {
@@ -549,7 +551,7 @@ mod tests {
         }
     }
 
-    fn run(rt: &BlazeRuntime, args: &[&str]) -> Out {
+    fn run(rt: &ServerRuntime, args: &[&str]) -> Out {
         let req = zel_proto::command_server::RunRequest {
             cookie: "c".into(),
             arg: args.iter().map(|a| a.as_bytes().to_vec()).collect(),
@@ -564,7 +566,7 @@ mod tests {
         }
     }
 
-    fn tree() -> BlazeRuntime {
+    fn tree() -> ServerRuntime {
         runtime(&[
             (
                 "lib/BUILD",

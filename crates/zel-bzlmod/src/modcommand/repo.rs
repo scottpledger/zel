@@ -399,9 +399,12 @@ pub fn serialize_repo_definition_as_proto(
                         .filter(|v| !matches!(v, crate::model::AttrVal::None));
                     let value = explicit.cloned().or_else(|| a.default.clone());
                     emitted.push(&a.name);
-                    if let Some(attr_pb) =
-                        build_attr(&a.name, value.as_ref(), Some(&a.kind), explicit.is_some())
-                    {
+                    if let Some(attr_pb) = build_attr(
+                        &a.name,
+                        value.as_ref(),
+                        Some(a.kind.as_str()),
+                        explicit.is_some(),
+                    ) {
                         pb.set_msg("attribute", attr_pb);
                     }
                 }
@@ -497,7 +500,7 @@ mod tests {
                     AttrVal::List(vec![AttrVal::Str("https://x/y.tgz".into())]),
                 ),
                 ("integrity".into(), AttrVal::Str("sha256-abc".into())),
-                ("strip_prefix".into(), AttrVal::Str("".into())),
+                ("strip_prefix".into(), AttrVal::Str(String::new())),
                 ("remote_patches".into(), AttrVal::Dict(vec![])),
                 ("remote_patch_strip".into(), AttrVal::Int(0)),
             ],

@@ -16,7 +16,7 @@
 //! every topic, with option documentation generated from the option definitions.
 
 use super::{expand_product, info, product_name, COMMANDS};
-use crate::{writeln_bytes, BlazeRuntime};
+use crate::{writeln_bytes, ServerRuntime};
 use std::collections::HashSet;
 use std::fmt::Write as _;
 use zel_options::{
@@ -25,12 +25,7 @@ use zel_options::{
 };
 use zel_util::ExitCode;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HelpVerbosity {
-    Short,
-    Medium,
-    Long,
-}
+pub use zel_options::typed::HelpVerbosity;
 
 const DOCUMENTATION_ORDER: &[Cat] = &[
     Cat::BazelClientOptions,
@@ -861,28 +856,6 @@ fn shell_single_quote(value: &str) -> String {
 
 // ------------------------------------------------------------------- flags-as-proto / html
 
-fn base64(data: &[u8]) -> String {
-    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut s = String::new();
-    for ch in data.chunks(3) {
-        let b = [ch[0], *ch.get(1).unwrap_or(&0), *ch.get(2).unwrap_or(&0)];
-        let n = ((b[0] as u32) << 16) | ((b[1] as u32) << 8) | b[2] as u32;
-        s.push(T[(n >> 18) as usize & 63] as char);
-        s.push(T[(n >> 12) as usize & 63] as char);
-        s.push(if ch.len() > 1 {
-            T[(n >> 6) as usize & 63] as char
-        } else {
-            '='
-        });
-        s.push(if ch.len() > 2 {
-            T[n as usize & 63] as char
-        } else {
-            '='
-        });
-    }
-    s
-}
-
 /// `String.hashCode()` (UTF-16 code units, wrapping `int` arithmetic).
 fn java_string_hash(s: &str) -> i32 {
     let mut h: i32 = 0;
@@ -997,7 +970,7 @@ fn flags_as_proto() -> String {
         }
         bytes_into(&mut collection, &f);
     }
-    base64(&collection)
+    zel_util::base64_encode(&collection)
 }
 
 /// `FlagCollection.flag_infos` (field 1).
@@ -1282,7 +1255,7 @@ fn everything_as_html() -> String {
     result.replace("%{product}", product_name())
 }
 
-impl BlazeRuntime {
+impl ServerRuntime {
     /// `HelpCommand.exec`.
     pub(crate) fn cmd_help(
         &self,
@@ -1297,11 +1270,7 @@ impl BlazeRuntime {
                 return ExitCode::COMMAND_LINE_ERROR;
             }
         };
-        let verbosity = match parsed.get_str("help_verbosity") {
-            Some(v) if v.eq_ignore_ascii_case("long") => HelpVerbosity::Long,
-            Some(v) if v.eq_ignore_ascii_case("short") => HelpVerbosity::Short,
-            _ => HelpVerbosity::Medium,
-        };
+        let verbosity = HelpVerbosity::from_parsed(&parsed);
         let residue = &parsed.targets;
         let put = |out: &mut Vec<u8>, s: &str| out.extend_from_slice(s.as_bytes());
         if residue.is_empty() {

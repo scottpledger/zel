@@ -8,7 +8,7 @@ pub fn zstd_decompress(input: &[u8]) -> Result<Vec<u8>, String> {
         Ok(()) => Ok(out),
         Err(e) => {
             super::stash_partial(out);
-            Err(e)
+            Err(e.into())
         }
     }
 }

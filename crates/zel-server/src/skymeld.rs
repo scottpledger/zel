@@ -203,7 +203,7 @@ pub(crate) const MAX_OVERLAPPED_ROOTS: usize = 256;
 
 /// Whether this build may overlap execution with analysis. Skymeld itself must be effective, and
 /// the build must not use a feature that needs the whole analysis result before any action runs:
-/// top-level aspects, extra actions, remote execution or caching, workspace status commands,
+/// extra actions, workspace status commands,
 /// `--check_up_to_date`, `--subcommands`, or several package
 /// roots, or more than [`MAX_OVERLAPPED_ROOTS`] top-level targets. Everything else keeps the
 /// sequential path.
@@ -232,21 +232,20 @@ pub(crate) fn can_overlap(
         return false;
     }
     let set = |name: &str| opt_last(parsed, name).is_some_and(|v| !v.is_empty());
+    // A label `--run_under` of `test` and `coverage` must be an executable target, which is only
+    // checked once analysis finished: nothing may have run before that error is reported.
+    let label_run_under = matches!(command, "test" | "coverage")
+        && opt_last(parsed, "run_under")
+            .and_then(|v| v.split_whitespace().next().map(str::to_string))
+            .is_some_and(|first| first.starts_with("//") || first.starts_with('@'));
     let any_list = |name: &str| !opt_list(parsed, name).is_empty();
     !(parsed.subcommands
-        || any_list("aspects")
-        || any_list("exec_aspects")
         || any_list("experimental_action_listener")
         || any_list("target_environment")
-        || any_list("output_groups")
-        || set("remote_executor")
-        || set("remote_cache")
-        || set("remote_downloader")
-        || set("disk_cache")
         || set("workspace_status_command")
         || set("experimental_remote_analysis_cache_mode")
         || set("experimental_remote_analysis_cache")
-        || set("run_under")
+        || label_run_under
         || opt_bool(parsed, "check_up_to_date", false)
         || opt_bool(parsed, "check_tests_up_to_date", false)
         || opt_bool(parsed, "compile_one_dependency", false)
@@ -260,17 +259,25 @@ pub(crate) trait RootAnalysisHook {
     /// `root` was analyzed successfully (`TopLevelEntityAnalysisConcludedEvent`).
     fn root_analyzed(
         &mut self,
-        resolver: &TargetResolver,
+        resolver: &Arc<TargetResolver>,
         loader: &Arc<zel_packages::PackageLoader>,
         root: &Arc<ConfiguredTarget>,
     );
     /// Analysis failed without `--keep_going`: the build stops and nothing else is submitted.
     fn analysis_aborted(&mut self);
+    /// `Action::instance_key`s of the actions a conflict must be resolved in favor of: those
+    /// already analyzed when their root was handed to the streaming executor (they cannot be
+    /// unbuilt) and those the incremental conflict check accepted.
+    fn streamed_actions(&self) -> HashSet<u64> {
+        HashSet::new()
+    }
 }
 
 enum ExecutorMsg {
     Submit(Vec<Arc<ActionAnalysisMetadata>>),
     Release,
+    /// The build is over: running actions finish, nothing queued starts.
+    Stop,
 }
 
 /// Runs the streaming scheduler on its own thread so actions execute while the calling thread
@@ -308,6 +315,7 @@ impl StreamingExecutor {
                             match msg {
                                 ExecutorMsg::Submit(actions) => submitter.submit(actions),
                                 ExecutorMsg::Release => submitter.release(),
+                                ExecutorMsg::Stop => submitter.stop(),
                             }
                         }
                     },
@@ -333,6 +341,11 @@ impl StreamingExecutor {
 
     pub(crate) fn release(&self) {
         self.send(ExecutorMsg::Release);
+    }
+
+    /// Stops starting new actions (only effective without `--keep_going`).
+    pub(crate) fn stop(&self) {
+        self.send(ExecutorMsg::Stop);
     }
 
     /// Lets everything held back run, waits for all submitted actions and returns the schedule.
@@ -400,9 +413,17 @@ pub(crate) struct StreamingSession<'a> {
     conflicts: zel_analysis::conflict_index::ConflictIndex,
     indexed: HashSet<usize>,
     submitted: HashSet<String>,
+    /// Actions of the roots submitted to the executor (see `streamed_actions`), as they were
+    /// when the root was analyzed.
+    streamed: HashSet<u64>,
+    /// Actions rejected by a conflict while `--keep_going` kept the run going: the roots that
+    /// reach them are left out of the stream (the final conflict resolution fails them).
+    rejected: HashSet<u64>,
+    /// Every action registered with the conflict index, streamed or not.
+    registered: HashSet<u64>,
     watcher: Option<AnalysisOperationWatcher>,
     overlap: u32,
-    /// The streamed run was abandoned (a conflict, a target that may be incompatible with the
+    /// The streamed run was abandoned (a conflict that `--keep_going` cannot isolate, a target that may be incompatible with the
     /// platform, or an analysis failure): its results and events were dropped and the regular
     /// sequential flow builds everything, with the action cache turning what already ran into hits.
     pub(crate) abandoned: bool,
@@ -435,6 +456,9 @@ impl<'a> StreamingSession<'a> {
             conflicts: Default::default(),
             indexed: HashSet::new(),
             submitted: HashSet::new(),
+            streamed: HashSet::new(),
+            rejected: HashSet::new(),
+            registered: HashSet::new(),
             watcher: None,
             overlap: overlap_percentage(parsed),
             abandoned: false,
@@ -452,29 +476,16 @@ impl<'a> StreamingSession<'a> {
     /// sequential flow.
     pub(crate) fn abandon(&mut self) {
         if let Some(executor) = self.executor.take() {
+            // The results are dropped: without `--keep_going` the build ends here, so actions
+            // that have not started yet need not run (Bazel interrupts the execution too).
+            if !self.parsed.keep_going {
+                executor.stop();
+            }
             let _ = executor.finish();
         }
         self.reporter.discard_deferred_action_events();
         self.abandoned = true;
     }
-}
-
-/// Whether `ct` (or something it needs) declares `target_compatible_with`: the sequential flow
-/// skips incompatible targets after analysis, which streamed actions would not wait for.
-fn may_be_incompatible(loader: &Arc<zel_packages::PackageLoader>, ct: &ConfiguredTarget) -> bool {
-    use zel_packages::attr::AttrValue;
-    loader
-        .load_package(ct.label.package_identifier())
-        .ok()
-        .and_then(|pkg| pkg.targets.get(ct.label.name()).cloned())
-        .and_then(|t| match t {
-            zel_packages::Target::Rule(r) => r.attr_or_default("target_compatible_with"),
-            _ => None,
-        })
-        .is_some_and(|v| {
-            !matches!(v, AttrValue::LabelList(ref l) if l.is_empty())
-                && !matches!(v, AttrValue::StrList(ref l) if l.is_empty())
-        })
 }
 
 impl RootAnalysisHook for StreamingSession<'_> {
@@ -496,7 +507,7 @@ impl RootAnalysisHook for StreamingSession<'_> {
 
     fn root_analyzed(
         &mut self,
-        resolver: &TargetResolver,
+        resolver: &Arc<TargetResolver>,
         loader: &Arc<zel_packages::PackageLoader>,
         root: &Arc<ConfiguredTarget>,
     ) {
@@ -514,20 +525,65 @@ impl RootAnalysisHook for StreamingSession<'_> {
             &std::path::PathBuf::from(self.output_base.path_string()),
             false,
         );
-        let mut conflicting = false;
-        let mut incompatible = false;
+        let mut conflicts = Vec::new();
         for ct in &reachable {
             if self.indexed.insert(Arc::as_ptr(ct) as usize) {
-                if !self.conflicts.add_target(ct.clone()).is_empty() {
-                    conflicting = true;
-                }
-                if may_be_incompatible(loader, ct) {
-                    incompatible = true;
-                }
+                self.registered.extend(
+                    ct.typed_actions
+                        .iter()
+                        .map(zel_analysis::Action::instance_key),
+                );
+                conflicts.extend(self.conflicts.add_target(ct.clone()));
             }
         }
-        if conflicting || incompatible {
-            self.abandon();
+        for c in &conflicts {
+            self.rejected
+                .extend(c.actions.iter().map(zel_analysis::Action::instance_key));
+        }
+        let tainted = reachable
+            .iter()
+            .flat_map(|ct| ct.typed_actions.iter())
+            .any(|a| self.rejected.contains(&a.instance_key()));
+        if tainted {
+            // With `--keep_going` the build goes on without the roots that reach a rejected
+            // action, as in Bazel, as long as no streamed action is involved. The final conflict
+            // resolution (which favors the streamed actions) fails exactly those roots. Anything
+            // else (no `--keep_going`, a prefix conflict, a streamed action in the conflict)
+            // gives up on the streamed run.
+            let isolated = self.parsed.keep_going
+                && conflicts.iter().all(|c| {
+                    !c.conflict.is_prefix_conflict
+                        && c.actions
+                            .iter()
+                            .all(|a| !self.streamed.contains(&a.instance_key()))
+                });
+            if isolated {
+                self.conclude(root);
+            } else {
+                self.abandon();
+            }
+            return;
+        }
+        // A root that is incompatible with the target platform is skipped after analysis by the
+        // sequential flow, which also reports it: leave its actions out. An evaluation error is
+        // reported by that flow too.
+        let mut scratch = Vec::new();
+        let incompatible = match crate::analysis_phase::platform_incompatibility(
+            loader,
+            resolver,
+            &reachable,
+            &mut scratch,
+        ) {
+            Ok(map) => {
+                map.contains_key(&(root.label.canonical_form(), root.configuration.checksum()))
+            }
+            Err(_) => {
+                self.abandon();
+                return;
+            }
+        };
+        if incompatible {
+            self.conclude(root);
             return;
         }
         let selected = crate::analysis_phase::select_actions(
@@ -568,7 +624,29 @@ impl RootAnalysisHook for StreamingSession<'_> {
             executor.submit(fresh);
         }
         self.roots_submitted += 1;
-        if let Some(w) = &mut self.watcher {
+        self.streamed.extend(
+            reachable
+                .iter()
+                .flat_map(|ct| ct.typed_actions.iter())
+                .map(zel_analysis::Action::instance_key),
+        );
+        self.conclude(root);
+    }
+
+    fn streamed_actions(&self) -> HashSet<u64> {
+        // The final conflict resolution must reach the incremental verdicts: every action that
+        // the index accepted wins over the ones it rejected, streamed or not (a root left out
+        // of the stream may hold the winning action).
+        let mut first = self.streamed.clone();
+        first.extend(self.registered.difference(&self.rejected));
+        first
+    }
+}
+
+impl StreamingSession<'_> {
+    /// `root` finished analysis: counts toward the overlap threshold and may release execution.
+    fn conclude(&mut self, root: &ConfiguredTarget) {
+        if let (Some(w), Some(executor)) = (&mut self.watcher, &self.executor) {
             if w.concluded(&root.label.canonical_form()).go_ahead {
                 executor.release();
             }
@@ -637,12 +715,27 @@ mod tests {
             true,
             MAX_OVERLAPPED_ROOTS + 1
         ));
-        assert!(!overlap("build", &["--aspects=//a:x.bzl%y", "//a:b"], true));
+        assert!(overlap("build", &["--aspects=//a:x.bzl%y", "//a:b"], true));
+        assert!(overlap("build", &["--output_groups=+foo", "//a:b"], true));
+        assert!(overlap("run", &["--run_under=//a:wrap", "//a:b"], true));
+        assert!(overlap("test", &["--run_under=valgrind", "//a:b"], true));
+        assert!(!overlap("test", &["--run_under=//a:wrap", "//a:b"], true));
         assert!(!overlap(
+            "coverage",
+            &["--run_under=@r//a:wrap", "//a:b"],
+            true
+        ));
+        assert!(overlap(
             "build",
             &["--remote_cache=grpc://x", "//a:b"],
             true
         ));
+        assert!(overlap(
+            "build",
+            &["--remote_executor=grpc://x", "//a:b"],
+            true
+        ));
+        assert!(overlap("build", &["--disk_cache=/tmp/dc", "//a:b"], true));
     }
 
     fn base() -> SkymeldInputs {

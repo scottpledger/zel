@@ -14,7 +14,7 @@
 
 //! `print_action` (`PrintActionCommand`) and `mobile-install` (`MobileInstallCommand`).
 
-use crate::{writeln_bytes, BlazeRuntime};
+use crate::{writeln_bytes, ServerRuntime};
 use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::sync::Arc;
@@ -22,7 +22,7 @@ use zel_analysis::ActionAnalysisMetadata;
 use zel_options::ParsedCommandOptions;
 use zel_util::ExitCode;
 
-impl BlazeRuntime {
+impl ServerRuntime {
     pub(crate) fn cmd_print_action(
         &self,
         args: &[String],
@@ -105,22 +105,18 @@ impl BlazeRuntime {
         }
 
         let mut is_genrule = false;
+        // Read once: the count is cleared when taken.
+        let packages_loaded = self.skyframe.take_successful_package_loads();
         for ct in &analysis.configured {
             let rc = &ct.rule_class;
             if rc == "genrule" || ct.actions.is_empty() {
                 is_genrule = true;
-                // Packages of every configured target (roots and their dependencies).
-                let packages: HashSet<String> = analysis
-                    .configured
-                    .iter()
-                    .map(|c| c.label.package_name().to_string())
-                    .collect();
                 writeln_bytes(
                     stderr,
                     &format!(
                         "INFO: Analyzed target {} ({} packages loaded, {} {} configured).",
                         ct.label,
-                        packages.len(),
+                        packages_loaded,
                         analysis.configured.len(),
                         if analysis.configured.len() == 1 {
                             "target"

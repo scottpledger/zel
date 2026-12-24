@@ -88,7 +88,7 @@ impl std::str::FromStr for TriState {
 }
 
 /// `--ui_event_filters` semantic (`UiOptions.EventFiltersConverter`).
-pub fn parse_event_filters(values: &[String]) -> Result<HashSet<EventKind>, String> {
+pub fn parse_event_filters(values: &[String]) -> Result<HashSet<EventKind>, UiOptionsError> {
     let mut filtered: HashSet<EventKind> = HashSet::new();
     for v in values {
         let mut f: HashSet<EventKind> = HashSet::new();
@@ -107,7 +107,7 @@ pub fn parse_event_filters(values: &[String]) -> Result<HashSet<EventKind>, Stri
                 let name = part.trim_start_matches(['+', '-']);
                 let kind = name
                     .parse::<EventKind>()
-                    .map_err(|_| format!("Not a valid event kind: '{name}'"))?;
+                    .map_err(|_| UiOptionsError::InvalidEventKind(name.to_string()))?;
                 if part.starts_with('-') {
                     f.insert(kind);
                     unf.remove(&kind);
@@ -123,6 +123,25 @@ pub fn parse_event_filters(values: &[String]) -> Result<HashSet<EventKind>, Stri
         }
     }
     Ok(filtered)
+}
+
+/// Invalid UI flag value; `Display` matches the messages the server reports.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum UiOptionsError {
+    #[error("Not a valid event kind: '{0}'")]
+    InvalidEventKind(String),
+    #[error("bad --{flag}: {value}")]
+    BadValue { flag: &'static str, value: String },
+    #[error("bad --{flag} value: {value}")]
+    BadTriState { flag: &'static str, value: String },
+    #[error("--experimental_ui_max_stdouterr_bytes out of range: {0}")]
+    MaxStdoutErrBytesOutOfRange(i64),
+}
+
+impl From<UiOptionsError> for String {
+    fn from(e: UiOptionsError) -> String {
+        e.to_string()
+    }
 }
 
 /// Terminal UI options (`UiOptions.java`).
@@ -179,7 +198,7 @@ impl UiOptions {
     pub fn from_flags(
         get: &dyn Fn(&str) -> Option<String>,
         get_all: &dyn Fn(&str) -> Vec<String>,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, UiOptionsError> {
         let mut o = Self::default();
         let b =
             |s: Option<String>, d: bool| match s.as_deref().map(str::to_ascii_lowercase).as_deref()
@@ -191,19 +210,26 @@ impl UiOptions {
             };
         o.show_progress = b(get("show_progress"), true);
         if let Some(v) = get("show_progress_rate_limit") {
-            o.show_progress_rate_limit = v
-                .parse()
-                .map_err(|_| format!("bad --show_progress_rate_limit: {v}"))?;
+            o.show_progress_rate_limit = v.parse().map_err(|_| UiOptionsError::BadValue {
+                flag: "show_progress_rate_limit",
+                value: v,
+            })?;
         }
         if let Some(v) = get("color") {
             o.color = str::parse::<TriState>(&v)
                 .ok()
-                .ok_or_else(|| format!("bad --color value: {v}"))?;
+                .ok_or(UiOptionsError::BadTriState {
+                    flag: "color",
+                    value: v,
+                })?;
         }
         if let Some(v) = get("curses") {
             o.curses = str::parse::<TriState>(&v)
                 .ok()
-                .ok_or_else(|| format!("bad --curses value: {v}"))?;
+                .ok_or(UiOptionsError::BadTriState {
+                    flag: "curses",
+                    value: v,
+                })?;
         }
         if let Some(v) = get("terminal_columns").and_then(|v| v.parse().ok()) {
             o.terminal_columns = v;
@@ -218,13 +244,12 @@ impl UiOptions {
             o.ui_actions_shown = v;
         }
         if let Some(v) = get("experimental_ui_max_stdouterr_bytes") {
-            let n: i64 = v
-                .parse()
-                .map_err(|_| format!("bad --experimental_ui_max_stdouterr_bytes: {v}"))?;
+            let n: i64 = v.parse().map_err(|_| UiOptionsError::BadValue {
+                flag: "experimental_ui_max_stdouterr_bytes",
+                value: v,
+            })?;
             if n < -1 {
-                return Err(format!(
-                    "--experimental_ui_max_stdouterr_bytes out of range: {n}"
-                ));
+                return Err(UiOptionsError::MaxStdoutErrBytesOutOfRange(n));
             }
             o.max_stdouterr_bytes = if n >= 0 {
                 n as usize
@@ -3113,5 +3138,39 @@ mod tests {
         let (bytes, lines) = h.render_doc(&doc, Some(9));
         assert_eq!(String::from_utf8(bytes).unwrap(), "01234567\\\n89ab");
         assert_eq!(lines, 1);
+    }
+}
+
+#[cfg(test)]
+mod ui_options_error_tests {
+    use super::*;
+
+    #[test]
+    fn ui_options_error_messages_are_unchanged() {
+        let flags = |name: &'static str, val: &'static str| {
+            UiOptions::from_flags(&|n| (n == name).then(|| val.to_string()), &|_| vec![])
+                .unwrap_err()
+                .to_string()
+        };
+        assert_eq!(flags("color", "maybe"), "bad --color value: maybe");
+        assert_eq!(flags("curses", "x"), "bad --curses value: x");
+        assert_eq!(
+            flags("show_progress_rate_limit", "x"),
+            "bad --show_progress_rate_limit: x"
+        );
+        assert_eq!(
+            flags("experimental_ui_max_stdouterr_bytes", "x"),
+            "bad --experimental_ui_max_stdouterr_bytes: x"
+        );
+        assert_eq!(
+            flags("experimental_ui_max_stdouterr_bytes", "-5"),
+            "--experimental_ui_max_stdouterr_bytes out of range: -5"
+        );
+        assert_eq!(
+            parse_event_filters(&["bogus".to_string()])
+                .unwrap_err()
+                .to_string(),
+            "Not a valid event kind: 'bogus'"
+        );
     }
 }

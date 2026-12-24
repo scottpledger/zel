@@ -210,6 +210,33 @@ fn attr_to_value_in(
     // Checks and aspects every direct dependency of this attribute goes through, including
     // the targets a materializer returns.
     let finish = |mut ct: Arc<ConfiguredTarget>| -> Result<Arc<ConfiguredTarget>, String> {
+        // `RuleContext.getPrerequisitesCollection`: dependency resolution checks.
+        let dep_res = ct.get_actual().for_dependency_resolution;
+        let package_group = ct.actual_rule_class_name() == "package_group";
+        if attr.for_dependency_resolution && !dep_res && !package_group {
+            return Err(format!(
+                "in {} attribute of {} rule {}: attribute marked as available in materializers but prerequisite {} isn't",
+                attr.name,
+                rule.rule_class,
+                rule.label.canonical_form(),
+                ct.describe_with_aliases(true)
+            ));
+        }
+        if is_materializer_rule(rule)
+            && !materializer_allows_real_deps(rule)
+            && materializer_declares_attr(rule, &attr.name)
+            && !dep_res
+            && !package_group
+        {
+            return Err(format!(
+                "in {} attribute of {} rule {}: materializer rules can depend on only dependency resolution rules via non-dormant attributes; {} is a non-dormant attribute, and {} is not a dependency resolution rule",
+                attr.name,
+                rule.rule_class,
+                rule.label.canonical_form(),
+                attr.name,
+                ct.label.canonical_form()
+            ));
+        }
         inputs.resolver.check_dependency_with_private_attr_origin(
             rule,
             &attr.name,
@@ -459,6 +486,35 @@ fn attr_to_value_in(
     })
 }
 
+/// Whether the materializer rule declared `name` itself in `attrs` (implicit attributes such as
+/// `applicable_licenses` and private allowlists are not subject to the real-dependency check).
+fn materializer_declares_attr(rule: &RuleInstance, name: &str) -> bool {
+    rule.extra
+        .rule_class
+        .as_ref()
+        .and_then(|rc| rc.starlark.as_ref())
+        .and_then(|sp| sp.kwargs.get("attrs"))
+        .is_some_and(|v| match v {
+            Value::Dict(d) => d
+                .lock()
+                .unwrap()
+                .items()
+                .iter()
+                .any(|(k, _)| matches!(k, Value::String(s) if s == name)),
+            _ => false,
+        })
+}
+
+/// Whether `rule` was declared with `materializer_rule(allow_real_deps = True)`.
+fn materializer_allows_real_deps(rule: &RuleInstance) -> bool {
+    rule.extra
+        .rule_class
+        .as_ref()
+        .and_then(|rc| rc.starlark.as_ref())
+        .and_then(|sp| sp.kwargs.get("_allow_real_deps"))
+        .is_some_and(|v| matches!(v, Value::Bool(true)))
+}
+
 /// Whether `rule` was declared with `materializer_rule()`.
 pub(crate) fn is_materializer_rule(rule: &RuleInstance) -> bool {
     rule.extra
@@ -582,7 +638,8 @@ fn convert_rule_attrs(
     });
     for name in attr_order {
         let attr = &attrs[name];
-        if HIDDEN_ATTRS.contains(&name.as_str()) {
+        // Aspects (the `hook` callers) see `aspect_hints` in `ctx.rule.attr`; rules do not.
+        if HIDDEN_ATTRS.contains(&name.as_str()) && !(name == "aspect_hints" && hook.is_some()) {
             continue;
         }
         let explicit = if name == "name" {
@@ -682,6 +739,9 @@ fn convert_rule_attrs(
             && name != "exec_group_compatible_with"
             && is_valid_starlark_ident(&skyname)
             && !attr_fields.contains_key(&skyname);
+        // Output attributes are `Label`s in `ctx.attr` (`StarlarkAttributesCollection` converts
+        // only dependency attributes); `ctx.outputs` has the Files.
+        let mut attr_override: Option<Value> = None;
         match attr.ty {
             AttrType::Label | AttrType::LabelList | AttrType::LabelKeyedStringDict | AttrType::StringKeyedLabelDict | AttrType::LabelListDict => {
                 let files = files_of_deps(&conv.deps);
@@ -746,6 +806,13 @@ fn convert_rule_attrs(
                 if expose_starlark {
                     outputs_fields.insert(skyname.clone(), conv.value.clone());
                 }
+                attr_override = match &av {
+                    AttrValue::Output(Some(l)) => Some(Value::Label(l.clone())),
+                    AttrValue::OutputList(ls) => {
+                        Some(mk_list(ls.iter().map(|l| Value::Label(l.clone())).collect()))
+                    }
+                    _ => None,
+                };
                 for v in sequence(&conv.value).unwrap_or_else(|| vec![conv.value.clone()]) {
                     if let Some(a) = artifact_of(&v) {
                         predeclared.push(a);
@@ -758,7 +825,7 @@ fn convert_rule_attrs(
             if let Some(sv) = &conv.split {
                 split_fields.insert(skyname.clone(), sv.clone());
             }
-            attr_fields.insert(skyname, conv.value);
+            attr_fields.insert(skyname, attr_override.unwrap_or(conv.value));
         }
     }
     Ok(AttrBundle { attr_fields, file_fields, files_fields, exe_fields, outputs_fields, deps_by_attr, predeclared, split_fields, attr_errors })
@@ -1164,7 +1231,12 @@ pub fn analyze_starlark_rule(
         Some(Artifact::derived_in_root_with_layout(
             &cfg.mnemonic(),
             out_root,
-            pkg_dir.get_relative_str(label.name()),
+            // `createOutputArtifactScriptForAnalysisTest`: `.cmd` on a Windows execution platform.
+            pkg_dir.get_relative_str(&if is_analysis_test && cfg!(windows) {
+                format!("{}.cmd", label.name())
+            } else {
+                label.name().to_string()
+            }),
             label.clone(),
             inputs.sibling_repository_layout,
         ))
@@ -1206,6 +1278,12 @@ pub fn analyze_starlark_rule(
         executable_struct: Value::Struct(Arc::new(StructValue::new(exe_fields))),
         outputs_struct: Value::Struct(Arc::new(StructValue::new(outputs_fields))),
         predeclared,
+        label_list_attrs: rc
+            .attrs
+            .iter()
+            .filter(|(_, a)| matches!(a.ty, AttrType::LabelList))
+            .map(|(n, _)| n.clone())
+            .collect(),
         default_executable,
         default_executable_accessed: Mutex::new(false),
         actions: Mutex::new(Vec::new()),
@@ -1284,6 +1362,7 @@ pub fn analyze_starlark_rule(
     ectx.file_name = rule.extra.location.clone().unwrap_or_else(|| "BUILD".to_string());
     let st2 = st.clone();
     ectx.host = Some(Arc::new(move |c, n, p, k| dispatch(&st2, c, n, p, k)));
+    crate::debug_lines::install_print_handler(&mut ectx);
     let ret = ectx
         .call_value(spec.implementation.clone(), vec![Value::Host("ctx".into(), st.ctx_id.clone())], BTreeMap::new());
     // `StarlarkRuleContext.close()`: an extended rule's implementation must call `ctx.super()`.
@@ -1510,10 +1589,8 @@ fn finish_target(
             }
         };
         let exe = st.default_executable.clone().ok_or("analysis test rules must be executable")?;
-        // Bazel writes a `.bat` script for a Windows execution platform and runs it through its
-        // native test wrapper. Zel runs every test through `test-setup.sh` under bash and does
-        // not suffix the executable, so the `sh` form is the one that runs on all hosts.
-        let script = analysis_test_script(&message, success, false);
+        // A `.cmd` script for a Windows execution platform (run through `tw.exe`), `sh` elsewhere.
+        let script = analysis_test_script(&message, success, cfg!(windows));
         let mut a = Action::new(
             label.clone(),
             "FileWrite",

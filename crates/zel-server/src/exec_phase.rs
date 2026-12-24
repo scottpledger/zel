@@ -241,6 +241,29 @@ fn resolve_windows_sandbox(
     Ok(should_use_windows_sandbox(mode, &path)?.then_some(path))
 }
 
+/// `SandboxModule`: the Docker sandbox needs `--experimental_enable_docker_sandbox`, a `docker`
+/// client on the client's `PATH` and a working `docker info` (`DockerSandboxedSpawnRunner.isSupported`).
+fn resolve_docker_client(
+    parsed: &ParsedCommandOptions,
+    client_env: &BTreeMap<String, String>,
+) -> Option<PathBuf> {
+    if !opt_bool(parsed, "experimental_enable_docker_sandbox", false) {
+        return None;
+    }
+    // The runner executes the client from the sandbox directory, so the path must be absolute.
+    let found = zel_exec::strategy::find_docker_client(client_env)?;
+    let docker = std::path::absolute(&found).unwrap_or(found);
+    let ok = std::process::Command::new(&docker)
+        .arg("info")
+        .envs(client_env)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    ok.then_some(docker)
+}
+
 pub(crate) fn exec_config_with_env(
     parsed: &ParsedCommandOptions,
     client_env: Option<&BTreeMap<String, String>>,
@@ -335,8 +358,17 @@ pub(crate) fn exec_config_with_env(
             .then(PathBuf::new),
     };
     av.windows_sandbox = windows_sandbox.is_some();
-    let any_sandbox =
-        av.linux_sandbox || av.darwin_sandbox || av.process_wrapper_sandbox || av.windows_sandbox;
+    let docker_client = match client_env {
+        Some(env) => resolve_docker_client(parsed, env),
+        // Flag validation only: assume the client exists when the sandbox is enabled.
+        None => opt_bool(parsed, "experimental_enable_docker_sandbox", false).then(PathBuf::new),
+    };
+    av.docker = docker_client.is_some();
+    let any_sandbox = av.linux_sandbox
+        || av.darwin_sandbox
+        || av.process_wrapper_sandbox
+        || av.windows_sandbox
+        || av.docker;
     if !any_sandbox && strategy_opts.spawn_strategy.is_empty() {
         let mut defaults = Vec::new();
         if av.remote_exec {
@@ -490,6 +522,16 @@ pub(crate) fn exec_config_with_env(
             false,
         ),
         windows_sandbox_path: windows_sandbox.map(|p| p.to_string_lossy().into_owned()),
+        docker_client: docker_client
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(|p| p.to_string_lossy().into_owned()),
+        docker_image: opt_last(parsed, "experimental_docker_image").unwrap_or_default(),
+        docker_privileged: opt_bool(parsed, "experimental_docker_privileged", false),
+        docker_use_customized_images: opt_bool(
+            parsed,
+            "experimental_docker_use_customized_images",
+            true,
+        ),
         ..Default::default()
     };
     for p in sandbox_opts
@@ -798,7 +840,12 @@ pub fn worker_metrics_text(output_base: &str) -> String {
         if r.multiplex {
             out.push_str("multiplexed, ");
         }
-        let _ = writeln!(out, "id {}", r.worker_id);
+        let ids: Vec<String> = r.worker_ids.iter().map(u64::to_string).collect();
+        if ids.len() == 1 {
+            let _ = writeln!(out, "id {}", ids[0]);
+        } else {
+            let _ = writeln!(out, "ids [{}]", ids.join(", "));
+        }
     }
     out
 }
@@ -986,6 +1033,16 @@ pub(crate) fn build_runtime(
                 Some(cfg.kill_delay),
             ));
         }
+    }
+    if cfg.sandbox.docker_client.is_some() {
+        runners.push(SandboxRunner::new(
+            SandboxKind::Docker,
+            &exec_root,
+            &sandbox_base,
+            cfg.sandbox.clone(),
+            client_env.clone(),
+            Some(cfg.kill_delay),
+        ));
     }
     let host = HostResources::detect();
     let resources = ResourceManager::from_options(&cfg.local_resources, cfg.local_test_jobs, &host)
@@ -1382,7 +1439,54 @@ pub(crate) struct PreparedExecution {
     fatal: Option<i32>,
     pub(crate) opts: ExecOptions,
     pub(crate) fs: Arc<dyn FileSystem>,
-    requested_remote_outputs: Vec<String>,
+    pub(crate) requested_remote_outputs: Vec<String>,
+}
+
+/// The runfiles artifacts that building `ct` as a top-level target requires: those of executable
+/// roots only (see `analysis_phase::top_level_builds_runfiles`).
+fn top_level_runfile_artifacts(
+    ct: &ConfiguredTarget,
+) -> impl Iterator<Item = &zel_analysis::Artifact> {
+    let built = crate::analysis_phase::top_level_builds_runfiles(ct);
+    ct.default_info
+        .default_runfiles
+        .iter()
+        .chain(ct.default_info.data_runfiles.iter())
+        .filter(move |_| built)
+}
+
+/// The outputs `--remote_download_toplevel` must materialize: the files, executables and
+/// runfiles of every top-level target, plus its output groups.
+pub(crate) fn requested_remote_outputs(
+    runtime: Option<&ExecRuntime>,
+    targets: &[ConfiguredTarget],
+    top_level: &HashSet<String>,
+) -> Vec<String> {
+    let mut requested = Vec::new();
+    if runtime
+        .and_then(|rt| rt.remote.as_ref())
+        .is_some_and(|remote| remote.opts.download_mode == DownloadMode::TopLevel)
+    {
+        for ct in targets
+            .iter()
+            .filter(|ct| top_level.contains(&ct.label.canonical_form()))
+        {
+            requested.extend(
+                ct.default_info
+                    .files
+                    .iter()
+                    .chain(ct.default_info.executable.iter())
+                    .chain(ct.default_info.default_runfiles.iter())
+                    .chain(ct.default_info.data_runfiles.iter())
+                    .chain(ct.output_groups.groups.values().flatten())
+                    .filter(|a| !a.is_source)
+                    .map(|a| a.exec_path.path_string().to_string()),
+            );
+        }
+        requested.sort();
+        requested.dedup();
+    }
+    requested
 }
 
 /// Sets up execution. `Err` is the finished outcome of a build that runs no actions (`--nobuild`,
@@ -1655,31 +1759,7 @@ pub(crate) fn prepare_execution(
     {
         fs = Arc::new(remote.action_filesystem(execroot.clone(), base_fs.clone()));
     }
-    let mut requested_remote_outputs = Vec::new();
-    if runtime
-        .as_ref()
-        .and_then(|rt| rt.remote.as_ref())
-        .is_some_and(|remote| remote.opts.download_mode == DownloadMode::TopLevel)
-    {
-        for ct in targets
-            .iter()
-            .filter(|ct| top_level.contains(&ct.label.canonical_form()))
-        {
-            requested_remote_outputs.extend(
-                ct.default_info
-                    .files
-                    .iter()
-                    .chain(ct.default_info.executable.iter())
-                    .chain(ct.default_info.default_runfiles.iter())
-                    .chain(ct.default_info.data_runfiles.iter())
-                    .chain(ct.output_groups.groups.values().flatten())
-                    .filter(|a| !a.is_source)
-                    .map(|a| a.exec_path.path_string().to_string()),
-            );
-        }
-        requested_remote_outputs.sort();
-        requested_remote_outputs.dedup();
-    }
+    let requested_remote_outputs = requested_remote_outputs(runtime.as_deref(), targets, top_level);
     Ok(PreparedExecution {
         started,
         runtime,
@@ -1966,8 +2046,7 @@ pub(crate) fn finish_execution(
                 .default_info
                 .files
                 .iter()
-                .chain(ct.default_info.default_runfiles.iter())
-                .chain(ct.default_info.data_runfiles.iter())
+                .chain(top_level_runfile_artifacts(ct))
                 .all(|o| sched.output_ok(o.exec_path.path_string()).unwrap_or(true));
         if ok {
             let mut missing_sources = Vec::new();
@@ -1975,8 +2054,7 @@ pub(crate) fn finish_execution(
                 .default_info
                 .files
                 .iter()
-                .chain(ct.default_info.default_runfiles.iter())
-                .chain(ct.default_info.data_runfiles.iter())
+                .chain(top_level_runfile_artifacts(ct))
                 .chain(
                     ct.runfiles_support
                         .iter()
@@ -2565,6 +2643,41 @@ pub(crate) fn runfiles_entries(ct: &ConfiguredTarget, workspace: &str) -> BTreeM
 }
 
 /// Exec paths of unresolved symlink artifacts present in `ct`'s runfiles.
+/// Paths, as the execution log records them, of the runfiles-tree entries that are unresolved
+/// symlinks: `<exe>.runfiles/<runfiles path>` for every entry whose source is one, including the
+/// `<workspace>/external/<repo>/...` aliases of `--legacy_external_runfiles`.
+fn logged_unresolved_symlink_inputs(
+    exe_exec_path: &str,
+    workspace_name: &str,
+    legacy_external_runfiles: bool,
+    entries: &BTreeMap<String, String>,
+    unresolved: &BTreeSet<String>,
+) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    for (path, source) in entries {
+        if !unresolved.contains(source.as_str()) {
+            continue;
+        }
+        out.insert(format!("{exe_exec_path}.runfiles/{path}"));
+        // Same aliasing as `resolve_manifest_entries_with`.
+        if legacy_external_runfiles
+            && !workspace_name.is_empty()
+            && !path.starts_with(&format!("{workspace_name}/"))
+            && !path.starts_with('_')
+        {
+            if let Some((repo, rest)) = path.split_once('/') {
+                let alias = format!("{workspace_name}/external/{repo}/{rest}");
+                // An entry already mapped at the alias path wins (`or_insert`), so it stays a
+                // regular file.
+                if !entries.contains_key(&alias) {
+                    out.insert(format!("{exe_exec_path}.runfiles/{alias}"));
+                }
+            }
+        }
+    }
+    out
+}
+
 pub(crate) fn runfiles_unresolved_symlinks(ct: &ConfiguredTarget) -> BTreeSet<String> {
     if let Some(rs) = &ct.runfiles_support {
         return rs.runfiles.unresolved_symlink_exec_paths();
@@ -3057,7 +3170,7 @@ pub(crate) struct TestPhaseInput<'a> {
     pub parsed: &'a ParsedCommandOptions,
     pub execroot: &'a PathFragment,
     pub testlogs_dir: &'a PathFragment,
-    /// `PathPrettyPrinter` links (`BlazeRuntime::pretty_path_links`): empty when paths are printed as-is.
+    /// `PathPrettyPrinter` links (`ServerRuntime::pretty_path_links`): empty when paths are printed as-is.
     pub pretty_links: &'a [(String, String)],
     pub output_base: &'a PathFragment,
     pub workspace_dir: &'a PathFragment,
@@ -3258,7 +3371,7 @@ pub(crate) struct TestPhaseOutput {
     pub proc: TestProc,
 }
 
-fn strip_test_setup_header(log: &[u8]) -> &[u8] {
+fn strip_test_setup_header(log: &[u8]) -> Vec<u8> {
     const DELIM: &[u8] =
         b"-----------------------------------------------------------------------------";
     let mut out = Vec::new();
@@ -3283,7 +3396,7 @@ fn strip_test_setup_header(log: &[u8]) -> &[u8] {
         }
         offset = line_end + 1;
     }
-    Box::leak(out.into_boxed_slice())
+    out
 }
 
 fn check_test_size(time_ms: u64, timeout_attr: &str) -> Option<(String, String)> {
@@ -3360,6 +3473,20 @@ fn target_runs_per_test(label: &str, parsed: &ParsedCommandOptions) -> u32 {
     resolved
 }
 
+/// Writes a prebuilt tool of the embedded `@bazel_tools` repository (e.g. `tools/test/tw.exe`) to
+/// `dest` unless it already has the right contents.
+fn install_embedded_test_tool(dest: &std::path::Path, embedded: &str) -> std::io::Result<()> {
+    let bytes = zel_bazel_tools::read(embedded)
+        .ok_or_else(|| std::io::Error::other(format!("{embedded} is not embedded")))?;
+    if std::fs::read(dest).is_ok_and(|c| c == bytes) {
+        return Ok(());
+    }
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(dest, bytes)
+}
+
 /// Runs the tests, prints live test output to `live_out` and the summary to `summary_out`.
 pub(crate) fn run_tests(
     input: &TestPhaseInput,
@@ -3369,11 +3496,23 @@ pub(crate) fn run_tests(
 ) -> TestPhaseOutput {
     let parsed = input.parsed;
     let is_streamed = parsed.test_output == "streamed";
-    let setup = PathBuf::from(input.output_base.path_string())
-        .join("install/embedded_tools/tools/test/test-setup.sh");
-    let _ = install_test_setup(&setup);
-    let xml_generator = setup.with_file_name("generate-xml.sh");
-    let _ = zel_exec::test_runner::install_xml_generator(&xml_generator);
+    let test_tools_dir =
+        PathBuf::from(input.output_base.path_string()).join("install/embedded_tools/tools/test");
+    // `TestActionBuilder`: tests executed on Windows run through the native test wrapper
+    // (`tw.exe`) and XML writer (`xml.exe`) instead of `test-setup.sh` / `generate-xml.sh`.
+    let (setup, xml_generator) = if cfg!(windows) {
+        let setup = test_tools_dir.join("tw.exe");
+        let xml_generator = test_tools_dir.join("xml.exe");
+        let _ = install_embedded_test_tool(&setup, "tools/test/tw.exe");
+        let _ = install_embedded_test_tool(&xml_generator, "tools/test/xml.exe");
+        (setup, xml_generator)
+    } else {
+        let setup = test_tools_dir.join("test-setup.sh");
+        let _ = install_test_setup(&setup);
+        let xml_generator = test_tools_dir.join("generate-xml.sh");
+        let _ = zel_exec::test_runner::install_xml_generator(&xml_generator);
+        (setup, xml_generator)
+    };
     // Coverage mode: Bazel's collect_coverage.sh (verbatim) and the LCOV merger, overridden by flags if set.
     let coverage_tools = if input.coverage {
         let custom_support = opt_last(parsed, "coverage_support").and_then(|s| {
@@ -3530,6 +3669,8 @@ pub(crate) fn run_tests(
     struct Job {
         label: String,
         config_checksum: String,
+        rule_class: String,
+        execution_platform: Option<String>,
         spec: TestSpec,
         key: String,
         no_cache: bool,
@@ -3652,7 +3793,7 @@ pub(crate) fn run_tests(
                     .as_ref()
                     .map(|r| r.repo_mapping.clone())
                     .unwrap_or_default(),
-                unresolved_symlink_paths: unresolved_symlinks,
+                unresolved_symlink_paths: unresolved_symlinks.clone(),
             };
             if let Err(e) = build_runfiles_tree(
                 &execroot,
@@ -3794,6 +3935,15 @@ pub(crate) fn run_tests(
             }),
             check_sharding_support: opt_bool(parsed, "incompatible_check_sharding_support", true),
             test_runner_fail_fast: opt_bool(parsed, "test_runner_fail_fast", false),
+            // Unresolved symlinks inside the runfiles tree are logged as links, under their
+            // runfiles path.
+            unresolved_symlink_inputs: logged_unresolved_symlink_inputs(
+                exe.exec_path.path_string(),
+                input.workspace_name,
+                opt_bool(parsed, "legacy_external_runfiles", false),
+                &entries_map,
+                &unresolved_symlinks,
+            ),
         };
         let mut fp = zel_util::Fingerprint::new();
         fp.add_str(&label);
@@ -3959,6 +4109,8 @@ pub(crate) fn run_tests(
         };
         jobs.push(Job {
             config_checksum: ct.configuration.checksum(),
+            rule_class: ct.actual_rule_class_name().to_string(),
+            execution_platform: ct.test_execution_platform.clone(),
             inputs,
             info,
             resources,
@@ -4125,11 +4277,11 @@ pub(crate) fn run_tests(
         if mode == "streamed" && input.runtime.is_none() {
             if r.attempts.len() > 1 {
                 for a in &r.attempts {
-                    let stripped = strip_test_setup_header(&a.log);
+                    let stripped = &strip_test_setup_header(&a.log);
                     out_buf.extend_from_slice(stripped);
                 }
             } else if let Ok(b) = std::fs::read(&r.log_path) {
-                let stripped = strip_test_setup_header(&b);
+                let stripped = &strip_test_setup_header(&b);
                 out_buf.extend_from_slice(stripped);
             }
         }
@@ -4333,7 +4485,7 @@ pub(crate) fn run_tests(
                             let att_log = run_dir.join(format!("test_attempts/attempt_{att}.log"));
                             if att_log.exists() {
                                 let raw = std::fs::read(&att_log).unwrap_or_default();
-                                let stripped = strip_test_setup_header(&raw);
+                                let stripped = &strip_test_setup_header(&raw);
                                 out_buf.extend_from_slice(
                                     format!(
                                         "==================== Test output for {}{}:\n",
@@ -4347,7 +4499,7 @@ pub(crate) fn run_tests(
                         }
                         let run_log = run_dir.join("test.log");
                         let raw = std::fs::read(&run_log).unwrap_or_default();
-                        let stripped = strip_test_setup_header(&raw);
+                        let stripped = &strip_test_setup_header(&raw);
                         err_buf.extend_from_slice(
                             format!("INFO: From Testing {}{}:\n", j.label, run_str).as_bytes(),
                         );
@@ -4385,7 +4537,7 @@ pub(crate) fn run_tests(
                                 continue;
                             }
                             let raw = std::fs::read(&flog).unwrap_or_default();
-                            let stripped = strip_test_setup_header(&raw);
+                            let stripped = &strip_test_setup_header(&raw);
                             out_buf.extend_from_slice(
                                 format!("==================== Test output for {}:\n", j.label)
                                     .as_bytes(),
@@ -4412,7 +4564,7 @@ pub(crate) fn run_tests(
                                 .join(format!("shard_{shard}_of_{}", j.spec.shard_count))
                                 .join("test.log");
                             let raw = std::fs::read(&shard_log).unwrap_or_default();
-                            let stripped = strip_test_setup_header(&raw);
+                            let stripped = &strip_test_setup_header(&raw);
                             let sh = format!(" (shard {shard} of {})", j.spec.shard_count);
                             err_buf.extend_from_slice(
                                 format!("INFO: From Testing {}{sh}:\n", j.label).as_bytes(),
@@ -4441,7 +4593,7 @@ pub(crate) fn run_tests(
                         return;
                     }
                     let raw = std::fs::read(&r.log_path).unwrap_or_default();
-                    let stripped = strip_test_setup_header(&raw);
+                    let stripped = &strip_test_setup_header(&raw);
                     err_buf
                         .extend_from_slice(format!("INFO: From Testing {}:\n", j.label).as_bytes());
                     let mut block = Vec::new();
@@ -4518,6 +4670,8 @@ pub(crate) fn run_tests(
                     resources: j.resources.clone(),
                     announce_subcommands: parsed.subcommands,
                     config_checksum: j.config_checksum.clone(),
+                    rule_class: j.rule_class.clone(),
+                    execution_platform: j.execution_platform.clone(),
                     cache_results,
                     exclusive: j.exclusive,
                     xml_generator: Some(xml_generator.clone()),
@@ -5123,7 +5277,7 @@ pub(crate) fn run_tests(
                     );
                     return;
                 };
-                let stripped = strip_test_setup_header(&b);
+                let stripped = &strip_test_setup_header(&b);
                 writeln(
                     summary_out,
                     &format!("==================== Test output for {label}:"),
@@ -5163,7 +5317,7 @@ pub(crate) fn run_tests(
     // FAILED TO BUILD (NO STATUS without `--keep_going`) in the console summary only; the BEP
     // events keep the real status.
     let bep_results = results.clone();
-    for (label, status, result) in results.iter_mut() {
+    for (label, status, result) in &mut results {
         if input.validation_failed.contains(label) && *status != TestStatus::NoStatus {
             *status = if !parsed.keep_going {
                 TestStatus::NoStatus
@@ -5619,6 +5773,47 @@ fn reaggregate_runs_per_test_detects_flakes(spec: &TestSpec, r: &mut TestResult)
 #[cfg(test)]
 mod tests {
     #[test]
+    fn unresolved_symlink_runfiles_are_logged_under_the_tree() {
+        let entries: BTreeMap<String, String> = [
+            ("_main/pkg/link".to_string(), "pkg/link".to_string()),
+            ("_main/pkg/file".to_string(), "pkg/file".to_string()),
+        ]
+        .into();
+        let unresolved: BTreeSet<String> = ["pkg/link".to_string()].into();
+        let got =
+            super::logged_unresolved_symlink_inputs("bin/t", "_main", false, &entries, &unresolved);
+        assert_eq!(
+            got.into_iter().collect::<Vec<_>>(),
+            vec!["bin/t.runfiles/_main/pkg/link".to_string()]
+        );
+        // With legacy external runfiles an external entry is also listed at its alias.
+        let ext: BTreeMap<String, String> = [(
+            "repo/x/link".to_string(),
+            "external/repo/x/link".to_string(),
+        )]
+        .into();
+        let unresolved: BTreeSet<String> = ["external/repo/x/link".to_string()].into();
+        let got =
+            super::logged_unresolved_symlink_inputs("bin/t", "_main", true, &ext, &unresolved);
+        assert_eq!(
+            got.into_iter().collect::<Vec<_>>(),
+            vec![
+                "bin/t.runfiles/_main/external/repo/x/link".to_string(),
+                "bin/t.runfiles/repo/x/link".to_string()
+            ]
+        );
+        // ...unless a regular entry already occupies the alias.
+        let mut shadowed = ext;
+        shadowed.insert("_main/external/repo/x/link".into(), "other".into());
+        let got =
+            super::logged_unresolved_symlink_inputs("bin/t", "_main", true, &shadowed, &unresolved);
+        assert_eq!(
+            got.into_iter().collect::<Vec<_>>(),
+            vec!["bin/t.runfiles/repo/x/link".to_string()]
+        );
+    }
+
+    #[test]
     fn worker_memory_and_recency_segment() {
         let f = super::format_worker_memory_and_recency;
         assert_eq!(f(300 * 1024 + 5, 59_999, 0), "300MB, last action 59s ago, ");
@@ -5816,6 +6011,7 @@ mod tests {
             test_tmpdir: None,
             check_sharding_support: false,
             test_runner_fail_fast: false,
+            unresolved_symlink_inputs: Default::default(),
         };
         let att = |run, shard, exit_code| AttemptResult {
             shard,

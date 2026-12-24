@@ -1,14 +1,14 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 use zel_proto::command_server::{ExecRequest, RunRequest};
-use zel_server::{BlazeDirectories, BlazeRuntime};
+use zel_server::{ServerDirectories, ServerRuntime};
 use zel_vfs::{FileSystem, LocalFileSystem, PathFragment};
 
 mod common;
 
 struct Ws {
     ws: PathBuf,
-    rt: BlazeRuntime,
+    rt: ServerRuntime,
     root: PathBuf,
 }
 
@@ -25,7 +25,7 @@ impl Ws {
         std::fs::write(ws_dir.join("BUILD"), "").unwrap();
         let fs: Arc<dyn FileSystem> = Arc::new(LocalFileSystem::default());
         let p = |s: &str| PathFragment::create(root.join(s).to_str().unwrap());
-        let dirs = BlazeDirectories {
+        let dirs = ServerDirectories {
             workspace_dir: PathFragment::create(ws_dir.to_str().unwrap()),
             output_base: p("ob"),
             install_base: p("ib"),
@@ -33,7 +33,7 @@ impl Ws {
         };
         Self {
             ws: ws_dir,
-            rt: BlazeRuntime::new(dirs, fs, 1),
+            rt: ServerRuntime::new(dirs, fs, 1),
             root,
         }
     }
@@ -886,6 +886,53 @@ alias(
         assert_ne!(code, 0, "{target}: {err}");
         assert!(err.contains("incompatible"), "{target}: {err}");
     }
+}
+
+#[test]
+fn select_prefers_a_config_setting_over_a_bare_constraint_value_key() {
+    // Bazel's `ConstraintValueInfo.configMatchingProvider` has no settings of its own, so any
+    // config_setting that matches too refines it (protobuf selects on both
+    // `@platforms//os:windows` and a compiler config_setting_group).
+    let w = Ws::new("select-constraint-value-refined");
+    w.write(
+        "BUILD",
+        r#"
+constraint_setting(name = "os")
+constraint_value(name = "windows", constraint_setting = ":os")
+platform(name = "windows_platform", constraint_values = [":windows"])
+config_setting(name = "flagged", values = {"define": "a=b"})
+genrule(
+    name = "g",
+    outs = ["which.txt"],
+    cmd = select({
+        ":windows": "echo constraint > $@",
+        ":flagged": "echo setting > $@",
+    }),
+)
+"#,
+    );
+    let shell = shell_flag();
+    let which = || {
+        std::fs::read_to_string(w.bin_dir().join("which.txt"))
+            .unwrap()
+            .trim()
+            .to_string()
+    };
+    let (code, _, err, _) = w.run(&["build", &shell, "--platforms=//:windows_platform", "//:g"]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(which(), "constraint");
+    let (code, _, err, _) = w.run(&[
+        "build",
+        &shell,
+        "--platforms=//:windows_platform",
+        "--define=a=b",
+        "//:g",
+    ]);
+    assert_eq!(
+        code, 0,
+        "both keys match, the config_setting is more specific: {err}"
+    );
+    assert_eq!(which(), "setting");
 }
 
 #[test]
@@ -2384,10 +2431,14 @@ inspector_test(name = "inspect_wrapped", target_under_test = ":wrapped")
         build_code, 0,
         "expected --allow_analysis_failures build to succeed: {build_err}"
     );
-    let test_script = std::fs::read_to_string(w.bin_dir().join("inspect_wrapped"))
-        .expect("inspect_wrapped analysis_test script");
+    let test_script = std::fs::read_to_string(w.bin_dir().join(if cfg!(windows) {
+        "inspect_wrapped.cmd"
+    } else {
+        "inspect_wrapped"
+    }))
+    .expect("inspect_wrapped analysis_test script");
     assert!(
-        test_script.contains("exit 0"),
+        test_script.contains(if cfg!(windows) { "exit /b 0" } else { "exit 0" }),
         "expected AnalysisTestResultInfo(success = True) script, got: {test_script}"
     );
 
@@ -3357,4 +3408,113 @@ component(name = "c_yes")
         assert!(bin.join(f).exists(), "{f} missing: {err}");
     }
     assert!(!bin.join("b_no.txt").exists(), "b_no must stay dormant");
+}
+
+#[test]
+fn materializer_dependency_resolution_rule_checks() {
+    let w = Ws::new("materializer-dr-checks");
+    w.write(
+        "defs.bzl",
+        r#"
+def _noop(ctx):
+    return DefaultInfo()
+
+plain = rule(implementation = _noop, attrs = {"deps": attr.label_list()})
+resolved = rule(implementation = _noop, dependency_resolution_rule = True, attrs = {"deps": attr.label_list()})
+needs_dr = rule(implementation = _noop, attrs = {"dep": attr.label(for_dependency_resolution = True)})
+
+def _mat(ctx):
+    return MaterializedDepsInfo(deps = [])
+
+real = materializer_rule(implementation = _mat, attrs = {"dep": attr.label()})
+real_ok = materializer_rule(implementation = _mat, allow_real_deps = True, attrs = {"dep": attr.label()})
+"#,
+    );
+    w.write(
+        "BUILD",
+        r#"
+load(":defs.bzl", "plain", "resolved", "needs_dr", "real", "real_ok")
+plain(name = "p")
+resolved(name = "r")
+needs_dr(name = "good", dep = ":r")
+needs_dr(name = "bad", dep = ":p")
+real(name = "mat_bad", dep = ":p")
+real(name = "mat_good", dep = ":r")
+real_ok(name = "mat_real_ok", dep = ":p")
+"#,
+    );
+    let shell = shell_flag();
+    let flag = "--experimental_dormant_deps";
+    for t in ["//:good", "//:mat_good", "//:mat_real_ok"] {
+        let (code, _, err, _) = w.run(&["build", &shell, flag, t]);
+        assert_eq!(code, 0, "{t}: {err}");
+    }
+    let (code, _, err, _) = w.run(&["build", &shell, flag, "//:bad"]);
+    assert_ne!(code, 0);
+    assert!(
+        err.contains("attribute marked as available in materializers but prerequisite"),
+        "{err}"
+    );
+    let (code, _, err, _) = w.run(&["build", &shell, flag, "//:mat_bad"]);
+    assert_ne!(code, 0);
+    assert!(
+        err.contains("materializer rules can depend on only dependency resolution rules via non-dormant attributes; dep is a non-dormant attribute, and //:p is not a dependency resolution rule"),
+        "{err}"
+    );
+}
+
+#[test]
+fn aspects_applied_through_an_alias_run_on_the_aliased_target() {
+    // `AspectFunction.createAliasAspect`: the aspect is computed on the real target (so
+    // `ctx.label` is the real label and its files live in the real package) and the rule that
+    // depends on the alias sees the aspect's providers (protobuf's `cc_proto_aspect` reaches
+    // `proto_library` deps through `alias` targets).
+    let w = Ws::new("aspect-through-alias");
+    w.write(
+        "defs.bzl",
+        r#"
+PInfo = provider(fields = ["v"])
+CInfo = provider(fields = ["v"])
+DInfo = provider(fields = ["v"])
+
+def _prov_impl(ctx):
+    return [PInfo(v = ctx.label.name)]
+prov = rule(implementation = _prov_impl, provides = [PInfo])
+
+def _asp_impl(target, ctx):
+    return [CInfo(v = [ctx.label.package + ":" + ctx.label.name])]
+asp = aspect(implementation = _asp_impl, attr_aspects = ["deps"], required_providers = [PInfo], provides = [CInfo])
+
+def _asp2_impl(target, ctx):
+    return [DInfo(v = target[CInfo].v + ["second"])]
+asp2 = aspect(implementation = _asp2_impl, attr_aspects = ["deps"], requires = [asp], required_aspect_providers = [[CInfo]], provides = [DInfo])
+
+def _lib_impl(ctx):
+    out = []
+    for d in ctx.attr.deps:
+        out += d[DInfo].v if DInfo in d else ["MISSING:" + str(d.label)]
+    f = ctx.actions.declare_file(ctx.label.name + ".txt")
+    ctx.actions.write(f, "\n".join(out))
+    return [DefaultInfo(files = depset([f]))]
+lib = rule(implementation = _lib_impl, attrs = {"deps": attr.label_list(aspects = [asp, asp2])})
+"#,
+    );
+    w.write(
+        "real/BUILD",
+        "load(\"//:defs.bzl\", \"prov\")\nprov(name = \"real\", visibility = [\"//visibility:public\"])\n",
+    );
+    w.write(
+        "BUILD",
+        r#"
+load(":defs.bzl", "lib")
+alias(name = "al", actual = "//real:real")
+lib(name = "c", deps = [":al"])
+"#,
+    );
+    let (code, _, err, _) = w.run(&["build", "//:c"]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(
+        std::fs::read_to_string(w.bin_dir().join("c.txt")).unwrap(),
+        "real:real\nsecond"
+    );
 }

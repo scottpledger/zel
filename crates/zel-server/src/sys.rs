@@ -129,6 +129,7 @@ fn record_signal(sig: i32) {
 #[cfg(unix)]
 extern "C" fn on_signal(sig: i32) {
     #[cfg(target_os = "linux")]
+    // SAFETY: `signal` only takes a signal number and a handler address; re-installing our own handler is always sound.
     unsafe {
         let _ = signal(sig, on_signal as *const () as usize);
     }
@@ -155,6 +156,7 @@ extern "system" fn console_ctrl_handler(ctrl_type: u32) -> i32 {
 /// Unblocks `SIGINT`, `SIGTERM`, `SIGQUIT`, `SIGPIPE`, and `SIGWINCH` in the current thread's signal mask.
 pub fn unblock_client_signals() {
     #[cfg(unix)]
+    // SAFETY: Raw libc calls on a stack-local, fully initialized signal set; no pointers escape.
     unsafe {
         #[cfg(target_os = "macos")]
         const SIG_UNBLOCK: i32 = 2;
@@ -172,6 +174,7 @@ pub fn unblock_client_signals() {
 /// Installs a handler for `sig` that records it in [`LAST_SIGNAL`] and the per-signal counters.
 pub fn install_handler(sig: i32) {
     #[cfg(unix)]
+    // SAFETY: `on_signal` is an `extern "C" fn(i32)` matching the handler ABI that `signal` expects.
     unsafe {
         let _ = sysv_signal;
         signal(sig, on_signal as *const () as usize);
@@ -191,6 +194,7 @@ pub fn install_handler(sig: i32) {
 /// Restores default disposition (`SIG_DFL`) for `sig`.
 pub fn restore_default_signal(sig: i32) {
     #[cfg(unix)]
+    // SAFETY: `signal(sig, SIG_DFL)` takes no pointers and is sound for any signal number.
     unsafe {
         signal(sig, 0);
     }
@@ -201,6 +205,7 @@ pub fn restore_default_signal(sig: i32) {
 /// Ignores `sig` in this process.
 pub fn ignore_signal(sig: i32) {
     #[cfg(unix)]
+    // SAFETY: `signal(sig, SIG_IGN)` takes no pointers and is sound for any signal number.
     unsafe {
         signal(sig, 1);
     }
@@ -214,13 +219,16 @@ pub fn ignore_signal(sig: i32) {
 /// Async-signal-safe; intended for `CommandExt::pre_exec` in a forked child before `exec`.
 #[cfg(unix)]
 pub unsafe fn setsid_and_ignore_sighup() {
-    let _ = setsid();
-    let _ = signal(SIGHUP, 1);
+    unsafe {
+        let _ = setsid();
+        let _ = signal(SIGHUP, 1);
+    }
 }
 
 /// Ensures file descriptors 0, 1, and 2 are open by binding closed ones to `/dev/null` (`SetupStdStreams`).
 pub fn setup_std_streams() {
     #[cfg(unix)]
+    // SAFETY: Plain fd syscalls (`fcntl`/`open`/`dup2`/`close`) on descriptors 0-2; pointers passed are NUL-terminated literals.
     unsafe {
         const F_GETFD: i32 = 1;
         const O_RDONLY: i32 = 0;
@@ -242,6 +250,7 @@ pub fn setup_std_streams() {
 /// Home directory fallback via `getpwuid(geteuid())` on Unix when `HOME` is unset.
 pub fn passwd_home_dir() -> Option<String> {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
+    // SAFETY: `getpwuid` returns null or a pointer to libc-owned static storage; both are null-checked before dereferencing and the string is copied out immediately.
     unsafe {
         let pw = getpwuid(geteuid());
         if pw.is_null() || (*pw).pw_dir.is_null() {
@@ -289,6 +298,7 @@ pub fn process_alive(pid: i32) -> bool {
         }
         const WNOHANG: i32 = 1;
         let mut status: i32 = 0;
+        // SAFETY: `waitpid` writes only to the live local `status`; a pid we do not own just fails with ECHILD.
         if unsafe { waitpid(pid, &mut status, WNOHANG) } == pid {
             return false;
         }
@@ -302,6 +312,7 @@ pub fn process_alive(pid: i32) -> bool {
                 }
             }
         }
+        // SAFETY: `kill(pid, 0)` only probes for existence and sends no signal.
         let rc = unsafe { kill(pid, 0) };
         rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(1)
     }
@@ -337,6 +348,7 @@ pub fn send_signal(pid: i32, sig: i32) -> bool {
         if pid <= 0 {
             return false;
         }
+        // SAFETY: `kill` takes plain integers and no pointers.
         unsafe { kill(pid, sig) == 0 }
     }
     #[cfg(windows)]
@@ -369,7 +381,9 @@ pub fn send_process_group_signal(pgid: i32, sig: i32) -> bool {
         if pgid <= 0 {
             return false;
         }
+        // SAFETY: `killpg` takes plain integers and no pointers.
         let grp_ok = unsafe { killpg(pgid, sig) == 0 };
+        // SAFETY: `kill` takes plain integers and no pointers.
         let pid_ok = unsafe { kill(pgid, sig) == 0 };
         grp_ok || pid_ok
     }
@@ -475,21 +489,12 @@ pub fn darwin_user_dirs() -> (Option<String>, Option<String>) {
 
 #[cfg(unix)]
 extern "C" {
-    fn isatty(fd: i32) -> i32;
     fn ioctl(fd: i32, req: u64, ...) -> i32;
 }
 
 /// True if `fd` refers to a terminal.
 pub fn is_tty(fd: i32) -> bool {
-    #[cfg(unix)]
-    unsafe {
-        isatty(fd) == 1
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = fd;
-        false
-    }
+    zel_util::terminal::isatty(fd)
 }
 
 /// `blaze_util::IsStandardTerminal`: stdout and stderr are terminals, `TERM` is set and not one
@@ -541,6 +546,7 @@ pub fn terminal_size(fd: i32) -> (usize, usize) {
         #[cfg(not(target_os = "macos"))]
         const TIOCGWINSZ: u64 = 0x5413;
         let mut ws = Winsize::default();
+        // SAFETY: `ioctl(TIOCGWINSZ)` writes a `Winsize` into the live local `ws`, whose layout matches the kernel struct.
         let rc = unsafe { ioctl(fd, TIOCGWINSZ, &mut ws as *mut Winsize) };
         if rc == 0 {
             if ws.col > 0 {
@@ -597,6 +603,7 @@ pub fn resident_bytes() -> u64 {
     #[cfg(unix)]
     {
         let mut ru = Rusage::default();
+        // SAFETY: `getrusage` writes into the live local `ru`, whose layout matches `struct rusage`.
         if unsafe { getrusage(0, &mut ru) } == 0 {
             let v = ru.maxrss.max(0) as u64;
             return if cfg!(target_os = "macos") {
@@ -619,6 +626,7 @@ pub fn load_average() -> f64 {
     #[cfg(unix)]
     {
         let mut l = [0f64; 3];
+        // SAFETY: `getloadavg` writes at most 3 doubles into `l`, which has exactly 3 elements.
         if unsafe { getloadavg(l.as_mut_ptr(), 3) } >= 1 {
             return l[0];
         }
@@ -631,6 +639,7 @@ pub fn cpu_seconds() -> f64 {
     #[cfg(unix)]
     {
         let mut ru = Rusage::default();
+        // SAFETY: `getrusage` writes into the live local `ru`, whose layout matches `struct rusage`.
         if unsafe { getrusage(0, &mut ru) } == 0 {
             return (ru.utime[0] + ru.stime[0]) as f64 + (ru.utime[1] + ru.stime[1]) as f64 / 1e6;
         }
@@ -833,6 +842,7 @@ pub fn pressure_stall_percentages() -> Option<BTreeMap<String, f64>> {
 /// `blaze_util_posix.cc`, capped on macOS by `kern.maxfilesperproc` and `kern.maxprocperuid`).
 pub fn unlimit_resources() {
     #[cfg(unix)]
+    // SAFETY: `getrlimit`/`setrlimit` read and write only the live local two-word `rlimit` array.
     unsafe {
         #[cfg(target_os = "macos")]
         const RLIMIT_NOFILE: i32 = 8;
@@ -886,6 +896,7 @@ pub fn unlimit_resources() {
 /// Raises the soft core-dump size limit to the hard limit (`--unlimit_coredumps` / `UnlimitCoredumps`).
 pub fn unlimit_coredumps() {
     #[cfg(unix)]
+    // SAFETY: `getrlimit`/`setrlimit` read and write only the live local two-word `rlimit` array.
     unsafe {
         const RLIMIT_CORE: i32 = 4;
         let mut lim = [0u64; 2];
@@ -1050,6 +1061,7 @@ pub fn set_batch_cpu_scheduling() {
     #[cfg(target_os = "linux")]
     {
         let param: i32 = 0;
+        // SAFETY: `sched_setscheduler` reads one `i32` from the live local `param`, the layout of `struct sched_param`.
         unsafe {
             sched_setscheduler(0, 3, &param);
         }
@@ -1068,6 +1080,7 @@ pub fn set_io_nice_level(level: i32) {
         #[cfg(target_arch = "aarch64")]
         const SYS_IOPRIO_SET: i64 = 30;
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        // SAFETY: `ioprio_set` is a raw syscall taking only integers; failure is ignored on purpose (best effort).
         unsafe {
             syscall(SYS_IOPRIO_SET, 1i64, 0i64, ((2i64) << 13) | level as i64);
         }

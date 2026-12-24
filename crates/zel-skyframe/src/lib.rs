@@ -217,9 +217,33 @@ impl fmt::Display for SkyKey {
     }
 }
 
-/// Trait implemented by all Skyframe values.
-pub trait SkyValue: Any + fmt::Debug + Send + Sync {
+/// Upcast to `&dyn Any`, blanket-implemented for every `'static` type so `SkyValue` implementors
+/// do not repeat it.
+pub trait AsAny: Any {
     fn as_any(&self) -> &dyn Any;
+}
+
+impl<T: Any> AsAny for T {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+/// `eq_value` for `PartialEq` values: equal only to another value of the same concrete type.
+pub fn sky_eq<T: SkyValue + PartialEq>(this: &T, other: &dyn SkyValue) -> bool {
+    other.downcast_ref::<T>() == Some(this)
+}
+
+impl dyn SkyValue {
+    /// The value as a `T`, if that is its concrete type.
+    pub fn downcast_ref<T: SkyValue>(&self) -> Option<&T> {
+        self.as_any().downcast_ref::<T>()
+    }
+}
+
+/// Trait implemented by all Skyframe values.
+/// `as_any` comes from [`AsAny`], so implementors only write `eq_value`.
+pub trait SkyValue: AsAny + fmt::Debug + Send + Sync {
     fn eq_value(&self, other: &dyn SkyValue) -> bool;
     /// `NotComparableSkyValue`: when `true`, rebuilt values never suppress downstream dirtying via
     /// change pruning.
@@ -234,9 +258,6 @@ pub trait SkyValue: Any + fmt::Debug + Send + Sync {
 pub struct NotComparableSkyValue<T: fmt::Debug + Send + Sync + 'static>(pub T);
 
 impl<T: fmt::Debug + Send + Sync + 'static> SkyValue for NotComparableSkyValue<T> {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
     fn eq_value(&self, _other: &dyn SkyValue) -> bool {
         false
     }
@@ -266,10 +287,6 @@ impl RepositoryDirectoryValue {
 }
 
 impl SkyValue for RepositoryDirectoryValue {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
     fn eq_value(&self, _other: &dyn SkyValue) -> bool {
         false
     }
@@ -451,11 +468,8 @@ impl FileStateValue {
 }
 
 impl SkyValue for FileStateValue {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
     fn eq_value(&self, other: &dyn SkyValue) -> bool {
-        match (self, other.as_any().downcast_ref::<Self>()) {
+        match (self, other.downcast_ref::<Self>()) {
             (
                 Self::RegularFile {
                     size: s1,
@@ -490,11 +504,8 @@ pub struct FileValue {
 }
 
 impl SkyValue for FileValue {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
     fn eq_value(&self, other: &dyn SkyValue) -> bool {
-        match other.as_any().downcast_ref::<Self>() {
+        match other.downcast_ref::<Self>() {
             Some(o) => {
                 self.exists == o.exists
                     && self.is_file == o.is_file
@@ -525,11 +536,8 @@ pub struct DirectoryListingStateValue {
 }
 
 impl SkyValue for DirectoryListingStateValue {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
     fn eq_value(&self, other: &dyn SkyValue) -> bool {
-        other.as_any().downcast_ref::<Self>() == Some(self)
+        sky_eq(self, other)
     }
 }
 
@@ -609,11 +617,8 @@ impl PackageLookupValue {
 }
 
 impl SkyValue for PackageLookupValue {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
     fn eq_value(&self, other: &dyn SkyValue) -> bool {
-        other.as_any().downcast_ref::<Self>() == Some(self)
+        sky_eq(self, other)
     }
 }
 
@@ -637,11 +642,8 @@ pub struct PackageValue {
 }
 
 impl SkyValue for PackageValue {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
     fn eq_value(&self, other: &dyn SkyValue) -> bool {
-        other.as_any().downcast_ref::<Self>() == Some(self)
+        sky_eq(self, other)
     }
 }
 
@@ -651,11 +653,8 @@ pub struct ConfiguredTargetValue {
 }
 
 impl SkyValue for ConfiguredTargetValue {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
     fn eq_value(&self, other: &dyn SkyValue) -> bool {
-        other.as_any().downcast_ref::<Self>() == Some(self)
+        sky_eq(self, other)
     }
 }
 
@@ -663,11 +662,8 @@ impl SkyValue for ConfiguredTargetValue {
 pub struct StringSkyValue(pub String);
 
 impl SkyValue for StringSkyValue {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
     fn eq_value(&self, other: &dyn SkyValue) -> bool {
-        other.as_any().downcast_ref::<Self>() == Some(self)
+        sky_eq(self, other)
     }
 }
 
@@ -979,9 +975,7 @@ fn resolve_file_state_inner(
         let Some(leaf_val) = env.get_value(&SkyKey::FileState(rp.clone())) else {
             return Ok(None);
         };
-        if let Some(FileStateValue::NonExistent) =
-            leaf_val.as_any().downcast_ref::<FileStateValue>()
-        {
+        if let Some(FileStateValue::NonExistent) = leaf_val.downcast_ref::<FileStateValue>() {
             return Ok(Some((rp, FileStateValue::NonExistent, false)));
         }
     }
@@ -1009,7 +1003,6 @@ fn resolve_file_state_inner(
         return Ok(None);
     };
     let state = v
-        .as_any()
         .downcast_ref::<FileStateValue>()
         .cloned()
         .ok_or_else(|| SkyFunctionError::persistent("Invalid FileStateValue"))?;
@@ -1430,7 +1423,6 @@ impl SkyFunction for PackageFunction {
             return Ok(None);
         };
         let lookup = lookup_val
-            .as_any()
             .downcast_ref::<PackageLookupValue>()
             .ok_or_else(|| SkyFunctionError::persistent("Invalid PackageLookupValue"))?;
 
@@ -1533,11 +1525,8 @@ impl SkyFunction for PackageFunction {
 pub struct PackageLoadValue(pub Result<Package, zel_packages::PackageLoadError>);
 
 impl SkyValue for PackageLoadValue {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
     fn eq_value(&self, other: &dyn SkyValue) -> bool {
-        other.as_any().downcast_ref::<Self>() == Some(self)
+        sky_eq(self, other)
     }
 }
 
@@ -1549,6 +1538,18 @@ pub struct PackageLoadContext {
     pub loader: std::sync::Mutex<Option<std::sync::Weak<zel_packages::PackageLoader>>>,
     /// Number of times the loader actually ran (as opposed to being served from the graph).
     pub loads: std::sync::atomic::AtomicUsize,
+    /// Packages loaded without errors since the last [`PackageLoadContext::take_successful_loads`]
+    /// (`SkyframeExecutor.numPackagesSuccessfullyLoaded`, which Bazel reports as "N packages
+    /// loaded").
+    pub successful_loads: std::sync::atomic::AtomicUsize,
+}
+
+impl PackageLoadContext {
+    /// `SkyframePackageManager.getAndClearStatistics`.
+    pub fn take_successful_loads(&self) -> usize {
+        self.successful_loads
+            .swap(0, std::sync::atomic::Ordering::SeqCst)
+    }
 }
 
 /// `PACKAGE_LOAD`: runs the server's `PackageLoader` under the recording file system and records
@@ -1598,7 +1599,13 @@ impl SkyFunction for PackageLoadFunction {
         let ctx = &self.ctx;
         let out = load_with_recording(&self.pending, key, env, || {
             ctx.loads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            PackageLoadValue(loader.load_package_uncached(pkg_id))
+            let value = PackageLoadValue(loader.load_package_uncached(pkg_id));
+            // `PackageFunction` only counts packages without errors (`containsErrors`).
+            if value.0.as_ref().is_ok_and(|pkg| !pkg.contains_errors) {
+                ctx.successful_loads
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            value
         });
         Ok(out.map(|v| Arc::new(v) as Arc<dyn SkyValue>))
     }
@@ -1609,12 +1616,8 @@ impl SkyFunction for PackageLoadFunction {
 pub struct PackagePieceValue(pub Result<Package, zel_packages::PackageLoadError>);
 
 impl SkyValue for PackagePieceValue {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
     fn eq_value(&self, other: &dyn SkyValue) -> bool {
-        other.as_any().downcast_ref::<Self>() == Some(self)
+        sky_eq(self, other)
     }
 }
 
@@ -1742,7 +1745,6 @@ impl SkyFunction for ConfiguredTargetFunction {
             })));
         }
         let pkg_val = pkg_val_any
-            .as_any()
             .downcast_ref::<PackageValue>()
             .ok_or_else(|| SkyFunctionError::persistent("Invalid PackageValue"))?;
 
@@ -1814,11 +1816,8 @@ impl ContainingPackageLookupValue {
 }
 
 impl SkyValue for ContainingPackageLookupValue {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
     fn eq_value(&self, other: &dyn SkyValue) -> bool {
-        other.as_any().downcast_ref::<Self>() == Some(self)
+        sky_eq(self, other)
     }
 }
 
@@ -1840,7 +1839,6 @@ impl SkyFunction for ContainingPackageLookupFunction {
             return Ok(None);
         };
         let lookup = lookup_any
-            .as_any()
             .downcast_ref::<PackageLookupValue>()
             .ok_or_else(|| SkyFunctionError::persistent("Invalid PackageLookupValue"))?;
 
@@ -1898,11 +1896,8 @@ pub enum PackageErrorMessageValue {
 }
 
 impl SkyValue for PackageErrorMessageValue {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
     fn eq_value(&self, other: &dyn SkyValue) -> bool {
-        other.as_any().downcast_ref::<Self>() == Some(self)
+        sky_eq(self, other)
     }
 }
 
@@ -1924,7 +1919,6 @@ impl SkyFunction for PackageErrorMessageFunction {
             Ok(None) => Ok(None),
             Ok(Some(pkg_any)) => {
                 let had_errors = pkg_any
-                    .as_any()
                     .downcast_ref::<PackageValue>()
                     .and_then(|pv| pv.package.as_ref())
                     .map(|p| p.contains_errors)
@@ -1960,7 +1954,6 @@ impl SkyFunction for PackageErrorFunction {
             return Ok(None);
         };
         let had_errors = pkg_any
-            .as_any()
             .downcast_ref::<PackageValue>()
             .and_then(|pv| pv.package.as_ref())
             .map(|p| p.contains_errors)

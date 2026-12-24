@@ -28,8 +28,10 @@ pub mod action;
 pub mod args;
 pub mod build_options;
 mod build_options_table;
+pub mod build_setting_type;
 pub mod command_helper;
 pub mod conflict_index;
+pub mod debug_lines;
 pub mod fragments;
 pub mod javac_options;
 pub mod location;
@@ -47,7 +49,30 @@ pub use args::{expand_tree_artifact_args, DeferredArgs, TREE_MARKER};
 pub use runfiles::*;
 
 /// Original value, type, and exact list elements of a transitioned Starlark setting, if set.
-pub type StarlarkTransitionBaseline = Option<(String, String, Option<Vec<String>>)>;
+pub type StarlarkTransitionBaseline = Option<(
+    String,
+    build_setting_type::BuildSettingType,
+    Option<Vec<String>>,
+)>;
+
+/// Whether the source configuration of an exec configuration was test-trimmed.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SourceTrimming {
+    /// Derive it from the options (trimmed unless `keep_test_exec`).
+    Inferred,
+    Trimmed,
+    Untrimmed,
+}
+
+impl From<bool> for SourceTrimming {
+    fn from(trimmed: bool) -> Self {
+        if trimmed {
+            Self::Trimmed
+        } else {
+            Self::Untrimmed
+        }
+    }
+}
 
 /// Key identifying a `BuildConfigurationValue` in Skyframe.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -76,7 +101,7 @@ pub struct BuildConfigurationKey {
     /// Exact elements of list-valued Starlark settings in `flag_values`.
     pub flag_list_values: BTreeMap<String, Vec<String>>,
     /// `config.<type>` of each Starlark flag in `flag_values` (label -> `string`/`bool`/`int`/`string_list`/...).
-    pub flag_types: BTreeMap<String, String>,
+    pub flag_types: BTreeMap<String, build_setting_type::BuildSettingType>,
     /// Resolved scopes for explicitly set Starlark build settings.
     pub flag_scopes: BTreeMap<String, String>,
     /// Original encoded values and types of Starlark settings touched by transitions.
@@ -684,7 +709,7 @@ impl BuildConfigurationKey {
             .is_some_and(|d| d.eq_ignore_ascii_case("full_hash"))
         {
             self.exec_platform_suffix = self
-                .untrimmed_options_for(Some(source_trimmed))
+                .untrimmed_options_for(SourceTrimming::from(source_trimmed))
                 .get("platform_suffix")
                 .map(build_options::ConfigValue::display);
         }
@@ -1057,7 +1082,7 @@ impl BuildConfigurationKey {
                 }
                 Some((value, ty, items)) => {
                     b.flag_values.insert(label.clone(), value.clone());
-                    b.flag_types.insert(label.clone(), ty.clone());
+                    b.flag_types.insert(label.clone(), *ty);
                     match items {
                         Some(i) => b.flag_list_values.insert(label.clone(), i.clone()),
                         None => b.flag_list_values.remove(label),
@@ -1377,12 +1402,12 @@ impl BuildConfigurationKey {
     /// test-capable target configuration (all fragments incl. `TestOptions`); for exec
     /// configurations the result of the exec transition (already test-trimmed).
     pub fn untrimmed_build_options(&self) -> build_options::BuildOptions {
-        self.untrimmed_options_for(None)
+        self.untrimmed_options_for(SourceTrimming::Inferred)
     }
 
     /// [`untrimmed_build_options`](Self::untrimmed_build_options); `source_trimmed` overrides whether
     /// an exec configuration's source was test-trimmed (default: it was unless `keep_test_exec`).
-    fn untrimmed_options_for(&self, source_trimmed: Option<bool>) -> build_options::BuildOptions {
+    fn untrimmed_options_for(&self, source_trimmed: SourceTrimming) -> build_options::BuildOptions {
         use build_options::{find_option, BuildOptions, ConfigValue};
         let host_cpu = build_options::auto_host_cpu();
         let mut o = BuildOptions::defaults(host_cpu);
@@ -1524,7 +1549,7 @@ impl BuildConfigurationKey {
                 format!("[{}]", items.join(", "))
             } else {
                 match self.flag_types.get(k) {
-                    Some(ty) => starlark_rule::render_flag_value(ty, v),
+                    Some(ty) => starlark_rule::render_flag_value(*ty, v),
                     None => v.clone(),
                 }
             };
@@ -1554,12 +1579,16 @@ impl BuildConfigurationKey {
             // The source configuration is test-trimmed unless the exec transition applies directly
             // to a test target's attribute (`TestTrimmingTransition` runs after the exec transition
             // on the exec result, so `full_hash` covers the source's trimming state).
-            let source_trimmed = source_trimmed.unwrap_or_else(|| {
-                !self.keep_test_exec
-                    && o.get("trim_test_configuration")
-                        .map(build_options::ConfigValue::display)
-                        != Some("false".into())
-            });
+            let source_trimmed = match source_trimmed {
+                SourceTrimming::Trimmed => true,
+                SourceTrimming::Untrimmed => false,
+                SourceTrimming::Inferred => {
+                    !self.keep_test_exec
+                        && o.get("trim_test_configuration")
+                            .map(build_options::ConfigValue::display)
+                            != Some("false".into())
+                }
+            };
             let mut e = o.exec_trimmed(&platform, source_trimmed);
             for (name, raw) in &self.post_exec {
                 if let Some((_, opt)) = find_option(name) {
@@ -2912,6 +2941,9 @@ pub struct ConfiguredTarget {
     /// `VisibilityProvider.isCreatedInSymbolicMacro`: whether this target was created inside a
     /// symbolic macro.
     pub created_in_symbolic_macro: bool,
+    /// `ConfiguredTargetAndData.isForDependencyResolution`: the target is an instance of a
+    /// `rule(dependency_resolution_rule = True)` rule.
+    pub for_dependency_resolution: bool,
     /// Analysis-time rule warnings emitted while configuring this target.
     pub warnings: Vec<String>,
     /// `RequiredConfigFragmentsProvider.defines()`: user-defined Make variables (`--define`) this
@@ -3016,6 +3048,7 @@ impl ConfiguredTarget {
             actual_testonly: None,
             is_late_bound_alias: false,
             created_in_symbolic_macro: false,
+            for_dependency_resolution: false,
             warnings: Vec::new(),
             required_defines: Vec::new(),
             alias_targets: Vec::new(),

@@ -16,6 +16,7 @@
 //! the native exec transition. Option keys are `//command_line_option:<name>` for native
 //! options and canonical labels for Starlark build settings.
 
+use crate::build_setting_type::BuildSettingType;
 use crate::{BuildConfigurationKey, EXPLICIT_IN_OUTPUT_PATH};
 use std::collections::BTreeMap;
 use zel_starlark::{BigInt, EvalContext, Value};
@@ -161,6 +162,15 @@ pub fn setting_value(cfg: &BuildConfigurationKey, key: &str) -> Value {
                 }
             }
             other => match cfg.options.get(other) {
+                // A reset (or literal `null`) on a null-default option reads as unset.
+                Some(v)
+                    if v == crate::NULL_VALUE
+                        || (v == "null"
+                            && crate::build_options::find_option(other)
+                                .is_some_and(|(_, o)| o.default == "null")) =>
+                {
+                    Value::String(String::new())
+                }
                 Some(v) => Value::String(v.clone()),
                 None => match cfg.build_options().get(other) {
                     Some(crate::build_options::ConfigValue::Scalar(s)) => Value::String(s.clone()),
@@ -217,7 +227,7 @@ fn sync_env_config(cfg: &mut BuildConfigurationKey, name: &str, value: &Value) {
         items
             .iter()
             .filter_map(|i| stringify(i).ok())
-            .filter_map(|s| zel_util::action_env::EnvVar::parse(&s).ok())
+            .filter_map(|s| str::parse::<zel_util::action_env::EnvVar>(&s).ok())
             .collect()
     };
     match name {
@@ -309,6 +319,50 @@ pub fn set_setting(
         (Value::String(s), Some(_)) if s.is_empty() && !native_list => None,
         (b, _) => Some(render_java(b, native_list)?),
     };
+    // `FunctionTransitionUtil.applyAndValidate` converts `None` for a native option to Java
+    // `null`, which resets an option whose default is `null` (e.g. `fdo_optimize`).
+    if let (Some(name), Value::None) = (name, value) {
+        let null_default = crate::build_options::find_option(name)
+            .is_some_and(|(_, o)| o.default == "null" && !crate::build_options::is_list_option(o));
+        if !null_default {
+            return Err(format!(
+                "cannot use value of type '{}' as a build setting value",
+                value.type_name()
+            ));
+        }
+        if before_java.is_none() && cfg.options.get(name).is_none_or(|v| v == crate::NULL_VALUE) {
+            // Already unset: no change to record.
+            return Ok(());
+        }
+        if before_java.is_some()
+            && cfg
+                .option_str("experimental_output_directory_naming_scheme")
+                .is_some_and(|v| v.eq_ignore_ascii_case("legacy"))
+        {
+            cfg.affected_by_starlark_transition.insert(key.to_string());
+        }
+        cfg.options
+            .insert(name.to_string(), crate::NULL_VALUE.to_string());
+        if cfg.is_exec {
+            cfg.post_exec
+                .insert(name.to_string(), crate::NULL_VALUE.to_string());
+        }
+        if EXPLICIT_IN_OUTPUT_PATH.contains(&key) {
+            return Ok(());
+        }
+        let baseline = cfg
+            .transition_baseline
+            .entry(key.to_string())
+            .or_insert(before_java)
+            .clone();
+        if baseline.is_none() {
+            cfg.transition_changes.remove(key);
+        } else {
+            cfg.transition_changes
+                .insert(key.to_string(), crate::NULL_VALUE.to_string());
+        }
+        return Ok(());
+    }
     let s = stringify(value)?;
     let new_java = render_java(value, native_list)?;
     if let Some(name) = name {
@@ -456,7 +510,7 @@ pub fn transition_setting_names(t: &Value) -> Vec<String> {
     };
     let mut out = Vec::new();
     if let Some(Value::List(chain)) = s.fields.get("_composed_transitions") {
-        for step in chain.lock().unwrap().elements.iter() {
+        for step in &chain.lock().unwrap().elements {
             out.extend(transition_setting_names(step));
         }
     }
@@ -478,7 +532,7 @@ pub fn transition_setting_names(t: &Value) -> Vec<String> {
 #[derive(Clone, Debug)]
 struct BuildSettingSpec {
     resolved_key: String,
-    ty: String,
+    ty: BuildSettingType,
     allow_multiple: bool,
     default_attr: Option<zel_packages::attr::AttrValue>,
     setting_ctx: Option<(
@@ -550,7 +604,7 @@ fn resolve_build_setting(
         if rule.rule_class == "label_flag" || rule.rule_class == "label_setting" {
             return Ok(Some(BuildSettingSpec {
                 resolved_key: cur.canonical_form(),
-                ty: "label".to_string(),
+                ty: BuildSettingType::Label,
                 allow_multiple: false,
                 default_attr: rule.attr_or_default("build_setting_default"),
                 setting_ctx: mk_setting_ctx(&cur),
@@ -559,7 +613,7 @@ fn resolve_build_setting(
         if rule.rule_class == "config_feature_flag" {
             return Ok(Some(BuildSettingSpec {
                 resolved_key: cur.canonical_form(),
-                ty: "string".to_string(),
+                ty: BuildSettingType::String,
                 allow_multiple: false,
                 default_attr: rule.attr_or_default("default_value"),
                 setting_ctx: mk_setting_ctx(&cur),
@@ -582,12 +636,12 @@ fn resolve_build_setting(
         {
             Some(Value::Struct(s)) => (
                 match s.fields.get("_build_setting") {
-                    Some(Value::String(t)) => t.clone(),
-                    _ => "string".to_string(),
+                    Some(Value::String(t)) => BuildSettingType::from_decl(t),
+                    _ => BuildSettingType::String,
                 },
                 matches!(s.fields.get("allow_multiple"), Some(Value::Bool(true))),
             ),
-            _ => ("string".to_string(), false),
+            _ => (BuildSettingType::String, false),
         };
         let default_attr = rule.attr_or_default("build_setting_default");
         return Ok(Some(BuildSettingSpec {
@@ -609,7 +663,7 @@ fn default_value_for_spec(spec: &BuildSettingSpec) -> Value {
         Some(AttrValue::Bool(b)) => Value::Bool(*b),
         Some(AttrValue::Label(Some(l))) => Value::Label(l.clone()),
         Some(AttrValue::StrList(l)) => {
-            if spec.ty == "string_set" {
+            if spec.ty == BuildSettingType::StringSet {
                 let mut set = zel_starlark::StarlarkSet::new();
                 for s in l {
                     let _ = set.add(Value::String(s.clone()));
@@ -625,21 +679,21 @@ fn default_value_for_spec(spec: &BuildSettingSpec) -> Value {
                 )))
             }
         }
-        _ => match spec.ty.as_str() {
-            "int" => Value::Int(BigInt::from_i64(0)),
-            "bool" => Value::Bool(false),
-            "string_list" => Value::List(std::sync::Arc::new(std::sync::Mutex::new(
-                zel_starlark::StarlarkList::new(vec![]),
-            ))),
-            "string_set" => {
+        _ => match spec.ty {
+            BuildSettingType::Int => Value::Int(BigInt::from_i64(0)),
+            BuildSettingType::Bool => Value::Bool(false),
+            BuildSettingType::StringList => Value::List(std::sync::Arc::new(
+                std::sync::Mutex::new(zel_starlark::StarlarkList::new(vec![])),
+            )),
+            BuildSettingType::StringSet => {
                 let val = Value::Set(std::sync::Arc::new(std::sync::Mutex::new(
                     zel_starlark::StarlarkSet::new(),
                 )));
                 val.freeze();
                 val
             }
-            "label" => Value::None,
-            _ => Value::String(String::new()),
+            BuildSettingType::Label => Value::None,
+            BuildSettingType::String | BuildSettingType::LabelList => Value::String(String::new()),
         },
     };
     if spec.allow_multiple && !matches!(scalar, Value::List(_)) {
@@ -665,13 +719,13 @@ fn setting_value_with_spec(
                 .iter()
                 .map(|part| {
                     if spec.allow_multiple {
-                        crate::starlark_rule::convert_flag_value(&spec.ty, part)
+                        crate::starlark_rule::convert_flag_value(spec.ty, part)
                     } else {
                         Ok(Value::String(part.clone()))
                     }
                 })
                 .collect::<Result<_, _>>()?;
-            if spec.ty == "string_set" && !spec.allow_multiple {
+            if spec.ty == BuildSettingType::StringSet && !spec.allow_multiple {
                 let set = zel_starlark::StarlarkSet::from_elements(values).map_err(|e| e.0)?;
                 let val = Value::Set(std::sync::Arc::new(std::sync::Mutex::new(set)));
                 val.freeze();
@@ -681,7 +735,7 @@ fn setting_value_with_spec(
                 zel_starlark::StarlarkList::new(values),
             ))));
         }
-        if spec.ty == "string_set" {
+        if spec.ty == BuildSettingType::StringSet {
             let mut set = zel_starlark::StarlarkSet::new();
             for part in raw.split(',').filter(|s| !s.is_empty()) {
                 let _ = set.add(Value::String(part.to_string()));
@@ -690,10 +744,10 @@ fn setting_value_with_spec(
             val.freeze();
             return Ok(val);
         }
-        if spec.allow_multiple || spec.ty == "string_list" {
+        if spec.allow_multiple || spec.ty == BuildSettingType::StringList {
             let mut items = Vec::new();
             for part in raw.split(',').filter(|s| !s.is_empty()) {
-                if let Ok(v) = crate::starlark_rule::convert_flag_value(&spec.ty, part) {
+                if let Ok(v) = crate::starlark_rule::convert_flag_value(spec.ty, part) {
                     items.push(v);
                 }
             }
@@ -701,7 +755,7 @@ fn setting_value_with_spec(
                 zel_starlark::StarlarkList::new(items),
             ))));
         }
-        if let Ok(v) = crate::starlark_rule::convert_flag_value(&spec.ty, raw) {
+        if let Ok(v) = crate::starlark_rule::convert_flag_value(spec.ty, raw) {
             return Ok(v);
         }
     }
@@ -710,7 +764,7 @@ fn setting_value_with_spec(
 
 fn validate_scalar_for_spec(
     key: &str,
-    ty: &str,
+    ty: BuildSettingType,
     v: &Value,
     tctx: Option<&(
         zel_cmdline::PackageIdentifier,
@@ -718,7 +772,7 @@ fn validate_scalar_for_spec(
     )>,
 ) -> Result<String, String> {
     match ty {
-        "string" => match v {
+        BuildSettingType::String => match v {
             Value::String(s) => Ok(s.clone()),
             other => Err(format!(
                 "expected value of type 'string' for {key}, but got {} ({})",
@@ -726,7 +780,7 @@ fn validate_scalar_for_spec(
                 other.type_name()
             )),
         },
-        "int" => match v {
+        BuildSettingType::Int => match v {
             Value::Int(i) => {
                 let n = i
                     .to_i64()
@@ -745,7 +799,7 @@ fn validate_scalar_for_spec(
                 other.type_name()
             )),
         },
-        "bool" => match v {
+        BuildSettingType::Bool => match v {
             Value::Bool(b) => Ok(if *b { "true" } else { "false" }.to_string()),
             Value::Int(i) if i.to_i64() == Some(0) => Ok("false".to_string()),
             Value::Int(i) if i.to_i64() == Some(1) => Ok("true".to_string()),
@@ -755,7 +809,7 @@ fn validate_scalar_for_spec(
                 other.type_name()
             )),
         },
-        "label" => match v {
+        BuildSettingType::Label => match v {
             Value::Label(l) => Ok(l.canonical_form()),
             Value::String(s) => canonicalize_setting(s, tctx),
             other => Err(format!(
@@ -764,7 +818,9 @@ fn validate_scalar_for_spec(
                 other.type_name()
             )),
         },
-        _ => stringify(v),
+        BuildSettingType::StringList
+        | BuildSettingType::StringSet
+        | BuildSettingType::LabelList => stringify(v),
     }
 }
 
@@ -797,12 +853,12 @@ fn set_setting_with_spec(
         let seq = zel_starlark::eval::builtins::value_to_sequence(value).map_err(|e| e.0)?;
         let mut parts = Vec::with_capacity(seq.len());
         for item in &seq {
-            parts.push(validate_scalar_for_spec(key, &spec.ty, item, eff_ctx)?);
+            parts.push(validate_scalar_for_spec(key, spec.ty, item, eff_ctx)?);
         }
         let raw = parts.join(",");
         list_new = Some(parts);
         raw
-    } else if spec.ty == "string_list" {
+    } else if spec.ty == BuildSettingType::StringList {
         if !matches!(value, Value::List(_) | Value::Tuple(_)) {
             return Err(format!(
                 "expected value of type 'list(string)' for {key}, but got {} ({})",
@@ -813,12 +869,17 @@ fn set_setting_with_spec(
         let seq = zel_starlark::eval::builtins::value_to_sequence(value).map_err(|e| e.0)?;
         let mut parts = Vec::with_capacity(seq.len());
         for item in &seq {
-            parts.push(validate_scalar_for_spec(key, "string", item, eff_ctx)?);
+            parts.push(validate_scalar_for_spec(
+                key,
+                BuildSettingType::String,
+                item,
+                eff_ctx,
+            )?);
         }
         let raw = parts.join(",");
         list_new = Some(parts);
         raw
-    } else if spec.ty == "string_set" {
+    } else if spec.ty == BuildSettingType::StringSet {
         let items: Vec<Value> = match value {
             Value::Set(s) => s.lock().unwrap().elements.clone(),
             Value::List(_) | Value::Tuple(_) => {
@@ -834,7 +895,7 @@ fn set_setting_with_spec(
         };
         let mut seen = Vec::new();
         for item in &items {
-            let s = validate_scalar_for_spec(key, "string", item, tctx)?;
+            let s = validate_scalar_for_spec(key, BuildSettingType::String, item, tctx)?;
             if !seen.contains(&s) {
                 seen.push(s);
             }
@@ -843,7 +904,7 @@ fn set_setting_with_spec(
         list_new = Some(seen);
         raw
     } else {
-        validate_scalar_for_spec(key, &spec.ty, value, eff_ctx)?
+        validate_scalar_for_spec(key, spec.ty, value, eff_ctx)?
     };
 
     let def_val = default_value_for_spec(spec);
@@ -863,7 +924,7 @@ fn set_setting_with_spec(
     };
     let new_rendered = match &list_new {
         Some(items) => format!("[{}]", items.join(", ")),
-        None => crate::starlark_rule::render_flag_value(&spec.ty, &raw_new),
+        None => crate::starlark_rule::render_flag_value(spec.ty, &raw_new),
     };
     let before_val = setting_value_with_spec(cfg, key, Some(spec))?;
     let before_java = if cfg.flag_values.contains_key(resolved) {
@@ -889,7 +950,7 @@ fn set_setting_with_spec(
             cfg.flag_values.get(resolved).map(|v| {
                 (
                     v.clone(),
-                    spec.ty.clone(),
+                    spec.ty,
                     cfg.flag_list_values.get(resolved).cloned(),
                 )
             })
@@ -924,7 +985,7 @@ fn set_setting_with_spec(
         } else {
             cfg.flag_list_values.remove(resolved);
         }
-        cfg.flag_types.insert(resolved.clone(), spec.ty.clone());
+        cfg.flag_types.insert(resolved.clone(), spec.ty);
     }
 
     // `FunctionTransitionUtil.updateAffectedByStarlarkTransition` (legacy naming scheme only).
@@ -1409,6 +1470,41 @@ mod tests {
     }
 
     #[test]
+    fn none_resets_null_default_native_option() {
+        let key = "//command_line_option:fdo_optimize";
+        // Unset already: None is a no-op.
+        let mut c = BuildConfigurationKey::target("k8", "fastbuild");
+        let before = c.mnemonic();
+        set_setting(&mut c, key, &Value::None).unwrap();
+        assert_eq!(c.mnemonic(), before);
+        // Set then reset: back to the baseline.
+        set_setting(&mut c, key, &Value::String("//a:profile".into())).unwrap();
+        assert_ne!(c.mnemonic(), before);
+        set_setting(&mut c, key, &Value::None).unwrap();
+        assert_eq!(c.mnemonic(), before);
+        // The sentinel does not leak into reads.
+        set_setting(&mut c, key, &Value::String("//a:profile".into())).unwrap();
+        set_setting(&mut c, key, &Value::None).unwrap();
+        assert_eq!(setting_value(&c, key), Value::String(String::new()));
+        // A literal "null" stored on a null-default option is already unset: no legacy marking.
+        let mut l = BuildConfigurationKey::target("k8", "fastbuild");
+        l.options.insert("fdo_optimize".into(), "null".into());
+        l.options.insert(
+            "experimental_output_directory_naming_scheme".into(),
+            "legacy".into(),
+        );
+        set_setting(&mut l, key, &Value::None).unwrap();
+        assert!(l.affected_by_starlark_transition.is_empty());
+        // Non-null-default options still reject None.
+        let err = set_setting(
+            &mut c,
+            "//command_line_option:copt_nonexistent",
+            &Value::None,
+        );
+        assert!(err.is_err());
+    }
+
+    #[test]
     fn exec_config_has_bazels_real_st_hash() {
         // Bazel 9 (`SkyframeExecutor.setBaselineConfiguration`): the exec baseline is the exec
         // transition on the host platform, so a default exec configuration has no ST suffix
@@ -1488,7 +1584,7 @@ mod tests {
         cfg.flag_list_values
             .insert("//p:flag".into(), vec!["a,b".into()]);
         cfg.flag_types
-            .insert("//p:flag".into(), "string_list".into());
+            .insert("//p:flag".into(), BuildSettingType::StringList);
         cfg.transition_changes
             .insert("//p:flag".into(), "[a,b]".into());
         cfg.transition_baseline.insert("//p:flag".into(), None);
@@ -1511,7 +1607,7 @@ mod tests {
         ] {
             let spec = BuildSettingSpec {
                 resolved_key: "//p:flag".into(),
-                ty: ty.into(),
+                ty: ty.parse().unwrap(),
                 allow_multiple: multiple,
                 default_attr: Some(if multiple {
                     AttrValue::Str("default".into())
@@ -1520,7 +1616,7 @@ mod tests {
                 }),
                 setting_ctx: None,
             };
-            let value = to_list_value(vec!["a,b".into(), "".into()]);
+            let value = to_list_value(vec!["a,b".into(), String::new()]);
             let mut cfg = BuildConfigurationKey::default();
             set_setting_with_spec(&mut cfg, "//p:flag", &value, Some(&spec), None).unwrap();
             assert_eq!(cfg.flag_list_values["//p:flag"], vec!["a,b", ""]);
@@ -1531,7 +1627,7 @@ mod tests {
             };
             assert_eq!(
                 items,
-                vec![Value::String("a,b".into()), Value::String("".into())]
+                vec![Value::String("a,b".into()), Value::String(String::new())]
             );
         }
     }
@@ -1540,7 +1636,7 @@ mod tests {
     fn empty_element_and_empty_list_have_distinct_configuration_checksums() {
         let spec = BuildSettingSpec {
             resolved_key: "//p:flag".into(),
-            ty: "string_list".into(),
+            ty: BuildSettingType::StringList,
             allow_multiple: false,
             default_attr: Some(zel_packages::attr::AttrValue::StrList(vec![
                 "default".into()
@@ -1560,7 +1656,7 @@ mod tests {
         set_setting_with_spec(
             &mut singleton,
             "//p:flag",
-            &to_list_value(vec!["".into()]),
+            &to_list_value(vec![String::new()]),
             Some(&spec),
             None,
         )

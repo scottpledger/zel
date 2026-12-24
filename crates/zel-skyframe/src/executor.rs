@@ -30,7 +30,6 @@ use crate::{
     PackagePieceFunction, PackagePieceValue, ProfilerSlot, SkyFunction, SkyFunctionError,
     SkyFunctionName, SkyKey, SkyValue, StringSkyValue, LOADING_OPTIONS_KEY,
 };
-use std::any::Any;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, RwLock};
 use zel_cmdline::PackageIdentifier;
@@ -374,6 +373,12 @@ impl SkyframeExecutor {
         self.pkg_ctx.loads.load(Ordering::SeqCst)
     }
 
+    /// Packages loaded successfully since the last call (clears the count), as Bazel's
+    /// `PackageManager.getAndClearStatistics().getPackagesLoaded()`.
+    pub fn take_successful_package_loads(&self) -> usize {
+        self.pkg_ctx.take_successful_loads()
+    }
+
     /// The `PackageCache` hook to install in `LoaderConfig::package_cache`.
     pub fn package_cache(self: &Arc<Self>) -> Arc<dyn PackageCache> {
         Arc::new(SkyframePackageCache {
@@ -544,11 +549,8 @@ pub struct ActionExecutionValue {
 }
 
 impl SkyValue for ActionExecutionValue {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
     fn eq_value(&self, other: &dyn SkyValue) -> bool {
-        other.as_any().downcast_ref::<Self>() == Some(self)
+        crate::sky_eq(self, other)
     }
 }
 
