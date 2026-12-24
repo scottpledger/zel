@@ -1746,6 +1746,9 @@ pub(crate) fn prepare_execution(
         output_paths_mode: output_paths_mode(parsed),
         tool_runfiles: Default::default(),
         action_execution_salt: action_execution_salt(parsed),
+        output_metadata: Some(Arc::new(
+            zel_exec::artifact_metadata::ArtifactMetadataStore::new(),
+        )),
         file_cache: Some(Arc::new(
             zel_exec::file_cache::SingleBuildFileCache::new_owned(
                 execroot.clone(),
@@ -3327,6 +3330,9 @@ fn run_coverage_actions(
         tool_runfiles: tool_runfiles.into(),
         action_execution_salt: action_execution_salt(parsed),
         output_paths_mode: output_paths_mode(parsed),
+        output_metadata: Some(Arc::new(
+            zel_exec::artifact_metadata::ArtifactMetadataStore::new(),
+        )),
         file_cache: Some(Arc::new(
             zel_exec::file_cache::SingleBuildFileCache::new_owned(
                 input.execroot.clone(),
