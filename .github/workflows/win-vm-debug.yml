@@ -7,20 +7,21 @@ on:
 jobs:
   debug:
     runs-on: [self-hosted, Windows, zel-windows-vm]
-    timeout-minutes: 40
+    timeout-minutes: 45
+    env:
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      CARGO_INCREMENTAL: "0"
     steps:
-      - name: Toolchain facts
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup-deps
+      - name: Run the two failing tests with output
+        shell: bash
+        run: |
+          timeout 1500 cargo nextest run -p zel-server --locked --no-capture --no-fail-fast \
+            -E 'test(toolchain_tool_with_incoming_transition_is_reachable_and_built_cold_and_warm) | test(allow_analysis_failures_cli_flag_returns_analysis_failure_info_end_to_end)' 2>&1 | tail -150
+      - name: Process and env snapshot
+        if: always()
         shell: pwsh
         run: |
-          $vsw = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
-          & $vsw -products '*' -all -format json | Out-String
-          Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\Include' -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Name
-          Get-Command tr,grep,bash,zip -ErrorAction SilentlyContinue | Select-Object Name,Source
-          $env:PATH -split ';'
-          Get-MpComputerStatus | Select-Object RealTimeProtectionEnabled
-      - name: Time vcvars (what Bazel's auto-configuration runs)
-        shell: cmd
-        run: |
-          for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath`) do set VSDIR=%%i
-          echo VSDIR=%VSDIR%
-          powershell -NoProfile -Command "Measure-Command { cmd /c ('\"' + $env:VSDIR + '\VC\Auxiliary\Build\vcvarsall.bat\" x64 >nul && set') | Out-Null } | Select-Object -ExpandProperty TotalSeconds"
+          Get-Process | Sort-Object CPU -Descending | Select-Object -First 12 Name,Id,CPU | Format-Table
+          Get-ChildItem Env: | Where-Object Name -match 'PATH|BAZEL|TEMP|VS|ComSpec|SystemRoot' | Format-Table -AutoSize | Out-String -Width 300
