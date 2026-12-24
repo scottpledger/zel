@@ -809,6 +809,13 @@ impl PackageLoader {
                 root,
             });
         }
+        // An embedding runtime's override and a builtins failure are state of this loader alone;
+        // neither is validated against the files, so such loaders do not share evaluation caches.
+        let caches = if cfg.bzl_override.is_some() || builtins_materialize_error.is_some() {
+            Arc::new(LoaderCaches::default())
+        } else {
+            caches
+        };
         // Modules cached by an earlier loader are re-checked against their observed files on first
         // use in this loader's epoch.
         caches
@@ -2188,11 +2195,7 @@ impl PackageLoader {
             }
             // Cached errors without observed files are re-evaluated every time; they are not
             // evidence of changed sources.
-            let was_reusable = match &r {
-                Ok(_) => true,
-                Err(e) => !e.observed_files.is_empty(),
-            };
-            if was_reusable {
+            if r.is_ok() {
                 self.caches
                     .stale_reloads
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -2284,15 +2287,9 @@ impl PackageLoader {
 
     /// Whether the package of `.bzl` label `l` exists and no subpackage splits the file off.
     fn check_bzl_location(&self, l: &Label) -> bool {
-        if l.package_identifier().repository().name() == "_builtins" {
-            return true;
-        }
-        // Files the override serves itself do not live in a package on disk.
-        if self
-            .cfg
-            .bzl_override
-            .as_ref()
-            .is_some_and(|h| h(l).is_some())
+        // (Loaders with an override never share caches, see `with_caches`.)
+        if self.cfg.bzl_override.is_some()
+            || l.package_identifier().repository().name() == "_builtins"
         {
             return true;
         }
@@ -2454,10 +2451,7 @@ impl PackageLoader {
             return;
         }
         if let Some(e) = &self.builtins_materialize_error {
-            let mut st = self.caches.builtin_toplevels.lock().unwrap();
-            if !matches!(&*st, BuiltinToplevels::Ready(_)) {
-                *st = BuiltinToplevels::Failed(e.clone());
-            }
+            *self.caches.builtin_toplevels.lock().unwrap() = BuiltinToplevels::Failed(e.clone());
             return;
         }
         {
