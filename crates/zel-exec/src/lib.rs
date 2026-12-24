@@ -3758,6 +3758,9 @@ fn execute_action_inner(
                 },
             );
             let final_bytes = crate::runfiles_tree::encode_source_manifest_iso_8859_1(&resolved);
+            // The previous build left the manifest read-only (`0555`); remove it first, as Bazel
+            // does for every action output before the action runs, so it can be rewritten.
+            clean_stale_output(fs, &out_path);
             let host_parent_exists = out_path
                 .parent_directory()
                 .is_some_and(|pd| std::path::Path::new(pd.path_string()).is_dir());
@@ -6001,6 +6004,71 @@ mod tests {
                 & 0o777;
             assert_eq!(mode, 0o555);
         }
+    }
+
+    /// A read-only manifest left by the previous build (every output is made `0555`) is replaced
+    /// when the `SourceSymlinkManifestAction` runs again with different content.
+    #[cfg(unix)]
+    #[test]
+    fn source_symlink_manifest_is_rewritten_over_read_only_output() {
+        let d = std::env::temp_dir().join(format!("zel-ssm-ro-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("pkg")).unwrap();
+        std::fs::write(d.join("pkg/a.txt"), b"a").unwrap();
+        std::fs::write(d.join("pkg/b.txt"), b"b").unwrap();
+        let execroot = PathFragment::create(d.to_str().unwrap());
+        let fs = zel_vfs::LocalFileSystem::default();
+        let cache = CompactPersistentActionCache::new();
+        let reporter = Reporter::new();
+        let lbl = Label::parse_canonical("//pkg:m").unwrap();
+        let out = Artifact::derived(
+            "k8-fastbuild",
+            PathFragment::create("pkg/m_manifest"),
+            lbl.clone(),
+        );
+        let make = |names: &[&str]| ActionAnalysisMetadata::SourceSymlinkManifestAction {
+            owner: lbl.clone(),
+            output: out.clone(),
+            spec: zel_analysis::SourceSymlinkManifestSpec {
+                entries: names
+                    .iter()
+                    .map(|n| (format!("_main/pkg/{n}"), format!("pkg/{n}")))
+                    .collect(),
+                workspace_name: "_main".into(),
+                legacy_external_runfiles: false,
+            },
+            inputs: Vec::new(),
+        };
+        let path = d.join(out.exec_path.path_string());
+        let first =
+            execute_action(&make(&["a.txt"]), &execroot, &fs, &cache, &reporter, false).unwrap();
+        assert!(first.succeeded());
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o555);
+        }
+        // Keep the old file alive through a hard link: it only keeps its content if the action
+        // deletes the output instead of truncating it in place.
+        let old_copy = d.join("old_manifest");
+        std::fs::hard_link(&path, &old_copy).unwrap();
+        let second = execute_action(
+            &make(&["a.txt", "b.txt"]),
+            &execroot,
+            &fs,
+            &cache,
+            &reporter,
+            false,
+        )
+        .unwrap();
+        assert!(second.succeeded(), "{:?}", second.failure);
+        assert!(std::fs::read_to_string(&path).unwrap().contains("b.txt"));
+        // Truncating the read-only file in place would fail for an ordinary user, and as root
+        // (where the open succeeds) it would also change the hard-linked copy.
+        assert!(!std::fs::read_to_string(&old_copy)
+            .unwrap()
+            .contains("b.txt"));
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
