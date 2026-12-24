@@ -2505,6 +2505,7 @@ impl ServerRuntime {
             writeln_bytes(stderr, "ERROR: Build did NOT complete successfully");
             return Err(ExitCode::BUILD_FAILURE);
         }
+        resolver.dump_trace();
         release_on_failure.disarm();
         Ok(AnalysisOutcome {
             resolver,

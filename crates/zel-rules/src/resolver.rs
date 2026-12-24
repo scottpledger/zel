@@ -526,27 +526,6 @@ thread_local! {
 static TRACE_ENABLED: std::sync::LazyLock<bool> =
     std::sync::LazyLock::new(|| std::env::var_os("ZEL_ANALYSIS_TRACE").is_some());
 
-impl Drop for TargetResolver {
-    /// `ZEL_ANALYSIS_TRACE=<file>`: writes every analyzed target's exclusive time (K lines) and the
-    /// dependency edges seen (E lines), to compute the critical path of the analysis offline.
-    fn drop(&mut self) {
-        let Some(path) = std::env::var_os("ZEL_ANALYSIS_TRACE") else {
-            return;
-        };
-        use std::fmt::Write as _;
-        let mut out = String::new();
-        for ((l, c), ns) in self.trace.lock().unwrap().iter() {
-            let _ = writeln!(out, "K\t{l}|{c}\t{ns}");
-        }
-        for ((ol, oc), deps) in self.all_deps.lock().unwrap().iter() {
-            for (dl, dc) in deps {
-                let _ = writeln!(out, "E\t{ol}|{oc}\t{dl}|{dc}");
-            }
-        }
-        let _ = std::fs::write(path, out);
-    }
-}
-
 pub struct TargetResolver {
     /// Remote analysis cache consulted before a node is analyzed (see [`AnalysisCache`]).
     analysis_cache: Mutex<Option<Arc<dyn AnalysisCache>>>,
@@ -2034,6 +2013,31 @@ impl TargetResolver {
     /// Drains the analysis-time rule warnings reported so far.
     pub fn take_warnings(&self) -> Vec<String> {
         std::mem::take(&mut *self.warnings.lock().unwrap())
+    }
+
+    /// `ZEL_ANALYSIS_TRACE=<file>`: writes every analyzed target's exclusive time (K lines) and the
+    /// dependency edges seen (E lines), to compute the critical path of the analysis offline. Does
+    /// nothing when no target was analyzed since the last dump.
+    pub fn dump_trace(&self) {
+        let Some(path) = std::env::var_os("ZEL_ANALYSIS_TRACE") else {
+            return;
+        };
+        use std::fmt::Write as _;
+        let mut trace = self.trace.lock().unwrap();
+        if trace.is_empty() {
+            return;
+        }
+        let mut out = String::new();
+        for ((l, c), ns) in trace.iter() {
+            let _ = writeln!(out, "K\t{l}|{c}\t{ns}");
+        }
+        for ((ol, oc), deps) in self.all_deps.lock().unwrap().iter() {
+            for (dl, dc) in deps {
+                let _ = writeln!(out, "E\t{ol}|{oc}\t{dl}|{dc}");
+            }
+        }
+        trace.clear();
+        let _ = std::fs::write(path, out);
     }
 
     pub fn analyzed_targets(&self) -> Vec<Arc<ConfiguredTarget>> {

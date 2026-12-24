@@ -10646,6 +10646,7 @@ fn analysis_scaling_benchmark() {
     let cpu0 = zel_util::phase_timing::process_cpu_time();
     let t = std::time::Instant::now();
     r.analyze(&label, &cfg).unwrap();
+    r.dump_trace();
     let cpu = zel_util::phase_timing::process_cpu_time()
         .zip(cpu0)
         .map(|(a, b)| a.saturating_sub(b));
