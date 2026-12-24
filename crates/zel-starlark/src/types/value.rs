@@ -145,7 +145,7 @@ pub enum Value {
     },
     ProviderInstance {
         provider_name: String,
-        fields: BTreeMap<String, Value>,
+        fields: zel_util::shared_map::SharedMap<String, Value>,
     },
     RuleCallable {
         rule_class: String,

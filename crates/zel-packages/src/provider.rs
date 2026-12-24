@@ -378,7 +378,7 @@ pub fn call_provider(
     }
     Ok(Value::ProviderInstance {
         provider_name: key,
-        fields: values,
+        fields: values.into(),
     })
 }
 
