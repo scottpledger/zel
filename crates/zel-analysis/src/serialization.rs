@@ -90,7 +90,7 @@ impl Decode for ArtifactRoot {
     }
 }
 
-zel_util::auto_codec!(Artifact {
+zel_util::auto_codec!(crate::ArtifactData {
     is_source,
     is_tree_artifact,
     root,
@@ -100,6 +100,18 @@ zel_util::auto_codec!(Artifact {
     root_relative_path,
     owner_label
 });
+
+impl Encode for Artifact {
+    fn encode(&self, w: &mut Writer) -> Result<()> {
+        (**self).encode(w)
+    }
+}
+
+impl Decode for Artifact {
+    fn decode(r: &mut Reader<'_>) -> Result<Self> {
+        Ok(crate::ArtifactData::decode(r)?.into())
+    }
+}
 
 impl Encode for ConfigValue {
     fn encode(&self, w: &mut Writer) -> Result<()> {

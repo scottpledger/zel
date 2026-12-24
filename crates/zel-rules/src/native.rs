@@ -1624,7 +1624,7 @@ pub(crate) fn genrule(n: &Nctx) -> Result<ConfiguredTarget, String> {
     };
     if should_stamp {
         for status_file in ["stable-status.txt", "volatile-status.txt"] {
-            inputs.push(Artifact {
+            inputs.push(Artifact::from(zel_analysis::ArtifactData {
                 is_source: false,
                 is_tree_artifact: false,
                 root: ArtifactRoot::Bin,
@@ -1633,7 +1633,7 @@ pub(crate) fn genrule(n: &Nctx) -> Result<ConfiguredTarget, String> {
                 exec_path: PathFragment::create(&format!("bazel-out/{status_file}")),
                 root_relative_path: PathFragment::create(status_file),
                 owner_label: label.clone(),
-            });
+            }));
         }
     }
     action.inputs = dedup(inputs);
