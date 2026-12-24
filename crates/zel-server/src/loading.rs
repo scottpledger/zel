@@ -1027,7 +1027,7 @@ mod tests {
         let host =
             zel_util::resource_converter::HostResources::detect_cached().host_cpus() as usize;
         let parse = |args: &[&str]| {
-            let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+            let args: Vec<String> = args.iter().map(std::string::ToString::to_string).collect();
             ParsedCommandOptions::parse_for_command("build", &args).unwrap()
         };
         let p = parse(&[]);
