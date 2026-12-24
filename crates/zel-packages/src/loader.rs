@@ -179,6 +179,12 @@ pub trait PackageCache: Send + Sync {
     ) -> Result<Package, PackageLoadError> {
         loader.load_package_piece_uncached(id, target_name)
     }
+
+    /// Evaluates every package in `ids` in one batch so independent loads can run in parallel
+    /// (`SkyframeExecutor` evaluates all keys in a single `ParallelEvaluator` run). Results stay
+    /// in the cache for later [`PackageCache::load`] calls; errors are not reported here. The
+    /// default does nothing, since without a graph there is nowhere to keep the results.
+    fn prefetch(&self, _loader: &Arc<PackageLoader>, _ids: &[PackageIdentifier]) {}
 }
 
 /// A package that could not be loaded at all (as opposed to one containing errors).
@@ -876,6 +882,27 @@ impl PackageLoader {
             return cache.load(self, id);
         }
         self.load_package_uncached(id)
+    }
+
+    /// Loads `ids` as one batch through the package cache, so independent packages are evaluated
+    /// in parallel (Bazel evaluates package keys in batches, `SkyframeExecutor.targetPatternPhase`
+    /// and `PrepareDepsOfTargetsUnderDirectory`). Packages that use lazy macro expansion are
+    /// skipped because they are loaded piecewise. Errors are left for the later `load_package`.
+    pub fn prefetch_packages(self: &Arc<Self>, ids: &[PackageIdentifier]) {
+        let Some(cache) = &self.cfg.package_cache else {
+            return;
+        };
+        if ids.len() < 2 || zel_util::cancel::global_cancel_requested() {
+            return;
+        }
+        let ids: Vec<PackageIdentifier> = ids
+            .iter()
+            .filter(|id| !self.lazy_macro_expansion_enabled(id))
+            .cloned()
+            .collect();
+        if ids.len() >= 2 {
+            cache.prefetch(self, &ids);
+        }
     }
 
     /// Looks up and evaluates the package `id`, bypassing the package cache.
