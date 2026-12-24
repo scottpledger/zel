@@ -484,11 +484,13 @@ impl ServerRuntime {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut result = Ok(());
         let mut cache_discarded = false;
+        let mut discard_reason = "configuration change discarded analysis cache";
         let mut env_changed = false;
         if let Some(prev) = guard.as_ref() {
             if prev.was_discarded {
                 zel_analysis::reset_registered_configurations();
                 cache_discarded = true;
+                discard_reason = "--discard_analysis_cache used in the previous build";
                 writeln_bytes(stderr, "WARNING: --discard_analysis_cache was used in the previous build, discarding analysis cache.");
             } else {
                 let mut relevant: Vec<String> = Vec::new();
@@ -541,7 +543,7 @@ impl ServerRuntime {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if cache_discarded {
-                self.bump_state_generation();
+                self.bump_state_generation(discard_reason);
                 // The discarded configured targets no longer count towards `dump --rules`.
                 self.rule_action_counts
                     .lock()
@@ -1120,28 +1122,82 @@ impl ServerRuntime {
             && opt_list(parsed, "exec_aspects").is_empty()
             && self.last_resolver_gen.load(Ordering::SeqCst)
                 == self.state_generation.load(Ordering::SeqCst);
+        // Why the previous resolver could not be reused (None when it was).
+        let mut miss_reason: Option<String> = None;
         let resolver = if can_reuse_resolver {
             let prev = self.last_resolver.lock().unwrap().clone();
-            if let Some(r) =
-                prev.filter(|r| !r.has_cli_aspects() && r.config.matches_for_reuse(&acfg))
-            {
-                match r.project_inputs_changed() {
+            match prev {
+                None => {
+                    miss_reason = Some("no previous resolver".to_string());
+                    TargetResolver::new(loader.clone(), acfg)
+                }
+                Some(r) if r.has_cli_aspects() => {
+                    miss_reason = Some("previous resolver had command-line aspects".to_string());
+                    TargetResolver::new(loader.clone(), acfg)
+                }
+                Some(r) if !r.config.matches_for_reuse(&acfg) => {
+                    miss_reason = Some(
+                        "analysis configuration (toolchains/platforms/repo mapping/etc.) differs from the previous resolver".to_string(),
+                    );
+                    TargetResolver::new(loader.clone(), acfg)
+                }
+                Some(r) => match r.project_inputs_changed() {
                     Ok(false) => {
                         r.prepare_for_reuse();
                         r
                     }
-                    Ok(true) => TargetResolver::new(loader.clone(), acfg),
+                    Ok(true) => {
+                        miss_reason = Some("project inputs changed".to_string());
+                        TargetResolver::new(loader.clone(), acfg)
+                    }
                     Err(e) => {
                         writeln_bytes(stderr, &format!("ERROR: {e}"));
                         return Err(ExitCode::BUILD_FAILURE);
                     }
-                }
-            } else {
-                TargetResolver::new(loader.clone(), acfg)
+                },
             }
         } else {
+            let mut reasons: Vec<String> = Vec::new();
+            if !self.skyframe.is_tracking_incremental_state() {
+                reasons.push("Skyframe is not tracking incremental state".to_string());
+            }
+            if parsed.get_bool("discard_analysis_cache").unwrap_or(false) {
+                reasons.push("--discard_analysis_cache".to_string());
+            }
+            if !top_level_aspect_specs(parsed).is_empty()
+                || !opt_list(parsed, "exec_aspects").is_empty()
+            {
+                reasons.push("command line requests aspects".to_string());
+            }
+            let (last_gen, cur_gen) = (
+                self.last_resolver_gen.load(Ordering::SeqCst),
+                self.state_generation.load(Ordering::SeqCst),
+            );
+            if last_gen != cur_gen {
+                let invalidations = self
+                    .analysis_invalidation_reasons
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .join("; ");
+                reasons.push(format!(
+                    "state generation changed ({last_gen} -> {cur_gen}): {}",
+                    if invalidations.is_empty() {
+                        "unknown"
+                    } else {
+                        &invalidations
+                    }
+                ));
+            }
+            miss_reason = Some(reasons.join(", "));
             TargetResolver::new(loader.clone(), acfg)
         };
+        if self.explain_analysis_reuse() {
+            let msg = match &miss_reason {
+                None => "INFO: Analysis reuse: reusing the previous analysis state".to_string(),
+                Some(r) => format!("INFO: Analysis reuse: starting with a new analysis state: {r}"),
+            };
+            writeln_bytes(stderr, &msg);
+        }
         let cache_session = match self.remote_analysis_cache_session(parsed, &resolver.config, key)
         {
             Ok(session) => session,

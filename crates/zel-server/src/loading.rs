@@ -440,9 +440,14 @@ impl ServerRuntime {
         if synced.as_ref() == Some(&(seq, sig.clone())) {
             return;
         }
-        let (_report, any_changed) = self.skyframe.sync_and_detect_changes(&sig);
+        let (report, any_changed) = self.skyframe.sync_and_detect_changes(&sig);
         if any_changed {
-            self.invalidate_analysis_cache();
+            self.invalidate_analysis_cache(format!(
+                "changes detected during loading ({} modified keys via {}; {})",
+                report.modified_keys,
+                report.diff,
+                report.change_causes.join(", ")
+            ));
         }
         *self.last_sync_option_parts.lock().unwrap() = Some(option_parts.to_vec());
         *synced = Some((seq, sig));
