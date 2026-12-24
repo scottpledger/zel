@@ -601,6 +601,8 @@ struct SpeculativeAnalysis {
     seen: Mutex<HashSet<(String, String)>>,
     inflight: Mutex<HashSet<(String, String)>>,
     done: std::sync::Condvar,
+    /// Threads blocked in `wait_for_inflight`; completions only wake when there are some.
+    waiters: std::sync::atomic::AtomicUsize,
 }
 
 impl SpeculativeAnalysis {
@@ -615,6 +617,7 @@ impl SpeculativeAnalysis {
             seen: Mutex::new(HashSet::new()),
             inflight: Mutex::new(HashSet::new()),
             done: std::sync::Condvar::new(),
+            waiters: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 }
@@ -1115,6 +1118,12 @@ impl TargetResolver {
     /// analyzed twice at once. A timeout just falls back to analyzing it here.
     fn wait_for_inflight(&self, k: &(String, String)) {
         let mut inflight = self.spec.inflight.lock().unwrap();
+        if !inflight.contains(k) {
+            return;
+        }
+        self.spec
+            .waiters
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let mut waited = 0;
         while inflight.contains(k) && waited < 500 {
             let (g, _) = self
@@ -1125,6 +1134,9 @@ impl TargetResolver {
             inflight = g;
             waited += 1;
         }
+        self.spec
+            .waiters
+            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
     }
 
     pub fn package(&self, id: &PackageIdentifier) -> Result<Arc<Package>, String> {
@@ -1953,7 +1965,9 @@ impl TargetResolver {
     fn finish_inflight(&self, k: &(String, String)) {
         if self.spec.threads > 0 {
             self.spec.inflight.lock().unwrap().remove(k);
-            self.spec.done.notify_all();
+            if self.spec.waiters.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+                self.spec.done.notify_all();
+            }
         }
     }
 

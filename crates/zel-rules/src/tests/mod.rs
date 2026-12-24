@@ -10548,3 +10548,101 @@ fn reachable_targets_cache_is_dropped_by_package_invalidation() {
     // `a` was forgotten with the package; the memoized answer for the same root must not return it.
     assert!(!has_a(&r.reachable_targets(std::slice::from_ref(&b))));
 }
+
+/// Analysis scaling benchmark (`cargo test --release -p zel-rules analysis_scaling -- --ignored
+/// --nocapture`, with `ZEL_SPECULATIVE_ANALYSIS=<threads>` to compare worker counts): a layered
+/// graph of native `filegroup`s spread over many packages.
+#[test]
+#[ignore]
+#[allow(non_snake_case)]
+fn analysis_scaling_benchmark() {
+    let env = |name: &str, default: usize| {
+        std::env::var(name)
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(default)
+    };
+    let (PACKAGES, LAYERS, WIDTH) = (
+        env("BENCH_PACKAGES", 40),
+        env("BENCH_LAYERS", 25),
+        env("BENCH_WIDTH", 20),
+    );
+    let mut files: Vec<(String, String)> = Vec::new();
+    let mut root = String::from("filegroup(name = 'root', srcs = [\n");
+    for p in 0..PACKAGES {
+        let mut b = String::from("package(default_visibility = ['//visibility:public'])\n");
+        for l in 0..LAYERS {
+            for w in 0..WIDTH {
+                let mut deps = Vec::new();
+                if l + 1 < LAYERS {
+                    for d in 0..3 {
+                        let np = (p + d + w) % PACKAGES;
+                        let nw = (w * 7 + d * 13 + l) % WIDTH;
+                        deps.push(format!("'//p{np}:t{}_{nw}'", l + 1));
+                    }
+                }
+                b.push_str(&format!(
+                    "filegroup(name = 't{l}_{w}', srcs = [{}])\n",
+                    deps.join(", ")
+                ));
+            }
+        }
+        for w in 0..WIDTH {
+            root.push_str(&format!("    '//p{p}:t0_{w}',\n"));
+        }
+        files.push((format!("p{p}/BUILD"), b));
+    }
+    root.push_str("])\n");
+    files.push(("BUILD".to_string(), root));
+    let refs: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(a, b)| (a.as_str(), b.as_str()))
+        .collect();
+    let ws = Ws::new(&refs);
+    // Production loads packages through a memoizing cache (Skyframe); without one every
+    // dependency lookup would re-evaluate its BUILD file.
+    struct MemoCache(
+        std::sync::Mutex<
+            std::collections::HashMap<
+                zel_cmdline::PackageIdentifier,
+                Result<zel_packages::Package, zel_packages::loader::PackageLoadError>,
+            >,
+        >,
+    );
+    impl zel_packages::loader::PackageCache for MemoCache {
+        fn load(
+            &self,
+            loader: &Arc<PackageLoader>,
+            id: &zel_cmdline::PackageIdentifier,
+        ) -> Result<zel_packages::Package, zel_packages::loader::PackageLoadError> {
+            if let Some(p) = self.0.lock().unwrap().get(id) {
+                return p.clone();
+            }
+            let p = loader.load_package_uncached(id);
+            self.0.lock().unwrap().insert(id.clone(), p.clone());
+            p
+        }
+    }
+    let mut lc = LoaderConfig::new(
+        ws.fs.clone(),
+        Arc::new(SimpleRepoResolver::new(ws.root.clone())),
+    );
+    lc.package_cache = Some(Arc::new(MemoCache(Default::default())));
+    let r = TargetResolver::new(PackageLoader::new(lc), AnalysisConfig::new());
+    let cfg = BuildConfigurationKey::target("k8", "fastbuild");
+    let label = Label::parse_canonical("//:root").unwrap();
+    let t = std::time::Instant::now();
+    for p in 0..PACKAGES {
+        let id = Label::parse_canonical(&format!("//p{p}:x")).unwrap();
+        r.package(id.package_identifier()).unwrap();
+    }
+    eprintln!("BENCH loaded {PACKAGES} packages in {:?}", t.elapsed());
+    let t = std::time::Instant::now();
+    r.analyze(&label, &cfg).unwrap();
+    eprintln!(
+        "BENCH analyzed {} targets in {:?} (ZEL_SPECULATIVE_ANALYSIS={:?})",
+        r.analyzed_count(),
+        t.elapsed(),
+        std::env::var("ZEL_SPECULATIVE_ANALYSIS").ok()
+    );
+}
