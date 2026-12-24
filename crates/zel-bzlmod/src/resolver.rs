@@ -154,9 +154,18 @@ pub struct LazyBzlmodResolver {
     warnings_emitted: AtomicBool,
     errors: Mutex<Vec<String>>,
     fail_code: Mutex<Option<i32>>,
+    /// Whether the workspace has a `MODULE.bazel`, looked up once: every repository-mapping query
+    /// asks, and a resolver lives for one command.
+    has_module_file: std::sync::OnceLock<bool>,
 }
 
 impl LazyBzlmodResolver {
+    fn module_file_exists(&self) -> bool {
+        *self
+            .has_module_file
+            .get_or_init(|| self.cfg.workspace.join("MODULE.bazel").exists())
+    }
+
     pub fn new(cfg: crate::session::BzlmodConfig) -> Self {
         Self {
             cfg,
@@ -164,6 +173,7 @@ impl LazyBzlmodResolver {
             warnings_emitted: AtomicBool::new(false),
             errors: Mutex::new(vec![]),
             fail_code: Mutex::new(None),
+            has_module_file: std::sync::OnceLock::new(),
         }
     }
 
@@ -177,6 +187,7 @@ impl LazyBzlmodResolver {
             warnings_emitted: AtomicBool::new(false),
             errors: Mutex::new(vec![]),
             fail_code: Mutex::new(None),
+            has_module_file: std::sync::OnceLock::new(),
         }
     }
 
@@ -192,7 +203,7 @@ impl LazyBzlmodResolver {
     /// loading anything). Returns the failure exit code if resolution failed; without a
     /// `MODULE.bazel` this is a no-op.
     pub fn open_now(&self) -> Result<(), i32> {
-        if !self.cfg.workspace.join("MODULE.bazel").exists() {
+        if !self.module_file_exists() {
             return Ok(());
         }
         let _ = self.session();
@@ -301,7 +312,7 @@ impl RepoResolver for LazyBzlmodResolver {
 
     fn mapping(&self, owner: &RepositoryName) -> RepositoryMapping {
         // Only consult Bzlmod when a MODULE.bazel exists, to keep plain workspaces untouched.
-        if !self.cfg.workspace.join("MODULE.bazel").exists() {
+        if !self.module_file_exists() {
             return RepositoryMapping::always_fallback();
         }
         let Some(s) = self.session() else {
@@ -316,21 +327,21 @@ impl RepoResolver for LazyBzlmodResolver {
     }
 
     fn module_name_and_version(&self, repo: &RepositoryName) -> Option<(String, String)> {
-        if !self.cfg.workspace.join("MODULE.bazel").exists() {
+        if !self.module_file_exists() {
             return None;
         }
         self.session()?.rt.module_name_and_version_of(repo.name())
     }
 
     fn root_module_repo_name(&self) -> Option<String> {
-        if !self.cfg.workspace.join("MODULE.bazel").exists() {
+        if !self.module_file_exists() {
             return None;
         }
         self.session()?.rt.root_module_repo_name()
     }
 
     fn autoload_module_repo(&self, module_name: &str, repo_name: &str) -> Option<RepositoryName> {
-        if !self.cfg.workspace.join("MODULE.bazel").exists() {
+        if !self.module_file_exists() {
             return None;
         }
         let s = self.session()?;
@@ -627,7 +638,7 @@ pub struct Registrations {
 impl LazyBzlmodResolver {
     /// Opens the session (if needed) and returns the module graph's registrations.
     pub fn registrations(&self) -> Option<Registrations> {
-        if !self.cfg.workspace.join("MODULE.bazel").exists() {
+        if !self.module_file_exists() {
             return None;
         }
         let s = self.session()?;
