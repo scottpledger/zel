@@ -89,7 +89,7 @@ impl RemoteError {
     pub fn is_cancelled_by_caller(&self) -> bool {
         match self {
             Self::Grpc(g) => g.cancelled_by_caller,
-            Self::BulkTransfer(es) => es.iter().all(Self::is_cancelled_by_caller),
+            Self::BulkTransfer(es) => es.iter().any(Self::is_cancelled_by_caller),
             _ => false,
         }
     }
@@ -103,7 +103,14 @@ impl RemoteError {
     }
 
     pub fn is_cache_not_found(&self) -> bool {
-        matches!(self, Self::NotFound) || matches!(self, Self::Grpc(g) if g.code == code::NOT_FOUND)
+        match self {
+            Self::NotFound => true,
+            Self::Grpc(g) => g.code == code::NOT_FOUND,
+            // A missing blob among several concurrent failures still means the cache lost
+            // outputs, so the action must be re-executed.
+            Self::BulkTransfer(es) => es.iter().any(Self::is_cache_not_found),
+            _ => false,
+        }
     }
 }
 
@@ -527,42 +534,71 @@ pub fn transfer_parallelism(
     conns.saturating_mul(per).clamp(1, MAX_TRANSFER_THREADS)
 }
 
-/// Runs `f` on every item with at most `limit` transfers in flight and returns the results in
-/// item order. Every item is attempted; failures are aggregated like `BulkTransferException`.
+/// A process-wide budget of helper threads shared by every concurrent batch, so many actions
+/// transferring at once cannot multiply thread counts. Acquisition never blocks: a batch whose
+/// request cannot be met simply runs with fewer helpers, since the calling thread always works.
+pub(crate) struct WorkerBudget(std::sync::atomic::AtomicUsize);
+
+impl WorkerBudget {
+    pub(crate) const fn new(n: usize) -> Self {
+        Self(std::sync::atomic::AtomicUsize::new(n))
+    }
+
+    /// Takes up to `want` helper slots and returns how many were granted.
+    pub(crate) fn acquire_up_to(&self, want: usize) -> usize {
+        use std::sync::atomic::Ordering::SeqCst;
+        let mut cur = self.0.load(SeqCst);
+        loop {
+            let take = cur.min(want);
+            if take == 0 {
+                return 0;
+            }
+            match self.0.compare_exchange(cur, cur - take, SeqCst, SeqCst) {
+                Ok(_) => return take,
+                Err(c) => cur = c,
+            }
+        }
+    }
+
+    pub(crate) fn release(&self, n: usize) {
+        self.0.fetch_add(n, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+static TRANSFER_BUDGET: WorkerBudget = WorkerBudget::new(MAX_TRANSFER_THREADS);
+
+/// Runs `f` on every item with at most `limit` transfers in flight (the calling thread counts as
+/// one; helpers come from a process-wide budget) and returns the results in item order. Every
+/// item is attempted; failures are aggregated like `BulkTransferException`.
 pub fn run_transfers<T: Sync, R: Send>(
     items: &[T],
     limit: usize,
     f: impl Fn(&T) -> Result<R> + Sync,
 ) -> Result<Vec<R>> {
-    if items.len() <= 1 || limit <= 1 {
-        let mut out = Vec::with_capacity(items.len());
-        let mut errors = Vec::new();
-        for it in items {
-            match f(it) {
-                Ok(r) => out.push(r),
-                Err(e) => errors.push(e),
-            }
-        }
-        return match RemoteError::aggregate(errors) {
-            Some(e) => Err(e),
-            None => Ok(out),
-        };
-    }
+    let helpers = if items.len() <= 1 || limit <= 1 {
+        0
+    } else {
+        TRANSFER_BUDGET.acquire_up_to(limit.min(items.len()) - 1)
+    };
     let next = std::sync::atomic::AtomicUsize::new(0);
     let results: Mutex<Vec<Option<Result<R>>>> =
         Mutex::new((0..items.len()).map(|_| None).collect());
-    std::thread::scope(|s| {
-        for _ in 0..limit.min(items.len()) {
-            s.spawn(|| loop {
-                let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                if i >= items.len() {
-                    break;
-                }
-                let r = f(&items[i]);
-                results.lock().unwrap()[i] = Some(r);
-            });
+    let work = || loop {
+        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if i >= items.len() {
+            break;
         }
+        let r = f(&items[i]);
+        results.lock().unwrap()[i] = Some(r);
+    };
+    std::thread::scope(|s| {
+        for _ in 0..helpers {
+            // A failed spawn only costs parallelism: the remaining threads drain the queue.
+            let _ = std::thread::Builder::new().spawn_scoped(s, work);
+        }
+        work();
     });
+    TRANSFER_BUDGET.release(helpers);
     let mut out = Vec::with_capacity(items.len());
     let mut errors = Vec::new();
     for r in results.into_inner().unwrap() {
@@ -2226,6 +2262,10 @@ mod tests {
         .unwrap_err();
         assert_eq!(attempted.load(Ordering::SeqCst), 12);
         assert!(matches!(err, RemoteError::BulkTransfer(ref es) if es.len() == 3));
+        let miss =
+            RemoteError::aggregate(vec![RemoteError::Other("x".into()), RemoteError::NotFound])
+                .unwrap();
+        assert!(miss.is_cache_not_found());
     }
 
     #[test]

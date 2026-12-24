@@ -18,6 +18,7 @@
 //! `UploadManifest`-compatible output directory `Tree` construction.
 
 use crate::digest::DigestFn;
+use crate::reapi_client::WorkerBudget;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -169,23 +170,34 @@ impl MerkleTreeComputer {
                 _ => None,
             })
             .collect();
-        let threads = std::thread::available_parallelism()
-            .map(std::num::NonZero::get)
-            .unwrap_or(1)
-            .min(files.len());
-        if files.len() < MIN_PARALLEL_FILES || threads <= 1 {
+        if files.len() < MIN_PARALLEL_FILES {
+            return;
+        }
+        // Helper threads come from a process-wide, CPU-sized budget so that concurrent builds
+        // do not oversubscribe the machine; the calling thread always participates.
+        static BUDGET: std::sync::OnceLock<WorkerBudget> = std::sync::OnceLock::new();
+        let budget = BUDGET.get_or_init(|| {
+            WorkerBudget::new(
+                std::thread::available_parallelism().map_or(1, std::num::NonZero::get),
+            )
+        });
+        let helpers = budget.acquire_up_to(files.len() - 1);
+        if helpers == 0 {
             return;
         }
         let next = std::sync::atomic::AtomicUsize::new(0);
+        let work = || loop {
+            let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let Some(path) = files.get(i) else { break };
+            let _ = self.file_digest(path);
+        };
         std::thread::scope(|s| {
-            for _ in 0..threads {
-                s.spawn(|| loop {
-                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let Some(path) = files.get(i) else { break };
-                    let _ = self.file_digest(path);
-                });
+            for _ in 0..helpers {
+                let _ = std::thread::Builder::new().spawn_scoped(s, work);
             }
+            work();
         });
+        budget.release(helpers);
     }
 
     pub fn build(&self, inputs: &[MerkleInput]) -> io::Result<MerkleTree> {

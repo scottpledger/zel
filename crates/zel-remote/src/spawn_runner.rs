@@ -1495,6 +1495,20 @@ impl RemoteSpawnRunner {
 
     /// Fetches a blob from the disk cache first, trying the remote cache only on disk cache
     /// `NotFound`, and staging downloaded remote blobs into the disk cache (`CombinedCache`).
+    /// Downloads `digests` concurrently into `out` (see [`crate::reapi_client::run_transfers`]).
+    fn fetch_blobs_into(
+        &self,
+        digests: &[Digest],
+        limit: usize,
+        meta: &ActionMeta,
+        out: &mut HashMap<Digest, Vec<u8>>,
+    ) -> Result<(), RemoteError> {
+        let fetched =
+            crate::reapi_client::run_transfers(digests, limit, |d| self.fetch_blob(d, meta))?;
+        out.extend(digests.iter().cloned().zip(fetched));
+        Ok(())
+    }
+
     fn fetch_blob(&self, d: &Digest, meta: &ActionMeta) -> Result<Vec<u8>, RemoteError> {
         if d.size_bytes == 0 {
             return Ok(Vec::new());
@@ -1626,6 +1640,12 @@ struct StagedTreeOutput {
     subdirs: Vec<String>,
     files: Vec<(String, Vec<u8>, bool)>,
     symlinks: Vec<(String, String)>,
+}
+
+/// Distinct digests in first-seen order.
+fn unique_digests<'a>(it: impl Iterator<Item = &'a Digest>) -> Vec<Digest> {
+    let mut seen = HashSet::new();
+    it.filter(|d| seen.insert((*d).clone())).cloned().collect()
 }
 
 /// Where a concurrently downloaded blob goes once it arrives.
@@ -1768,11 +1788,16 @@ impl RemoteSpawnRunner {
             self.opts.max_connections,
             self.opts.max_concurrency_per_connection,
         );
-        let tree_blobs = crate::reapi_client::run_transfers(&tree_digests, transfer_limit, |td| {
-            self.fetch_blob(td, meta)
-        })?;
+        // First batch: the top-level output files together with every output tree blob, so a
+        // failure among them is aggregated and a missing blob is never hidden by a tree error.
+        // Files inside trees are only known once the trees are decoded (second batch).
+        let mut blobs: HashMap<Digest, Vec<u8>> = HashMap::new();
+        let first: Vec<Digest> =
+            unique_digests(file_jobs.iter().map(|(_, d)| d).chain(tree_digests.iter()));
+        self.fetch_blobs_into(&first, transfer_limit, meta, &mut blobs)?;
 
-        for (od, tree_bytes) in r.output_directories.iter().zip(tree_blobs) {
+        for (od, td) in r.output_directories.iter().zip(&tree_digests) {
+            let tree_bytes = blobs.get(td).cloned().unwrap_or_default();
             let tree = Tree::decode(&tree_bytes)?;
             let entries = flatten_tree(&tree, self.opts.digest_fn).map_err(RemoteError::Other)?;
             let mut subdirs = Vec::new();
@@ -1838,21 +1863,28 @@ impl RemoteSpawnRunner {
             });
         }
 
-        // Download every file concurrently, bounded by `--remote_max_connections`; all failures
-        // are aggregated (`BulkTransferException`). Identical digests are fetched once.
-        let mut unique: Vec<Digest> = Vec::new();
-        let mut index_of: HashMap<Digest, usize> = HashMap::new();
+        // Second batch: files inside output trees. Identical digests are fetched once, and each
+        // blob is moved (not copied) into its last consumer.
+        let second: Vec<Digest> = unique_digests(
+            file_jobs
+                .iter()
+                .filter(|(slot, _)| matches!(slot, DownloadSlot::TreeFile(..)))
+                .map(|(_, d)| d)
+                .filter(|d| !blobs.contains_key(*d)),
+        );
+        self.fetch_blobs_into(&second, transfer_limit, meta, &mut blobs)?;
+        let mut uses: HashMap<Digest, usize> = HashMap::new();
         for (_, d) in &file_jobs {
-            index_of.entry(d.clone()).or_insert_with(|| {
-                unique.push(d.clone());
-                unique.len() - 1
-            });
+            *uses.entry(d.clone()).or_default() += 1;
         }
-        let blobs = crate::reapi_client::run_transfers(&unique, transfer_limit, |d| {
-            self.fetch_blob(d, meta)
-        })?;
         for (slot, d) in file_jobs {
-            let b = blobs[index_of[&d]].clone();
+            let left = uses.get_mut(&d).expect("counted above");
+            *left -= 1;
+            let b = if *left == 0 {
+                blobs.remove(&d).unwrap_or_default()
+            } else {
+                blobs.get(&d).cloned().unwrap_or_default()
+            };
             match slot {
                 DownloadSlot::File(i) => files[i].1 = b,
                 DownloadSlot::TreeFile(t, i) => trees[t].files[i].1 = b,
