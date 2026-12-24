@@ -1073,7 +1073,16 @@ impl Rt {
     fn make_bazel_tools(&self, dir: &Path) -> Result<(), String> {
         let marker = self.marker_path("bazel_tools");
         let digest = bazel_tools_digest();
-        if !self.opts.force && dir.join("MODULE.bazel").exists() && dir.join("BUILD.bazel").exists()
+        // A plain directory left by an older server is replaced by the link below.
+        let wants_link = cfg!(unix)
+            && crate::session::install_base().is_some()
+            && !dir
+                .symlink_metadata()
+                .is_ok_and(|m| m.file_type().is_symlink());
+        if !self.opts.force
+            && !wants_link
+            && dir.join("MODULE.bazel").exists()
+            && dir.join("BUILD.bazel").exists()
         {
             if let Ok(m) = std::fs::read_to_string(&marker) {
                 if m.trim() == digest {
@@ -1081,20 +1090,34 @@ impl Rt {
                 }
             }
         }
+        // Like Bazel, `external/bazel_tools` is a link to `<install_base>/embedded_tools`:
+        // wrappers such as aspect-cli add packages there (`aspect_<hash>/aspect.bzl`) and
+        // apply them as `@bazel_tools//aspect_<hash>:aspect.bzl%name`.
+        #[cfg(unix)]
+        if let Some(ib) = crate::session::install_base() {
+            let shared = ib.join("embedded_tools");
+            let shared_marker = ib.join("embedded_tools.digest");
+            let fresh = !self.opts.force
+                && shared.join("MODULE.bazel").exists()
+                && shared.join("BUILD.bazel").exists()
+                && std::fs::read_to_string(&shared_marker).is_ok_and(|m| m.trim() == digest);
+            if !fresh {
+                let _ = std::fs::remove_file(&shared_marker);
+                write_bazel_tools_dir(&shared)?;
+                let _ = std::fs::write(&shared_marker, format!("{digest}\n"));
+            }
+            let _ = remove_any(dir);
+            let _ = std::fs::remove_file(&marker);
+            if let Some(parent) = dir.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+            std::os::unix::fs::symlink(&shared, dir).map_err(|e| e.to_string())?;
+            let _ = std::fs::write(&marker, format!("{digest}\n"));
+            return Ok(());
+        }
         let _ = remove_any(dir);
         let _ = std::fs::remove_file(&marker);
-        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-        // Bazel's real embedded `@bazel_tools` (//tools, BUILD.tools -> BUILD).
-        zel_bazel_tools::materialize(dir)?;
-        let existing_root_build = std::fs::read_to_string(dir.join("BUILD")).unwrap_or_default();
-        let mut root_build =
-            String::from("package(default_visibility = [\"//visibility:public\"])\n");
-        if !existing_root_build.is_empty() {
-            root_build.push('\n');
-            root_build.push_str(&existing_root_build);
-        }
-        std::fs::write(dir.join("BUILD.bazel"), root_build).map_err(|e| e.to_string())?;
-        let _ = std::fs::remove_file(dir.join("BUILD"));
+        write_bazel_tools_dir(dir)?;
         let _ = std::fs::write(&marker, format!("{digest}\n"));
         Ok(())
     }
@@ -2755,6 +2778,21 @@ fn is_safe_for_repo_contents_cache(repo_dir: &Path, workspace: &Path) -> bool {
     };
     let canon_ws = crate::canonical_no_unc(workspace).unwrap_or_else(|_| workspace.to_path_buf());
     walk(&canon_root, &canon_root, &canon_ws)
+}
+
+/// Writes Bazel's real embedded `@bazel_tools` (//tools, BUILD.tools -> BUILD) into `dir`.
+fn write_bazel_tools_dir(dir: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    zel_bazel_tools::materialize(dir)?;
+    let existing_root_build = std::fs::read_to_string(dir.join("BUILD")).unwrap_or_default();
+    let mut root_build = String::from("package(default_visibility = [\"//visibility:public\"])\n");
+    if !existing_root_build.is_empty() {
+        root_build.push('\n');
+        root_build.push_str(&existing_root_build);
+    }
+    std::fs::write(dir.join("BUILD.bazel"), root_build).map_err(|e| e.to_string())?;
+    let _ = std::fs::remove_file(dir.join("BUILD"));
+    Ok(())
 }
 
 pub fn remove_any(p: &Path) -> std::io::Result<()> {
@@ -4836,6 +4874,37 @@ my_ext = _make_ext()
             lrt2.fetch_repo("+local_repository+lr").is_err(),
             "local_repository must refetch and fail when source disappears"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bazel_tools_links_to_the_install_base_embedded_tools() {
+        let base = tmpdir("bazel_tools_link");
+        let ws = base.join("ws");
+        write(&ws, "MODULE.bazel", "module(name='root')\n");
+        let o = hermetic_opts(&ws, &base);
+        let res = Arc::new(resolve(&o).unwrap_or_else(|e| panic!("{e}")));
+        let opts = ExternalOptions {
+            output_base: base.join("ob"),
+            workspace_root: ws,
+            client_env: std::env::vars().collect(),
+            ..Default::default()
+        };
+        let ib = base.join("install");
+        let _guard = crate::session::scoped_install_base(Some(&ib));
+        let rt = Rt::new(opts, res);
+        let bt = rt.fetch_repo("bazel_tools").unwrap();
+        // Packages a wrapper adds to `<install_base>/embedded_tools` (aspect-cli's
+        // `aspect_<hash>/aspect.bzl`) are visible through `@bazel_tools`.
+        write(&ib.join("embedded_tools/aspect_x"), "aspect.bzl", "x = 1\n");
+        assert!(bt.join("aspect_x/aspect.bzl").exists());
+        assert!(bt.join("tools/build_defs/repo/http.bzl").exists());
+        assert!(base
+            .join("ob/external/bazel_tools")
+            .symlink_metadata()
+            .unwrap()
+            .file_type()
+            .is_symlink());
     }
 
     #[test]
