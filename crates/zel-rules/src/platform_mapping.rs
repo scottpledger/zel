@@ -329,7 +329,7 @@ mod tests {
         assert_eq!(parsed.map(&cfg).unwrap().cpu, "one");
         cfg.platforms.clear();
         cfg.cpu = "two".into();
-        assert_eq!(parsed.map(&cfg).unwrap().platforms, ["//:b"]);
+        assert_eq!(parsed.map(&cfg).unwrap().platforms[..], ["//:b"]);
         for invalid in [
             "unknown:\n",
             "platforms:\n//:a\n",
