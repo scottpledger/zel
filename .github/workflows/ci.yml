@@ -150,7 +150,10 @@ jobs:
       unix: ${{ steps.m.outputs.unix }}
       tests: ${{ steps.m.outputs.tests }}
       macos: ${{ steps.m.outputs.macos }}
+      winrunner: ${{ steps.m.outputs.winrunner }}
     env:
+      WINVM: >-
+        ${{ ((github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.WINDOWS_CI_RUNNER == 'self') && 'true' || 'false' }}
       RUN_MACOS: >-
         ${{ (github.event_name != 'pull_request' ||
         github.event.pull_request.draft == false ||
@@ -162,7 +165,17 @@ jobs:
         shell: bash
         run: |
           linux='{"os":"ubuntu-latest","runner":"\"ubuntu-latest\""}'
-          win='{"os":"windows-latest","runner":"\"windows-latest\""}'
+          # Required Windows jobs run on the throwaway Hyper-V VM runners (labels self-hosted, Windows,
+          # zel-windows-vm) when WINDOWS_CI_RUNNER=self and the run is not from a fork; otherwise on
+          # GitHub-hosted windows-latest. Unset the variable to fall back to hosted at any time.
+          if [ "$WINVM" = true ]; then
+            winrunner='["self-hosted","Windows","zel-windows-vm"]'
+            win='{"os":"windows-latest","runner":"[\"self-hosted\",\"Windows\",\"zel-windows-vm\"]"}'
+          else
+            winrunner='"windows-latest"'
+            win='{"os":"windows-latest","runner":"\"windows-latest\""}'
+          fi
+          echo "winrunner=$winrunner" >> "$GITHUB_OUTPUT"
           if [ "$STUDIO" = true ]; then
             mac='{"os":"macos-latest","runner":"[\"self-hosted\",\"macOS\",\"zel-macos\"]"}'
           else
@@ -369,7 +382,8 @@ jobs:
 
   selfhost-windows:
     name: Self-host build (windows-latest)
-    runs-on: windows-latest
+    needs: plan
+    runs-on: ${{ fromJSON(needs.plan.outputs.winrunner) }}
     timeout-minutes: 60
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
