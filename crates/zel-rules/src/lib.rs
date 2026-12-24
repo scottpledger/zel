@@ -25,6 +25,7 @@ mod constraints;
 pub mod failure;
 mod legacy;
 mod native;
+mod per_thread;
 pub mod platform_mapping;
 pub mod project_flags;
 pub mod project_loader;

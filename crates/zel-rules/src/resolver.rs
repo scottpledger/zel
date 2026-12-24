@@ -17,6 +17,7 @@
 //! (`CommonPrerequisiteValidator`).
 
 use crate::analyze_target_with;
+use crate::per_thread::PerThread;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 use std::sync::{Arc, Mutex, Weak};
@@ -413,9 +414,9 @@ pub struct TargetResolver {
     project_directories: Mutex<HashMap<Label, Option<Vec<String>>>>,
     package_pieces: Mutex<HashMap<(PackageIdentifier, String), Arc<Package>>>,
     cache: Mutex<HashMap<(String, String), Arc<ConfiguredTarget>>>,
-    stack: Mutex<Vec<(String, String)>>,
+    stack: PerThread<(String, String)>,
     /// The configurations of `stack` (for the full checksums printed in cycle reports).
-    stack_cfg: Mutex<Vec<BuildConfigurationKey>>,
+    stack_cfg: PerThread<BuildConfigurationKey>,
     pkg_sets:
         Mutex<HashMap<(String, String), zel_analysis::nested_set::NSet<zel_analysis::PkgMeta>>>,
     /// `CyclesReporter`: cycles (as sorted `label (config)` sets) already printed in full.
@@ -427,7 +428,7 @@ pub struct TargetResolver {
     /// Memoized aspect applications (see `DepResolver::aspect_cache_get`).
     aspects: Mutex<HashMap<String, Arc<ConfiguredTarget>>>,
     exec_aspects: Mutex<(Vec<zel_starlark::Value>, BTreeMap<String, String>)>,
-    active_exec_aspects: Mutex<Vec<(String, String)>>,
+    active_exec_aspects: PerThread<(String, String)>,
     /// Set once top-level CLI `--aspects` have been applied via `analyze_with_aspects`.
     /// Resolvers with CLI aspects must not be reused by subsequent commands without those aspects.
     has_cli_aspects: std::sync::atomic::AtomicBool,
@@ -435,7 +436,7 @@ pub struct TargetResolver {
     /// dependencies pulled in by aspects are recorded in `all_deps` under the aspected target
     /// without mutating `stack` or `edges`.
     #[allow(clippy::type_complexity)]
-    aspect_owners: Mutex<Vec<((String, String), usize)>>,
+    aspect_owners: PerThread<((String, String), usize)>,
     /// Direct dependency edges of configured targets as seen by `check_dependency` (consumer
     /// key -> deps in attribute order); used by `cquery`.
     #[allow(clippy::type_complexity)]
@@ -876,17 +877,17 @@ impl TargetResolver {
             project_directories: Mutex::new(HashMap::new()),
             package_pieces: Mutex::new(HashMap::new()),
             cache: Mutex::new(HashMap::new()),
-            stack: Mutex::new(Vec::new()),
-            stack_cfg: Mutex::new(Vec::new()),
+            stack: PerThread::default(),
+            stack_cfg: PerThread::default(),
             pkg_sets: Mutex::new(HashMap::new()),
             reported_cycles: Mutex::new(Default::default()),
             defer_cycle_dedup: std::sync::atomic::AtomicBool::new(false),
             order: Mutex::new(Vec::new()),
             aspects: Mutex::new(HashMap::new()),
             exec_aspects: Mutex::new((Vec::new(), BTreeMap::new())),
-            active_exec_aspects: Mutex::new(Vec::new()),
+            active_exec_aspects: PerThread::default(),
             has_cli_aspects: std::sync::atomic::AtomicBool::new(false),
-            aspect_owners: Mutex::new(Vec::new()),
+            aspect_owners: PerThread::default(),
             edges: Mutex::new(HashMap::new()),
             constraint_edges: Mutex::new(HashMap::new()),
             prerequisite_edges: Mutex::new(HashMap::new()),
@@ -1796,10 +1797,10 @@ impl TargetResolver {
     /// Resets per-command transient bookkeeping while preserving cached configured targets,
     /// loaded packages, dependency edges, and toolchain/platform expansion caches.
     pub fn prepare_for_reuse(&self) {
-        self.stack.lock().unwrap().clear();
-        self.stack_cfg.lock().unwrap().clear();
+        self.stack.clear_all();
+        self.stack_cfg.clear_all();
         self.package_pieces.lock().unwrap().clear();
-        self.aspect_owners.lock().unwrap().clear();
+        self.aspect_owners.clear_all();
         self.reported_cycles.lock().unwrap().clear();
         self.warnings.lock().unwrap().clear();
         self.defer_cycle_dedup
