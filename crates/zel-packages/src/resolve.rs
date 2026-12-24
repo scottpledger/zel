@@ -379,6 +379,20 @@ impl PatternResolver {
         r
     }
 
+    /// Loads the packages of `ids` that this resolver has not loaded yet as one batch, so that
+    /// independent loads run in parallel. Errors surface from the later [`Self::package`] call.
+    pub fn prefetch(&self, ids: &[PackageIdentifier]) {
+        let todo: Vec<PackageIdentifier> = {
+            let cache = self.cache.lock().unwrap();
+            let mut seen = HashSet::new();
+            ids.iter()
+                .filter(|id| !cache.contains_key(*id) && seen.insert((*id).clone()))
+                .cloned()
+                .collect()
+        };
+        self.loader.prefetch_packages(&todo);
+    }
+
     fn package_for_target(
         &self,
         id: &PackageIdentifier,

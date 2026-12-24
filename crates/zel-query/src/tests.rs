@@ -3847,3 +3847,91 @@ fn order_output_no_streams_build_and_proto_formatters() {
         assert_eq!(all, baseline.stdout, "{output}");
     }
 }
+
+/// A `PackageCache` that memoizes loads and records every `prefetch` batch, standing in for the
+/// Skyframe-backed cache of the server.
+struct RecordingCache {
+    loaded: std::sync::Mutex<
+        std::collections::HashMap<
+            zel_cmdline::PackageIdentifier,
+            Result<zel_packages::Package, zel_packages::PackageLoadError>,
+        >,
+    >,
+    batches: std::sync::Mutex<Vec<Vec<String>>>,
+}
+
+impl zel_packages::PackageCache for RecordingCache {
+    fn load(
+        &self,
+        loader: &Arc<PackageLoader>,
+        id: &zel_cmdline::PackageIdentifier,
+    ) -> Result<zel_packages::Package, zel_packages::PackageLoadError> {
+        if let Some(r) = self.loaded.lock().unwrap().get(id) {
+            return r.clone();
+        }
+        let r = loader.load_package_uncached(id);
+        self.loaded.lock().unwrap().insert(id.clone(), r.clone());
+        r
+    }
+
+    fn prefetch(&self, loader: &Arc<PackageLoader>, ids: &[zel_cmdline::PackageIdentifier]) {
+        self.batches.lock().unwrap().push(
+            ids.iter()
+                .map(|i| i.package_fragment().to_string())
+                .collect(),
+        );
+        for id in ids {
+            let _ = self.load(loader, id);
+        }
+    }
+}
+
+/// The closure walk prefetches each level's packages as one batch, and doing so changes neither
+/// the output nor the order of loading errors (the later sequential load reports them).
+#[test]
+fn closure_prefetch_batches_levels_without_changing_output_or_errors() {
+    let ws = Ws::new(&[
+        (
+            "a/BUILD",
+            "filegroup(name='a', srcs=['//b:b', '//c:c', '//nopkg:x', '//d:gone'])",
+        ),
+        ("b/BUILD", "filegroup(name='b', srcs=['//e:e', '//f:f'])"),
+        ("c/BUILD", "filegroup(name='c', srcs=['//f:f', '//g:g'])"),
+        ("d/BUILD", "filegroup(name='d')"),
+        ("e/BUILD", "filegroup(name='e')"),
+        ("f/BUILD", "this is ( broken"),
+        ("g/BUILD", "filegroup(name='g')"),
+    ]);
+    for keep_going in [false, true] {
+        let plain = q(&ws, "deps(//a:a)", |o, _| o.keep_going = keep_going);
+
+        let mut repos = SimpleRepoResolver::new(ws.root.clone());
+        let bt_root = PathFragment::create("/embedded_tools");
+        repos.external.insert("bazel_tools".to_string(), bt_root);
+        repos.apparent.insert(
+            "bazel_tools".to_string(),
+            zel_cmdline::RepositoryName::bazel_tools(),
+        );
+        let cache = Arc::new(RecordingCache {
+            loaded: Default::default(),
+            batches: Default::default(),
+        });
+        let mut cfg = LoaderConfig::new(ws.fs.clone(), Arc::new(repos));
+        cfg.package_cache = Some(cache.clone());
+        let resolver = PatternResolver::new(PackageLoader::new(cfg), PathFragment::empty());
+        let o = QueryOpts {
+            keep_going,
+            ..QueryOpts::default()
+        };
+        let prefetched = run_query(&resolver, "deps(//a:a)", &o, &FormatOpts::default());
+
+        assert_eq!(plain.exit_code, prefetched.exit_code);
+        assert_eq!(plain.stdout, prefetched.stdout);
+        assert_eq!(plain.stderr, prefetched.stderr, "keep_going={keep_going}");
+        let batches = cache.batches.lock().unwrap();
+        assert!(
+            batches.iter().any(|b| b == &["e", "f", "g"]),
+            "expected the packages of level 2 in one batch, got {batches:?}"
+        );
+    }
+}
