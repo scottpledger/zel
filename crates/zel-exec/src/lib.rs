@@ -1423,6 +1423,11 @@ impl DigestCache {
 
     /// Starts a build: digests the previous build did not use are dropped.
     fn begin_build(&mut self) {
+        // A start without any digest used since the previous one (execution set up twice, or a
+        // command that never reached the file cache) must not discard the last real build.
+        if self.current.is_empty() {
+            return;
+        }
         self.previous = std::mem::take(&mut self.current);
     }
 
@@ -5741,6 +5746,17 @@ mod tests {
         assert!(c.get(&key(0)).is_some());
         assert!(c.get(&key(1)).is_none());
         assert_eq!(c.len(), 1);
+    }
+
+    #[test]
+    fn digest_cache_repeated_build_start_keeps_the_last_working_set() {
+        let mut c = DigestCache::default();
+        let key = |i: u64| (DigestFunction::Sha256, format!("f{i}"));
+        c.insert(key(0), digest_entry(0));
+        c.begin_build();
+        c.begin_build();
+        c.begin_build();
+        assert!(c.get(&key(0)).is_some());
     }
 
     #[test]
