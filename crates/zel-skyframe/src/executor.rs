@@ -30,6 +30,7 @@ use crate::{
     PackagePieceFunction, PackagePieceValue, ProfilerSlot, SkyFunction, SkyFunctionError,
     SkyFunctionName, SkyKey, SkyValue, StringSkyValue, LOADING_OPTIONS_KEY,
 };
+use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, RwLock};
 use zel_cmdline::PackageIdentifier;
@@ -414,6 +415,7 @@ impl SkyframeExecutor {
     /// The `PackageCache` hook to install in `LoaderConfig::package_cache`.
     pub fn package_cache(self: &Arc<Self>) -> Arc<dyn PackageCache> {
         Arc::new(SkyframePackageCache {
+            prefetched_fetch_failures: Mutex::new(HashMap::new()),
             exec: Arc::clone(self),
         })
     }
@@ -439,6 +441,11 @@ impl SkyframeExecutor {
 
 struct SkyframePackageCache {
     exec: Arc<SkyframeExecutor>,
+    /// Repository fetch failures seen by `prefetch`, kept for the `load` that needs the package so
+    /// it reports that first attempt instead of fetching again. The graph nodes are invalidated
+    /// right away (such failures are never memoized across commands), and this cache lives only
+    /// as long as one command's loader, so an entry no `load` consumes is simply dropped.
+    prefetched_fetch_failures: Mutex<HashMap<PackageIdentifier, PackageLoadError>>,
 }
 
 impl PackageCache for SkyframePackageCache {
@@ -447,6 +454,9 @@ impl PackageCache for SkyframePackageCache {
         loader: &Arc<PackageLoader>,
         id: &PackageIdentifier,
     ) -> Result<Package, PackageLoadError> {
+        if let Some(e) = self.prefetched_fetch_failures.lock().unwrap().remove(id) {
+            return Err(e);
+        }
         *self.exec.pkg_ctx.loader.lock().unwrap() = Some(Arc::downgrade(loader));
         let key = SkyKey::PackageLoad(id.clone());
         let opts = EvaluationOptions {
@@ -491,10 +501,19 @@ impl PackageCache for SkyframePackageCache {
             threads: self.exec.package_load_threads.load(Ordering::SeqCst),
             cancel: None,
         };
-        // A repository fetch failure stays in the graph on purpose: the `load` that actually
-        // needs the package reads that first result (and invalidates it, as it does for any fetch
-        // failure) instead of fetching a second time and reporting a different attempt.
-        self.exec.evaluator.evaluate_with(&keys, &opts);
+        let res = self.exec.evaluator.evaluate_with(&keys, &opts);
+        for (id, key) in ids.iter().zip(&keys) {
+            // Same rule as `load`: fetch failures depend on state outside the recording FS.
+            if let Some(Err(e)) = res.get::<PackageLoadValue>(key).map(|v| &v.0) {
+                if e.repo_fetch_error.is_some() {
+                    self.prefetched_fetch_failures
+                        .lock()
+                        .unwrap()
+                        .insert(id.clone(), e.clone());
+                    self.exec.evaluator.invalidate(std::slice::from_ref(key));
+                }
+            }
+        }
     }
 
     fn load_piece(
