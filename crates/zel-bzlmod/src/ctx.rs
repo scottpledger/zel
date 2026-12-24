@@ -1204,8 +1204,7 @@ fn os_value(rt: &Rt) -> Value {
     fields.insert(
         "environ".to_string(),
         dict_value(
-            rt.opts
-                .client_env
+            rt.client_env()
                 .iter()
                 .map(|(k, v)| (str_value(k), str_value(v)))
                 .collect(),
@@ -1592,7 +1591,7 @@ fn log_workspace_event(
             m.set_int("timeout_seconds", timeout);
             // The environment the process runs with: the client environment plus overrides,
             // where `None` removes a variable.
-            let mut env = rt.opts.client_env.clone();
+            let mut env = (*rt.client_env()).clone();
             if let Some(Value::Dict(d)) = kwr.get("environment") {
                 for (k, v) in &d.lock().unwrap().entries {
                     if let Value::String(ks) = k {
@@ -2095,7 +2094,7 @@ fn dispatch_object_inner(
         }
         "getenv" => {
             let n = str_arg(args, kwr, 0, "name", "")?;
-            let v = rt.opts.client_env.get(&n).cloned();
+            let v = rt.client_env().get(&n).cloned();
             data.env_seen.lock().unwrap().insert(n.clone(), v.clone());
             data.record(format!("ENV:{}", escape_input(&n)), v.clone());
             Ok(match (v, kwr.get("default")) {
@@ -2146,7 +2145,7 @@ fn dispatch_object_inner(
                     "Program argument of which() may not contain a / or a \\ ('{prog}' given)"
                 ));
             }
-            match find_program_on_path(&prog, &rt.opts.client_env, cfg!(windows)) {
+            match find_program_on_path(&prog, &rt.client_env(), cfg!(windows)) {
                 Some(c) => Ok(path_value(&c)),
                 None => Ok(Value::None),
             }
@@ -2431,7 +2430,7 @@ fn dispatch_object_inner(
                 let _ = std::fs::create_dir_all(&data.dir);
             }
             let _ = std::fs::create_dir_all(&wd);
-            let mut env = rt.opts.client_env.clone();
+            let mut env = (*rt.client_env()).clone();
             if let Some(Value::Dict(d)) = envm {
                 for (k, v) in &d.lock().unwrap().entries {
                     let Value::String(ks) = k else {
@@ -2732,7 +2731,7 @@ fn dispatch_object_inner(
                 Some(d) => data.resolve(rt, d)?,
             };
             data.check_writable(&base)?;
-            s_err(apply_patch(&base, &pf, strip, &rt.opts.client_env))?;
+            s_err(apply_patch(&base, &pf, strip, &rt.client_env()))?;
             Ok(Value::None)
         }
         "is_dev_dependency" => {
@@ -3689,7 +3688,7 @@ impl Rt {
         d.max_parallel_downloads = tuning.http_max_parallel_downloads;
         d.rewriter = self.opts.downloader_rewriter.clone();
         d.credential_helpers = self.opts.credential_helpers.clone();
-        d.client_env = self.opts.client_env.clone();
+        d.client_env = (*self.client_env()).clone();
         d.remote_downloader = crate::remote_downloader::get(&self.opts.output_base);
         d
     }

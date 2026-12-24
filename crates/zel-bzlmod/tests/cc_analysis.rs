@@ -28,6 +28,7 @@ fn analyze_cc_binary() {
         workspace: ws,
         output_base: PathBuf::from("/tmp/zel-cc-ob"),
         client_env: std::env::vars().collect::<BTreeMap<_, _>>(),
+        repo_env_spec: vec![],
         registries: vec!["file:///tmp/zel-registry".into()],
         check_direct_dependencies: zel_bzlmod::resolve::CheckMode::Off,
         bazel_compatibility_mode: zel_bzlmod::resolve::CheckMode::Off,

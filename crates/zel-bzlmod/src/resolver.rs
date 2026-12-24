@@ -521,6 +521,9 @@ impl CommandResolver {
                 {
                     why = format!("watched file changed: {}", p.display());
                 } else {
+                    // The command's environment replaces the session's: only the variables that
+                    // repository rules / extensions recorded as inputs can make them stale.
+                    entry.session.rt.set_client_env(cfg.client_env.clone());
                     match entry.session.rt.revalidate_for_command() {
                         RevalidateOutcome::Unchanged => {
                             *self.last_no_module_cfg.lock().unwrap() =

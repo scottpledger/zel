@@ -355,6 +355,10 @@ pub struct WasmModuleEntry {
 
 pub struct Rt {
     pub opts: ExternalOptions,
+    /// The repository environment of the running command. The session outlives commands, so
+    /// this is refreshed whenever a cached session is reused (see [`Rt::set_client_env`]);
+    /// `opts.client_env` only holds the value at open time.
+    client_env: Mutex<Arc<BTreeMap<String, String>>>,
     pub lock: Mutex<LockState>,
     pub resolution: Arc<Resolution>,
     pub(crate) state: Mutex<RtState>,
@@ -696,6 +700,7 @@ impl Rt {
             opts.experimental_scale_timeouts = 1.0;
         }
         Arc::new_cyclic(|me| Rt {
+            client_env: Mutex::new(Arc::new(opts.client_env.clone())),
             opts,
             lock: Mutex::new(LockState::default()),
             resolution,
@@ -707,6 +712,18 @@ impl Rt {
             log: Mutex::new(initial_log),
             progress: Mutex::new(vec![]),
         })
+    }
+
+    /// The repository environment of the current command.
+    pub fn client_env(&self) -> Arc<BTreeMap<String, String>> {
+        Arc::clone(&self.client_env.lock().unwrap())
+    }
+
+    /// Installs the repository environment of a later command that reuses this session. Only the
+    /// variables a repository rule or module extension actually read (recorded as `ENV:` inputs,
+    /// see `revalidate_for_command`) cause anything to re-run, as in Bazel.
+    pub fn set_client_env(&self, env: BTreeMap<String, String>) {
+        *self.client_env.lock().unwrap() = Arc::new(env);
     }
 
     pub fn external_dir(&self) -> PathBuf {
@@ -2719,6 +2736,7 @@ impl Rt {
             }
         }
 
+        let env_now = self.client_env();
         let lookup = |src: &str| self.try_repo_mapping_of(src);
         let ext_dir = self.external_dir();
         let mut stale_exts: Vec<ExtensionId> = Vec::new();
@@ -2727,7 +2745,7 @@ impl Rt {
         for (id, inputs, generated) in &ext_entries {
             if crate::lockfile::recorded_inputs_outdated_with_lookup(
                 inputs,
-                &self.opts.client_env,
+                &env_now,
                 &self.opts.workspace_root,
                 &ext_dir,
                 Some(&lookup),
@@ -2746,7 +2764,7 @@ impl Rt {
             if !self.repo_dir(canonical).exists()
                 || crate::lockfile::recorded_inputs_outdated_with_lookup(
                     inputs,
-                    &self.opts.client_env,
+                    &env_now,
                     &self.opts.workspace_root,
                     &ext_dir,
                     Some(&lookup),
