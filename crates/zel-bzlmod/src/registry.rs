@@ -31,7 +31,7 @@ pub struct Registry {
     mirrors: Vec<String>,
     known: Option<FileHashes>,
     mode: KnownHashesMode,
-    registry_json: Mutex<Option<Option<Json>>>,
+    registry_json: Mutex<Option<Result<Option<Json>, String>>>,
     pub timeout_secs: u64,
     /// Repository cache consulted (by lockfile hash) before touching the network, and fed after downloads.
     repo_cache: Option<crate::download::RepositoryCache>,
@@ -802,22 +802,27 @@ impl Registry {
 
     fn bazel_registry_json(&self, hashes: &mut FileHashes) -> Result<Option<Json>, String> {
         // Hold the lock across the fetch so that concurrent lookups (parallel repo-spec prefetch)
-        // share one request, exactly as sequential lookups share the cached result.
+        // share one request, exactly as sequential lookups share the cached result. A failure is
+        // remembered too: it fails the resolution, so later modules must not repeat the request.
         let mut cached = self.registry_json.lock().unwrap();
         if let Some(c) = cached.clone() {
-            return Ok(c);
+            return c;
         }
+        let result = self.fetch_bazel_registry_json(hashes);
+        *cached = Some(result.clone());
+        result
+    }
+
+    fn fetch_bazel_registry_json(&self, hashes: &mut FileHashes) -> Result<Option<Json>, String> {
         let url = join_url(&self.url, &["bazel_registry.json"]);
         let txt = self.grab_text(&url, true, hashes)?;
-        let parsed = match txt {
+        Ok(match txt {
             Some(t) if !t.trim().is_empty() => Some(
                 str::parse::<Json>(&t)
                     .map_err(|e| format!("Unable to parse json at url {url}: {e}"))?,
             ),
             _ => None,
-        };
-        *cached = Some(parsed.clone());
-        Ok(parsed)
+        })
     }
 
     /// Builds the `RepoSpec` for `key` from `source.json`; failures read
