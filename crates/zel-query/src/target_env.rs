@@ -2503,15 +2503,24 @@ impl QueryEnv for TargetEnv<'_> {
     }
 
     fn prefetch(&mut self, nodes: &[Node]) {
-        if nodes.len() < 2 || self.genquery_scope.is_some() {
+        // `--aspect_deps=precise` inspects dependency targets while computing edges, which would
+        // load packages (and report their errors) ahead of the sequential walk.
+        if self.genquery_scope.is_some() || self.opts.aspect_deps.eq_ignore_ascii_case("precise") {
             return;
         }
-        // The packages holding the dependencies of this level are what the walk loads next.
+        // The packages holding the dependencies of this level are what the walk loads next; a
+        // node whose target has not been inspected yet (a pattern-resolved root) is itself about
+        // to be loaded.
         let mut ids = Vec::new();
         for n in nodes {
             let info = match self.cache.borrow().get(&n.label) {
-                Some(Some(i)) => i.clone(),
-                _ => continue,
+                Some(Some(i)) => Some(i.clone()),
+                Some(None) => continue,
+                None => None,
+            };
+            let Some(info) = info else {
+                ids.push(n.label.package_identifier().clone());
+                continue;
             };
             for (l, _) in self.raw_direct_deps(&info) {
                 if !self.cache.borrow().contains_key(&l) {
