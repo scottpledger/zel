@@ -737,7 +737,7 @@ mod tests {
                 for p in &parts[start..] {
                     seq.merge_reference(p);
                 }
-                let mut batch = init.clone();
+                let mut batch = init;
                 batch.merge_many(&parts[start..]);
                 assert_eq!(batch.artifacts, seq.artifacts, "artifacts, start {start}");
                 assert_eq!(batch.symlinks, seq.symlinks);
