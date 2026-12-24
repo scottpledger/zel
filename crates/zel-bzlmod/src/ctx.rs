@@ -3686,6 +3686,7 @@ impl Rt {
         d.timeout_scaling = tuning.timeout_scaling();
         d.retry_max_timeout = tuning.http_connector_retry_max_timeout;
         d.cache_hardlinks = tuning.repository_cache_hardlinks;
+        d.max_parallel_downloads = tuning.http_max_parallel_downloads;
         d.rewriter = self.opts.downloader_rewriter.clone();
         d.credential_helpers = self.opts.credential_helpers.clone();
         d.client_env = self.opts.client_env.clone();

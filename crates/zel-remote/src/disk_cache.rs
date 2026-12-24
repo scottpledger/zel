@@ -248,17 +248,16 @@ impl DiskCache {
         if let Some(p) = tmp.parent() {
             std::fs::create_dir_all(p)?;
         }
-        let r = (|| {
-            write_fn(&tmp)?;
-            if let Some(p) = path.parent() {
-                std::fs::create_dir_all(p)?;
-            }
-            std::fs::rename(&tmp, &path)
-        })();
-        if r.is_err() {
-            let _ = std::fs::remove_file(&tmp);
+        // The guard removes the temp file on every early exit (including a panic in `write_fn`)
+        // and is disarmed once the file has been renamed into place.
+        let guard = zel_util::scratch::ScratchPath::new(&tmp);
+        write_fn(&tmp)?;
+        if let Some(p) = path.parent() {
+            std::fs::create_dir_all(p)?;
         }
-        r
+        std::fs::rename(&tmp, &path)?;
+        guard.persist();
+        Ok(())
     }
 
     pub fn put_blob(&self, d: &Digest, data: &[u8]) -> io::Result<()> {
@@ -671,18 +670,15 @@ pub fn write_atomic_output(dest: &Path, data: &[u8], executable: bool) -> io::Re
     }
     let file_name = dest.file_name().and_then(|n| n.to_str()).unwrap_or("out");
     let tmp = dest.with_file_name(format!(".{file_name}.zel-tmp-{}", zel_util::uuid_v4()));
-    let res = (|| {
-        let mut f = File::create(&tmp)?;
-        f.write_all(data)?;
-        drop(f);
-        set_executable(&tmp, executable);
-        let _ = crate::merkle::remove_existing_entry(dest);
-        std::fs::rename(&tmp, dest)
-    })();
-    if res.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    res
+    let guard = zel_util::scratch::ScratchPath::new(&tmp);
+    let mut f = File::create(&tmp)?;
+    f.write_all(data)?;
+    drop(f);
+    set_executable(&tmp, executable);
+    let _ = crate::merkle::remove_existing_entry(dest);
+    std::fs::rename(&tmp, dest)?;
+    guard.persist();
+    Ok(())
 }
 
 #[cfg(windows)]

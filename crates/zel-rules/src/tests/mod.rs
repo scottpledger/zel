@@ -1544,6 +1544,64 @@ use_tc = rule(implementation = _use, toolchains = ["//tc:t"])
 }
 
 #[test]
+fn toolchain_resolution_is_memoized_across_targets() {
+    let ws = Ws::new(&[
+        (
+            "tc/BUILD",
+            r#"
+load(":defs.bzl", "my_toolchain")
+toolchain_type(name = "t")
+my_toolchain(name = "impl", tool = "mytool")
+toolchain(name = "tc", toolchain_type = ":t", toolchain = ":impl")
+"#,
+        ),
+        (
+            "tc/defs.bzl",
+            r#"
+def _tc(ctx):
+    return [platform_common.ToolchainInfo(tool = ctx.attr.tool)]
+my_toolchain = rule(implementation = _tc, attrs = {"tool": attr.string()})
+
+def _use(ctx):
+    out = ctx.actions.declare_file(ctx.label.name + ".txt")
+    ctx.actions.write(out, ctx.toolchains["//tc:t"].tool)
+    return [DefaultInfo(files = depset([out]))]
+use_tc = rule(implementation = _use, toolchains = ["//tc:t"])
+"#,
+        ),
+        (
+            "BUILD",
+            r#"
+load("//tc:defs.bzl", "use_tc")
+use_tc(name = "a")
+use_tc(name = "b")
+use_tc(name = "c")
+"#,
+        ),
+    ]);
+    let mut acfg = AnalysisConfig::new();
+    acfg.registered_toolchains = vec![Label::parse_canonical("//tc:tc").unwrap()];
+    let (r, cfg) = ws.resolver_with(BuildConfigurationKey::target("k8", "fastbuild"), acfg);
+    for name in ["a", "b", "c"] {
+        let ct = r
+            .analyze(
+                &Label::parse_canonical(&format!("//:{name}")).unwrap(),
+                &cfg,
+            )
+            .unwrap();
+        let ActionKind::FileWrite { content, .. } = &ct.typed_actions[0].kind else {
+            panic!()
+        };
+        assert_eq!(content.render(), b"mytool");
+    }
+    // Targets with the same (types, exec constraints, configuration) key share one resolution:
+    // three targets cannot miss three times.
+    let (hits, misses) = r.config.toolchain_resolution_memo_stats();
+    assert!(hits >= 2, "hits={hits} misses={misses}");
+    assert!(misses < 3, "hits={hits} misses={misses}");
+}
+
+#[test]
 fn toolchain_resolution_reports_type_message_and_broken_target_settings() {
     let ws = Ws::new(&[
         (
@@ -1793,6 +1851,24 @@ fn input_files_and_environment_groups_use_null_configuration() {
     let group = ws.analyze("//:envs").unwrap();
     assert!(group.configuration.core_only);
     assert_eq!(group.configuration.mnemonic(), "fastbuild-noconfig");
+}
+
+#[test]
+fn input_files_are_analyzed_once_across_configurations() {
+    let ws = Ws::new(&[
+        ("BUILD", "filegroup(name = 'fg', srcs = ['source.txt'])\n"),
+        ("source.txt", "source"),
+    ]);
+    let r = ws.resolver();
+    let label = Label::parse_canonical("//:source.txt").unwrap();
+    let target = BuildConfigurationKey::target("k8", "fastbuild");
+    let opt = BuildConfigurationKey::target("k8", "opt");
+    let exec = target.to_exec();
+    let a = r.analyze(&label, &target).unwrap();
+    let b = r.analyze(&label, &opt).unwrap();
+    let c = r.analyze(&label, &exec).unwrap();
+    assert!(Arc::ptr_eq(&a, &b) && Arc::ptr_eq(&a, &c));
+    assert_eq!(r.analyzed_count(), 1);
 }
 
 #[test]

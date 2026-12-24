@@ -17,6 +17,7 @@
 //! (`CommonPrerequisiteValidator`).
 
 use crate::analyze_target_with;
+use crate::per_thread::PerThread;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 use std::sync::{Arc, Mutex, Weak};
@@ -39,6 +40,11 @@ struct ExpansionCache {
     all_toolchains: Option<(Vec<Label>, Vec<String>, Vec<Label>)>,
     all_exec_platforms: Option<(Vec<Label>, Vec<String>, Vec<Label>)>,
     resolved_toolchain_types: HashMap<Label, Label>,
+    /// `ToolchainContextKey` -> resolution result (`ToolchainResolutionFunction` memo).
+    toolchain_resolutions:
+        HashMap<String, HashMap<BuildConfigurationKey, crate::toolchain::ResolvedToolchains>>,
+    toolchain_resolution_hits: u64,
+    toolchain_resolution_misses: u64,
 }
 
 /// Analysis-wide configuration (registered toolchains, platforms, ...).
@@ -179,8 +185,55 @@ impl AnalysisConfig {
             .insert(raw, resolved);
     }
 
+    /// Looks up a memoized toolchain resolution (counts a hit or a miss).
+    pub(crate) fn cached_toolchain_resolution(
+        &self,
+        key: &str,
+        cfg: &BuildConfigurationKey,
+    ) -> Option<crate::toolchain::ResolvedToolchains> {
+        let mut cache = self.expansion_cache.lock().unwrap();
+        let found = cache
+            .toolchain_resolutions
+            .get(key)
+            .and_then(|m| m.get(cfg))
+            .cloned();
+        if found.is_some() {
+            cache.toolchain_resolution_hits += 1;
+        } else {
+            cache.toolchain_resolution_misses += 1;
+        }
+        found
+    }
+
+    pub(crate) fn cache_toolchain_resolution(
+        &self,
+        key: String,
+        cfg: &BuildConfigurationKey,
+        resolved: crate::toolchain::ResolvedToolchains,
+    ) {
+        self.expansion_cache
+            .lock()
+            .unwrap()
+            .toolchain_resolutions
+            .entry(key)
+            .or_default()
+            .insert(cfg.clone(), resolved);
+    }
+
+    /// `(hits, misses)` of the toolchain resolution memo since the last command started.
+    pub fn toolchain_resolution_memo_stats(&self) -> (u64, u64) {
+        let cache = self.expansion_cache.lock().unwrap();
+        (
+            cache.toolchain_resolution_hits,
+            cache.toolchain_resolution_misses,
+        )
+    }
+
     pub(crate) fn clear_caches(&self) {
         let mut cache = self.expansion_cache.lock().unwrap();
+        cache.toolchain_resolutions.clear();
+        cache.toolchain_resolution_hits = 0;
+        cache.toolchain_resolution_misses = 0;
         cache.toolchain_patterns.clear();
         cache.all_toolchains = None;
         cache.all_exec_platforms = None;
@@ -476,9 +529,11 @@ pub struct TargetResolver {
     project_directories: Mutex<HashMap<Label, Option<Vec<String>>>>,
     package_pieces: Mutex<HashMap<(PackageIdentifier, String), Arc<Package>>>,
     cache: Mutex<HashMap<(String, String), Arc<ConfiguredTarget>>>,
-    stack: Mutex<Vec<(String, String)>>,
+    stack: PerThread<(String, String)>,
     /// The configurations of `stack` (for the full checksums printed in cycle reports).
-    stack_cfg: Mutex<Vec<BuildConfigurationKey>>,
+    stack_cfg: PerThread<BuildConfigurationKey>,
+    /// Memo of Starlark transition results (`StarlarkTransitionCache`).
+    transition_cache: zel_analysis::transition::TransitionCache,
     pkg_sets:
         Mutex<HashMap<(String, String), zel_analysis::nested_set::NSet<zel_analysis::PkgMeta>>>,
     /// `CyclesReporter`: cycles (as sorted `label (config)` sets) already printed in full.
@@ -490,7 +545,7 @@ pub struct TargetResolver {
     /// Memoized aspect applications (see `DepResolver::aspect_cache_get`).
     aspects: Mutex<HashMap<String, Arc<ConfiguredTarget>>>,
     exec_aspects: Mutex<(Vec<zel_starlark::Value>, BTreeMap<String, String>)>,
-    active_exec_aspects: Mutex<Vec<(String, String)>>,
+    active_exec_aspects: PerThread<(String, String)>,
     /// Set once top-level CLI `--aspects` have been applied via `analyze_with_aspects`.
     /// Resolvers with CLI aspects must not be reused by subsequent commands without those aspects.
     has_cli_aspects: std::sync::atomic::AtomicBool,
@@ -498,7 +553,7 @@ pub struct TargetResolver {
     /// dependencies pulled in by aspects are recorded in `all_deps` under the aspected target
     /// without mutating `stack` or `edges`.
     #[allow(clippy::type_complexity)]
-    aspect_owners: Mutex<Vec<((String, String), usize)>>,
+    aspect_owners: PerThread<((String, String), usize)>,
     /// Direct dependency edges of configured targets as seen by `check_dependency` (consumer
     /// key -> deps in attribute order); used by `cquery`.
     #[allow(clippy::type_complexity)]
@@ -940,17 +995,18 @@ impl TargetResolver {
             project_directories: Mutex::new(HashMap::new()),
             package_pieces: Mutex::new(HashMap::new()),
             cache: Mutex::new(HashMap::new()),
-            stack: Mutex::new(Vec::new()),
-            stack_cfg: Mutex::new(Vec::new()),
+            stack: PerThread::default(),
+            stack_cfg: PerThread::default(),
+            transition_cache: zel_analysis::transition::TransitionCache::default(),
             pkg_sets: Mutex::new(HashMap::new()),
             reported_cycles: Mutex::new(Default::default()),
             defer_cycle_dedup: std::sync::atomic::AtomicBool::new(false),
             order: Mutex::new(Vec::new()),
             aspects: Mutex::new(HashMap::new()),
             exec_aspects: Mutex::new((Vec::new(), BTreeMap::new())),
-            active_exec_aspects: Mutex::new(Vec::new()),
+            active_exec_aspects: PerThread::default(),
             has_cli_aspects: std::sync::atomic::AtomicBool::new(false),
-            aspect_owners: Mutex::new(Vec::new()),
+            aspect_owners: PerThread::default(),
             edges: Mutex::new(HashMap::new()),
             constraint_edges: Mutex::new(HashMap::new()),
             prerequisite_edges: Mutex::new(HashMap::new()),
@@ -1494,10 +1550,15 @@ impl TargetResolver {
         label: &Label,
         cfg: &BuildConfigurationKey,
     ) -> Result<Arc<ConfiguredTarget>, String> {
-        let loaded_target = self
-            .package(label.package_identifier())
-            .ok()
-            .and_then(|p| p.targets.get(label.name()).cloned());
+        // Everything up to the cache lookup runs on every call, including cache hits; its count
+        // is the number of dependency lookups and its self time is the cost of the hit path.
+        let mut prologue = Some(zel_util::phase_timing::span("analyze_lookup"));
+        // The target is only inspected here, so borrow it from the package instead of cloning
+        // the `RuleInstance` on every call (this runs for cache hits too).
+        let loaded_package = self.package(label.package_identifier()).ok();
+        let loaded_target = loaded_package
+            .as_ref()
+            .and_then(|p| p.targets.get(label.name()));
         let is_noconfig = loaded_target.as_ref().is_some_and(|t| match t {
             Target::Rule(r) => {
                 if matches!(
@@ -1519,9 +1580,15 @@ impl TargetResolver {
                         _ => false,
                     })
             }
-            Target::PackageGroup { .. } => true,
+            // `Target.isConfigurable()` is false for `InputFile`, `PackageGroup` and
+            // `EnvironmentGroup`: Bazel analyzes them once with the null configuration
+            // (`TargetAndConfigurationProducer.determineConfiguration`), not once per
+            // configuration a dependent happens to use.
+            Target::PackageGroup { .. }
+            | Target::InputFile { .. }
+            | Target::EnvironmentGroup { .. } => true,
             _ => false,
-        });
+        }) || (loaded_package.is_some() && loaded_target.is_none());
         let mut adj_cfg;
         let mapped_cfg;
         let cfg = if is_noconfig {
@@ -1704,6 +1771,7 @@ impl TargetResolver {
             st.push(k.clone());
             self.stack_cfg.lock().unwrap().push(cfg.clone());
         }
+        prologue.take();
         let r = {
             let _t = zel_util::phase_timing::span("analyze_target");
             self.analyze_uncached(label, cfg)
@@ -1804,10 +1872,10 @@ impl TargetResolver {
     /// Resets per-command transient bookkeeping while preserving cached configured targets,
     /// loaded packages, dependency edges, and toolchain/platform expansion caches.
     pub fn prepare_for_reuse(&self) {
-        self.stack.lock().unwrap().clear();
-        self.stack_cfg.lock().unwrap().clear();
+        self.stack.clear_all();
+        self.stack_cfg.clear_all();
         self.package_pieces.lock().unwrap().clear();
-        self.aspect_owners.lock().unwrap().clear();
+        self.aspect_owners.clear_all();
         self.reported_cycles.lock().unwrap().clear();
         self.warnings.lock().unwrap().clear();
         self.defer_cycle_dedup
@@ -2153,6 +2221,7 @@ impl TargetResolver {
             }));
         }
         self.config.clear_caches();
+        self.transition_cache.clear();
         if !self.config.matches_for_reuse(&config) {
             self.retain_exec_only();
             if config.sibling_repository_layout != self.config.sibling_repository_layout {
@@ -2259,12 +2328,20 @@ impl TargetResolver {
                 label.canonical_form(), macro_name
             ));
         }
-        let mut ct = analyze_target_with(
-            &target,
-            cfg,
-            self.me() as Arc<dyn DepResolver>,
-            &self.config,
-        )?;
+        let mut ct = {
+            let _t = zel_util::phase_timing::span(match &target {
+                Target::Rule(_) => "analyze_with:rule",
+                Target::InputFile { .. } => "analyze_with:input_file",
+                Target::OutputFile { .. } => "analyze_with:output_file",
+                _ => "analyze_with:other",
+            });
+            analyze_target_with(
+                &target,
+                cfg,
+                self.me() as Arc<dyn DepResolver>,
+                &self.config,
+            )?
+        };
         match &target {
             Target::Rule(_) => self.attach_transitive_visibility(label, cfg, &pkg, &mut ct)?,
             // A generated file carries its generating rule's requirement.
@@ -2999,6 +3076,10 @@ impl DepResolver for TargetResolver {
 
     fn package_loader(&self) -> Option<Arc<PackageLoader>> {
         Some(self.loader.clone())
+    }
+
+    fn transition_cache(&self) -> Option<&zel_analysis::transition::TransitionCache> {
+        Some(&self.transition_cache)
     }
 
     fn constraint_dependency_targets(
