@@ -114,7 +114,7 @@ pub fn delete_trees_below_not_prefixed(dir: &Path, prefix: &str) -> io::Result<(
         if zel_vfs::is_junction_or_symlink(&p) {
             zel_vfs::remove_junction_or_symlink(&p)?;
         } else if md.is_dir() {
-            std::fs::remove_dir_all(&p)?;
+            zel_sandbox::delete_tree(&p)?;
         } else {
             std::fs::remove_file(&p)?;
         }

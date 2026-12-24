@@ -1641,7 +1641,14 @@ fn delete_path_recursive(fs: &dyn FileSystem, path: &PathFragment) {
             }
         }
     }
-    let _ = fs.delete(path);
+    if fs.delete(path).is_err() {
+        // Bazel output directories are read-only (`0555`), so unlinking an entry fails until
+        // the parent is writable again (`Path.deleteTree`'s `chmod` fallback).
+        if let Some(parent) = path.parent_directory() {
+            let _ = fs.chmod(&parent, 0o700);
+        }
+        let _ = fs.delete(path);
+    }
 }
 
 /// Resolves all symbolic links along `path`, returning `io::ErrorKind::InvalidData` (`ELOOP`) if
