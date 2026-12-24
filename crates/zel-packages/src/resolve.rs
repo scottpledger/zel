@@ -780,7 +780,6 @@ impl PatternResolver {
             } else {
                 std::slice::from_ref(&root)
             };
-        let is_root = dir.package_fragment().is_empty();
         let mut found = Vec::new();
         for root in roots {
             let start = root.get_relative(dir.package_fragment());
@@ -793,7 +792,6 @@ impl PatternResolver {
                 self.walk_dirs(
                     dir,
                     root,
-                    is_root && dir.repository().is_main(),
                     excluded_subdirs,
                     &mut Vec::new(),
                     &mut found,
@@ -811,7 +809,6 @@ impl PatternResolver {
                     self.walk_dirs(
                         dir,
                         root,
-                        is_root && dir.repository().is_main(),
                         &[],
                         &mut Vec::new(),
                         &mut unexcluded,
@@ -853,12 +850,59 @@ impl PatternResolver {
         None
     }
 
+    /// `ProcessPackageDirectory.isConvenienceSymlink`: a symlink whose target is inside the
+    /// execroot, or whose name has a convenience suffix (`-bin`, `-genfiles`, `-out`,
+    /// `-testlogs`, `-<execroot dir name>`) and whose target is the matching directory below a
+    /// `.../execroot` containing `DO_NOT_BUILD_HERE`. Recognized from the symlink itself (not
+    /// its name prefix), so `--symlink_prefix` changes and user-made symlinks behave like Bazel.
+    fn is_convenience_symlink(
+        lookup: &crate::lookup::PackageLookupConfig,
+        abs: &PathFragment,
+    ) -> bool {
+        let Some(execroot) = lookup.execroot.as_ref() else {
+            return false;
+        };
+        if !lookup.fs.stat(abs, false).is_ok_and(|s| s.is_symlink) {
+            return false;
+        }
+        let Ok(target) = lookup.fs.read_symbolic_link(abs) else {
+            return false;
+        };
+        let target_str = target.path_string();
+        let Some(execroot_base) = execroot.parent_directory() else {
+            return false;
+        };
+        if starts_with_dir(target_str, execroot_base.path_string()) {
+            return true;
+        }
+        let name = abs.base_name();
+        let in_execroot = |depth: usize| -> bool {
+            let segs: Vec<&str> = target_str.split('/').filter(|s| !s.is_empty()).collect();
+            if segs.len() <= depth {
+                return false;
+            }
+            let cand = &segs[..segs.len() - depth];
+            if cand.last() != Some(&"execroot") {
+                return false;
+            }
+            let mut marker = String::from(if target_str.starts_with('/') { "/" } else { "" });
+            marker.push_str(&cand.join("/"));
+            marker.push_str("/DO_NOT_BUILD_HERE");
+            lookup.fs.stat(&PathFragment::create(&marker), true).is_ok()
+        };
+        let work = execroot.base_name();
+        (name.ends_with("-bin") && in_execroot(4))
+            || (name.ends_with("-genfiles") && in_execroot(4))
+            || (name.ends_with("-out") && in_execroot(2))
+            || (name.ends_with("-testlogs") && in_execroot(4))
+            || (name.ends_with(&format!("-{work}")) && in_execroot(1))
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn walk_dirs(
         &self,
         id: &PackageIdentifier,
         root: &PathFragment,
-        skip_convenience: bool,
         excluded_subdirs: &[PathFragment],
         ancestors: &mut Vec<PathFragment>,
         out: &mut Vec<PackageIdentifier>,
@@ -872,6 +916,12 @@ impl PatternResolver {
         }
         let lookup = &self.loader.config().lookup;
         let abs = root.get_relative(id.package_fragment());
+        if id.repository().is_main()
+            && !id.package_fragment().is_empty()
+            && Self::is_convenience_symlink(lookup, &abs)
+        {
+            return;
+        }
         let Some(real_dir) = Self::resolve_real_dir(lookup.fs.as_ref(), &abs) else {
             return;
         };
@@ -896,15 +946,8 @@ impl PatternResolver {
                 == "DONT_FOLLOW_SYMLINKS_WHEN_TRAVERSING_THIS_DIRECTORY_VIA_A_RECURSIVE_TARGET_PATTERN"
         });
         for e in names {
-            if skip_convenience
-                && e.name.starts_with("bazel-")
-                && e.dirent_type == DirentType::Symlink
-            {
-                continue;
-            }
-            if skip_convenience
-                && e.name == "external"
-                && !self.loader.config().sibling_repository_layout
+            // `ProcessPackageDirectory.getSubdirDeps`: `//external` never hosts subpackages.
+            if id.package_fragment().is_empty() && id.repository().is_main() && e.name == "external"
             {
                 continue;
             }
@@ -913,14 +956,6 @@ impl PatternResolver {
             }
             let child_abs = abs.get_relative_str(&e.name);
             let child_rel = id.package_fragment().get_relative_str(&e.name);
-            if e.dirent_type == DirentType::Symlink {
-                if let Ok(raw_target) = lookup.fs.read_symbolic_link(&child_abs) {
-                    let ts = raw_target.path_string();
-                    if ts.contains("/execroot/") || ts.ends_with("/execroot") {
-                        continue;
-                    }
-                }
-            }
             let Ok(cst) = lookup.fs.stat(&child_abs, true) else {
                 if e.dirent_type == DirentType::Symlink
                     && Self::resolve_real_dir(lookup.fs.as_ref(), &child_abs).is_none()
@@ -967,15 +1002,7 @@ impl PatternResolver {
             let Ok(child) = PackageIdentifier::create(id.repository().clone(), child_rel) else {
                 continue; // directory name is not a valid package component
             };
-            self.walk_dirs(
-                &child,
-                root,
-                false,
-                excluded_subdirs,
-                ancestors,
-                out,
-                events,
-            );
+            self.walk_dirs(&child, root, excluded_subdirs, ancestors, out, events);
         }
         ancestors.pop();
     }
@@ -1358,4 +1385,10 @@ mod path_prefix_error_tests {
         );
         assert_eq!(path_fragment("").unwrap().path_string(), "");
     }
+}
+
+/// Whether `path` is `dir` or below it, on whole path segments.
+fn starts_with_dir(path: &str, dir: &str) -> bool {
+    let dir = dir.trim_end_matches('/');
+    path == dir || path.strip_prefix(dir).is_some_and(|r| r.starts_with('/'))
 }

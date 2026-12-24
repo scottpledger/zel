@@ -218,6 +218,7 @@ impl ServerRuntime {
             .and_then(|d| d.raw_values.last())
             .map(String::as_str);
         cfg.lookup.package_roots = package_path_roots(package_path, &self.dirs.workspace_dir);
+        cfg.lookup.execroot = Some(self.dirs.execroot());
         cfg.lazy_macro_expansion_packages =
             opt_list(parsed, "experimental_lazy_macro_expansion_packages");
         let mut deleted = BTreeSet::new();

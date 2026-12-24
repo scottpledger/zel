@@ -416,6 +416,10 @@ pub struct PackageLookupConfig {
     pub deleted_packages: BTreeSet<PackageIdentifier>,
     /// Ordered roots of main-repository packages; empty uses the repository root.
     pub package_roots: Vec<PathFragment>,
+    /// The main repository's execroot (`<output_base>/execroot/<workspace>`), used to recognize
+    /// convenience symlinks (`ProcessPackageDirectory.isConvenienceSymlink`). `None` disables
+    /// the recognition.
+    pub execroot: Option<PathFragment>,
 }
 
 impl PackageLookupConfig {
@@ -745,6 +749,7 @@ mod tests {
             }),
             deleted_packages: BTreeSet::new(),
             package_roots: Vec::new(),
+            execroot: None,
         };
 
         let bad_pkg = PackageIdentifier::create(
@@ -833,6 +838,7 @@ mod tests {
             resolver: Arc::new(TwoRepoResolver),
             deleted_packages: BTreeSet::new(),
             package_roots: Vec::new(),
+            execroot: None,
         };
         let repo = RepositoryName::create_unvalidated("ext+");
         let label = Label::parse_canonical("@@ext+//a:sub/f.txt").unwrap();

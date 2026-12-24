@@ -131,6 +131,7 @@ impl LoaderConfig {
                 resolver,
                 deleted_packages: BTreeSet::new(),
                 package_roots: Vec::new(),
+                execroot: None,
             },
             package_cache: None,
             semantics,
