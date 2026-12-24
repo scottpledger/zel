@@ -25,6 +25,7 @@
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -115,7 +116,7 @@ pub fn take() -> BTreeMap<&'static str, SpanStats> {
 /// Renders `stats` as a table sorted by self time. `wall` is the wall time of the traced region.
 pub fn render(stats: &BTreeMap<&'static str, SpanStats>, wall: Duration) -> String {
     let mut rows: Vec<_> = stats.iter().collect();
-    rows.sort_by(|a, b| b.1.own.cmp(&a.1.own));
+    rows.sort_by_key(|a| std::cmp::Reverse(a.1.own));
     let total_own: Duration = rows.iter().map(|(_, s)| s.own).sum();
     let mut out = format!(
         "ZEL_ANALYSIS_TIMING wall {:.3}s, summed self time {:.3}s (parallelism {:.2})\n",
@@ -127,18 +128,20 @@ pub fn render(stats: &BTreeMap<&'static str, SpanStats>, wall: Duration) -> Stri
             total_own.as_secs_f64() / wall.as_secs_f64()
         },
     );
-    out.push_str(&format!(
-        "{:<28} {:>9} {:>10} {:>10}\n",
+    let _ = writeln!(
+        out,
+        "{:<28} {:>9} {:>10} {:>10}",
         "span", "count", "self(s)", "incl(s)"
-    ));
+    );
     for (name, s) in rows {
-        out.push_str(&format!(
-            "{:<28} {:>9} {:>10.3} {:>10.3}\n",
+        let _ = writeln!(
+            out,
+            "{:<28} {:>9} {:>10.3} {:>10.3}",
             name,
             s.count,
             s.own.as_secs_f64(),
             s.inclusive.as_secs_f64()
-        ));
+        );
     }
     out
 }
