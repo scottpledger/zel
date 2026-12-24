@@ -546,9 +546,7 @@ pub fn compute_dirtree_digest(root: &std::path::Path) -> String {
                         }
                     },
                     Ok(_) => {
-                        let h = std::fs::read(&path)
-                            .map(|b| crate::hash::sha256_hex(&b))
-                            .unwrap_or_default();
+                        let h = crate::stat_digest::sha256_file(&path).unwrap_or_default();
                         fp.add_string(&format!("SYM_FILE:{rel}:{h}"));
                     }
                     Err(_) => {
@@ -572,9 +570,7 @@ pub fn compute_dirtree_digest(root: &std::path::Path) -> String {
                     }
                 }
             } else {
-                let h = std::fs::read(&path)
-                    .map(|b| crate::hash::sha256_hex(&b))
-                    .unwrap_or_default();
+                let h = crate::stat_digest::sha256_file(&path).unwrap_or_default();
                 fp.add_string(&format!("FILE:{rel}:{h}"));
             }
         }
@@ -703,8 +699,8 @@ pub fn recorded_inputs_outdated_with_lookup(
             };
             let cur = match std::fs::metadata(&path) {
                 Ok(meta) if meta.is_dir() => "DIR".to_string(),
-                Ok(_) => match std::fs::read(&path) {
-                    Ok(b) => crate::hash::sha256_hex(&b),
+                Ok(_) => match crate::stat_digest::sha256_file(&path) {
+                    Ok(h) => h,
                     Err(e) => return Some(format!("failed to stat {p}: {e}")),
                 },
                 Err(e)
