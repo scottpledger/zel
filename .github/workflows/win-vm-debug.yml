@@ -32,4 +32,75 @@ jobs:
           Try-Run 'only SystemRoot' @{ SystemRoot = 'C:\Windows' }
           Try-Run 'only PATH=system32' @{ PATH = 'C:\Windows\system32' }
           Try-Run 'PATH + SystemRoot' @{ PATH = 'C:\Windows\system32;C:\Windows'; SystemRoot = 'C:\Windows' }
+          $full=@{}; [System.Environment]::GetEnvironmentVariables().GetEnumerator() | % { $full[# TEMPORARY debug workflow for the Windows VM image (deleted with its branch).
+name: win-vm-debug
+on:
+  pull_request:
+    paths:
+      - .github/workflows/win-vm-debug.yml
+jobs:
+  debug:
+    runs-on: [self-hosted, Windows, zel-windows-vm]
+    timeout-minutes: 20
+    steps:
+      - name: get_env.bat-like call with progressively emptier environments
+        shell: pwsh
+        run: |
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products '*' -property installationPath
+          $bat = Join-Path $vs 'VC\Auxiliary\Build\vcvarsall.bat'
+          $wd = Join-Path $env:RUNNER_TEMP 'envtest'; New-Item -ItemType Directory $wd -Force | Out-Null
+          Set-Content "$wd\get_env.bat" "@echo off`r`ncall `"$bat`" x64 >NUL`r`necho PATH=%PATH%`r`n" -Encoding ascii
+          function Try-Run($label, $envs) {
+            $psi = [System.Diagnostics.ProcessStartInfo]::new((Join-Path $wd 'get_env.bat'))
+            $psi.UseShellExecute = $false; $psi.WorkingDirectory = $wd
+            $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true; $psi.RedirectStandardInput = $true
+            $psi.Environment.Clear()
+            foreach ($k in $envs.Keys) { $psi.Environment[$k] = $envs[$k] }
+            $sw = [Diagnostics.Stopwatch]::StartNew()
+            $p = [System.Diagnostics.Process]::Start($psi)
+            $p.StandardInput.Close()
+            $out = $p.StandardOutput.ReadToEndAsync(); $err = $p.StandardError.ReadToEndAsync()
+            if (-not $p.WaitForExit(60000)) { $kids = Get-CimInstance Win32_Process | ? { $_.ParentProcessId -eq $p.Id } | % Name; $p.Kill($true); "$label : TIMED OUT 60s (children: $kids)" } else { "$label : exit $($p.ExitCode) in $([int]$sw.Elapsed.TotalSeconds)s out=[$(($out.Result.Trim()) -replace '(?s)(.{0,80}).*','$1')] err=[$($err.Result.Trim())]" }
+          }
+          Try-Run 'completely empty env' @{}
+          Try-Run 'only SystemRoot' @{ SystemRoot = 'C:\Windows' }
+          Try-Run 'only PATH=system32' @{ PATH = 'C:\Windows\system32' }
+          Try-Run 'PATH + SystemRoot' @{ PATH = 'C:\Windows\system32;C:\Windows'; SystemRoot = 'C:\Windows' }
           Try-Run 'full env (control)' ([System.Environment]::GetEnvironmentVariables().GetEnumerator() | % { @{} } | Out-Null; $h=@{}; [System.Environment]::GetEnvironmentVariables().GetEnumerator() | % { $h[$_.Key] = $_.Value }; $h)
+.Key] = # TEMPORARY debug workflow for the Windows VM image (deleted with its branch).
+name: win-vm-debug
+on:
+  pull_request:
+    paths:
+      - .github/workflows/win-vm-debug.yml
+jobs:
+  debug:
+    runs-on: [self-hosted, Windows, zel-windows-vm]
+    timeout-minutes: 20
+    steps:
+      - name: get_env.bat-like call with progressively emptier environments
+        shell: pwsh
+        run: |
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products '*' -property installationPath
+          $bat = Join-Path $vs 'VC\Auxiliary\Build\vcvarsall.bat'
+          $wd = Join-Path $env:RUNNER_TEMP 'envtest'; New-Item -ItemType Directory $wd -Force | Out-Null
+          Set-Content "$wd\get_env.bat" "@echo off`r`ncall `"$bat`" x64 >NUL`r`necho PATH=%PATH%`r`n" -Encoding ascii
+          function Try-Run($label, $envs) {
+            $psi = [System.Diagnostics.ProcessStartInfo]::new((Join-Path $wd 'get_env.bat'))
+            $psi.UseShellExecute = $false; $psi.WorkingDirectory = $wd
+            $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true; $psi.RedirectStandardInput = $true
+            $psi.Environment.Clear()
+            foreach ($k in $envs.Keys) { $psi.Environment[$k] = $envs[$k] }
+            $sw = [Diagnostics.Stopwatch]::StartNew()
+            $p = [System.Diagnostics.Process]::Start($psi)
+            $p.StandardInput.Close()
+            $out = $p.StandardOutput.ReadToEndAsync(); $err = $p.StandardError.ReadToEndAsync()
+            if (-not $p.WaitForExit(60000)) { $kids = Get-CimInstance Win32_Process | ? { $_.ParentProcessId -eq $p.Id } | % Name; $p.Kill($true); "$label : TIMED OUT 60s (children: $kids)" } else { "$label : exit $($p.ExitCode) in $([int]$sw.Elapsed.TotalSeconds)s out=[$(($out.Result.Trim()) -replace '(?s)(.{0,80}).*','$1')] err=[$($err.Result.Trim())]" }
+          }
+          Try-Run 'completely empty env' @{}
+          Try-Run 'only SystemRoot' @{ SystemRoot = 'C:\Windows' }
+          Try-Run 'only PATH=system32' @{ PATH = 'C:\Windows\system32' }
+          Try-Run 'PATH + SystemRoot' @{ PATH = 'C:\Windows\system32;C:\Windows'; SystemRoot = 'C:\Windows' }
+          Try-Run 'full env (control)' ([System.Environment]::GetEnvironmentVariables().GetEnumerator() | % { @{} } | Out-Null; $h=@{}; [System.Environment]::GetEnvironmentVariables().GetEnumerator() | % { $h[$_.Key] = $_.Value }; $h)
+.Value }
+          Try-Run 'full env (control)' $full
