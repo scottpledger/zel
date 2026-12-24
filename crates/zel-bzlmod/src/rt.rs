@@ -393,6 +393,20 @@ pub(crate) enum EvalPhase {
 }
 
 thread_local! {
+    /// `.bzl` files this thread is loading, outermost first (cycle detection). Per thread, so
+    /// two threads loading the same file are not mistaken for a load cycle.
+    pub(crate) static BZL_LOADING: std::cell::RefCell<Vec<String>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    /// Module extensions this thread is evaluating, outermost first.
+    pub(crate) static EXT_EVALUATING: std::cell::RefCell<Vec<ExtensionId>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    /// Collectors for repos created by calling repository rules inside an extension this thread
+    /// is evaluating; the innermost one receives the calls.
+    pub(crate) static REPO_COLLECTORS: std::cell::RefCell<Vec<RepoCollector>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+thread_local! {
     static EVAL_PHASE_STACK: std::cell::RefCell<Vec<EvalPhase>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }
@@ -427,14 +441,18 @@ pub(crate) struct TagMeta {
 
 #[derive(Default)]
 pub(crate) struct RtState {
+    /// Repository mappings by owner (canonical name), see [`Rt::repo_mapping_for_owner`].
+    /// Cleared whenever `ext_results` changes.
+    pub mapping_cache: HashMap<String, zel_cmdline::RepositoryMapping>,
+    /// Bumped whenever `mapping_cache` is cleared, so a mapping computed before the clear is
+    /// never inserted after it.
+    pub mapping_epoch: u64,
     pub rule_defs: Vec<RuleDef>,
     pub ext_defs: Vec<ExtensionDef>,
     pub ext_metadatas: Vec<ExtensionMetadata>,
     pub tag_class_defs: Vec<Vec<(String, AttrDef)>>,
     pub bzl_cache: HashMap<String, BTreeMap<String, Value>>,
-    pub loading: Vec<String>,
     pub ext_results: HashMap<ExtensionId, ExtensionResult>,
-    pub evaluating_exts: Vec<ExtensionId>,
     pub fetched: HashSet<String>,
     /// Recorded marker input lines (lines after line 0 of `@<canonical>.marker`) for each repo
     /// currently cached in `fetched`.
@@ -447,8 +465,6 @@ pub(crate) struct RtState {
     /// Threads currently blocked on another thread's in-flight fetch, and the repo they wait for.
     /// Used to detect circular dependencies that span threads.
     pub fetch_waiting: HashMap<std::thread::ThreadId, String>,
-    /// Active collectors for repos created by calling repository rules inside an extension.
-    pub collectors: Vec<RepoCollector>,
     pub ctxs: Vec<Option<crate::ctx::CtxData>>,
     pub exec_results: Vec<(i32, Vec<u8>, Vec<u8>)>,
     /// `repository_ctx.load_wasm` modules (`wasm_module`): parsed once, then reused by every
@@ -764,7 +780,7 @@ impl Rt {
         let (id, exported) = self.owning_extension_for_canonical(canonical)?;
         let exists = {
             let st = self.state.lock().unwrap();
-            st.evaluating_exts.contains(&id)
+            is_evaluating_ext(&id)
                 || st
                     .ext_results
                     .get(&id)
@@ -826,6 +842,56 @@ impl Rt {
 
     /// The repo mapping in `ImmutableMap` insertion order (module repos: extension imports, own
     /// names, then deps; extension-generated repos: the host repo's mapping plus siblings).
+    /// The repository mapping of `owner` (a canonical repo name, `""` for the main repository),
+    /// memoized: analysis asks for the same owner's mapping once per dependency edge, and
+    /// rebuilding it walks the whole module graph each time. Mappings that depend on a module
+    /// extension still being evaluated are not remembered, and the memo is dropped whenever an
+    /// extension result changes.
+    pub fn repo_mapping_for_owner(
+        &self,
+        owner: &zel_cmdline::RepositoryName,
+    ) -> zel_cmdline::RepositoryMapping {
+        let canonical = owner.name();
+        let epoch = {
+            let st = self.state.lock().unwrap();
+            if let Some(m) = st.mapping_cache.get(canonical) {
+                return m.clone();
+            }
+            st.mapping_epoch
+        };
+        let entries: Vec<(String, zel_cmdline::RepositoryName)> = self
+            .repo_mapping_ordered_of(canonical)
+            .into_iter()
+            .map(|(a, c)| (a, zel_cmdline::RepositoryName::create_unvalidated(c)))
+            .collect();
+        let mapping = zel_cmdline::RepositoryMapping::new_ordered(entries, owner.clone());
+        let static_owner = canonical.is_empty()
+            || self
+                .resolution
+                .canonical_repo_names
+                .contains_key(&canonical.to_string());
+        let ext_id = if static_owner {
+            None
+        } else {
+            self.owning_extension_for_canonical(canonical)
+                .map(|(id, _)| id)
+        };
+        if static_owner || ext_id.is_some() {
+            // Decide stability and insert under one lock, and only if no extension result
+            // changed (and cleared the cache) while the mapping was being computed.
+            let mut st = self.state.lock().unwrap();
+            let stable = static_owner
+                || ext_id
+                    .as_ref()
+                    .is_some_and(|id| st.ext_results.contains_key(id));
+            if stable && st.mapping_epoch == epoch {
+                st.mapping_cache
+                    .insert(canonical.to_string(), mapping.clone());
+            }
+        }
+        mapping
+    }
+
     pub fn repo_mapping_ordered_of(&self, canonical: &str) -> Vec<(String, String)> {
         let res = &self.resolution;
         if canonical.is_empty() {
@@ -862,7 +928,7 @@ impl Rt {
                 let (already, me) = {
                     let st = self.state.lock().unwrap();
                     (
-                        st.ext_results.contains_key(id) || st.evaluating_exts.contains(id),
+                        st.ext_results.contains_key(id) || is_evaluating_ext(id),
                         st.me.upgrade(),
                     )
                 };
@@ -1027,18 +1093,6 @@ impl Rt {
     }
 
     // ---------------------------------------------------------------- bzl loading
-
-    fn repo_mapping_for_owner(
-        &self,
-        owner: &zel_cmdline::RepositoryName,
-    ) -> zel_cmdline::RepositoryMapping {
-        let entries: Vec<(String, zel_cmdline::RepositoryName)> = self
-            .repo_mapping_ordered_of(owner.name())
-            .into_iter()
-            .map(|(a, c)| (a, zel_cmdline::RepositoryName::create_unvalidated(c)))
-            .collect();
-        zel_cmdline::RepositoryMapping::new_ordered(entries, owner.clone())
-    }
 
     fn new_context(
         self: &Arc<Self>,
@@ -1211,17 +1265,20 @@ impl Rt {
         if let Some(c) = self.state.lock().unwrap().bzl_cache.get(&key) {
             return Ok(c.clone());
         }
-        {
-            let mut st = self.state.lock().unwrap();
-            if st.loading.contains(&key) {
-                let mut chain = st.loading.clone();
-                chain.push(key);
-                return Err(format!("cycle in load graph: {}", chain.join(" -> ")));
+        if let Some(chain) = BZL_LOADING.with(|loading| {
+            let mut loading = loading.borrow_mut();
+            if loading.contains(&key) {
+                let mut chain = loading.clone();
+                chain.push(key.clone());
+                return Some(chain);
             }
-            st.loading.push(key.clone());
+            loading.push(key.clone());
+            None
+        }) {
+            return Err(format!("cycle in load graph: {}", chain.join(" -> ")));
         }
         let r = self.load_bzl_uncached(&key, &repo, &pkg, &name);
-        self.state.lock().unwrap().loading.retain(|k| *k != key);
+        BZL_LOADING.with(|loading| loading.borrow_mut().retain(|k| *k != key));
         let exports = r?;
         self.state
             .lock()
@@ -1642,12 +1699,12 @@ impl Rt {
             )),
             "native.glob" => Err(StarlarkError("glob() can only be used while evaluating a BUILD file or a legacy macro".into())),
             "native.existing_rule"
-                if self.in_extension_impl() && !self.state.lock().unwrap().collectors.is_empty() =>
+                if self.in_extension_impl() && REPO_COLLECTORS.with(|c| !c.borrow().is_empty()) =>
             {
                 Ok(Value::None)
             }
             "native.existing_rules"
-                if self.in_extension_impl() && !self.state.lock().unwrap().collectors.is_empty() =>
+                if self.in_extension_impl() && REPO_COLLECTORS.with(|c| !c.borrow().is_empty()) =>
             {
                 Ok(dict_value(Vec::new()))
             }
@@ -2400,29 +2457,29 @@ impl Rt {
                 if !self.in_extension_impl() {
                     return err("repository rules can only be called from a module extension or MODULE.bazel (use_repo_rule)");
                 }
-                let mut st = self.state.lock().unwrap();
-                let dup = st
-                    .collectors
-                    .last()
-                    .is_some_and(|c| c.calls.iter().any(|d| d.name == name));
-                if dup {
-                    let at = st
-                        .collectors
+                REPO_COLLECTORS.with(|collectors| {
+                    let mut collectors = collectors.borrow_mut();
+                    let dup = collectors
                         .last()
-                        .and_then(|c| c.locs.get(&name))
-                        .cloned()
-                        .unwrap_or_default();
-                    drop(st);
-                    return builtin_err(_ctx, format!("A repo named {name} is already generated by this module extension at {at}"));
-                }
-                match st.collectors.last_mut() {
-                    Some(c) => {
-                        c.calls.push(call);
-                        c.locs.insert(name, call_loc);
-                        Ok(Value::None)
+                        .is_some_and(|c| c.calls.iter().any(|d| d.name == name));
+                    if dup {
+                        let at = collectors
+                            .last()
+                            .and_then(|c| c.locs.get(&name))
+                            .cloned()
+                            .unwrap_or_default();
+                        drop(collectors);
+                        return builtin_err(_ctx, format!("A repo named {name} is already generated by this module extension at {at}"));
                     }
-                    None => err("repository rules can only be called from a module extension or MODULE.bazel (use_repo_rule)"),
-                }
+                    match collectors.last_mut() {
+                        Some(c) => {
+                            c.calls.push(call);
+                            c.locs.insert(name, call_loc);
+                            Ok(Value::None)
+                        }
+                        None => err("repository rules can only be called from a module extension or MODULE.bazel (use_repo_rule)"),
+                    }
+                })
             }
             "module_extension" => err("module extensions are not callable"),
             "bzlmod_rule" => err("a rule can only be instantiated while evaluating a BUILD file or a legacy or symbolic macro"),
@@ -2703,6 +2760,8 @@ impl Rt {
             let mut st = self.state.lock().unwrap();
             for id in &stale_exts {
                 st.ext_results.remove(id);
+                st.mapping_cache.clear();
+                st.mapping_epoch += 1;
             }
             for canonical in &stale_repos {
                 st.fetched.remove(canonical);
@@ -2864,4 +2923,9 @@ impl Rt {
             .retain(|k, v| hid.facts.contains_key(k) && *v != 0);
         (ws, hid)
     }
+}
+
+/// True when the calling thread is in the middle of evaluating the extension `id`.
+pub(crate) fn is_evaluating_ext(id: &ExtensionId) -> bool {
+    EXT_EVALUATING.with(|e| e.borrow().contains(id))
 }
