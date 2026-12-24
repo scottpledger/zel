@@ -108,6 +108,7 @@ Rows link to the tracking issue; closed issues are removed from this list when t
 | Sandbox | `--reuse_sandbox_directories`, hermetic Linux sandbox | [#65](https://github.com/scottpledger/zel/issues/65) |
 | Sandbox | Docker sandbox strategy | [#116](https://github.com/scottpledger/zel/issues/116) |
 | Workers | allowlist, in-memory tracking, lifecycle eviction, hardened sandboxing | [#139](https://github.com/scottpledger/zel/issues/139) |
+| Parallelism | `--legacy_globbing_threads` and `--experimental_parallel_aquery_output` are parsed but not read (globs and query output are single-threaded); the evaluator thread pool default still ignores `--loading_phase_threads` (package loads honor it; each package load spawns that many workers per evaluation). `--loading_phase_threads`, `--experimental_fsvc_threads` (stat mode only) and `--http_max_parallel_downloads` are honored | [#847](https://github.com/scottpledger/zel/issues/847), [#848](https://github.com/scottpledger/zel/issues/848), [#850](https://github.com/scottpledger/zel/issues/850) |
 | Remote | REAPI client, cache, transport gaps | [#141](https://github.com/scottpledger/zel/issues/141) |
 | Remote | persisted lease expiry is refreshed on the next action check rather than at each extension; remote repo contents cache downloads eagerly and has no recorded-inputs entry chain | [#64](https://github.com/scottpledger/zel/issues/64) |
 | Events / BEP | BuildToolLogs, OptionsParsed, TestSummary, NamedSetOfFiles and related event fidelity | [#99](https://github.com/scottpledger/zel/issues/99) |

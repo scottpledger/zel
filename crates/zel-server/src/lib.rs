@@ -293,6 +293,9 @@ pub struct ServerRuntime {
     /// invalidated by per-command file-system diffs (see `loading.rs`).
     pub skyframe: Arc<SkyframeExecutor>,
     watchfs_enabled: AtomicBool,
+    /// Thread count of the installed `StatDiffAwareness` (`--experimental_fsvc_threads`); 0
+    /// until the first command resolves the flag.
+    fsvc_threads: std::sync::atomic::AtomicUsize,
     /// Monotonic command counter (one `sync` of the graph per command).
     pub command_seq: std::sync::atomic::AtomicU64,
     pub(crate) synced_command: Mutex<Option<(u64, String)>>,
@@ -637,6 +640,7 @@ impl ServerRuntime {
             fs,
             skyframe,
             watchfs_enabled: AtomicBool::new(false),
+            fsvc_threads: std::sync::atomic::AtomicUsize::new(0),
             command_seq: std::sync::atomic::AtomicU64::new(0),
             synced_command: Mutex::new(None),
             last_sync_option_parts: Mutex::new(None),
@@ -757,7 +761,11 @@ impl ServerRuntime {
     pub(crate) fn configure_watchfs(&self, parsed: &ParsedCommandOptions) {
         let want_watchfs = parsed.get_bool("watchfs").unwrap_or(false);
         let prev = self.watchfs_enabled.swap(want_watchfs, Ordering::SeqCst);
-        if want_watchfs == prev {
+        // `--experimental_fsvc_threads` sizes the file-system value checker pool, which is the
+        // stat sweep here. The watcher does not sweep, so it only matters in stat mode.
+        let fsvc = crate::loading::resolve_thread_flag(parsed, "experimental_fsvc_threads", "200");
+        let prev_fsvc = self.fsvc_threads.swap(fsvc, Ordering::SeqCst);
+        if want_watchfs == prev && (want_watchfs || fsvc == prev_fsvc) {
             return;
         }
         if want_watchfs {
@@ -773,7 +781,9 @@ impl ServerRuntime {
             ));
         } else {
             self.skyframe
-                .set_diff_awareness(zel_skyframe::diff::default_awareness());
+                .set_diff_awareness(Arc::new(zel_skyframe::diff::StatDiffAwareness {
+                    threads: fsvc,
+                }));
         }
     }
 
