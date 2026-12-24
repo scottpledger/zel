@@ -1796,6 +1796,24 @@ fn input_files_and_environment_groups_use_null_configuration() {
 }
 
 #[test]
+fn input_files_are_analyzed_once_across_configurations() {
+    let ws = Ws::new(&[
+        ("BUILD", "filegroup(name = 'fg', srcs = ['source.txt'])\n"),
+        ("source.txt", "source"),
+    ]);
+    let r = ws.resolver();
+    let label = Label::parse_canonical("//:source.txt").unwrap();
+    let target = BuildConfigurationKey::target("k8", "fastbuild");
+    let opt = BuildConfigurationKey::target("k8", "opt");
+    let exec = target.to_exec();
+    let a = r.analyze(&label, &target).unwrap();
+    let b = r.analyze(&label, &opt).unwrap();
+    let c = r.analyze(&label, &exec).unwrap();
+    assert!(Arc::ptr_eq(&a, &b) && Arc::ptr_eq(&a, &c));
+    assert_eq!(r.analyzed_count(), 1);
+}
+
+#[test]
 fn self_edge_cycle_is_labeled() {
     let ws = Ws::new(&[("BUILD", "filegroup(name = \"a\", srcs = [\":a\"])\n")]);
     let e = ws.analyze("//:a").unwrap_err();
