@@ -69,10 +69,17 @@ impl NodeKey {
         self.label.label()
     }
 
-    /// Inverse of [`strings`](Self::strings); `None` if `label` is not a canonical label.
+    /// Inverse of [`strings`](Self::strings). `None` unless `label` parses to a label whose
+    /// canonical form is exactly `label`: a few forms (non-visible repository markers, target
+    /// names ending in `/.`) do not survive parsing, and a key that maps to a different label
+    /// would be a wrong cache hit, so callers treat `None` as "not available".
     pub fn from_strings(label: &str, configuration: &str) -> Option<Self> {
+        let parsed = Label::parse_canonical(label).ok()?;
+        if parsed.canonical_form() != label {
+            return None;
+        }
         Some(Self {
-            label: Label::parse_canonical(label).ok()?.intern(),
+            label: parsed.intern(),
             config: ConfigId::intern(&Arc::from(configuration)),
         })
     }
@@ -731,6 +738,32 @@ impl Decode for ConfiguredTarget {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn node_key_strings_round_trip_exactly_or_not_at_all() {
+        use super::NodeKey;
+        use crate::BuildConfigurationKey;
+        let cfg = BuildConfigurationKey::target("k8", "fastbuild");
+        let label = zel_cmdline::Label::parse_canonical("@@dep+//pkg:name").unwrap();
+        let key = NodeKey::new(&label, &cfg);
+        let (l, c) = key.strings();
+        assert_eq!(NodeKey::from_strings(&l, &c), Some(key));
+        // Non-visible repository markers do not parse back to the same label.
+        let marker = zel_cmdline::RepositoryName::create_non_visible(
+            "missing",
+            &zel_cmdline::RepositoryName::main(),
+        );
+        let hidden = zel_cmdline::Label::create(
+            zel_cmdline::PackageIdentifier::create_unvalidated(
+                marker,
+                zel_vfs::PathFragment::create("p"),
+            ),
+            "t",
+        )
+        .unwrap();
+        let (l, c) = NodeKey::new(&hidden, &cfg).strings();
+        assert_eq!(NodeKey::from_strings(&l, &c), None);
+    }
+
     use super::*;
     use crate::action::{Action, ActionKind, CommandLineArgs, FileContent};
     use std::collections::BTreeMap;

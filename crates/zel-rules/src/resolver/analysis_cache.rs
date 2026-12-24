@@ -203,35 +203,40 @@ impl TargetResolver {
         packages.into_iter().collect()
     }
 
-    /// Inserts restored nodes as if they had just been analyzed.
+    /// Inserts restored nodes as if they had just been analyzed. All keys are converted first and
+    /// nothing is inserted unless every one converts, so a restore is all or nothing (a key that
+    /// does not round-trip, see [`NodeKey::from_strings`], makes the whole restore a miss).
     pub fn restore_analysis(&self, restored: RestoredAnalysis) {
+        let node_key = |k: &AnalysisKey| -> Option<NodeKey> { NodeKey::from_strings(&k.0, &k.1) };
+        let keys =
+            |ks: &[AnalysisKey]| -> Option<Vec<NodeKey>> { ks.iter().map(node_key).collect() };
+        let Some(link_deps) = restored
+            .link_deps
+            .iter()
+            .map(|(k, children)| Some((node_key(k)?, keys(children)?)))
+            .collect::<Option<Vec<_>>>()
+        else {
+            return;
+        };
+        let Some(nodes) = restored
+            .nodes
+            .into_iter()
+            .map(|n| {
+                let k = node_key(&n.key)?;
+                let deps = keys(&n.all_deps)?;
+                Some((k, deps, n))
+            })
+            .collect::<Option<Vec<_>>>()
+        else {
+            return;
+        };
         {
             let mut deps = self.all_deps.lock().unwrap();
-            for (key, children) in restored.link_deps {
-                let (Some(key), Some(children)) = (
-                    NodeKey::from_strings(&key.0, &key.1),
-                    children
-                        .iter()
-                        .map(|(l, c)| NodeKey::from_strings(l, c))
-                        .collect::<Option<Vec<_>>>(),
-                ) else {
-                    continue;
-                };
+            for (key, children) in link_deps {
                 deps.entry(key).or_insert(children);
             }
         }
-        for node in restored.nodes {
-            let Some(node_key) = NodeKey::from_strings(&node.key.0, &node.key.1) else {
-                continue;
-            };
-            let Some(all_deps) = node
-                .all_deps
-                .iter()
-                .map(|(l, c)| NodeKey::from_strings(l, c))
-                .collect::<Option<Vec<_>>>()
-            else {
-                continue;
-            };
+        for (node_key, all_deps, node) in nodes {
             if self.cache.lock().unwrap().contains_key(&node_key) {
                 continue;
             }
