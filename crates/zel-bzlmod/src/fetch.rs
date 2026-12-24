@@ -1521,12 +1521,16 @@ impl Rt {
             };
             drop(_evaluating);
             let computed = r?;
-            // Recorded before the claim is released, so waiting threads find it.
-            self.state
-                .lock()
-                .unwrap()
-                .ext_results
-                .insert(id.clone(), computed.clone());
+            // Recorded before the claim is released, so waiting threads find it. Only the claim
+            // holder publishes: a nested evaluation inside it must not hand other threads a
+            // result while the holder is still evaluating (or after it fails).
+            if _claim.is_some() {
+                self.state
+                    .lock()
+                    .unwrap()
+                    .ext_results
+                    .insert(id.clone(), computed.clone());
+            }
             computed
         };
         self.finish_extension_eval(id, result, &usages, verify_imports)
