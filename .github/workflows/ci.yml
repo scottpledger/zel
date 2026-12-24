@@ -159,6 +159,10 @@ jobs:
     name: Plan CI matrix
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    # `pull-requests: read` lets the draft lookup below read the PR's live state.
+    permissions:
+      contents: read
+      pull-requests: read
     outputs:
       all: ${{ steps.m.outputs.all }}
       unix: ${{ steps.m.outputs.unix }}
@@ -182,12 +186,15 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           EVENT: ${{ github.event_name }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
-          PAYLOAD_DRAFT: ${{ github.event.pull_request.draft }}
         run: |
           parity=true
           if [ "$EVENT" = pull_request ]; then
-            draft=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" --jq .draft 2>/dev/null) || draft=$PAYLOAD_DRAFT
-            [ "$draft" = true ] && parity=false
+            # If the lookup fails, run parity: extra CI is safer than a skip that passes the gate.
+            if draft=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" --jq .draft); then
+              [ "$draft" = true ] && parity=false
+            else
+              echo "could not read the PR's draft state; running parity"
+            fi
           fi
           echo "parity=$parity" >> "$GITHUB_OUTPUT"
 
