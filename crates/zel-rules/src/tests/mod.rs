@@ -10542,6 +10542,12 @@ fn reachable_targets_cache_is_dropped_by_package_invalidation() {
     let has_a =
         |v: &[Arc<ConfiguredTarget>]| v.iter().any(|c| c.label.canonical_form().ends_with("//:a"));
     assert!(has_a(&r.reachable_targets(std::slice::from_ref(&b))));
+    // The package really changes (its contents are compared on reload; identical ones are kept).
+    ws.write(
+        "BUILD",
+        "genrule(name = \"a\", outs = [\"a2.txt\"], cmd = \"echo a > $@\")\n\
+         genrule(name = \"b\", srcs = [\":a\"], outs = [\"b.txt\"], cmd = \"cat $(SRCS) > $@\")\n",
+    );
     let pkgs: std::collections::HashSet<_> =
         [zel_cmdline::PackageIdentifier::create_in_main_repo("").unwrap()].into();
     assert!(r.invalidate_packages(&pkgs).is_some());
