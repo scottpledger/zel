@@ -728,8 +728,15 @@ jobs:
         if: runner.environment == 'self-hosted'
         shell: pwsh
         run: |
+          # Each runner is a fresh single-job VM, but be defensive: wait for the processes to exit
+          # (Stop-Process returns before the files are released) and retry the delete.
           Get-Process bazel,java -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-          Remove-Item -Recurse -Force C:\bo -ErrorAction SilentlyContinue
+          Get-Process bazel,java -ErrorAction SilentlyContinue | Wait-Process -Timeout 30 -ErrorAction SilentlyContinue
+          for ($i = 0; $i -lt 5 -and (Test-Path C:\bo); $i++) {
+            Remove-Item -Recurse -Force C:\bo -ErrorAction SilentlyContinue
+            if (Test-Path C:\bo) { Start-Sleep 3 }
+          }
+          if (Test-Path C:\bo) { Write-Warning 'could not fully clear C:\bo' }
           New-Item -ItemType Directory -Force C:\bo | Out-Null
 
       - name: Checkout repository
