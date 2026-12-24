@@ -1566,6 +1566,7 @@ impl Downloader {
 
     /// Download according to `req`, writing the result to `req.output`.
     pub fn download(&self, req: &DownloadRequest) -> Result<DownloadResult, String> {
+        let _span = zel_util::phase_timing::span("repo_download");
         let checksum = request_checksum(&req.sha256, &req.integrity)?;
         let context = if req.context.is_empty() {
             req.urls.first().cloned().unwrap_or_default()
