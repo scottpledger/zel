@@ -1670,11 +1670,21 @@ fn with_recorded_deps<T>(f: impl FnOnce() -> T) -> (T, Option<Vec<String>>) {
     if outer {
         return (f(), None);
     }
+    // Resets the thread's recording state even if `f` panics, so a later computation on this
+    // thread never starts out as a nested one with a stale directory cache.
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            DIGEST_DEPS.with(|d| d.borrow_mut().take());
+            PLAIN_DIRS.with(|d| d.borrow_mut().clear());
+        }
+    }
     DIGEST_DEPS.with(|d| *d.borrow_mut() = Some(Vec::new()));
     PLAIN_DIRS.with(|d| d.borrow_mut().clear());
+    let reset = Reset;
     let r = f();
     let deps = DIGEST_DEPS.with(|d| d.borrow_mut().take());
-    PLAIN_DIRS.with(|d| d.borrow_mut().clear());
+    drop(reset);
     (r, deps)
 }
 
@@ -5868,6 +5878,20 @@ fn execute_builtin_ijar(
 mod tests {
     fn digest_entry(n: u64) -> DigestEntry {
         (n, 1, 1, 1, vec![n as u8])
+    }
+
+    #[test]
+    fn recording_state_is_reset_when_a_digest_computation_panics() {
+        let r = std::panic::catch_unwind(|| {
+            with_recorded_deps(|| {
+                record_dep(&PathFragment::create("/x"));
+                panic!("boom");
+            })
+        });
+        assert!(r.is_err());
+        // A new computation starts fresh instead of being treated as nested in the failed one.
+        let ((), deps) = with_recorded_deps(|| record_dep(&PathFragment::create("/y")));
+        assert_eq!(deps, Some(vec!["/y".to_string()]));
     }
 
     #[test]
