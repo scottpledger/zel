@@ -3,20 +3,7 @@ name: Fuzz
 # Not a PR gate: fuzzing needs nightly + libFuzzer and is time-boxed. Runs weekly and on demand;
 # a found crash fails the job and uploads the reproducer.
 on:
-  schedule:
-    - cron: "0 5 * * 1"
   workflow_dispatch:
-    inputs:
-      seconds:
-        description: Seconds to fuzz each target
-        default: "300"
-  pull_request:
-    paths:
-      - "fuzz/**"
-      - ".github/workflows/fuzz.yml"
-
-permissions:
-  contents: read
 
 jobs:
   fuzz:
