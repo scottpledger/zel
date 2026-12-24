@@ -234,41 +234,35 @@ fn is_complete(dir: &Path, entries: &[(&str, &[u8])]) -> bool {
 }
 
 /// Makes `dir` a complete copy of `entries`, repairing a missing, partial or damaged tree
-/// (`ExtractData` in Bazel's `archive_utils.cc`): a fresh copy is written to a sibling staging
-/// directory and renamed into place, so concurrent servers never see a half-written tree. If the
-/// rename loses a race against another server's copy, that copy is used when it is complete.
+/// (`ExtractData` in Bazel's `archive_utils.cc`). A fresh copy is written to a sibling staging
+/// directory first. If `dir` is absent (or an empty skeleton) the staging directory is renamed into
+/// place atomically. If `dir` is a damaged tree, only the bad files are replaced, each by an atomic
+/// rename: nothing another server may be reading is ever removed, so concurrent repairs converge.
 fn ensure_unpacked(
     dir: &Path,
     entries: &[(&str, &[u8])],
     write: &dyn Fn(&Path) -> Result<(), String>,
 ) -> Result<(), String> {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let sibling = |tag: &str| {
-        let seq = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let mut name = dir.file_name().unwrap_or_default().to_os_string();
-        name.push(format!(".{tag}.{}.{seq}", std::process::id()));
-        dir.with_file_name(name)
-    };
     let mut last_err = String::new();
     for _ in 0..5 {
         if is_complete(dir, entries) {
             return Ok(());
         }
-        let stage = zel_util::scratch::ScratchPath::new(sibling("tmp"));
+        let seq = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut name = dir.file_name().unwrap_or_default().to_os_string();
+        name.push(format!(".tmp.{}.{seq}", std::process::id()));
+        let stage = zel_util::scratch::ScratchPath::new(dir.with_file_name(name));
         write(stage.path())?;
-        // Move whatever is at `dir` (empty directories, a partial tree, a file) out of the way.
-        if std::fs::symlink_metadata(dir).is_ok() {
-            let aside = zel_util::scratch::ScratchPath::new(sibling("old"));
-            if let Err(e) = std::fs::rename(dir, aside.path()) {
-                if e.kind() != std::io::ErrorKind::NotFound {
-                    last_err = format!("cannot move damaged {} aside: {e}", dir.display());
-                    if is_complete(dir, entries) {
-                        return Ok(());
-                    }
-                    continue;
-                }
+        // Anything that is not a real directory (a stray file or symlink) is in the way.
+        if std::fs::symlink_metadata(dir).is_ok_and(|m| !m.is_dir()) {
+            if let Err(e) = std::fs::remove_file(dir) {
+                last_err = format!("cannot remove {}: {e}", dir.display());
+                continue;
             }
         }
+        // Renaming onto a missing or empty directory succeeds; onto a non-empty one it fails and
+        // the bad files are replaced individually below.
         match std::fs::rename(stage.path(), dir) {
             Ok(()) => {
                 stage.persist();
@@ -279,12 +273,33 @@ fn ensure_unpacked(
                     "cannot rename {} to {}: {e}",
                     stage.path().display(),
                     dir.display()
-                );
-                if is_complete(dir, entries) {
-                    return Ok(());
-                }
+                )
             }
         }
+        for (rel, bytes) in entries {
+            let dest = dir.join(rel);
+            let ok = std::fs::symlink_metadata(&dest)
+                .is_ok_and(|m| m.is_file() && m.len() == bytes.len() as u64);
+            if ok {
+                continue;
+            }
+            if let Some(parent) = dest.parent() {
+                if let Err(e) = std::fs::create_dir_all(parent) {
+                    last_err = format!("cannot create {}: {e}", parent.display());
+                    break;
+                }
+            }
+            if std::fs::symlink_metadata(&dest).is_ok_and(|m| m.is_dir()) {
+                let _ = std::fs::remove_dir_all(&dest);
+            }
+            if let Err(e) = std::fs::rename(stage.path().join(rel), &dest) {
+                last_err = format!("cannot replace {}: {e}", dest.display());
+                break;
+            }
+        }
+    }
+    if is_complete(dir, entries) {
+        return Ok(());
     }
     Err(format!(
         "failed to unpack the built-in Starlark rules into {}: {last_err}",
@@ -295,8 +310,12 @@ fn ensure_unpacked(
 /// Directory holding the unpacked `@_builtins` tree, repaired first if it is missing or damaged.
 /// The error says why unpacking failed.
 pub(crate) fn materialize() -> Result<PathFragment, String> {
+    materialize_in(&unpack_root()?)
+}
+
+fn materialize_in(root: &Path) -> Result<PathFragment, String> {
     static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let dir = unpack_root()?.join(format!("builtins-{:016x}", builtins_hash()));
+    let dir = root.join(format!("builtins-{:016x}", builtins_hash()));
     let entries = zel_bazel_tools::builtins_files();
     if !is_complete(&dir, entries) {
         let _guard = LOCK
@@ -556,14 +575,13 @@ mod unpack_tests {
     #[test]
     fn materialize_repairs_the_real_tree() {
         let root = scratch("real");
-        set_install_base(&root);
-        let dir = PathBuf::from(materialize().unwrap().to_string());
+        let dir = PathBuf::from(materialize_in(&root).unwrap().to_string());
         assert!(dir.join("exports.bzl").is_file());
         // Simulate the temp cleaner: files vanish, the folders stay.
         for (rel, _) in zel_bazel_tools::builtins_files().iter().skip(1) {
             let _ = std::fs::remove_file(dir.join(rel));
         }
-        let again = PathBuf::from(materialize().unwrap().to_string());
+        let again = PathBuf::from(materialize_in(&root).unwrap().to_string());
         assert_eq!(dir, again);
         assert!(is_complete(&dir, zel_bazel_tools::builtins_files()));
     }
