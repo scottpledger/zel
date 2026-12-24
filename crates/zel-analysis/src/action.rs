@@ -371,7 +371,8 @@ pub struct Action {
 pub struct PkgMeta {
     pub package: String,
     pub repo: String,
-    pub mapping: Vec<(String, String)>,
+    /// Shared by every package of the repository (the mapping can have hundreds of entries).
+    pub mapping: zel_util::shared_map::Shared<Vec<(String, String)>>,
 }
 
 /// Extra `computeKey` inputs of specific action types.
@@ -835,8 +836,8 @@ impl Action {
                         .add_bool(*compact);
                     for p in packages.to_vec() {
                         fp.add_str(&p.package).add_str(&p.repo);
-                        for (k, v) in p.mapping {
-                            fp.add_str(&k).add_str(&v);
+                        for (k, v) in p.mapping.iter() {
+                            fp.add_str(k).add_str(v);
                         }
                     }
                     for (ep, r) in runfiles_owner_repos.to_vec() {
