@@ -2260,10 +2260,44 @@ impl ServerRuntime {
                 stderr,
             )?
         };
-        if let Err(c) = TargetResolver::action_graph_for_targets(&reachable, &healthy) {
-            report_analysis_error(stderr, &c.message);
-            writeln_bytes(stderr, "ERROR: Build did NOT complete successfully");
-            return Err(ExitCode::BUILD_FAILURE);
+        // Action conflict detection registers every action of the reachable graph. It only has a
+        // result to remember when there is no conflict, and the graph being unchanged means the
+        // same actions, so skip the walk (Bazel checks conflicts once per analysed target).
+        let mut conflict_fingerprint = TargetResolver::slice_fingerprint(&reachable).to_vec();
+        // The requested roots are rebuilt as new `Arc`s on every command (they can carry
+        // top-level aspects), so identify them by content: label, configuration and the outputs
+        // of their actions.
+        conflict_fingerprint.push({
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            for ct in &healthy {
+                ct.label.canonical_form().hash(&mut h);
+                ct.configuration.checksum().hash(&mut h);
+                ct.typed_actions.len().hash(&mut h);
+                for action in &ct.typed_actions {
+                    for out in &action.outputs {
+                        out.exec_path.path_string().hash(&mut h);
+                    }
+                }
+            }
+            h.finish() as usize
+        });
+        let conflict_epoch = resolver.graph_epoch();
+        if resolver
+            .graph_memo_get::<()>("action_conflicts_ok", &conflict_fingerprint)
+            .is_none()
+        {
+            if let Err(c) = TargetResolver::action_graph_for_targets(&reachable, &healthy) {
+                report_analysis_error(stderr, &c.message);
+                writeln_bytes(stderr, "ERROR: Build did NOT complete successfully");
+                return Err(ExitCode::BUILD_FAILURE);
+            }
+            resolver.graph_memo_put(
+                "action_conflicts_ok",
+                &conflict_fingerprint,
+                conflict_epoch,
+                Arc::new(()),
+            );
         }
         let configured = select_actions(
             &resolver,
@@ -2582,7 +2616,27 @@ impl ServerRuntime {
         failed: &mut Vec<String>,
         stderr: &mut Vec<u8>,
     ) -> Result<HashSet<String>, ExitCode> {
-        let incompat = platform_incompatibility(loader, resolver, all, stderr)?;
+        // O(reachable graph) per command (a package load and select evaluation per target), but a
+        // pure function of the unchanged graph: reuse the last answer (Bazel computes this once per
+        // configured target node).
+        let fingerprint = TargetResolver::slice_fingerprint(all);
+        let epoch = resolver.graph_epoch();
+        let incompat = match resolver.graph_memo_get::<HashMap<(String, String), IncompatInfo>>(
+            "platform_incompatibility",
+            &fingerprint,
+        ) {
+            Some(cached) => cached,
+            None => {
+                let computed = Arc::new(platform_incompatibility(loader, resolver, all, stderr)?);
+                resolver.graph_memo_put(
+                    "platform_incompatibility",
+                    &fingerprint,
+                    epoch,
+                    computed.clone(),
+                );
+                computed
+            }
+        };
         if incompat.is_empty() {
             return Ok(HashSet::new());
         }
