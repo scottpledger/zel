@@ -1035,7 +1035,10 @@ fn testing_execution_info_defaults_exec_group_and_glob_rejects_question_mark() {
         .unwrap_err();
     match err {
         zel_packages::glob::GlobEvalError::BadPattern(msg) => {
-            assert_eq!(msg, "invalid glob pattern '?.txt': wildcard ? forbidden");
+            assert_eq!(
+                msg.to_string(),
+                "invalid glob pattern '?.txt': wildcard ? forbidden"
+            );
         }
         other => panic!("expected BadPattern, got {other:?}"),
     }
