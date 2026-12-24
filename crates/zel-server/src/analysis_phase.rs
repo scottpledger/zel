@@ -521,7 +521,7 @@ impl ServerRuntime {
                         relevant.push(format!("--{label}"));
                     }
                 }
-                if prev.platforms != key.platforms {
+                if prev.platforms != *key.platforms {
                     relevant.push("--platforms".to_string());
                 }
                 relevant.extend(
@@ -593,7 +593,7 @@ impl ServerRuntime {
                 key: key.clone(),
                 options: new,
                 was_discarded: discard_now,
-                platforms: key.platforms.clone(),
+                platforms: (*key.platforms).clone(),
             });
             // The top-level configurations exist in Skyframe even when the command analyses no target
             // (`--build_tag_filters` filtering everything out): `bazel config` still lists them.
@@ -675,7 +675,7 @@ impl ServerRuntime {
         // `Label`, not a `List<Label>`), so trailing entries are not part of the configuration and
         // changing them must neither discard the analysis cache nor change configuration keys.
         platforms.truncate(1);
-        key.platforms = platforms;
+        key.platforms = platforms.into();
         for name in CONFIG_OPTIONS {
             if let Some(d) = parsed.parsed_options.get(*name) {
                 let unsplit =
@@ -772,7 +772,7 @@ impl ServerRuntime {
                     s.raw = r.clone();
                 }
             }
-            key.native = native;
+            key.native = native.into();
         }
         // The environment options in command-line order (`--action_env`, `--host_action_env`,
         // `--test_env` are `EnvVar`s: `NAME=value`, `NAME`, `=NAME`; the latest one per name
@@ -780,7 +780,7 @@ impl ServerRuntime {
         let env_vars = |name: &str| {
             zel_util::action_env::parse_env_vars(crate::exec_phase::opt_all(parsed, name))
         };
-        key.env = zel_util::action_env::EnvConfig {
+        key.env = zel_util::shared_map::Shared::new(zel_util::action_env::EnvConfig {
             strict_action_env: parsed
                 .get_bool("incompatible_strict_action_env")
                 .unwrap_or(true),
@@ -788,7 +788,7 @@ impl ServerRuntime {
             host_action_env: env_vars("host_action_env"),
             test_env: env_vars("test_env"),
             runfiles_enabled: crate::exec_phase::runfiles_enabled(parsed),
-        };
+        });
         key.keep_test = true;
         let mut acfg = AnalysisConfig::new();
         acfg.platform_mapping = self.platform_mapping(parsed, loader)?;

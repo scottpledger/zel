@@ -1002,15 +1002,15 @@ fn provider_instance_add_display_and_select_type_checks() {
     f2.insert("b".to_string(), Value::String("foo".into()));
     let inst_a = Value::ProviderInstance {
         provider_name: "%anonymous#1%struct".into(),
-        fields: f1.clone(),
+        fields: f1.clone().into(),
     };
     let inst_b = Value::ProviderInstance {
         provider_name: "%anonymous#1%struct".into(),
-        fields: f2,
+        fields: f2.into(),
     };
     let p_other = Value::ProviderInstance {
         provider_name: "%anonymous#2%other".into(),
-        fields: f1,
+        fields: f1.into(),
     };
     let merged = inst_a.add(&inst_b).unwrap();
     assert_eq!(merged.to_string(), "struct(a = 1, b = \"foo\")");
