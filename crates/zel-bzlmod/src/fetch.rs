@@ -3248,17 +3248,24 @@ mod tests {
 
     #[test]
     fn concurrent_independent_repo_fetches_overlap() {
+        // Overlap is proven by a rendezvous, not by wall-clock time: every fetch announces itself
+        // and then waits (up to 30s) until all four fetches are running at once. Serialized fetches
+        // each see only themselves.
         let e = setup(
             "concurrent_fetches",
             "module(name='root')\nr = use_repo_rule('//:defs.bzl', 'r')\nr(name='a')\nr(name='b')\nr(name='c')\nr(name='d')\n",
             &[],
         );
+        let rv = e.ws.join("rendezvous");
+        std::fs::create_dir_all(&rv).unwrap();
+        let rv_s = rv.display().to_string().replace('\\', "/");
         write(
             &e.ws,
             "defs.bzl",
-            "def _impl(ctx):\n    ctx.execute(['sleep', '1'])\n    ctx.file('BUILD.bazel', '')\nr = repository_rule(implementation = _impl)\n",
+            &format!(
+                "def _impl(ctx):\n    script = 'd=\"{rv_s}\"; : > \"$d/started_$1\"; i=0; while [ $(ls \"$d\" | grep -c started_) -lt 4 ] && [ $i -lt 300 ]; do sleep 0.1; i=$((i+1)); done; ls \"$d\" | grep -c started_ > \"$d/saw_$1\"'\n    ctx.execute(['sh', '-c', script, 'sh', ctx.name])\n    ctx.file('BUILD.bazel', '')\nr = repository_rule(implementation = _impl)\n"
+            ),
         );
-        let start = std::time::Instant::now();
         let handles: Vec<_> = ["a", "b", "c", "d"]
             .iter()
             .map(|n| {
@@ -3270,10 +3277,25 @@ mod tests {
         for h in handles {
             h.join().unwrap().unwrap();
         }
-        let elapsed = start.elapsed();
+        let saw: Vec<String> = std::fs::read_dir(&rv)
+            .unwrap()
+            .filter_map(|f| {
+                let f = f.unwrap();
+                f.file_name()
+                    .to_string_lossy()
+                    .starts_with("saw_")
+                    .then(|| {
+                        std::fs::read_to_string(f.path())
+                            .unwrap()
+                            .trim()
+                            .to_string()
+                    })
+            })
+            .collect();
+        assert_eq!(saw.len(), 4, "{saw:?}");
         assert!(
-            elapsed < std::time::Duration::from_millis(2500),
-            "fetches ran serially: {elapsed:?}"
+            saw.iter().all(|n| n == "4"),
+            "fetches did not all run at the same time: {saw:?}"
         );
     }
 
