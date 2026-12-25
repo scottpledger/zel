@@ -98,6 +98,7 @@ impl TargetResolver {
         if self.has_cli_aspects() {
             return None;
         }
+        self.quiesce_workers();
         let consumed_implicitly = |pkg: &zel_packages::Package| {
             pkg.targets.values().any(|t| match t {
                 Target::Rule(r) => IMPLICIT_CONSUMED_RULE_CLASSES.contains(&r.rule_class.as_str()),
@@ -217,6 +218,7 @@ impl TargetResolver {
                 !dirty
             });
         }
+        self.prune_parked_outputs();
         self.order
             .lock()
             .unwrap()

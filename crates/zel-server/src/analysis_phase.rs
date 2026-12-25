@@ -335,7 +335,27 @@ thread_local! {
     pub(crate) static TEST_COMMAND: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// Whether analysis uses all `--loading_phase_threads` threads without the flag being given.
+const PARALLEL_ANALYSIS_BY_DEFAULT: bool = false;
+
 impl ServerRuntime {
+    /// `--loading_phase_threads` sizes the analysis threads, as in Bazel. Until the measurements
+    /// are in, only an explicit flag turns this on.
+    pub(crate) fn apply_analysis_threads(
+        &self,
+        resolver: &TargetResolver,
+        parsed: &ParsedCommandOptions,
+    ) {
+        let threads = if PARALLEL_ANALYSIS_BY_DEFAULT
+            || crate::exec_phase::opt_last(parsed, "loading_phase_threads").is_some()
+        {
+            self.skyframe.package_load_threads()
+        } else {
+            1
+        };
+        resolver.set_analysis_threads(threads);
+    }
+
     fn platform_mapping(
         &self,
         parsed: &ParsedCommandOptions,
@@ -1285,6 +1305,7 @@ impl ServerRuntime {
                 TargetResolver::new(loader.clone(), acfg)
             }
         };
+        self.apply_analysis_threads(&resolver, parsed);
         // A new resolver is only referenced by this command until it is stored as `last_resolver`.
         let mut release_on_failure = ReleaseOnFailure {
             resolver: miss_reason.is_some().then(|| resolver.clone()),

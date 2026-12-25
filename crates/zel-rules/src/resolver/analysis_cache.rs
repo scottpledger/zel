@@ -272,6 +272,11 @@ impl TargetResolver {
         if self.has_aspect_state() {
             return None;
         }
+        // A restore appends a whole closure to the analysis order at once; only the analysis
+        // thread does that.
+        if Self::is_worker() {
+            return None;
+        }
         let cache = self.analysis_cache.lock().unwrap().clone()?;
         let restored = cache.retrieve(&key.strings())?;
         self.restore_analysis(restored);
