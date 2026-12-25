@@ -279,6 +279,13 @@ impl TargetResolver {
         }
     }
 
+    /// Waits until no worker is inside an analysis and drops what is still queued, so output a
+    /// worker publishes outside its frame (`--toolchain_resolution_debug` events) is complete
+    /// before the caller reads it.
+    pub fn settle_workers(&self) {
+        self.quiesce_workers();
+    }
+
     /// Stops the workers' queue and waits until none is inside an analysis, so a reset or an
     /// invalidation cannot race with a worker that inserts a stale result afterwards.
     pub(super) fn quiesce_workers(&self) {
@@ -294,9 +301,14 @@ impl TargetResolver {
         };
         // Workers still inside an analysis may queue more; refuse that while waiting.
         pool.quiescing.store(true, SeqCst);
-        drain();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(300);
-        while pool.active.load(SeqCst) > 0 && std::time::Instant::now() < deadline {
+        loop {
+            // Drain on every round: a worker that was past its `quiescing` check when it was
+            // set may still push, and an idle worker would pop that job.
+            drain();
+            if pool.active.load(SeqCst) == 0 || std::time::Instant::now() >= deadline {
+                break;
+            }
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
         drain();
@@ -490,6 +502,9 @@ impl TargetResolver {
         }
         let mut seen = self.par.seen.lock().unwrap();
         let mut q = pool.queue.lock().unwrap();
+        if pool.quiescing.load(SeqCst) {
+            return;
+        }
         for dep in deps {
             let k = key(dep, cfg);
             if seen.insert(k) && !self.cache.lock().unwrap().contains_key(&k) {

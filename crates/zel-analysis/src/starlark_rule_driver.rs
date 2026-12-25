@@ -178,6 +178,60 @@ fn attr_to_value(
     Ok(ConvertedAttr { value, deps, split: Some(mk_dict(split)) })
 }
 
+/// Announces every dependency a rule's attributes will look up, as soon as the rule starts
+/// analysis: Bazel requests a target's dependencies together (`ConfiguredTargetFunction`'s
+/// `computeDependencies`), so the workers can analyze them concurrently instead of finding them
+/// one attribute at a time while the rule's attributes are converted. Only attributes that keep
+/// the rule's own configuration are covered (no exec or transition attributes) and `select()`s
+/// are not resolved here; anything else is looked up, and queued, when its attribute is
+/// converted.
+pub fn prefetch_rule_dependencies(rule: &RuleInstance, cfg: &BuildConfigurationKey, resolver: &dyn DepResolver) {
+    let Some(rc) = rule.extra.rule_class.as_ref() else { return };
+    let mut labels: Vec<Label> = Vec::new();
+    // Declared attributes first, then the implicit (underscore) ones, as conversion does.
+    for implicit in [false, true] {
+        for (name, attr) in &rc.attrs {
+            if name.starts_with('_') != implicit
+                || attr.dormant
+                || attr.materializer.is_some()
+                || attr.cfg_exec
+                || attr.cfg_transition.is_some()
+                || attr.late_bound.is_some()
+                || (attr.computed_default.is_some() && !rule.extra.attr_values.contains_key(name))
+                || HIDDEN_ATTRS.contains(&name.as_str())
+                || !matches!(
+                    attr.ty,
+                    AttrType::Label
+                        | AttrType::LabelList
+                        | AttrType::LabelKeyedStringDict
+                        | AttrType::StringKeyedLabelDict
+                        | AttrType::LabelListDict
+                )
+            {
+                continue;
+            }
+            // A `select()` is resolved by real lookups of its conditions, which publish analysis
+            // order, warnings, edges and cycle reports; those stay with the attribute's own
+            // conversion.
+            let av = match rule.extra.attr_values.get(name) {
+                Some(AttrValue::Unset) | None => attr.default_value(),
+                Some(v) => v.clone(),
+            };
+            match &av {
+                AttrValue::Label(Some(l)) => labels.push(l.clone()),
+                AttrValue::LabelList(ls) => labels.extend(ls.iter().cloned()),
+                AttrValue::LabelListDict(d) => labels.extend(d.iter().flat_map(|(_, ls)| ls.iter().cloned())),
+                AttrValue::LabelKeyedStrDict(items) => labels.extend(items.iter().map(|(l, _)| l.clone())),
+                AttrValue::StrKeyedLabelDict(items) => labels.extend(items.iter().map(|(_, l)| l.clone())),
+                _ => {}
+            }
+        }
+    }
+    if !labels.is_empty() {
+        resolver.prefetch_configured_targets(&labels, cfg);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn attr_to_value_in(
     attr: &Attribute,
