@@ -9,6 +9,7 @@
 //! Must only run between commands, while no analysis is using the resolver. Locks are taken one
 //! at a time, never while calling analysis or loader code.
 
+use super::NodeKey;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -161,42 +162,44 @@ impl TargetResolver {
             })
             .collect();
         let in_changed_package = |label: &str| prefixes.iter().any(|p| label.starts_with(p));
-        let mut nodes: HashSet<(String, String)> = HashSet::new();
-        let mut seeds: Vec<(String, String)> = Vec::new();
+        let mut nodes: HashSet<NodeKey> = HashSet::new();
+        let mut seeds: Vec<NodeKey> = Vec::new();
         {
             let cache = self.cache.lock().unwrap();
             for (k, ct) in cache.iter() {
                 let actual = key(&ct.label, &ct.configuration);
                 for n in [k, &actual] {
-                    if (pkgs.contains(ct.label.package_identifier()) || in_changed_package(&n.0))
-                        && nodes.insert(n.clone())
+                    if (pkgs.contains(ct.label.package_identifier())
+                        || in_changed_package(&n.label().canonical_form()))
+                        && nodes.insert(*n)
                     {
-                        seeds.push(n.clone());
+                        seeds.push(*n);
                     }
                 }
             }
         }
         // 3. Reverse closure over the recorded dependency edges.
-        let mut reverse: HashMap<(String, String), Vec<(String, String)>> = HashMap::new();
+        let mut reverse: HashMap<NodeKey, Vec<NodeKey>> = HashMap::new();
         {
             let deps = self.all_deps.lock().unwrap();
             for (consumer, children) in deps.iter() {
-                if in_changed_package(&consumer.0) && nodes.insert(consumer.clone()) {
-                    seeds.push(consumer.clone());
+                if in_changed_package(&consumer.label().canonical_form()) && nodes.insert(*consumer)
+                {
+                    seeds.push(*consumer);
                 }
                 for c in children {
-                    if in_changed_package(&c.0) && nodes.insert(c.clone()) {
-                        seeds.push(c.clone());
+                    if in_changed_package(&c.label().canonical_form()) && nodes.insert(*c) {
+                        seeds.push(*c);
                     }
-                    reverse.entry(c.clone()).or_default().push(consumer.clone());
+                    reverse.entry(*c).or_default().push(*consumer);
                 }
             }
         }
         while let Some(n) = seeds.pop() {
             if let Some(consumers) = reverse.get(&n) {
                 for c in consumers {
-                    if nodes.insert(c.clone()) {
-                        seeds.push(c.clone());
+                    if nodes.insert(*c) {
+                        seeds.push(*c);
                     }
                 }
             }

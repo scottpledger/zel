@@ -47,7 +47,11 @@ struct ActionSpan {
     description: String,
     /// The owning target's label (`ActionOwner.getLabel`), when there is one.
     target_label: String,
-    inputs: Vec<String>,
+    /// Indices of the earlier spans that produced this action's inputs, in input order and
+    /// without duplicates. Resolved when the action finishes (every producer finished before it
+    /// could run), so the spans of a build keep a few integers per action instead of a copy of
+    /// each action's input paths, which dominated the server's memory on large inputs.
+    deps: Vec<usize>,
     outputs: Vec<String>,
 }
 
@@ -87,29 +91,18 @@ fn strip_critical_path_item(text: &str) -> String {
 /// `CriticalPathComputer`: the spans' critical path as `(total ns, span indices from the last
 /// action back to the first)`; `None` without spans.
 fn critical_path(spans: &[ActionSpan]) -> Option<(i64, Vec<usize>)> {
-    let mut producer: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
-    for (i, s) in spans.iter().enumerate() {
-        for out in &s.outputs {
-            producer.entry(out.as_str()).or_insert(i);
-        }
-    }
     let mut cum_ns = vec![0i64; spans.len()];
     let mut pred: Vec<Option<usize>> = vec![None; spans.len()];
     for (i, s) in spans.iter().enumerate() {
-        let mut seen_p = HashSet::new();
         let dur = (s.end_ns - s.start_ns).max(0);
         // `CriticalPathComponent.addDepInfo`: when the dependency finishes after this
         // action started, the overlapping run time is counted only once.
         let mut best_p: Option<(usize, i64)> = None;
-        for inp in &s.inputs {
-            if let Some(&p) = producer.get(inp.as_str()) {
-                if p < i && seen_p.insert(p) {
-                    let overlap = (spans[p].end_ns - s.start_ns).max(0);
-                    let pf = cum_ns[p] + dur - overlap;
-                    if best_p.map(|(_, b)| pf > b).unwrap_or(true) {
-                        best_p = Some((p, pf));
-                    }
-                }
+        for &p in &s.deps {
+            let overlap = (spans[p].end_ns - s.start_ns).max(0);
+            let pf = cum_ns[p] + dur - overlap;
+            if best_p.map(|(_, b)| pf > b).unwrap_or(true) {
+                best_p = Some((p, pf));
             }
         }
         pred[i] = best_p.map(|(p, _)| p);
@@ -163,12 +156,6 @@ fn execution_graph_dump(spans: &[ActionSpan], deps: ExecutionGraphDeps) -> Vec<u
         }
         out.push(v as u8);
     }
-    let mut producer: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
-    for (i, s) in spans.iter().enumerate() {
-        for o in &s.outputs {
-            producer.entry(o.as_str()).or_insert(i);
-        }
-    }
     let mut out = Vec::new();
     for (i, s) in spans.iter().enumerate() {
         let duration = (s.end_millis - s.start_millis).max(0);
@@ -185,13 +172,8 @@ fn execution_graph_dump(spans: &[ActionSpan], deps: ExecutionGraphDeps) -> Vec<u
         node.set_str("mnemonic", s.mnemonic.clone());
         node.set_msg("metrics", metrics);
         if deps != ExecutionGraphDeps::None {
-            let mut seen = HashSet::new();
-            for inp in &s.inputs {
-                if let Some(&p) = producer.get(inp.as_str()) {
-                    if p != i && seen.insert(p) {
-                        node.set_int("dependent_index", p as i64);
-                    }
-                }
+            for &p in &s.deps {
+                node.set_int("dependent_index", p as i64);
             }
         }
         node.set_str("runner", s.runner.clone());
@@ -645,6 +627,8 @@ struct ActionObserver {
     include_label: bool,
     /// Finished action spans for `action count` counters, `BuildMetrics`, and critical path.
     spans: std::sync::Mutex<Vec<ActionSpan>>,
+    /// Output path -> index of the first span that produced it (updated together with `spans`).
+    span_producers: std::sync::Mutex<std::collections::HashMap<String, usize>>,
 }
 
 impl ActionListener for ActionObserver {
@@ -700,20 +684,36 @@ impl ActionListener for ActionObserver {
         } else {
             "internal".to_string()
         };
-        self.spans.lock().unwrap().push(ActionSpan {
-            start_ns: (end_ns - dur_ns).max(0),
-            end_ns,
-            start_millis: r.start_millis,
-            end_millis: r.start_millis + r.wall_time_ms as i64,
-            is_local_spawn: a.is_spawn && !r.cache_hit,
-            cache_hit: r.cache_hit,
-            mnemonic: a.mnemonic.clone(),
-            runner: runner_name,
-            description: a.progress_message.clone(),
-            target_label: a.owner.clone(),
-            inputs: a.inputs.iter().map(|(p, _)| p.clone()).collect(),
-            outputs: a.outputs.clone(),
-        });
+        {
+            let mut spans = self.spans.lock().unwrap();
+            let mut producers = self.span_producers.lock().unwrap();
+            let index = spans.len();
+            let mut deps = Vec::new();
+            for (path, _) in &a.inputs {
+                if let Some(&p) = producers.get(path.as_str()) {
+                    if !deps.contains(&p) {
+                        deps.push(p);
+                    }
+                }
+            }
+            for out in &a.outputs {
+                producers.entry(out.clone()).or_insert(index);
+            }
+            spans.push(ActionSpan {
+                start_ns: (end_ns - dur_ns).max(0),
+                end_ns,
+                start_millis: r.start_millis,
+                end_millis: r.start_millis + r.wall_time_ms as i64,
+                is_local_spawn: a.is_spawn && !r.cache_hit,
+                cache_hit: r.cache_hit,
+                mnemonic: a.mnemonic.clone(),
+                runner: runner_name,
+                description: a.progress_message.clone(),
+                target_label: a.owner.clone(),
+                deps,
+                outputs: a.outputs.clone(),
+            });
+        }
         if self.bep && (!r.success || self.publish_all) {
             let cfg = self.config_id.lock().unwrap().clone();
             let po_path = if r.success {
@@ -1216,6 +1216,7 @@ impl BuildObserver {
             exec_log,
             include_label: false,
             spans: Default::default(),
+            span_producers: Default::default(),
         });
         reporter.add_action_listener(actions.clone());
 
@@ -3990,7 +3991,7 @@ mod tests {
 
     #[test]
     fn execution_graph_dump_links_actions_through_their_inputs() {
-        fn span(desc: &str, inputs: &[&str], outputs: &[&str]) -> ActionSpan {
+        fn span(desc: &str, deps: &[usize]) -> ActionSpan {
             ActionSpan {
                 start_ns: 0,
                 end_ns: 0,
@@ -4002,17 +4003,11 @@ mod tests {
                 runner: "local".into(),
                 description: desc.into(),
                 target_label: "//a:b".into(),
-                inputs: inputs
-                    .iter()
-                    .map(std::string::ToString::to_string)
-                    .collect(),
-                outputs: outputs
-                    .iter()
-                    .map(std::string::ToString::to_string)
-                    .collect(),
+                deps: deps.to_vec(),
+                outputs: Vec::new(),
             }
         }
-        let spans = [span("first", &[], &["x"]), span("second", &["x"], &["y"])];
+        let spans = [span("first", &[]), span("second", &[0])];
         let nodes = |deps| {
             let bytes = execution_graph_dump(&spans, deps);
             let mut out = Vec::new();
