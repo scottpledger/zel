@@ -418,6 +418,56 @@ pub fn compute_runfiles_artifact_map(
     Ok(map)
 }
 
+/// The spawn inputs of an action that runs `tool_exe`, with the tool's runfiles expressed the way
+/// Bazel does (`FilesToRunProvider` + `SpawnInputExpander.addRunfilesToInputs`): the executable
+/// and the `<exe>.runfiles/<path>` tree entries (including `_repo_mapping` and the empty
+/// `<workspace>/.runfile` placeholder) are inputs, while the `<exe>.runfiles_manifest` and
+/// `<exe>.repo_mapping` files and the runfiles sources that only get there through the tree are not.
+/// The manifest lists absolute execroot paths, so keeping it as an input made the action key depend
+/// on the output base.
+///
+/// `tool_paths` are the exec paths of the action's tools (the files a runfiles source must be a tool
+/// to be dropped, so a file the action also names as an ordinary input stays one). `tree_keys` are
+/// the runfiles-relative paths of the tree [`build_runfiles_tree`] built.
+pub fn spawn_inputs_with_runfiles_tree(
+    inputs: Vec<PathFragment>,
+    tool_exe: &str,
+    tool_paths: &BTreeSet<String>,
+    entries: &BTreeMap<String, String>,
+    tree_keys: &BTreeSet<String>,
+) -> Vec<PathFragment> {
+    let mut drop: BTreeSet<&str> = BTreeSet::new();
+    let manifest = format!("{tool_exe}.runfiles_manifest");
+    let repo_mapping = format!("{tool_exe}.repo_mapping");
+    drop.insert(&manifest);
+    drop.insert(&repo_mapping);
+    for target in entries.values() {
+        if !target.is_empty() && target != tool_exe && tool_paths.contains(target) {
+            drop.insert(target);
+        }
+    }
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut out: Vec<PathFragment> = Vec::with_capacity(inputs.len() + tree_keys.len());
+    for p in inputs {
+        if drop.contains(p.path_string()) {
+            continue;
+        }
+        if seen.insert(p.path_string().to_string()) {
+            out.push(p);
+        }
+    }
+    for key in tree_keys {
+        if key == "MANIFEST" {
+            continue;
+        }
+        let path = format!("{tool_exe}.runfiles/{key}");
+        if seen.insert(path.clone()) {
+            out.push(PathFragment::create(&path));
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -809,5 +859,62 @@ mod tests {
         );
 
         let _ = delete_tree(&root);
+    }
+    #[test]
+    fn spawn_inputs_use_the_runfiles_tree_instead_of_the_manifest_files() {
+        let pf = |s: &str| PathFragment::create(s);
+        let tool_paths: BTreeSet<String> = [
+            "bin/t",
+            "bin/t.runfiles_manifest",
+            "bin/t.repo_mapping",
+            "lib/data.txt",
+        ]
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+        let entries: BTreeMap<String, String> = [
+            ("_main/data.txt", "lib/data.txt"),
+            ("_main/bin/t", "bin/t"),
+            ("_repo_mapping", "bin/t.repo_mapping"),
+            ("_main/.runfile", ""),
+        ]
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        let keys: BTreeSet<String> = entries
+            .keys()
+            .cloned()
+            .chain(["MANIFEST".to_string()])
+            .collect();
+        let inputs = vec![
+            pf("bin/t"),
+            pf("bin/t.runfiles_manifest"),
+            pf("bin/t.repo_mapping"),
+            pf("lib/data.txt"),
+            pf("src/in.txt"),
+        ];
+        let out = spawn_inputs_with_runfiles_tree(inputs, "bin/t", &tool_paths, &entries, &keys);
+        let got: Vec<&str> = out.iter().map(PathFragment::path_string).collect();
+        assert_eq!(
+            got,
+            vec![
+                "bin/t",
+                "src/in.txt",
+                "bin/t.runfiles/_main/.runfile",
+                "bin/t.runfiles/_main/bin/t",
+                "bin/t.runfiles/_main/data.txt",
+                "bin/t.runfiles/_repo_mapping",
+            ]
+        );
+        // A runfiles source that is not a tool of the action stays an ordinary input.
+        let only_exe: BTreeSet<String> = ["bin/t".to_string()].into_iter().collect();
+        let out = spawn_inputs_with_runfiles_tree(
+            vec![pf("bin/t"), pf("lib/data.txt")],
+            "bin/t",
+            &only_exe,
+            &entries,
+            &BTreeSet::new(),
+        );
+        assert_eq!(out.len(), 2);
     }
 }

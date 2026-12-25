@@ -4755,6 +4755,57 @@ fn execute_action_inner(
                 if force_rewind {
                     spawn_execution_info.insert("zel-rewind".to_string(), String::new());
                 }
+                // Bazel's spawn inputs for a tool with runfiles are its executable and the
+                // `.runfiles` tree entries, not the manifest files (see
+                // `runfiles_tree::spawn_inputs_with_runfiles_tree`).
+                let mut attempt_inputs = attempt_inputs;
+                let tool_path_set: std::collections::BTreeSet<String> = action_tools
+                    .iter()
+                    .map(|a| a.exec_path.path_string().to_string())
+                    .collect();
+                for tp in action_tools {
+                    let Some(spec) = opts.tool_runfiles.get(tp.exec_path.path_string()) else {
+                        continue;
+                    };
+                    if !spec.enable_runfiles {
+                        continue;
+                    }
+                    let tree_keys: std::collections::BTreeSet<String> =
+                        runfiles_tree::resolve_manifest_entries_with(
+                            std::path::Path::new(execroot.path_string()),
+                            &spec.entries,
+                            &spec.unresolved_symlink_paths,
+                            &spec.workspace_name,
+                            spec.legacy_external_runfiles,
+                            |_, _| None,
+                        )
+                        .into_keys()
+                        .collect();
+                    attempt_inputs = runfiles_tree::spawn_inputs_with_runfiles_tree(
+                        attempt_inputs,
+                        tp.exec_path.path_string(),
+                        &tool_path_set,
+                        &spec.entries,
+                        &tree_keys,
+                    );
+                    let rf_prefix = format!("{}.runfiles/", tp.exec_path.path_string());
+                    let kept: std::collections::HashSet<&str> = attempt_inputs
+                        .iter()
+                        .map(PathFragment::path_string)
+                        .collect();
+                    tool_inputs.retain(|p| kept.contains(p.path_string()));
+                    let mut have: std::collections::HashSet<String> = tool_inputs
+                        .iter()
+                        .map(|p| p.path_string().to_string())
+                        .collect();
+                    for p in &attempt_inputs {
+                        if p.path_string().starts_with(&rf_prefix)
+                            && have.insert(p.path_string().to_string())
+                        {
+                            tool_inputs.push(p.clone());
+                        }
+                    }
+                }
                 let mut spawn = Spawn {
                     mnemonic: mnemonic.clone(),
                     owner_label: owner.canonical_form(),
