@@ -1077,7 +1077,10 @@ impl Label {
     }
 
     pub fn package_name(&self) -> &str {
-        self.inner.package_identifier.package_fragment().path_string()
+        self.inner
+            .package_identifier
+            .package_fragment()
+            .path_string()
     }
 
     pub fn repository(&self) -> &RepositoryName {
@@ -1096,7 +1099,11 @@ impl Label {
         if self.unambiguous_display {
             self.unambiguous_canonical_form()
         } else {
-            format!("{}:{}", self.inner.package_identifier.canonical_form(), self.inner.name)
+            format!(
+                "{}:{}",
+                self.inner.package_identifier.canonical_form(),
+                self.inner.name
+            )
         }
     }
 
