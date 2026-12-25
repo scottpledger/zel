@@ -6363,7 +6363,10 @@ mod tests {
             assert!(ext(&store).is_some());
             assert!(ext(&store).is_some());
             assert_eq!(store.computes() - before, 1, "reused until an action runs");
-            store.invalidate_outputs(&[root.join("elsewhere/out.o").to_str().unwrap().to_string()]);
+            store.invalidate_outputs(&[execroot
+                .get_relative_str("elsewhere/out.o")
+                .path_string()
+                .to_string()]);
             assert!(ext(&store).is_some());
             assert_eq!(store.computes() - before, 2, "dropped by any action");
             let _ = std::fs::remove_dir_all(&outside);
@@ -6372,11 +6375,17 @@ mod tests {
         assert_eq!(digest(None), first);
         // An action that writes somewhere else leaves the entry alone.
         let reads_before = fs.reads.load(Ordering::SeqCst);
-        store.invalidate_outputs(&[root.join("elsewhere/out.o").to_str().unwrap().to_string()]);
+        store.invalidate_outputs(&[execroot
+            .get_relative_str("elsewhere/out.o")
+            .path_string()
+            .to_string()]);
         assert_eq!(digest(Some(&store)), first);
         assert_eq!(fs.reads.load(Ordering::SeqCst), reads_before);
         std::fs::write(root.join("dir/b.h"), "changed").unwrap();
-        store.invalidate_outputs(&[root.join("dir/b.h").to_str().unwrap().to_string()]);
+        store.invalidate_outputs(&[execroot
+            .get_relative_str("dir/b.h")
+            .path_string()
+            .to_string()]);
         assert_ne!(digest(Some(&store)), first);
         let _ = std::fs::remove_dir_all(&root);
     }
