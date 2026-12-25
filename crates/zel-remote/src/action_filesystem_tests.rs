@@ -27,7 +27,7 @@ fn fixture() -> (RemoteActionFileSystem, std::path::PathBuf, Arc<AtomicUsize>) {
     std::fs::create_dir(&root).unwrap();
     std::fs::create_dir(root.join("tree")).unwrap();
     std::fs::write(root.join("tree/local"), b"local").unwrap();
-    let outputs = Arc::new(Mutex::new(BTreeMap::from([
+    let outputs = Arc::new(RwLock::new(BTreeMap::from([
         (
             "tree/remote".into(),
             RemoteOutput {
@@ -108,7 +108,7 @@ fn expired_metadata_requires_fetch_and_lost_blobs_keep_metadata() {
     let (fs, root, reads) = fixture();
     let path = PathFragment::create(&root.join("tree/remote").to_string_lossy());
     fs.outputs
-        .lock()
+        .write()
         .unwrap()
         .get_mut("tree/remote")
         .unwrap()
@@ -128,7 +128,7 @@ fn expired_metadata_requires_fetch_and_lost_blobs_keep_metadata() {
             .lost_path,
         Some("virtual/child".into())
     );
-    assert!(fs.outputs.lock().unwrap().contains_key("virtual/child"));
+    assert!(fs.outputs.read().unwrap().contains_key("virtual/child"));
     std::fs::remove_dir_all(root).unwrap();
 }
 
@@ -165,7 +165,7 @@ fn writing_through_directory_alias_supersedes_remote_target() {
     fs.write_file(&path, b"local").unwrap();
     assert_eq!(fs.read_file(&path).unwrap(), b"local");
     assert_eq!(reads.load(Ordering::Relaxed), 0);
-    assert!(!fs.outputs.lock().unwrap().contains_key("tree/remote"));
+    assert!(!fs.outputs.read().unwrap().contains_key("tree/remote"));
     std::fs::remove_dir_all(root).unwrap();
 }
 

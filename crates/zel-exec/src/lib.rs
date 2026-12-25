@@ -3756,9 +3756,16 @@ fn execute_action_inner(
                     .collect();
                 restored_remote = r.restore_remote_outputs(&absent);
                 if restored_remote > 0 {
-                    // Restored outputs are visible through remote metadata only.
+                    // Restored outputs are visible through remote metadata only: what was
+                    // memoized about them is stale, the rest of the store is not (hundreds of
+                    // actions restore their outputs in a build; dropping everything each time
+                    // makes the others recompute the digests of all their inputs).
                     if let Some(store) = opts.output_metadata.as_deref() {
-                        store.invalidate_all();
+                        let restored: Vec<String> = absent
+                            .keys()
+                            .map(|p| execroot.get_relative_str(p).path_string().to_string())
+                            .collect();
+                        store.invalidate_outputs(&restored);
                     }
                 }
             }
