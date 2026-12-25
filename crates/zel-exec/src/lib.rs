@@ -1549,28 +1549,55 @@ pub(crate) fn cached_file_digest_bytes(
         && st.node_id != 0
         && st.last_modified_time_ms != 0
         && now_ms.saturating_sub(st.last_modified_time_ms) >= 2000;
-    if cacheable {
+    let key = (digest, path.path_string().to_string());
+    let lookup = || -> Option<Vec<u8>> {
         // A write lock is needed because a hit refreshes the entry's recency.
-        if let Ok(mut r) = COMPUTED_DIGEST_CACHE.write() {
-            if let Some((nid, sz, mt, ct, cached)) =
-                r.get(&(digest, path.path_string().to_string()))
-            {
-                if *nid == st.node_id
-                    && *sz == st.size
-                    && *mt == st.last_modified_time_ms
-                    && *ct == st.last_change_time_ms
-                {
-                    return Ok(cached.clone());
-                }
-            }
+        let mut r = COMPUTED_DIGEST_CACHE.write().ok()?;
+        let (nid, sz, mt, ct, cached) = r.get(&key)?;
+        (*nid == st.node_id
+            && *sz == st.size
+            && *mt == st.last_modified_time_ms
+            && *ct == st.last_change_time_ms)
+            .then(|| cached.clone())
+    };
+    if cacheable {
+        if let Some(hit) = lookup() {
+            return Ok(hit);
         }
     }
-    let bytes = fs.read_file(path)?;
-    let sum = digest.hash(&bytes);
+    // Concurrent actions that need the same (large) file hash it once: the others wait for the
+    // first and then hit the cache, instead of each reading the whole file at the same time.
+    let gate = cacheable.then(|| {
+        let mut m = DIGEST_IN_FLIGHT
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        std::sync::Arc::clone(m.entry(key.clone()).or_default())
+    });
+    let _held = gate
+        .as_ref()
+        .map(|g| g.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
     if cacheable {
+        if let Some(hit) = lookup() {
+            drop(_held);
+            release_digest_gate(&key, gate);
+            return Ok(hit);
+        }
+    }
+    let computed = (|| -> io::Result<Vec<u8>> {
+        let streamed = if digest == DigestFunction::Sha256 {
+            fs.sha256_streaming(path)?
+        } else {
+            None
+        };
+        Ok(match streamed {
+            Some(sum) => sum.to_vec(),
+            None => digest.hash(&fs.read_file(path)?),
+        })
+    })();
+    if let (true, Ok(sum)) = (cacheable, &computed) {
         if let Ok(mut w) = COMPUTED_DIGEST_CACHE.write() {
             w.insert(
-                (digest, path.path_string().to_string()),
+                key.clone(),
                 (
                     st.node_id,
                     st.size,
@@ -1581,7 +1608,31 @@ pub(crate) fn cached_file_digest_bytes(
             );
         }
     }
-    Ok(sum)
+    drop(_held);
+    release_digest_gate(&key, gate);
+    computed
+}
+
+/// Per-path locks of digests being computed (see [`cached_file_digest_bytes`]).
+type DigestGates =
+    std::collections::HashMap<(DigestFunction, String), std::sync::Arc<std::sync::Mutex<()>>>;
+
+static DIGEST_IN_FLIGHT: std::sync::LazyLock<std::sync::Mutex<DigestGates>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// Forgets a path's in-flight lock once no other thread is waiting on it.
+fn release_digest_gate(
+    key: &(DigestFunction, String),
+    gate: Option<std::sync::Arc<std::sync::Mutex<()>>>,
+) {
+    let Some(gate) = gate else { return };
+    let mut m = DIGEST_IN_FLIGHT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    // The map holds one reference and `gate` another; more means a waiter still needs the lock.
+    if std::sync::Arc::strong_count(&gate) <= 2 {
+        m.remove(key);
+    }
 }
 
 /// Recursively deletes a file, symlink, or directory tree via `FileSystem`.
@@ -7263,5 +7314,40 @@ mod dynamic_race_stats_tests {
             ]
         );
         assert!(take_dynamic_race_stats().is_empty());
+    }
+
+    #[test]
+    fn concurrent_digests_of_one_large_file_agree_and_leave_no_gate_behind() {
+        use zel_vfs::FileSystem;
+        let dir = std::env::temp_dir().join(format!("zel-digest-gate-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("big.bin");
+        let data: Vec<u8> = (0..400_003u32).map(|i| (i % 253) as u8).collect();
+        std::fs::write(&file, &data).unwrap();
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+        std::fs::File::options()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        let fs = zel_vfs::LocalFileSystem::default();
+        let path = PathFragment::create(file.to_str().unwrap());
+        let st = fs.stat(&path, true).unwrap();
+        let want = DigestFunction::Sha256.hash(&data);
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                s.spawn(|| {
+                    let got =
+                        cached_file_digest_bytes(DigestFunction::Sha256, &fs, &path, &st, 100)
+                            .unwrap();
+                    assert_eq!(got, want);
+                });
+            }
+        });
+        let key = (DigestFunction::Sha256, path.path_string().to_string());
+        assert!(!DIGEST_IN_FLIGHT.lock().unwrap().contains_key(&key));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

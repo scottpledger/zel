@@ -1058,6 +1058,12 @@ pub trait FileSystem: Send + Sync {
         Ok(self.digest_hash_function().hash_bytes(&bytes))
     }
 
+    /// SHA-256 of the file's contents computed without holding the whole file in memory, or
+    /// `None` when this file system cannot stream (callers then read the file and hash it).
+    fn sha256_streaming(&self, _path: &PathFragment) -> io::Result<Option<[u8; 32]>> {
+        Ok(None)
+    }
+
     /// Whether this filesystem is backed by the host OS filesystem (and therefore observable by
     /// OS-native file watchers such as Linux `inotify`).
     fn is_os_filesystem(&self) -> bool {
@@ -1197,23 +1203,30 @@ impl FileSystem for LocalFileSystem {
             return Ok(fast);
         }
         if self.digest_hash_function() == DigestHashFunction::Sha256 {
-            // Streamed: a whole-file read made the transient memory of a build proportional to the
-            // sizes of the files being hashed in parallel (toolchain binaries, static libraries).
-            use std::io::Read;
-            let mut file = fs::File::open(Self::to_std_path(path))?;
-            let mut hasher = zel_util::sha256::Hasher::new();
-            let mut buf = vec![0u8; 64 * 1024];
-            loop {
-                let n = file.read(&mut buf)?;
-                if n == 0 {
-                    break;
-                }
-                hasher.update(&buf[..n]);
+            if let Some(sum) = self.sha256_streaming(path)? {
+                return Ok(sum.to_vec());
             }
-            return Ok(hasher.finish().to_vec());
         }
         let bytes = self.read_file(path)?;
         Ok(self.digest_hash_function().hash_bytes(&bytes))
+    }
+
+    /// Streamed in 64 KiB chunks: a whole-file read made the transient memory of a build
+    /// proportional to the sizes of the files hashed concurrently (toolchain binaries, static
+    /// libraries) times the number of parallel actions.
+    fn sha256_streaming(&self, path: &PathFragment) -> io::Result<Option<[u8; 32]>> {
+        use std::io::Read;
+        let mut file = fs::File::open(Self::to_std_path(path))?;
+        let mut hasher = zel_util::sha256::Hasher::new();
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            let n = file.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+        }
+        Ok(Some(hasher.finish()))
     }
 
     /// `UnixFileSystem.getFastDigest`: the hex digest stored in the

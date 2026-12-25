@@ -291,6 +291,9 @@ impl FileSystem for SyscallCachingFileSystem {
     fn get_digest(&self, path: &PathFragment) -> io::Result<Vec<u8>> {
         self.inner.get_digest(path)
     }
+    fn sha256_streaming(&self, path: &PathFragment) -> io::Result<Option<[u8; 32]>> {
+        self.inner.sha256_streaming(path)
+    }
 }
 
 #[cfg(test)]
