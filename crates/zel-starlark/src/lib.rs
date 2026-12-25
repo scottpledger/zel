@@ -606,7 +606,11 @@ impl EvalContext {
                                 .get(&(load.module_label.clone(), exported.clone()))
                                 .copied()
                                 .unwrap_or((loc.line, loc.column));
-                            (local.clone(), Location::new(&loc.file, line, column), true)
+                            (
+                                local.clone(),
+                                Location::new(loc.file.clone(), line, column),
+                                true,
+                            )
                         })
                         .collect(),
                     Stmt::Assign {
@@ -772,7 +776,7 @@ impl EvalContext {
                         .and_then(|line| {
                             let needle = format!("\"{}\"", load.module_label);
                             line.find(&needle)
-                                .map(|column| Location::new(&loc.file, loc.line, column + 1))
+                                .map(|column| Location::new(loc.file.clone(), loc.line, column + 1))
                         })
                         .unwrap_or_else(|| loc.clone());
                     let exports = hook(&load.module_label).map_err(|mut e| {

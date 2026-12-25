@@ -1543,7 +1543,7 @@ impl Rt {
                 if let Value::UserFunction(function) = &def.implementation {
                     let at = &function.location;
                     let column = at.column + 4; // the function name after `def `
-                    let source = std::fs::read_to_string(&at.file)
+                    let source = std::fs::read_to_string(&*at.file)
                         .ok()
                         .and_then(|text| {
                             text.lines()
@@ -1994,7 +1994,7 @@ impl Rt {
                     }
                     if let Some((at, msg)) = split_location_prefix(&e) {
                         if msg.starts_with("There is already a built-in attribute") {
-                            let src = std::fs::read_to_string(&at.file)
+                            let src = std::fs::read_to_string(&*at.file)
                                 .ok()
                                 .and_then(|t| {
                                     t.lines()
@@ -2330,7 +2330,7 @@ impl Rt {
                 let body = if msg.starts_with("Traceback (most recent call last)") {
                     msg
                 } else {
-                    let src = std::fs::read_to_string(&at.file)
+                    let src = std::fs::read_to_string(&*at.file)
                         .ok()
                         .and_then(|t| t.lines().nth(at.line.saturating_sub(1)).map(|x| format!("\t\t{}\n", x.trim())))
                         .unwrap_or_default();
@@ -3109,7 +3109,7 @@ pub(crate) fn split_location_prefix(
     let line: usize = it.next()?.parse().ok()?;
     let file = it.next()?;
     let at = zel_starlark::syntax::location::Location {
-        file: file.to_string(),
+        file: file.into(),
         line,
         column: col,
     };

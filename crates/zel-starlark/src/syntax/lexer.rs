@@ -17,6 +17,7 @@ use crate::syntax::ast::Comment;
 use crate::syntax::location::Location;
 use crate::syntax::token::{Token, TokenKind};
 use std::collections::HashSet;
+use std::sync::Arc;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LexerError {
@@ -33,7 +34,7 @@ impl std::fmt::Display for LexerError {
 impl std::error::Error for LexerError {}
 
 pub struct Lexer<'a> {
-    file_name: String,
+    file_name: Arc<str>,
     _src: &'a str,
     chars: Vec<(usize, char)>, // (byte_offset, char)
     pos: usize,
@@ -47,10 +48,10 @@ pub struct Lexer<'a> {
 }
 
 impl<'a> Lexer<'a> {
-    pub fn new(file_name: impl Into<String>, src: &'a str) -> Self {
+    pub fn new(file_name: &str, src: &'a str) -> Self {
         let chars: Vec<(usize, char)> = src.char_indices().collect();
         Self {
-            file_name: file_name.into(),
+            file_name: Arc::from(file_name),
             _src: src,
             chars,
             pos: 0,

@@ -13,17 +13,19 @@
 // limitations under the License.
 
 use std::fmt;
+use std::sync::Arc;
 
 /// Source code location tracking file, line (1-based), and column (1-based).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Location {
-    pub file: String,
+    /// Shared among every location of one source file (a parsed file holds one allocation).
+    pub file: Arc<str>,
     pub line: usize,
     pub column: usize,
 }
 
 impl Location {
-    pub fn new(file: impl Into<String>, line: usize, column: usize) -> Self {
+    pub fn new(file: impl Into<Arc<str>>, line: usize, column: usize) -> Self {
         Self {
             file: file.into(),
             line,
@@ -31,7 +33,7 @@ impl Location {
         }
     }
 
-    pub fn from_file(file: impl Into<String>) -> Self {
+    pub fn from_file(file: impl Into<Arc<str>>) -> Self {
         Self {
             file: file.into(),
             line: 0,
