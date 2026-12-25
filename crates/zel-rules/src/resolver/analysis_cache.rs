@@ -99,7 +99,7 @@ impl TargetResolver {
             .lock()
             .unwrap()
             .get(&node_key)
-            .map(|e| e.items.clone())
+            .map(|e| e.items.iter().map(|(l, c)| (l.clone(), (**c).clone())).collect())
             .unwrap_or_default();
         let link_deps = {
             let cache = self.cache.lock().unwrap();
@@ -255,7 +255,14 @@ impl TargetResolver {
                 .lock()
                 .unwrap()
                 .entry(node_key)
-                .or_insert_with(|| EdgeVec::from_vec(node.edges));
+                .or_insert_with(|| {
+                    EdgeVec::from_vec(
+                        node.edges
+                            .into_iter()
+                            .map(|(l, c)| (l, self.intern_edge_config(&c)))
+                            .collect(),
+                    )
+                });
             self.cache
                 .lock()
                 .unwrap()
