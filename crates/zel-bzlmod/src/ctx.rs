@@ -1483,12 +1483,35 @@ pub fn facts_value(j: &crate::json::Json) -> Value {
     Value::Host("Facts".into(), j.to_compact())
 }
 
+/// The Starlark form of a `Facts` value's JSON. Every `get` / `contains` on a `Facts` object used to
+/// parse and convert the whole document again, which made an extension that reads many facts
+/// (rules_rs keeps per-crate metadata there) quadratic. The converted value is frozen and sorted,
+/// so sharing it between calls is safe.
+fn parsed_facts(json: &str) -> Value {
+    static CACHE: std::sync::Mutex<Option<std::collections::HashMap<String, Value>>> =
+        std::sync::Mutex::new(None);
+    {
+        let guard = CACHE.lock().unwrap();
+        if let Some(v) = guard.as_ref().and_then(|m| m.get(json)) {
+            return v.clone();
+        }
+    }
+    let j = str::parse::<crate::json::Json>(json).unwrap_or(crate::json::Json::Null);
+    let dict = crate::json::json_to_starlark_facts(&j);
+    let mut guard = CACHE.lock().unwrap();
+    let map = guard.get_or_insert_with(std::collections::HashMap::new);
+    if map.len() >= 16 {
+        map.clear();
+    }
+    map.insert(json.to_string(), dict.clone());
+    dict
+}
+
 pub(crate) fn facts_op(name: &str, pos: &[Value]) -> Result<Value, StarlarkError> {
     let Some(Value::Host(_, id)) = pos.first() else {
         return err("missing receiver");
     };
-    let j = str::parse::<crate::json::Json>(id).unwrap_or(crate::json::Json::Null);
-    let dict = crate::json::json_to_starlark_facts(&j);
+    let dict = parsed_facts(id);
     if name.starts_with("debugprint:") {
         return Ok(str_value(format!("Facts({})", dict.repr())));
     }
@@ -3739,6 +3762,29 @@ impl Rt {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn facts_lookups_share_one_parse_and_stay_correct() {
+        let facts = Value::Host("Facts".into(), r#"{"b":{"x":[1,2]},"a":"v"}"#.to_string());
+        for _ in 0..3 {
+            let got = facts_op("get:Facts", &[facts.clone(), Value::String("a".into())]).unwrap();
+            assert!(matches!(got, Value::String(s) if s == "v"));
+            let has = facts_op(
+                "contains:Facts",
+                &[facts.clone(), Value::String("b".into())],
+            );
+            assert!(matches!(has, Ok(Value::Bool(true))));
+            let missing = facts_op(
+                "contains:Facts",
+                &[facts.clone(), Value::String("z".into())],
+            );
+            assert!(matches!(missing, Ok(Value::Bool(false))));
+        }
+        // A different document is not confused with a cached one.
+        let other = Value::Host("Facts".into(), r#"{"a":"w"}"#.to_string());
+        let got = facts_op("get:Facts", &[other, Value::String("a".into())]).unwrap();
+        assert!(matches!(got, Value::String(s) if s == "w"));
+    }
 
     #[test]
     fn normalize_keeps_leading_parent_dirs() {
