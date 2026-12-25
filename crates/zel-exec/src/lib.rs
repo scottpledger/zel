@@ -6547,17 +6547,6 @@ mod tests {
             reads,
             "unchanged files are not read again"
         );
-        // Builds that change nothing keep finding the digests of the earlier ones, however many
-        // of them there are: what a build uses is carried over to the next.
-        for build in 2..=6 {
-            begin_computed_digest_cache_build();
-            assert_eq!(digest(), first, "build {build}");
-            assert_eq!(
-                fs.reads.load(Ordering::SeqCst),
-                reads,
-                "build {build} read files again"
-            );
-        }
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -6800,6 +6789,26 @@ mod tests {
                 assert!(c.get(&key(i)).is_some(), "f{i} evicted in round {round}");
             }
             c.begin_build();
+        }
+    }
+
+    #[test]
+    fn digests_used_in_every_build_survive_any_number_of_builds() {
+        // A private cache: rotating the process-wide one would evict other tests' digests.
+        let cache = ShardedDigestCache::new();
+        let keys: Vec<DigestKey> = (0..200)
+            .map(|i| (DigestFunction::Sha256, format!("dir/file{i}")))
+            .collect();
+        for k in &keys {
+            let mut shard = cache.shard(k).write().unwrap();
+            shard.insert(k.clone(), (1, 2, 3, 4, vec![9]));
+        }
+        for build in 2..=6 {
+            cache.begin_build();
+            for k in &keys {
+                let hit = cache.shard(k).write().unwrap().get(k).is_some();
+                assert!(hit, "build {build}: {k:?} was dropped");
+            }
         }
     }
 
