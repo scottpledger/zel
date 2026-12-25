@@ -193,11 +193,12 @@ pub struct HeaderInfoData {
 }
 
 /// Whether `Value`'s `Hash` agrees with its `==` for `v`, so that a hash set finds every equal
-/// value. Labels (equality ignores parts of the canonical form) and dicts (equality ignores the
-/// entry order) do not, so those are compared by scanning.
+/// value. Labels (equality ignores parts of the canonical form), dicts (equality ignores the
+/// entry order) and numbers (an int equals an equal float, which would land in the other half of
+/// the set) do not, so those are compared by scanning.
 fn hashes_like_eq(v: &Value) -> bool {
     match v {
-        Value::None | Value::Bool(_) | Value::Int(_) | Value::String(_) | Value::Host(..) => true,
+        Value::None | Value::String(_) | Value::Host(..) => true,
         Value::Tuple(items) => items.iter().all(hashes_like_eq),
         Value::Struct(s) => s.fields.values().all(hashes_like_eq),
         _ => false,
@@ -817,6 +818,16 @@ mod tests {
         )));
         assert_eq!(d1, d2);
         assert_eq!(dedupe_preserving_order(vec![d1, d2]).len(), 1);
+    }
+
+    #[test]
+    fn equal_numbers_dedupe_across_kinds() {
+        let items = vec![
+            Value::Int(1.into()),
+            Value::Float(1.0),
+            Value::String("a".into()),
+        ];
+        assert_eq!(dedupe_preserving_order(items).len(), 2);
     }
 
     #[test]
