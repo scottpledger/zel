@@ -367,6 +367,10 @@ pub struct Rt {
     pub(crate) log: Mutex<Vec<String>>,
     /// `report_progress` status events (UI-only; not part of the command log).
     pub(crate) progress: Mutex<Vec<String>>,
+    /// The install base of the command that created this runtime. Repository fetches run on
+    /// worker threads that do not inherit the command's thread-scoped install base, and the
+    /// process-wide fallback belongs to whichever server started last.
+    pub(crate) install_base: Option<PathBuf>,
 }
 
 #[derive(Clone)]
@@ -711,6 +715,7 @@ impl Rt {
             fetch_done: std::sync::Condvar::new(),
             log: Mutex::new(initial_log),
             progress: Mutex::new(vec![]),
+            install_base: crate::session::install_base(),
         })
     }
 

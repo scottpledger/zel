@@ -1157,7 +1157,11 @@ impl Rt {
         // wrappers such as aspect-cli add packages there (`aspect_<hash>/aspect.bzl`) and
         // apply them as `@bazel_tools//aspect_<hash>:aspect.bzl%name`.
         #[cfg(unix)]
-        if let Some(ib) = crate::session::install_base() {
+        if let Some(ib) = self
+            .install_base
+            .clone()
+            .or_else(crate::session::install_base)
+        {
             let shared = ib.join("embedded_tools");
             // The digest marker lives inside the tree, so a tree renamed into place is complete and
             // marked in one atomic step.
@@ -5194,6 +5198,32 @@ my_ext = _make_ext()
             .unwrap()
             .file_type()
             .is_symlink());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bazel_tools_link_uses_the_install_base_of_the_runtime_on_other_threads() {
+        let base = tmpdir("bazel_tools_link_thread");
+        let ws = base.join("ws");
+        write(&ws, "MODULE.bazel", "module(name='root')\n");
+        let o = hermetic_opts(&ws, &base);
+        let res = Arc::new(resolve(&o).unwrap_or_else(|e| panic!("{e}")));
+        let opts = ExternalOptions {
+            output_base: base.join("ob"),
+            workspace_root: ws,
+            client_env: std::env::vars().collect(),
+            ..Default::default()
+        };
+        let ib = base.join("install");
+        let _guard = crate::session::scoped_install_base(Some(&ib));
+        let rt = Rt::new(opts, res);
+        // A repository fetch runs on a worker thread, which sees only the process-wide install
+        // base (here: nothing a runtime of this test could have set).
+        std::thread::spawn(move || rt.fetch_repo("bazel_tools").unwrap())
+            .join()
+            .unwrap();
+        let target = std::fs::read_link(base.join("ob/external/bazel_tools")).unwrap();
+        assert_eq!(target, ib.join("embedded_tools"));
     }
 
     #[test]

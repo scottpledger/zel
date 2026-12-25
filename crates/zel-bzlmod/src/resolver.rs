@@ -151,6 +151,10 @@ pub struct LazyBzlmodResolver {
     /// Whether the workspace has a `MODULE.bazel`, looked up once: every repository-mapping query
     /// asks, and a resolver lives for one command.
     has_module_file: std::sync::OnceLock<bool>,
+    /// The install base in effect on the thread that built the resolver (the command thread). The
+    /// session may open lazily on a Skyframe worker, which does not inherit the thread-scoped
+    /// value, so it is re-applied around `Session::open`.
+    install_base: Option<std::path::PathBuf>,
 }
 
 impl LazyBzlmodResolver {
@@ -168,6 +172,7 @@ impl LazyBzlmodResolver {
             errors: Mutex::new(vec![]),
             fail_code: Mutex::new(None),
             has_module_file: std::sync::OnceLock::new(),
+            install_base: crate::session::install_base(),
         }
     }
 
@@ -182,6 +187,7 @@ impl LazyBzlmodResolver {
             errors: Mutex::new(vec![]),
             fail_code: Mutex::new(None),
             has_module_file: std::sync::OnceLock::new(),
+            install_base: crate::session::install_base(),
         }
     }
 
@@ -210,6 +216,10 @@ impl LazyBzlmodResolver {
     fn session(&self) -> Option<Arc<crate::session::Session>> {
         let mut g = self.session.lock().unwrap();
         if g.is_none() {
+            let _ib = self
+                .install_base
+                .as_deref()
+                .map(|p| crate::session::scoped_install_base(Some(p)));
             *g = Some(match crate::session::Session::open(self.cfg.clone()) {
                 Ok(s) => Ok(Arc::new(s)),
                 Err(e) => {
