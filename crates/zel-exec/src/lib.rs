@@ -1443,6 +1443,11 @@ impl DigestCache {
         if self.current.is_empty() {
             return;
         }
+        self.rotate();
+    }
+
+    /// Makes this build's digests the previous ones, dropping what the previous build left.
+    fn rotate(&mut self) {
         self.previous = std::mem::take(&mut self.current);
     }
 
@@ -1502,7 +1507,7 @@ impl ShardedDigestCache {
         }
         for s in &self.shards {
             if let Ok(mut c) = s.write() {
-                c.begin_build();
+                c.rotate();
             }
         }
     }
@@ -6779,6 +6784,27 @@ mod tests {
             }
             c.begin_build();
         }
+    }
+
+    #[test]
+    fn sharded_digest_cache_drops_unused_entries_in_every_shard() {
+        let c = ShardedDigestCache::new();
+        let key = |i: u64| (DigestFunction::Sha256, format!("f{i}"));
+        let put = |k: DigestKey, i: u64| c.shard(&k).write().unwrap().insert(k, digest_entry(i));
+        let has = |k: &DigestKey| c.shard(k).write().unwrap().get(k).is_some();
+        for i in 0..200 {
+            put(key(i), i);
+        }
+        c.begin_build();
+        // Only some files are used during the next build, so most shards see few or no hits.
+        assert!(has(&key(0)));
+        c.begin_build();
+        assert!(has(&key(0)));
+        assert!(
+            !has(&key(1)),
+            "an unused entry is dropped wherever it lives"
+        );
+        assert!((2..200).all(|i| !has(&key(i))));
     }
 
     #[test]
