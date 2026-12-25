@@ -524,6 +524,11 @@ impl TargetResolver {
                 break;
             }
         }
+        if pool.nthreads.load(SeqCst) == 0 {
+            // No worker could start: nothing would run the jobs, and a reset that finds no
+            // workers would leave them queued for the next analysis.
+            return;
+        }
         let mut seen = self.par.seen.lock().unwrap();
         let mut q = pool.queue.lock().unwrap();
         if pool.quiescing.load(SeqCst) {
