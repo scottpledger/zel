@@ -1977,6 +1977,29 @@ mod tests {
         let loads_1 = rt.skyframe.package_loads();
         assert!(loads_1 >= 2);
 
+        // The cold build materializes repositories (e.g. the host platform) under the output
+        // base. Those files have fresh modification times, and a file modified within the racy
+        // window (`RACY_WINDOW_MS`) of being observed is always reported as changed, which would
+        // make the exact "no edits -> no reloads" count below depend on how fast the builds run.
+        // Age them like the workspace files above.
+        fn age_tree(dir: &std::path::Path, old: std::time::SystemTime) {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                return;
+            };
+            for e in entries.flatten() {
+                let p = e.path();
+                let Ok(ft) = e.file_type() else { continue };
+                if ft.is_dir() {
+                    age_tree(&p, old);
+                } else if ft.is_file() {
+                    if let Ok(f) = std::fs::File::options().write(true).open(&p) {
+                        let _ = f.set_modified(old);
+                    }
+                }
+            }
+        }
+        age_tree(&ob_dir.join("external"), old);
+
         // 2. Warm build with --watchfs and no edits -> zero package reloads.
         let o = run(
             &rt,
