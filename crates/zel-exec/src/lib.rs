@@ -124,8 +124,18 @@ pub fn stage_source_artifacts(
     source_artifacts: &[Artifact],
     package_roots: &[PathFragment],
 ) -> io::Result<()> {
+    // Many actions share the same source inputs (toolchain files in particular: a repeat build of
+    // a mid-sized Rust target lists ~800k of them for a few thousand distinct paths), so stage
+    // each (exec path, workspace path) pair once.
+    let mut seen: std::collections::HashSet<(&str, &str)> =
+        std::collections::HashSet::with_capacity(source_artifacts.len().min(1 << 16));
     for art in source_artifacts {
-        if art.is_source {
+        if art.is_source
+            && seen.insert((
+                art.exec_path.path_string(),
+                art.root_relative_path.path_string(),
+            ))
+        {
             let ws_file = workspace_dir.get_relative(&art.root_relative_path);
             let exec_file = execroot.get_relative(&art.exec_path);
             if package_roots.len() <= 1
@@ -1391,64 +1401,64 @@ fn describe_command(
 type DigestKey = (DigestFunction, String);
 type DigestEntry = (u64, u64, u64, u64, Vec<u8>);
 
-/// Bounded approximation of Bazel's Caffeine LRU digest cache: two generations, `young` and
-/// `old`. Inserts go to `young`; once `young` holds half the capacity it becomes `old` and the
-/// previous `old` is dropped. A hit in `old` is promoted back into `young`, so recently used
-/// entries survive while cold ones are evicted. The total never exceeds the capacity.
+/// Digests of files whose metadata is unchanged, kept for the working set of the last builds.
+///
+/// Bazel keeps each file's digest with its metadata in the Skyframe graph, validated once per
+/// build by a stat and shared by every action that uses the file; only digests of files it
+/// reads outside the graph go through a size-limited (`--cache_computed_file_digests`) cache.
+/// Zel mirrors that with two generations: `current` holds every digest used since the build
+/// started, `previous` those of the build before. A lookup in `previous` promotes the entry,
+/// and `begin_build` drops what the last build did not use. The capacity only bounds how many
+/// *unused* entries survive (none), so a build touching more files than the capacity keeps
+/// its digests instead of evicting them in a cycle.
 #[derive(Default)]
 struct DigestCache {
-    young: std::collections::HashMap<DigestKey, DigestEntry>,
-    old: std::collections::HashMap<DigestKey, DigestEntry>,
+    current: std::collections::HashMap<DigestKey, DigestEntry>,
+    previous: std::collections::HashMap<DigestKey, DigestEntry>,
 }
 
 impl DigestCache {
-    fn get(&mut self, key: &DigestKey, capacity: usize) -> Option<&DigestEntry> {
-        if !self.young.contains_key(key) {
-            let e = self.old.remove(key)?;
-            self.insert(key.clone(), e, capacity);
+    fn get(&mut self, key: &DigestKey) -> Option<&DigestEntry> {
+        if !self.current.contains_key(key) {
+            let e = self.previous.remove(key)?;
+            self.current.insert(key.clone(), e);
         }
-        self.young.get(key)
+        self.current.get(key)
     }
 
-    fn insert(&mut self, key: DigestKey, entry: DigestEntry, capacity: usize) {
-        let half = (capacity / 2).max(1);
-        self.old.remove(&key);
-        if !self.young.contains_key(&key) && self.young.len() >= half {
-            self.old = std::mem::take(&mut self.young);
-        }
-        self.young.insert(key, entry);
-        // Capacity may have been lowered since entries were added.
-        if self.young.len() + self.old.len() > capacity {
-            self.old.clear();
-            if self.young.len() > capacity {
-                self.young.clear();
-            }
-        }
+    fn insert(&mut self, key: DigestKey, entry: DigestEntry) {
+        self.previous.remove(&key);
+        self.current.insert(key, entry);
     }
 
-    /// Enforces a lowered capacity immediately.
-    fn shrink(&mut self, capacity: usize) {
-        if self.young.len() + self.old.len() > capacity {
-            self.old.clear();
+    /// Starts a build: digests the previous build did not use are dropped.
+    fn begin_build(&mut self) {
+        // A start without any digest used since the previous one (execution set up twice, or a
+        // command that never reached the file cache) must not discard the last real build.
+        if self.current.is_empty() {
+            return;
         }
-        if self.young.len() > capacity {
-            self.young.clear();
-        }
+        self.previous = std::mem::take(&mut self.current);
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.current.len() + self.previous.len()
     }
 
     fn clear(&mut self) {
-        self.young.clear();
-        self.old.clear();
+        self.current.clear();
+        self.previous.clear();
     }
 
     fn remove(&mut self, key: &DigestKey) {
-        self.young.remove(key);
-        self.old.remove(key);
+        self.current.remove(key);
+        self.previous.remove(key);
     }
 
     fn retain(&mut self, mut f: impl FnMut(&DigestKey) -> bool) {
-        self.young.retain(|k, _| f(k));
-        self.old.retain(|k, _| f(k));
+        self.current.retain(|k, _| f(k));
+        self.previous.retain(|k, _| f(k));
     }
 }
 
@@ -1467,8 +1477,14 @@ pub fn set_computed_digest_cache_capacity(max_entries: usize) {
     COMPUTED_DIGEST_CACHE_CAPACITY.store(max_entries, std::sync::atomic::Ordering::Relaxed);
     if max_entries == 0 {
         clear_computed_digests();
-    } else if let Ok(mut w) = COMPUTED_DIGEST_CACHE.write() {
-        w.shrink(max_entries);
+    }
+}
+
+/// Marks the start of a build for the computed digest cache: digests that the previous build did
+/// not use are released.
+pub fn begin_computed_digest_cache_build() {
+    if let Ok(mut w) = COMPUTED_DIGEST_CACHE.write() {
+        w.begin_build();
     }
 }
 
@@ -1537,7 +1553,7 @@ pub(crate) fn cached_file_digest_bytes(
         // A write lock is needed because a hit refreshes the entry's recency.
         if let Ok(mut r) = COMPUTED_DIGEST_CACHE.write() {
             if let Some((nid, sz, mt, ct, cached)) =
-                r.get(&(digest, path.path_string().to_string()), max_entries)
+                r.get(&(digest, path.path_string().to_string()))
             {
                 if *nid == st.node_id
                     && *sz == st.size
@@ -1562,7 +1578,6 @@ pub(crate) fn cached_file_digest_bytes(
                     st.last_change_time_ms,
                     sum.clone(),
                 ),
-                max_entries,
             );
         }
     }
@@ -1665,10 +1680,31 @@ fn with_recorded_deps<T>(f: impl FnOnce() -> T) -> (T, Option<Vec<String>>) {
     if outer {
         return (f(), None);
     }
+    // Resets the thread's recording state even if `f` panics, so a later computation on this
+    // thread never starts out as a nested one with a stale directory cache.
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            DIGEST_DEPS.with(|d| d.borrow_mut().take());
+            PLAIN_DIRS.with(|d| d.borrow_mut().clear());
+        }
+    }
     DIGEST_DEPS.with(|d| *d.borrow_mut() = Some(Vec::new()));
+    PLAIN_DIRS.with(|d| d.borrow_mut().clear());
+    let reset = Reset;
     let r = f();
     let deps = DIGEST_DEPS.with(|d| d.borrow_mut().take());
+    drop(reset);
     (r, deps)
+}
+
+thread_local! {
+    /// Directories already seen to be plain (not symlinks) during the digest computation being
+    /// recorded, so resolving the thousands of entries of a tree does not stat every ancestor
+    /// again for each one. Only used while [`with_recorded_deps`] is active, i.e. for the
+    /// duration of one digest computation, which already assumes a stable filesystem.
+    static PLAIN_DIRS: std::cell::RefCell<std::collections::HashSet<String>> =
+        std::cell::RefCell::new(std::collections::HashSet::new());
 }
 
 /// Resolves all symbolic links along `path`, returning `io::ErrorKind::InvalidData` (`ELOOP`) if
@@ -1691,8 +1727,15 @@ fn resolve_symlink_path(fs: &dyn FileSystem, path: &PathFragment) -> io::Result<
         let mut acc = PathFragment::create_already_normalized(prefix);
         for seg in &segs {
             acc = acc.get_relative_str(seg);
+            let recording = DIGEST_DEPS.with(|d| d.borrow().is_some());
+            if recording && PLAIN_DIRS.with(|d| d.borrow().contains(acc.path_string())) {
+                continue;
+            }
             while let Some(st) = fs.stat_if_found(&acc, false)? {
                 if !st.is_symlink {
+                    if recording && st.is_directory {
+                        PLAIN_DIRS.with(|d| d.borrow_mut().insert(acc.path_string().to_string()));
+                    }
                     break;
                 }
                 // The link itself is a dependency: rewriting it redirects everything below.
@@ -2041,6 +2084,7 @@ fn canonicalize_in_execroot(
                 if hops > 32 {
                     return None;
                 }
+                record_dep(&acc);
                 let target = fs.read_symbolic_link(&acc).ok()?;
                 let resolved_head = if target.is_absolute() {
                     target
@@ -2245,14 +2289,22 @@ fn hybrid_path_digest(
     store: Option<&artifact_metadata::ArtifactMetadataStore>,
 ) -> Option<String> {
     let abs_path = execroot.get_relative_str(rel);
+    // The digest of what is on disk at `path`, memoized per build when a store is given.
+    let local_digest = |path: &PathFragment| match store {
+        Some(st) => st.get_or_compute_with_deps(rel, || {
+            let (d, deps) = with_recorded_deps(|| {
+                // The entry is keyed by `rel` but may be computed from the canonical path, so
+                // it also depends on `rel` itself and on every symlink resolved to get there.
+                record_dep(&abs_path);
+                let _ = canonicalize_in_execroot(fs, execroot, &abs_path);
+                path_digest(digest, fs, path)
+            });
+            d.map(|d| (d, deps))
+        }),
+        None => path_digest(digest, fs, path),
+    };
     let Some(r) = remote else {
-        return match store {
-            Some(st) => st.get_or_compute_with_deps(rel, || {
-                let (d, deps) = with_recorded_deps(|| path_digest(digest, fs, &abs_path));
-                d.map(|d| (d, deps))
-            }),
-            None => path_digest(digest, fs, &abs_path),
-        };
+        return local_digest(&abs_path);
     };
 
     let (canon_rel, canon_abs) = match canonicalize_in_execroot(fs, execroot, &abs_path) {
@@ -2272,7 +2324,7 @@ fn hybrid_path_digest(
             // unmaterialized remote artifact elsewhere in `execroot`, so keep consulting
             // `walk_hybrid_dir` whenever any unmaterialized remote outputs exist.
             if remote_children.is_empty() && r.pending_remote_outputs() == 0 {
-                return path_digest(digest, fs, &canon_abs);
+                return local_digest(&canon_abs);
             }
             let rtree = RemoteTreeNode::from_entries(remote_children);
             let mut expired = false;
@@ -2292,7 +2344,7 @@ fn hybrid_path_digest(
             );
             (!expired).then(|| digest.hex(&buf))
         }
-        Ok(_) => path_digest(digest, fs, &canon_abs),
+        Ok(_) => local_digest(&canon_abs),
         Err(_) => {
             if !remote_children.is_empty() {
                 let rtree = RemoteTreeNode::from_entries(remote_children);
@@ -5848,42 +5900,173 @@ mod tests {
     }
 
     #[test]
-    fn digest_cache_evicts_oldest_and_never_exceeds_capacity() {
-        let mut c = DigestCache::default();
-        let key = |i: u64| (DigestFunction::Sha256, format!("f{i}"));
-        for i in 0..100 {
-            c.insert(key(i), digest_entry(i), 10);
-            assert!(c.young.len() + c.old.len() <= 10);
-        }
-        // Newest entries are retained (inserting keeps working past the limit) and old ones go.
-        assert!(c.get(&key(99), 10).is_some());
-        assert!(c.get(&key(0), 10).is_none());
+    fn recording_state_is_reset_when_a_digest_computation_panics() {
+        let r = std::panic::catch_unwind(|| {
+            with_recorded_deps(|| {
+                record_dep(&PathFragment::create("/x"));
+                panic!("boom");
+            })
+        });
+        assert!(r.is_err());
+        // A new computation starts fresh instead of being treated as nested in the failed one.
+        let ((), deps) = with_recorded_deps(|| record_dep(&PathFragment::create("/y")));
+        assert_eq!(deps, Some(vec!["/y".to_string()]));
     }
 
     #[test]
-    fn digest_cache_odd_capacity_keeps_full_capacity_and_shrink_applies() {
-        let mut c = DigestCache::default();
-        let key = |i: u64| (DigestFunction::Sha256, format!("f{i}"));
-        for i in 0..7 {
-            c.insert(key(i), digest_entry(i), 7);
+    fn resolving_many_tree_entries_does_not_restat_their_ancestors() {
+        use crate::file_cache::tests::CountingFs;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let root = std::env::temp_dir().join(format!("zel-ancestors-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("a/b/c/d")).unwrap();
+        for i in 0..50 {
+            std::fs::write(root.join(format!("a/b/c/d/f{i}")), "x").unwrap();
         }
-        assert!(c.young.len() + c.old.len() >= 4);
-        c.shrink(2);
-        assert!(c.young.len() + c.old.len() <= 2);
+        let root = std::fs::canonicalize(&root).unwrap();
+        let fs = CountingFs {
+            inner: zel_vfs::LocalFileSystem::default(),
+            reads: std::sync::Arc::new(AtomicUsize::new(0)),
+            stats: AtomicUsize::new(0),
+        };
+        let resolve_all = |recorded: bool| {
+            let run = || {
+                for i in 0..50 {
+                    let p =
+                        PathFragment::create(root.join(format!("a/b/c/d/f{i}")).to_str().unwrap());
+                    super::resolve_symlink_path(&fs, &p).unwrap();
+                }
+            };
+            fs.stats.store(0, Ordering::SeqCst);
+            if recorded {
+                super::with_recorded_deps(run);
+            } else {
+                run();
+            }
+            fs.stats.load(Ordering::SeqCst)
+        };
+        let plain = resolve_all(false);
+        let recorded = resolve_all(true);
+        // Every entry resolves all its ancestors without the cache; with it, each directory
+        // is looked at once and only the 50 leaves are stat'ed on top.
+        assert!(
+            recorded < plain / 2,
+            "{recorded} stats with the cache, {plain} without"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
-    fn digest_cache_hit_refreshes_recency() {
+    fn hybrid_path_digest_memoizes_local_inputs_when_a_remote_runner_is_configured() {
+        use zel_remote::options::{options_from_args, RemoteOptions};
+        use zel_remote::spawn_runner::{LocalSpawnRunner, RemoteSpawnRunner};
+        let root = std::env::temp_dir().join(format!("zel-hybrid-memo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("tree/sub")).unwrap();
+        std::fs::write(root.join("tree/sub/a.h"), "a").unwrap();
+        std::fs::write(root.join("f.h"), "f").unwrap();
+        let root = std::fs::canonicalize(&root).unwrap();
+        let execroot = PathFragment::create(root.to_str().unwrap());
+        let remote = RemoteSpawnRunner::new(
+            RemoteOptions::from_source(&options_from_args(&[])).unwrap(),
+            None,
+            std::sync::Arc::new(LocalSpawnRunner),
+        )
+        .unwrap();
+        let fs = zel_vfs::LocalFileSystem::default();
+        let store = artifact_metadata::ArtifactMetadataStore::new();
+        let digest = |rel: &str| {
+            super::hybrid_path_digest(
+                DigestFunction::Sha256,
+                &fs,
+                &execroot,
+                rel,
+                Some(&remote),
+                true,
+                Some(&store),
+            )
+        };
+        let (tree1, file1) = (digest("tree"), digest("f.h"));
+        assert!(tree1.is_some() && file1.is_some());
+        assert_eq!(store.computes(), 2, "both inputs go through the store");
+        let before = store.computes();
+        // Repeated lookups, as for every action sharing these inputs, hit the store.
+        assert_eq!((digest("tree"), digest("f.h")), (tree1, file1));
+        assert_eq!(store.computes() - before, 0);
+        #[cfg(unix)]
+        {
+            // An entry reached through a symlink depends on the link itself, not just its target.
+            std::os::unix::fs::symlink(root.join("f.h"), root.join("lnk")).unwrap();
+            assert!(digest("lnk").is_some());
+            let before = store.computes();
+            assert!(digest("lnk").is_some());
+            assert_eq!(store.computes() - before, 0);
+            store.invalidate_outputs(&[root.join("lnk").to_str().unwrap().to_string()]);
+            assert!(digest("lnk").is_some());
+            assert_eq!(
+                store.computes() - before,
+                1,
+                "rewriting the link drops the entry"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn digest_cache_keeps_the_whole_working_set_of_a_build() {
         let mut c = DigestCache::default();
         let key = |i: u64| (DigestFunction::Sha256, format!("f{i}"));
-        for i in 0..10 {
-            c.insert(key(i), digest_entry(i), 10);
+        // Far more files than any LRU capacity: all of them are served within the build and
+        // survive into the next one while they are used.
+        for i in 0..1000 {
+            c.insert(key(i), digest_entry(i));
         }
-        // Keep touching f0 while inserting many others; it must survive.
-        for i in 10..40 {
-            assert!(c.get(&key(0), 10).is_some(), "f0 evicted at {i}");
-            c.insert(key(i), digest_entry(i), 10);
+        c.begin_build();
+        for round in 0..3 {
+            for i in 0..1000 {
+                assert!(c.get(&key(i)).is_some(), "f{i} evicted in round {round}");
+            }
+            c.begin_build();
         }
+    }
+
+    #[test]
+    fn digest_cache_drops_files_a_whole_build_did_not_use() {
+        let mut c = DigestCache::default();
+        let key = |i: u64| (DigestFunction::Sha256, format!("f{i}"));
+        c.insert(key(0), digest_entry(0));
+        c.insert(key(1), digest_entry(1));
+        c.begin_build();
+        assert!(c.get(&key(0)).is_some());
+        c.begin_build();
+        assert!(c.get(&key(0)).is_some());
+        assert!(c.get(&key(1)).is_none());
+        assert_eq!(c.len(), 1);
+    }
+
+    #[test]
+    fn digest_cache_repeated_build_start_keeps_the_last_working_set() {
+        let mut c = DigestCache::default();
+        let key = |i: u64| (DigestFunction::Sha256, format!("f{i}"));
+        c.insert(key(0), digest_entry(0));
+        c.begin_build();
+        c.begin_build();
+        c.begin_build();
+        assert!(c.get(&key(0)).is_some());
+    }
+
+    #[test]
+    fn digest_cache_remove_and_retain_cover_both_generations() {
+        let mut c = DigestCache::default();
+        let key = |i: u64| (DigestFunction::Sha256, format!("f{i}"));
+        c.insert(key(0), digest_entry(0));
+        c.begin_build();
+        c.insert(key(1), digest_entry(1));
+        c.remove(&key(0));
+        assert!(c.get(&key(0)).is_none());
+        c.begin_build();
+        c.retain(|(_, p)| p != "f1");
+        assert!(c.get(&key(1)).is_none());
     }
 
     #[test]

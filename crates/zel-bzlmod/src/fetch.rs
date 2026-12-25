@@ -724,10 +724,12 @@ impl Rt {
                     return Err(circular_error(&chain, &repeated));
                 }
                 st.fetch_waiting.insert(me, canonical.to_string());
+                let _wait_span = zel_util::phase_timing::span("repo_wait_other_fetch");
                 st = self
                     .fetch_done
                     .wait(st)
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
+                drop(_wait_span);
                 st.fetch_waiting.remove(&me);
             }
             st.fetching.insert(canonical.to_string(), me);
@@ -768,6 +770,7 @@ impl Rt {
         canonical: &str,
         dir: &Path,
     ) -> Result<(), FetchRepoError> {
+        let _fetch_span = zel_util::phase_timing::span("repo_fetch");
         let _ = std::fs::create_dir_all(self.external_dir());
         let marker = self.marker_path(canonical);
         let spec: Option<RepoSpec>;
@@ -821,6 +824,7 @@ impl Rt {
         } else if canonical == "bazel_tools" {
             return self.make_bazel_tools(dir).map_err(FetchRepoError::RepoRule);
         } else {
+            let _spec_span = zel_util::phase_timing::span("repo_spec");
             spec = self.repo_spec_for_detailed(canonical)?;
         }
         let scope = NestedExtErrorScope::enter();
@@ -1131,11 +1135,15 @@ impl Rt {
         #[cfg(unix)]
         if let Some(ib) = crate::session::install_base() {
             let shared = ib.join("embedded_tools");
-            let shared_marker = ib.join("embedded_tools.digest");
-            let shared_fresh = !self.opts.force
-                && shared.join("MODULE.bazel").exists()
-                && shared.join("BUILD.bazel").exists()
-                && std::fs::read_to_string(&shared_marker).is_ok_and(|m| m.trim() == digest);
+            // The digest marker lives inside the tree, so a tree renamed into place is complete and
+            // marked in one atomic step.
+            let shared_marker = shared.join(".zel_embedded_tools_digest");
+            let is_fresh = || {
+                shared.join("MODULE.bazel").exists()
+                    && shared.join("BUILD.bazel").exists()
+                    && std::fs::read_to_string(&shared_marker).is_ok_and(|m| m.trim() == digest)
+            };
+            let shared_fresh = !self.opts.force && is_fresh();
             let linked = std::fs::read_link(dir).is_ok_and(|t| t == shared);
             if shared_fresh
                 && linked
@@ -1145,32 +1153,67 @@ impl Rt {
             }
             if !shared_fresh {
                 // The install base is keyed by the server build, so the tree normally appears
-                // once: build it beside the install base entry under a unique name and rename it
-                // in, so a reader never sees a half-written tree and the loser of a race simply
-                // discards its copy. A tree left by an interrupted or older write is rewritten in
-                // place instead of being deleted under active readers.
-                let _ = std::fs::remove_file(&shared_marker);
-                if shared.exists() {
-                    write_bazel_tools_dir(&shared)?;
-                } else {
-                    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                // once. The tree is never modified in place: it is built beside the install base
+                // entry under a unique name and renamed in, so a reader never sees a half-written
+                // tree and the loser of a race simply discards its copy. A stale or incomplete
+                // tree is moved aside first, not deleted under active readers.
+                static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                let unique = || {
                     let nanos = std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
                         .map_or(0, |d| d.as_nanos());
-                    let tmp = ib.join(format!(
-                        "embedded_tools.tmp-{}-{nanos}-{}",
+                    format!(
+                        "{}-{nanos}-{}",
                         std::process::id(),
                         SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-                    ));
-                    write_bazel_tools_dir(&tmp)?;
-                    if std::fs::rename(&tmp, &shared).is_err() {
-                        let _ = remove_any(&tmp);
-                        if !shared.join("MODULE.bazel").exists() {
-                            write_bazel_tools_dir(&shared)?;
+                    )
+                };
+                let tmp = ib.join(format!("embedded_tools.tmp-{}", unique()));
+                write_bazel_tools_dir(&tmp)?;
+                std::fs::write(
+                    tmp.join(".zel_embedded_tools_digest"),
+                    format!("{digest}\n"),
+                )
+                .map_err(|e| e.to_string())?;
+                if !self.opts.force && is_fresh() {
+                    // Another server published a complete tree while this one was building.
+                    let _ = remove_any(&tmp);
+                } else {
+                    let mut old = None;
+                    let mut lost_race = false;
+                    if shared.exists() {
+                        let aside = ib.join(format!("embedded_tools.old-{}", unique()));
+                        match std::fs::rename(&shared, &aside) {
+                            Ok(()) => old = Some(aside),
+                            // Another server moved it aside first: go on to publish, which
+                            // accepts whatever fresh tree it put there.
+                            Err(_) if !shared.exists() => {}
+                            Err(e) => {
+                                let _ = remove_any(&tmp);
+                                // ... or it has already published a fresh tree.
+                                if !self.opts.force && is_fresh() {
+                                    lost_race = true;
+                                } else {
+                                    return Err(format!(
+                                        "cannot replace {}: {e}",
+                                        shared.display()
+                                    ));
+                                }
+                            }
                         }
                     }
+                    if lost_race {
+                        // Another server already published a fresh tree.
+                    } else if let Err(e) = std::fs::rename(&tmp, &shared) {
+                        let _ = remove_any(&tmp);
+                        if !is_fresh() {
+                            return Err(format!("cannot publish {}: {e}", shared.display()));
+                        }
+                    }
+                    if let Some(old) = old {
+                        let _ = remove_any(&old);
+                    }
                 }
-                std::fs::write(&shared_marker, format!("{digest}\n")).map_err(|e| e.to_string())?;
             }
             let _ = remove_any(dir);
             let _ = std::fs::remove_file(&marker);
@@ -1559,6 +1602,7 @@ impl Rt {
                 }
             };
             let _evaluating = EvaluatingExt::enter(id);
+            let _ext_span = zel_util::phase_timing::span("module_extension_eval");
             let r = if id.is_innate() {
                 self.eval_innate_with_lockfile(id, &usages)
             } else {

@@ -3571,6 +3571,15 @@ pub fn run_process(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    // Bazel always passes `SystemRoot` to repository-rule commands on Windows. Without it
+    // `vcvarsall.bat` (run by rules_cc's `get_env.bat`) spins forever in cmd.exe on a clean
+    // Visual Studio Build Tools install, and `execute` only returns once the timeout expires.
+    #[cfg(windows)]
+    if !env.keys().any(|k| k.eq_ignore_ascii_case("SystemRoot")) {
+        if let Some(root) = std::env::var_os("SystemRoot") {
+            cmd.env("SystemRoot", root);
+        }
+    }
     // Like Bazel's `process-wrapper`, run the command in its own session so it has no controlling terminal
     // (tools such as `patch` would otherwise prompt on /dev/tty).
     #[cfg(unix)]

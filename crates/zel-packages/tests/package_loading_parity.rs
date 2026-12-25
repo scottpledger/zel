@@ -2147,3 +2147,52 @@ exec_only = rule(implementation = _impl, attrs = {"dep": attr.label(cfg = "exec"
         "{no_default}"
     );
 }
+
+#[test]
+fn symbolic_macro_called_from_a_legacy_macro_is_located_at_the_build_call() {
+    let fs = Arc::new(InMemoryFileSystem::default());
+    let root = PathFragment::create("/ws");
+    fs.create_directory_and_parents(&root).unwrap();
+    write(
+        &fs,
+        &root,
+        "pkg/defs.bzl",
+        r#"
+def _impl(name, visibility):
+    native.filegroup(name = name, visibility = visibility)
+
+sym = macro(implementation = _impl)
+
+def legacy(name):
+    sym(name = name)
+"#,
+    );
+    write(
+        &fs,
+        &root,
+        "pkg/BUILD",
+        "load(\":defs.bzl\", \"legacy\", \"sym\")\nlegacy(name = \"a\")\nsym(name = \"b\")\n",
+    );
+    let cfg = LoaderConfig::new(
+        Arc::clone(&fs) as Arc<dyn FileSystem>,
+        Arc::new(SimpleRepoResolver::new(root)),
+    );
+    let pkg = PackageLoader::new(cfg)
+        .load_package(&PackageIdentifier::create_in_main_repo("pkg").unwrap())
+        .unwrap();
+    assert!(!pkg.contains_errors, "{:?}", pkg.events);
+    for (name, line) in [("a", 2), ("b", 3)] {
+        match pkg.targets.get(name) {
+            Some(zel_packages::Target::Rule(r)) => {
+                let loc = r.extra.location.clone().unwrap_or_default();
+                assert!(
+                    loc.contains("pkg/BUILD") && loc.contains(&format!(":{line}:")),
+                    "{name}: {loc}"
+                );
+                let gen = r.extra.generator_location.clone().unwrap_or_default();
+                assert!(gen.starts_with("pkg/BUILD"), "{name}: {gen}");
+            }
+            other => panic!("expected rule {name}, got {other:?}"),
+        }
+    }
+}
