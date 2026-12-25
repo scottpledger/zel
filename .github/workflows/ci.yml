@@ -435,6 +435,13 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      # The self-hosted Windows VM image also ships a full MSYS2 (BAZEL_SH) for the Bazel jobs; this job's
+      # genrules (tr/grep) need the same Git Bash the hosted runner image uses, so pin it here.
+      - name: Use Git Bash for Bazel genrules (self-hosted)
+        if: runner.environment == 'self-hosted'
+        shell: pwsh
+        run: Add-Content -Path $env:GITHUB_ENV -Value 'BAZEL_SH=C:\Program Files\Git\bin\bash.exe'
+
       - name: Install pinned toolchain via mise (Rust, JDK, Python, Go, Bazelisk)
         uses: ./.github/actions/setup-deps
 
