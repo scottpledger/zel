@@ -253,6 +253,8 @@ impl TargetResolver {
         // Toolchain pattern / platform / toolchain-type expansion memos.
         self.config.clear_caches();
         self.package_pieces.lock().unwrap().clear();
+        // The scope of a build setting may have changed with its package.
+        self.scoped_memo.lock().unwrap().clear();
         self.project_directories
             .lock()
             .unwrap()

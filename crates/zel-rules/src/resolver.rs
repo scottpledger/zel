@@ -555,6 +555,10 @@ pub struct TargetResolver {
     packages: Mutex<HashMap<PackageIdentifier, Arc<Package>>>,
     project_inputs: Mutex<HashMap<zel_vfs::PathFragment, ProjectInput>>,
     project_directories: Mutex<HashMap<Label, Option<Vec<String>>>>,
+    /// `scoped_configuration` of each configuration, when the result does not depend on the
+    /// target (no flag has `PROJECT` scope). It runs for every dependency lookup, including
+    /// cache hits, and walks every Starlark flag of the configuration.
+    scoped_memo: Mutex<HashMap<BuildConfigurationKey, Option<BuildConfigurationKey>>>,
     package_pieces: Mutex<HashMap<(PackageIdentifier, String), Arc<Package>>>,
     cache: Mutex<HashMap<NodeKey, Arc<ConfiguredTarget>>>,
     stack: PerThread<NodeKey>,
@@ -1135,6 +1139,7 @@ impl TargetResolver {
             packages: Mutex::new(HashMap::new()),
             project_inputs: Mutex::new(HashMap::new()),
             project_directories: Mutex::new(HashMap::new()),
+            scoped_memo: Mutex::new(HashMap::new()),
             package_pieces: Mutex::new(HashMap::new()),
             cache: Mutex::new(HashMap::new()),
             stack: PerThread::default(),
@@ -1692,6 +1697,10 @@ impl TargetResolver {
         if cfg.core_only {
             return Ok(cfg.clone());
         }
+        if let Some(Some(scoped)) = self.scoped_memo.lock().unwrap().get(cfg) {
+            return Ok(scoped.clone());
+        }
+        let mut saw_project_scope = false;
         let mut out = cfg.clone();
         let flags: std::collections::BTreeSet<String> = cfg
             .flag_values
@@ -1715,6 +1724,7 @@ impl TargetResolver {
                 _ => continue,
             };
             if scope == "PROJECT" {
+                saw_project_scope = true;
                 let in_scope = self.project_directories(&flag)?.is_some_and(|dirs| {
                     let target = label.canonical_form();
                     dirs.iter().any(|path| target.starts_with(path))
@@ -1748,6 +1758,11 @@ impl TargetResolver {
                 out.flag_scopes.remove(&key);
             }
         }
+        // Without a `PROJECT` flag the result is the same for every target.
+        self.scoped_memo
+            .lock()
+            .unwrap()
+            .insert(cfg.clone(), (!saw_project_scope).then(|| out.clone()));
         Ok(out)
     }
 
