@@ -2015,13 +2015,6 @@ impl TargetResolver {
         prologue.take();
         if self.spec.threads > 0 {
             self.spec.inflight.lock().unwrap().insert(k.clone());
-            if !Self::is_speculative_worker()
-                && self.stack.lock().unwrap().len() <= self.spec.max_depth
-            {
-                if let Some(Target::Rule(r)) = loaded_target {
-                    self.speculate(r.unconditional_dependency_labels(), cfg);
-                }
-            }
         }
         let trace_t0 = TRACE_ENABLED.then(|| (std::time::Instant::now(), CHILD_NS.replace(0)));
         let r = {
@@ -3461,6 +3454,12 @@ impl TargetResolver {
 }
 
 impl DepResolver for TargetResolver {
+    fn prefetch_configured_targets(&self, labels: &[Label], cfg: &BuildConfigurationKey) {
+        if self.spec.threads > 0 {
+            self.speculate(labels.to_vec(), cfg);
+        }
+    }
+
     fn check_rule_allowlists(&self, rule: &RuleInstance) -> Result<(), String> {
         self.evaluate_rule_allowlists(rule)
     }

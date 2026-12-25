@@ -49,6 +49,11 @@ use zel_vfs::PathFragment;
 
 /// Resolves dependencies (and `config_setting`s) to analysed configured targets.
 pub trait DepResolver: Send + Sync {
+    /// Announces that `labels` are about to be looked up in `cfg`, one after the other, so a
+    /// resolver may analyze them concurrently first. Only a hint: the lookups follow in order
+    /// and produce the results and errors.
+    fn prefetch_configured_targets(&self, _labels: &[Label], _cfg: &BuildConfigurationKey) {}
+
     /// Applies platform mappings to a newly created configuration.
     fn map_platform_configuration(
         &self,
