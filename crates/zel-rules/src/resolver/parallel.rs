@@ -48,6 +48,16 @@ type Job = (Label, BuildConfigurationKey);
 
 /// The job queue and slot counts. Worker threads share it without holding the resolver, so an
 /// idle worker never keeps the analysis state alive.
+/// Condition variables the threads waiting for in-flight keys are spread over.
+const DONE_SHARDS: usize = 64;
+
+fn done_shard(k: &NodeKey) -> usize {
+    use std::hash::{Hash as _, Hasher as _};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    k.hash(&mut h);
+    (h.finish() as usize) % DONE_SHARDS
+}
+
 struct Pool {
     queue: Mutex<VecDeque<Job>>,
     cv: Condvar,
@@ -77,7 +87,9 @@ pub(super) struct ParallelAnalysis {
     inflight: Mutex<HashMap<NodeKey, std::thread::ThreadId>>,
     /// The key each blocked thread waits for (to refuse waits that cannot finish).
     waiting_on: Mutex<HashMap<std::thread::ThreadId, NodeKey>>,
-    done: Condvar,
+    /// Signals that a key left `inflight`, one condition variable per shard of keys so that a
+    /// finished analysis wakes only the threads waiting for keys of its shard, not all of them.
+    done: Vec<Condvar>,
     waiters: AtomicUsize,
     /// Outputs of the analyses a worker finished, until the analysis thread first looks them up.
     pending: Mutex<HashMap<NodeKey, Vec<OutEntry>>>,
@@ -115,7 +127,7 @@ impl ParallelAnalysis {
             seen: Mutex::new(HashSet::new()),
             inflight: Mutex::new(HashMap::new()),
             waiting_on: Mutex::new(HashMap::new()),
-            done: Condvar::new(),
+            done: (0..DONE_SHARDS).map(|_| Condvar::new()).collect(),
             waiters: AtomicUsize::new(0),
             pending: Mutex::new(HashMap::new()),
             pending_len: AtomicUsize::new(0),
@@ -350,7 +362,7 @@ impl TargetResolver {
         }
         drop(inflight);
         if self.par.waiters.load(SeqCst) > 0 {
-            self.par.done.notify_all();
+            self.par.done[done_shard(k)].notify_all();
         }
     }
 
@@ -402,9 +414,7 @@ impl TargetResolver {
             }
             // A holder blocked on something this table does not know (a lock outside it) would
             // hang the build; give up after a long time and let the caller analyze it itself.
-            inflight = self
-                .par
-                .done
+            inflight = self.par.done[done_shard(k)]
                 .wait_timeout(inflight, std::time::Duration::from_millis(5))
                 .unwrap()
                 .0;
