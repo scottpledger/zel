@@ -1436,7 +1436,9 @@ impl DigestCache {
         self.current.insert(key, entry);
     }
 
-    /// Starts a build: digests the previous build did not use are dropped.
+    /// Starts a build: digests the previous build did not use are dropped. (The process-wide
+    /// cache decides across all its shards instead; see `ShardedDigestCache::begin_build`.)
+    #[cfg(test)]
     fn begin_build(&mut self) {
         // A start without any digest used since the previous one (execution set up twice, or a
         // command that never reached the file cache) must not discard the last real build.
