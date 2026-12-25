@@ -3290,8 +3290,12 @@ fn list_tree_dir(
 
 /// Lowered actions of deferred command lines by [`deferred_expansion_key`].
 static DEFERRED_EXPANSIONS: std::sync::LazyLock<
-    Mutex<std::collections::HashMap<String, Arc<Vec<ActionAnalysisMetadata>>>>,
+    Mutex<std::collections::HashMap<String, DeferredExpansion>>,
 > = std::sync::LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
+
+/// The lowered actions of one expansion, with the pins that keep the functions of its key alive
+/// so that an address in a key is never reused.
+type DeferredExpansion = (zel_analysis::args::Pins, Arc<Vec<ActionAnalysisMetadata>>);
 
 /// Upper bound on [`DEFERRED_EXPANSIONS`]; the map is emptied when it is reached.
 const DEFERRED_EXPANSIONS_MAX: usize = 50_000;
@@ -3299,16 +3303,23 @@ const DEFERRED_EXPANSIONS_MAX: usize = 50_000;
 /// Identifies one expansion of `original`: the action's key (which covers its deferred arguments
 /// and their `map_each` callbacks) and the contents of every tree input, the only other things
 /// the expansion reads. `None` if a tree cannot be listed; the caller then expands, and reports
-/// the error, as before.
+/// the error, as before. The functions are identified by address, not by their code, which is
+/// costly to fingerprint: the key is only good in this process, and the pins returned with it
+/// keep those addresses unique.
 fn deferred_expansion_key(
     original: &zel_analysis::action::Action,
     list_tree: &dyn Fn(&str) -> Result<Vec<String>, String>,
-) -> Option<String> {
+) -> Option<(String, zel_analysis::args::Pins)> {
     let _timing = zel_util::phase_timing::span("exec.deferred_memo_key");
+    let mut pins = zel_analysis::args::Pins::new();
     let mut fp = zel_util::Fingerprint::new();
     {
         let _key = zel_util::phase_timing::span("exec.deferred_action_key");
-        fp.add_str(&original.key());
+        fp.add_str(&original.key_with_deferred(&mut |deferred| {
+            let (identity, deferred_pins) = deferred.identity();
+            pins.extend(deferred_pins);
+            identity
+        }));
         // Expansion copies the action's owner onto the files of its trees, where `map_each`
         // can read it; `key()` does not cover it.
         fp.add_str(&format!("{:?}", original.owner));
@@ -3322,7 +3333,7 @@ fn deferred_expansion_key(
             .add_u64(listing.len() as u64);
         fp.add_strings(listing.iter());
     }
-    Some(fp.hex_digest_and_reset())
+    Some((fp.hex_digest_and_reset(), pins))
 }
 
 pub fn execute_action_with(
@@ -3535,12 +3546,12 @@ fn execute_action_inner(
         // same action and the same listings, so it reuses the lowered actions instead of running
         // the callbacks again (Bazel keys such actions without expanding the command line).
         let memo_key = deferred_expansion_key(original, &list_tree);
-        let memoized = memo_key.as_ref().and_then(|k| {
+        let memoized = memo_key.as_ref().and_then(|(k, _)| {
             DEFERRED_EXPANSIONS
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .get(k)
-                .cloned()
+                .map(|(_, lowered)| lowered.clone())
         });
         let lowered_actions = match memoized {
             Some(lowered) => lowered,
@@ -3583,14 +3594,14 @@ fn execute_action_inner(
                     }
                 };
                 let lowered = Arc::new(expanded.lower());
-                if let Some(k) = memo_key {
+                if let Some((k, pins)) = memo_key {
                     let mut memo = DEFERRED_EXPANSIONS
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                     if memo.len() >= DEFERRED_EXPANSIONS_MAX {
                         memo.clear();
                     }
-                    memo.insert(k, lowered.clone());
+                    memo.insert(k, (pins, lowered.clone()));
                 }
                 lowered
             }
@@ -4916,7 +4927,7 @@ fn execute_action_inner(
                         }
                     }
                 }
-                let symlink_inputs: Vec<PathFragment> = inputs
+                let mut symlink_inputs: Vec<PathFragment> = inputs
                     .iter()
                     .filter(|a| a.is_unresolved_symlink)
                     .map(|a| a.exec_path.clone().into_fragment())
@@ -4924,6 +4935,94 @@ fn execute_action_inner(
                 let mut spawn_execution_info = execution_info.clone();
                 if force_rewind {
                     spawn_execution_info.insert("zel-rewind".to_string(), String::new());
+                }
+                // Bazel's spawn inputs for a tool with runfiles are its executable and the
+                // `.runfiles` tree entries, not the manifest files (see
+                // `runfiles_tree::spawn_inputs_with_runfiles_tree`).
+                let mut attempt_inputs = attempt_inputs;
+                let tool_path_set: std::collections::BTreeSet<String> = action_tools
+                    .iter()
+                    .map(|a| a.exec_path.path_string().to_string())
+                    .collect();
+                let tool_exe_set: std::collections::BTreeSet<String> = action_tools
+                    .iter()
+                    .map(|a| a.exec_path.path_string().to_string())
+                    .filter(|p| opts.tool_runfiles.get(p).is_some())
+                    .collect();
+                for tp in action_tools {
+                    let Some(spec) = opts.tool_runfiles.get(tp.exec_path.path_string()) else {
+                        continue;
+                    };
+                    if !spec.enable_runfiles {
+                        continue;
+                    }
+                    // Only a tool passed as a `FilesToRunProvider` brings its runfiles along (its
+                    // manifest files are inputs then); a plain executable file in `tools` is just
+                    // that file, and its runfiles sources need not even be built.
+                    let manifest_input =
+                        format!("{}.runfiles_manifest", tp.exec_path.path_string());
+                    if !attempt_inputs
+                        .iter()
+                        .any(|p| p.path_string() == manifest_input)
+                    {
+                        continue;
+                    }
+                    let tree_keys: std::collections::BTreeSet<String> =
+                        runfiles_tree::resolve_manifest_entries_with(
+                            std::path::Path::new(execroot.path_string()),
+                            &spec.entries,
+                            &spec.unresolved_symlink_paths,
+                            &spec.workspace_name,
+                            spec.legacy_external_runfiles,
+                            |_, _| None,
+                        )
+                        .into_keys()
+                        .collect();
+                    attempt_inputs = runfiles_tree::spawn_inputs_with_runfiles_tree(
+                        attempt_inputs,
+                        tp.exec_path.path_string(),
+                        &tool_path_set,
+                        &tool_exe_set,
+                        &spec.entries,
+                        &tree_keys,
+                    );
+                    let rf_prefix = format!("{}.runfiles/", tp.exec_path.path_string());
+                    // Tree entries that are unresolved symlinks stay symlinks, as the source
+                    // artifacts they replace did.
+                    for key in runfiles_tree::unresolved_symlink_tree_keys(
+                        &spec.entries,
+                        &spec.unresolved_symlink_paths,
+                        &spec.workspace_name,
+                        spec.legacy_external_runfiles,
+                    ) {
+                        let path = PathFragment::create(&format!("{rf_prefix}{key}"));
+                        if !symlink_inputs.contains(&path) {
+                            symlink_inputs.push(path);
+                        }
+                    }
+                    let kept: std::collections::HashSet<&str> = attempt_inputs
+                        .iter()
+                        .map(PathFragment::path_string)
+                        .collect();
+                    tool_inputs.retain(|p| kept.contains(p.path_string()));
+                    let mut have: std::collections::HashSet<String> = tool_inputs
+                        .iter()
+                        .map(|p| p.path_string().to_string())
+                        .collect();
+                    for p in &attempt_inputs {
+                        if p.path_string().starts_with(&rf_prefix)
+                            && have.insert(p.path_string().to_string())
+                        {
+                            tool_inputs.push(p.clone());
+                        }
+                    }
+                }
+                if !tool_exe_set.is_empty() {
+                    let live: std::collections::HashSet<&str> = attempt_inputs
+                        .iter()
+                        .map(PathFragment::path_string)
+                        .collect();
+                    symlink_inputs.retain(|p| live.contains(p.path_string()));
                 }
                 let mut spawn = Spawn {
                     mnemonic: mnemonic.clone(),

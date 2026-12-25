@@ -498,8 +498,18 @@ impl PackageCache for SkyframePackageCache {
         if let Some(e) = self.prefetched_fetch_failures.lock().unwrap().remove(id) {
             return Err(e);
         }
-        *self.exec.pkg_ctx.loader.lock().unwrap() = Some(Arc::downgrade(loader));
         let key = SkyKey::PackageLoad(id.clone());
+        // A package that is already loaded needs no evaluation. `evaluate_with` runs one
+        // evaluation at a time, so waiting for it would hold this thread behind another
+        // thread's repository fetch.
+        if let Some(v) = self.exec.evaluator.peek(&key) {
+            if let Some(v) = v.downcast_ref::<PackageLoadValue>() {
+                if v.0.is_ok() {
+                    return v.0.clone();
+                }
+            }
+        }
+        *self.exec.pkg_ctx.loader.lock().unwrap() = Some(Arc::downgrade(loader));
         let opts = EvaluationOptions {
             keep_going: self.exec.package_load_keep_going.load(Ordering::SeqCst),
             threads: self.exec.package_load_threads.load(Ordering::SeqCst),

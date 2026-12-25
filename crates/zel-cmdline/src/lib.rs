@@ -880,14 +880,24 @@ pub fn validate_package_identifier(input: &str) -> Result<(), LabelSyntaxError> 
 /// A parsed Bazel target label (`@@repo//pkg:target`), matching `Label.java`.
 #[derive(Debug, Clone)]
 pub struct Label {
+    // One shared allocation: a `Label` is stored in every dependency edge, provider value and
+    // cache key, so keeping the handle small (and clones a single refcount bump) matters more
+    // than saving the indirection.
+    inner: Arc<LabelInner>,
+    unambiguous_display: bool,
+}
+
+#[derive(Debug)]
+struct LabelInner {
     package_identifier: PackageIdentifier,
     name: Arc<str>,
-    unambiguous_display: bool,
 }
 
 impl PartialEq for Label {
     fn eq(&self, other: &Self) -> bool {
-        self.package_identifier == other.package_identifier && self.name == other.name
+        Arc::ptr_eq(&self.inner, &other.inner)
+            || (self.inner.package_identifier == other.inner.package_identifier
+                && self.inner.name == other.inner.name)
     }
 }
 impl Eq for Label {}
@@ -898,13 +908,17 @@ impl PartialOrd for Label {
 }
 impl Ord for Label {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        (&self.package_identifier, &self.name).cmp(&(&other.package_identifier, &other.name))
+        if Arc::ptr_eq(&self.inner, &other.inner) {
+            return std::cmp::Ordering::Equal;
+        }
+        (&self.inner.package_identifier, &self.inner.name)
+            .cmp(&(&other.inner.package_identifier, &other.inner.name))
     }
 }
 impl std::hash::Hash for Label {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::hash::Hash::hash(&self.package_identifier, state);
-        std::hash::Hash::hash(&self.name, state);
+        std::hash::Hash::hash(&self.inner.package_identifier, state);
+        std::hash::Hash::hash(&self.inner.name, state);
     }
 }
 
@@ -974,8 +988,10 @@ impl Label {
             )));
         }
         Ok(Self {
-            package_identifier: pkg,
-            name: Arc::from(name),
+            inner: Arc::new(LabelInner {
+                package_identifier: pkg,
+                name: Arc::from(name),
+            }),
             unambiguous_display: false,
         })
     }
@@ -1057,15 +1073,18 @@ impl Label {
     }
 
     pub fn package_identifier(&self) -> &PackageIdentifier {
-        &self.package_identifier
+        &self.inner.package_identifier
     }
 
     pub fn package_name(&self) -> &str {
-        self.package_identifier.package_fragment().path_string()
+        self.inner
+            .package_identifier
+            .package_fragment()
+            .path_string()
     }
 
     pub fn repository(&self) -> &RepositoryName {
-        self.package_identifier.repository()
+        self.inner.package_identifier.repository()
     }
 
     pub fn workspace_root(&self, sibling_repository_layout: bool) -> String {
@@ -1073,14 +1092,18 @@ impl Label {
     }
 
     pub fn name(&self) -> &str {
-        &self.name
+        &self.inner.name
     }
 
     pub fn canonical_form(&self) -> String {
         if self.unambiguous_display {
             self.unambiguous_canonical_form()
         } else {
-            format!("{}:{}", self.package_identifier.canonical_form(), self.name)
+            format!(
+                "{}:{}",
+                self.inner.package_identifier.canonical_form(),
+                self.inner.name
+            )
         }
     }
 
@@ -1090,14 +1113,14 @@ impl Label {
         } else {
             self.repository().name_with_at()
         };
-        format!("{repo_prefix}//{}:{}", self.package_name(), self.name)
+        format!("{repo_prefix}//{}:{}", self.package_name(), self.inner.name)
     }
 
     pub fn shorthand_form(&self) -> String {
         let pkg = self.package_name();
         let last_seg = pkg.rsplit('/').next().unwrap_or(pkg);
-        if !pkg.is_empty() && last_seg == &*self.name {
-            self.package_identifier.canonical_form()
+        if !pkg.is_empty() && last_seg == &*self.inner.name {
+            self.inner.package_identifier.canonical_form()
         } else {
             self.canonical_form()
         }
@@ -2190,8 +2213,8 @@ mod serialization_codecs {
 
     impl Encode for Label {
         fn encode(&self, w: &mut Writer) -> Result<()> {
-            self.package_identifier.encode(w)?;
-            w.write_str(&self.name);
+            self.inner.package_identifier.encode(w)?;
+            w.write_str(&self.inner.name);
             w.write_bool(self.unambiguous_display);
             Ok(())
         }

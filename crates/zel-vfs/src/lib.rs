@@ -135,7 +135,9 @@ impl OutputPermissions {
 /// A normalized path fragment matching `com.google.devtools.build.lib.vfs.PathFragment`.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PathFragment {
-    normalized: String,
+    // Shared: cloning a `PathFragment` (and so a `Label` or an artifact path) is a refcount bump,
+    // not an allocation, like Bazel's interned `PathFragment`s.
+    normalized: std::sync::Arc<str>,
     drive_str_len: u8,
 }
 
@@ -144,7 +146,7 @@ impl PathFragment {
 
     pub fn empty() -> Self {
         Self {
-            normalized: String::new(),
+            normalized: std::sync::Arc::from(""),
             drive_str_len: 0,
         }
     }
@@ -239,7 +241,7 @@ impl PathFragment {
         };
 
         Self {
-            normalized,
+            normalized: normalized.into(),
             drive_str_len,
         }
     }
@@ -261,7 +263,7 @@ impl PathFragment {
             0
         };
         Self {
-            normalized: s,
+            normalized: s.into(),
             drive_str_len,
         }
     }
@@ -417,9 +419,9 @@ impl PathFragment {
         }
         if other.normalized.len() == other.drive_str_length() {
             // Other is root ("/" or "C:/")
-            return self.normalized.starts_with(&other.normalized);
+            return self.normalized.starts_with(&*other.normalized);
         }
-        self.normalized.starts_with(&other.normalized)
+        self.normalized.starts_with(&*other.normalized)
             && self.normalized.as_bytes().get(other.normalized.len()) == Some(&b'/')
     }
 
@@ -469,7 +471,7 @@ impl PathFragment {
     }
 
     pub fn contains_uplevel_references(&self) -> bool {
-        self.normalized == ".." || self.normalized.starts_with("../")
+        &*self.normalized == ".." || self.normalized.starts_with("../")
     }
 
     /// Creates a `PathFragment` normalized according to `policy` (`PathFragment.createForOs`).
@@ -513,7 +515,7 @@ impl PathFragment {
             joined
         };
         Self {
-            normalized,
+            normalized: normalized.into(),
             drive_str_len,
         }
     }
@@ -566,7 +568,7 @@ impl PathFragment {
             format!("{}/{base_name}", self.normalized)
         };
         Ok(Self {
-            normalized: s,
+            normalized: s.into(),
             drive_str_len: self.drive_str_len,
         })
     }
@@ -607,7 +609,7 @@ impl PathFragment {
             return true;
         }
         let body = &self.normalized[self.drive_str_length()..];
-        if body.len() < other.normalized.len() || !body.ends_with(&other.normalized) {
+        if body.len() < other.normalized.len() || !body.ends_with(&*other.normalized) {
             return false;
         }
         let prefix_len = body.len() - other.normalized.len();
@@ -667,7 +669,7 @@ impl PathFragment {
         let base = if !self.is_absolute() && self.is_single_segment() {
             format!("./{}", self.normalized)
         } else {
-            self.normalized.clone()
+            self.normalized.to_string()
         };
         if policy == OsPathPolicy::Windows {
             base.replace('/', "\\")

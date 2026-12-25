@@ -241,6 +241,21 @@ fn provider_value(
     static_environments: &EnvironmentMap,
     refined_environments: &EnvironmentMap,
 ) -> Value {
+    // Nearly every target declares no environments: they share one provider instead of each
+    // allocating its own empty dicts.
+    if static_environments.is_empty() && refined_environments.is_empty() {
+        static EMPTY: std::sync::LazyLock<Value> = std::sync::LazyLock::new(|| {
+            let none = || zel_analysis::starlark_rule::mk_dict(Vec::new());
+            zel_analysis::starlark_rule::provider_instance(
+                "SupportedEnvironmentsProvider",
+                vec![
+                    ("static_environments", none()),
+                    ("refined_environments", none()),
+                ],
+            )
+        });
+        return EMPTY.clone();
+    }
     let to_value = |environments: &EnvironmentMap| {
         let map = environments
             .iter()

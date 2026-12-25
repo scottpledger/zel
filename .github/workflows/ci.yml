@@ -120,6 +120,15 @@ jobs:
           key: parity-v1
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
+      # The upstream test sources are pinned by commit and checked against parity/shell/upstream.lock
+      # on every run (run.sh re-downloads any file whose sha256 differs), so a cached copy cannot
+      # hide a changed upstream file. The cache only spares shards from a GitHub download outage.
+      - name: Cache upstream test sources
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/zel-parity/upstream
+          key: parity-upstream-${{ hashFiles('parity/shell/UPSTREAM_COMMIT', 'parity/shell/upstream.lock') }}
+
       - name: Build zel
         run: cargo build --locked --bin zel
         env:

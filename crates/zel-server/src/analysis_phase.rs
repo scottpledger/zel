@@ -335,12 +335,12 @@ thread_local! {
     pub(crate) static TEST_COMMAND: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Whether analysis uses all `--loading_phase_threads` threads without the flag being given.
-const PARALLEL_ANALYSIS_BY_DEFAULT: bool = false;
+/// Whether analysis uses `--loading_phase_threads` threads (default: the host CPU count, as in
+/// Bazel) without the flag being given. `--loading_phase_threads=1` analyzes on one thread.
+const PARALLEL_ANALYSIS_BY_DEFAULT: bool = true;
 
 impl ServerRuntime {
-    /// `--loading_phase_threads` sizes the analysis threads, as in Bazel. Until the measurements
-    /// are in, only an explicit flag turns this on.
+    /// `--loading_phase_threads` sizes the analysis threads, as in Bazel.
     pub(crate) fn apply_analysis_threads(
         &self,
         resolver: &TargetResolver,

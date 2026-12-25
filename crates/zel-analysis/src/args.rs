@@ -201,11 +201,13 @@ pub struct DeferredArgs {
 
 type ExpandedArgs = (Vec<String>, Vec<(usize, usize)>);
 
+/// Values that keep the `map_each` functions of a key alive, so that an address in the key is
+/// never reused (see [`DeferredArgs::identity`]).
+pub type Pins = Vec<std::sync::Arc<dyn std::any::Any + Send + Sync>>;
+
 /// Digests of expanded deferred arguments, by what they were built from (see
-/// [`DeferredArgs::expanded_digest`]). The entries keep the `map_each` functions of their key
-/// alive so that an address in a key is never reused; the map is emptied when it grows past
-/// [`EXPANDED_DIGESTS_MAX`].
-type Pins = Vec<std::sync::Arc<dyn std::any::Any + Send + Sync>>;
+/// [`DeferredArgs::expanded_digest`]). The entries carry the [`Pins`] of their key; the map is
+/// emptied when it grows past `EXPANDED_DIGESTS_MAX`.
 static EXPANDED_DIGESTS: std::sync::LazyLock<std::sync::Mutex<BTreeMap<String, (Pins, String)>>> =
     std::sync::LazyLock::new(|| std::sync::Mutex::new(BTreeMap::new()));
 
@@ -247,20 +249,16 @@ impl DeferredArgs {
         fp.hex_digest_and_reset()
     }
 
-    /// Digest of the strings these arguments expand to, for the key of the action that writes or
-    /// runs them.
-    ///
-    /// Bazel keys `map_each` by the strings it produces, never by the function's code or module
-    /// globals (`StarlarkCustomCommandLine.VectorArg.addToFingerprint`, which also caches the
-    /// expansion per (function, nested set)). Expansion needs the contents of tree artifacts, so
-    /// it happens when the action is about to be checked or run. The digest is cached for the
-    /// life of the process under the identity of the arguments (values by content, functions by
-    /// address) and the listings of the trees they read.
-    pub fn expanded_digest(
-        &self,
-        inputs: &[Artifact],
-        list_dir: &dyn Fn(&str) -> Result<Vec<String>, String>,
-    ) -> Result<String, String> {
+    /// Identifies these arguments by what they are made of: values by content, `map_each`
+    /// functions by address. Cheap next to [`fingerprint`](Self::fingerprint), which prints
+    /// the code of every function. Only good while the returned pins are alive, which keep
+    /// those addresses from being reused.
+    pub fn identity(&self) -> (String, Pins) {
+        let (mut identity, pins) = self.identity_parts();
+        (identity.hex_digest_and_reset(), pins)
+    }
+
+    fn identity_parts(&self) -> (zel_util::Fingerprint, Pins) {
         let mut identity = zel_util::Fingerprint::new();
         let mut pins: Pins = Vec::new();
         identity.add_strings(self.args.iter());
@@ -277,6 +275,24 @@ impl DeferredArgs {
             pins.extend(op_pins);
             op.context.add_identity(&mut identity);
         }
+        (identity, pins)
+    }
+
+    /// Digest of the strings these arguments expand to, for the key of the action that writes or
+    /// runs them.
+    ///
+    /// Bazel keys `map_each` by the strings it produces, never by the function's code or module
+    /// globals (`StarlarkCustomCommandLine.VectorArg.addToFingerprint`, which also caches the
+    /// expansion per (function, nested set)). Expansion needs the contents of tree artifacts, so
+    /// it happens when the action is about to be checked or run. The digest is cached for the
+    /// life of the process under the identity of the arguments (values by content, functions by
+    /// address) and the listings of the trees they read.
+    pub fn expanded_digest(
+        &self,
+        inputs: &[Artifact],
+        list_dir: &dyn Fn(&str) -> Result<Vec<String>, String>,
+    ) -> Result<String, String> {
+        let (mut identity, pins) = self.identity_parts();
         for input in inputs.iter().filter(|i| i.is_tree_artifact) {
             let path = input.exec_path.path_string();
             let listing = list_dir(path)?;
