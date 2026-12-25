@@ -1512,8 +1512,11 @@ fn provider_key(v: &Value) -> Result<String, String> {
     }
 }
 
-fn get_field<'a>(fields: &'a BTreeMap<String, Value>, k: &str) -> Option<&'a Value> {
-    match fields.get(k) {
+fn get_field<'a, F: zel_util::compact_map::FieldLookup<Value>>(
+    fields: &'a F,
+    k: &str,
+) -> Option<&'a Value> {
+    match fields.field(k) {
         Some(Value::None) | None => None,
         Some(v) => Some(v),
     }
@@ -1960,11 +1963,11 @@ fn finish_target(
                 }
             };
             if let Some(n) = nested_artifacts(v) {
-                nested_groups.insert(g.clone(), n);
+                nested_groups.insert(g.to_string(), n);
             }
             let files = dedup(files);
-            normalized_og_fields.insert(g.clone(), files_depset(&files));
-            groups.insert(g.clone(), files);
+            normalized_og_fields.insert(g.to_string(), files_depset(&files));
+            groups.insert(g.to_string(), files);
         }
     }
     let mut default_files = files_to_build.clone();

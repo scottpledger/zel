@@ -437,6 +437,39 @@ impl Decode for String {
     }
 }
 
+impl Encode for crate::field_key::FieldKey {
+    fn encode(&self, w: &mut Writer) -> Result<()> {
+        w.write_str(self.as_str());
+        Ok(())
+    }
+}
+
+impl Decode for crate::field_key::FieldKey {
+    fn decode(r: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self::new(&r.read_string()?))
+    }
+}
+
+impl<V: Encode> Encode for crate::compact_map::CompactMap<V> {
+    fn encode(&self, w: &mut Writer) -> Result<()> {
+        w.write_usize(self.len());
+        self.iter().try_for_each(|(k, v)| {
+            k.encode(w)?;
+            v.encode(w)
+        })
+    }
+}
+
+impl<V: Decode> Decode for crate::compact_map::CompactMap<V> {
+    fn decode(r: &mut Reader<'_>) -> Result<Self> {
+        let len = r.read_len()?;
+        (0..len)
+            .map(|_| Ok((crate::field_key::FieldKey::decode(r)?, V::decode(r)?)))
+            .collect::<Result<Vec<_>>>()
+            .map(|entries| entries.into_iter().collect())
+    }
+}
+
 impl<T: Encode> Encode for Option<T> {
     fn encode(&self, w: &mut Writer) -> Result<()> {
         match self {

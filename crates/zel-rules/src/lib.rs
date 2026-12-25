@@ -1181,7 +1181,7 @@ fn add_native_validations(ct: &mut ConfiguredTarget, validations: Vec<zel_analys
         unreachable!("OutputGroupInfo must be a provider")
     };
     fields.insert(
-        "_validation".into(),
+        "_validation",
         zel_analysis::starlark_rule::files_depset(group),
     );
 }

@@ -39,13 +39,13 @@ fn encode_struct_message(
     encode_fields(s.visible_fields(), out, indent)
 }
 
-fn encode_fields<'a>(
-    fields: impl Iterator<Item = (&'a String, &'a Value)>,
+fn encode_fields<'a, K: AsRef<str> + 'a>(
+    fields: impl Iterator<Item = (&'a K, &'a Value)>,
     out: &mut String,
     indent: usize,
 ) -> Result<(), StarlarkError> {
     for (name, val) in fields {
-        encode_field(name, val, out, indent)?;
+        encode_field(name.as_ref(), val, out, indent)?;
     }
     Ok(())
 }

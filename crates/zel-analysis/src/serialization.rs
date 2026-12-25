@@ -1011,7 +1011,7 @@ mod tests {
         // Depset equality is by node id, and restored nodes get content-derived ids by design:
         // compare the provider structurally, then the rest of the target for exact equality.
         let flatten = |ct: &ConfiguredTarget| match &ct.providers["CcInfo"] {
-            Value::ProviderInstance { fields, .. } => match &fields["libs"] {
+            Value::ProviderInstance { fields, .. } => match fields.get("libs").unwrap() {
                 Value::Depset(d) => d.to_list(),
                 other => panic!("{other:?}"),
             },
