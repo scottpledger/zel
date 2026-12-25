@@ -42,6 +42,9 @@ pub(super) enum OutEntry {
     Warn(String),
     /// The analysis looked up this key at this point (its output goes here when first replayed).
     Dep(NodeKey),
+    /// An aspect result the analysis computed. It joins the shared aspect cache only when the
+    /// walk is not given up (a given-up walk may have built it from fallback values).
+    Aspect(String, std::sync::Arc<zel_analysis::ConfiguredTarget>),
 }
 
 type Job = (Label, BuildConfigurationKey);
@@ -196,6 +199,39 @@ impl TargetResolver {
         }
     }
 
+    /// Stores an aspect result: a worker keeps it with the analysis it belongs to (returns
+    /// `false` when it has no analysis to attach it to, and the caller stores it directly).
+    pub(super) fn defer_aspect(
+        key: &str,
+        value: &std::sync::Arc<zel_analysis::ConfiguredTarget>,
+    ) -> bool {
+        if !Self::is_worker() {
+            return false;
+        }
+        FRAMES.with(|f| {
+            f.borrow_mut()
+                .last_mut()
+                .map(|(_, top)| top.push(OutEntry::Aspect(key.to_string(), value.clone())))
+                .is_some()
+        })
+    }
+
+    /// The analysis finished normally: its aspect results join the shared cache.
+    pub(super) fn commit_aspects(&self, entries: &[OutEntry]) {
+        let mut aspects = None;
+        for e in entries {
+            if let OutEntry::Aspect(k, v) = e {
+                aspects
+                    .get_or_insert_with(|| self.aspects.lock().unwrap())
+                    .insert(k.clone(), v.clone());
+            }
+        }
+        if aspects.is_some() {
+            drop(aspects);
+            self.bump_reach_epoch();
+        }
+    }
+
     /// Reports analysis-time rule warnings.
     pub(super) fn report_warnings(&self, ws: impl IntoIterator<Item = String>) {
         for w in ws {
@@ -256,6 +292,7 @@ impl TargetResolver {
         while let Some((cur, it)) = work.last_mut() {
             match it.next() {
                 Some(OutEntry::Warn(w)) => self.warnings.lock().unwrap().push(w),
+                Some(OutEntry::Aspect(..)) => {}
                 Some(OutEntry::Dep(d)) => {
                     if let Some(e) = self.take_pending(d) {
                         work.push((d, e.into_iter()));

@@ -1929,6 +1929,9 @@ impl TargetResolver {
         self.stack.lock().unwrap().pop();
         self.stack_cfg.lock().unwrap().pop();
         let (outputs, aborted) = Self::end_frame();
+        if !aborted {
+            self.commit_aspects(&outputs);
+        }
         // A walk that gave up below this target may have turned the abort into an analysis
         // failure of this one (`--allow_analysis_failures`); such a result is not kept.
         let r = if aborted {
@@ -3609,6 +3612,9 @@ impl DepResolver for TargetResolver {
     }
 
     fn aspect_cache_put(&self, key: String, value: Arc<ConfiguredTarget>) {
+        if Self::defer_aspect(&key, &value) {
+            return;
+        }
         self.aspects.lock().unwrap().insert(key, value);
         self.bump_reach_epoch();
     }
