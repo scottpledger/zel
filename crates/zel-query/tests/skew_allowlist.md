@@ -20,11 +20,12 @@ Baselines of real Bazel 9.3.2 live in `scripts/query_harness/baseline/`.
    binary does not (decoded output has neither field). Added to HEAD by bazel commit `0b40802204`
    (2026-08-19, PR 27955 "Add `test` and `executable` to `Rule` protobuf message"), after 9.3.1. zel follows HEAD;
    the harness strips these two lines before comparing.
-6. **`$rule_implementation_hash` value** of Starlark rules: the structure (last, unsorted STRING attribute)
-   follows `ProtoOutputFormatter.java:199-207`, but the digest is `BzlLoadFunction`'s
-   `fp.addBytes(compileValue.getDigest()) ... getAndDigestPredeclaredEnvironment(...)`, which folds in the
-   transitive digest of the `@_builtins` pseudo-repository of the *binary* (`builtins.transitiveDigest`);
-   zel has no such counterpart, so the hex value differs (harness class `hash-only`).
+6. **`$rule_implementation_hash` value** of Starlark rules: now identical to Bazel 9.3.2 for `.bzl` files loaded
+   by BUILD files. The digest is `BzlLoadFunction`'s `fp.addBytes(compileValue.getDigest()) ...
+   getAndDigestPredeclaredEnvironment(...)`, which folds in the transitive digest of the binary's `@_builtins`
+   (`BAZEL_BUILTINS_TRANSITIVE_DIGEST` in `zel-packages/src/loader.rs`, taken from the 9.3.2 `builtins_bzl` tree
+   because zel bundles HEAD's builtins). Not covered: `.bzl` files loaded for `MODULE.bazel` or `.scl`, and
+   autoloaded files.
 7. **Rule-class table**: `scripts/verify_rule_defs_vs_bazel.py` diffs the source-derived table against the
    binary; the differences are all HEAD-vs-9.3.x (`KNOWN_SKEW` there, each with its source evidence):
    `label_flag/label_setting.on_leave_scope` (`LabelBuildSettings.java`), `platform.remote_execution_properties`

@@ -2196,3 +2196,50 @@ def legacy(name):
         }
     }
 }
+
+/// `$rule_implementation_hash` is `SHA-256(SHA-256(file bytes) || builtins transitive digest)` for a
+/// `.bzl` file without loads; the expected value is what Bazel 9.3.2 prints for this file.
+#[test]
+fn rule_definition_digest_matches_bazel() {
+    let fs = Arc::new(InMemoryFileSystem::default());
+    let root = PathFragment::create("/ws");
+    fs.create_directory_and_parents(&root).unwrap();
+    write(
+        &fs,
+        &root,
+        "r.bzl",
+        "def _i(ctx): pass\nr = rule(implementation=_i)\n",
+    );
+    write(
+        &fs,
+        &root,
+        "BUILD",
+        "load(\":r.bzl\", \"r\")\nr(name = \"a\")\n",
+    );
+    let cfg = LoaderConfig::new(
+        Arc::clone(&fs) as Arc<dyn FileSystem>,
+        Arc::new(SimpleRepoResolver::new(root)),
+    );
+    let pkg = PackageLoader::new(cfg)
+        .load_package(&PackageIdentifier::create_in_main_repo("").unwrap())
+        .unwrap();
+    assert!(!pkg.contains_errors, "{:?}", pkg.events);
+    match pkg.targets.get("a") {
+        Some(zel_packages::Target::Rule(r)) => {
+            let digest = &r
+                .extra
+                .rule_class
+                .as_ref()
+                .unwrap()
+                .starlark
+                .as_ref()
+                .unwrap()
+                .definition_digest;
+            assert_eq!(
+                digest,
+                "e496722d062520a489bd0cc4df2b3721759ec6befe69780a327065ebb14c6f58"
+            );
+        }
+        other => panic!("expected rule a, got {other:?}"),
+    }
+}
