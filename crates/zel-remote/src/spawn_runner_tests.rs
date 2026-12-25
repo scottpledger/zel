@@ -1608,3 +1608,39 @@ fn mark_tool_inputs_adds_node_property_and_worker_key() {
         let _ = std::fs::remove_dir_all(&ws);
     }
 }
+
+#[test]
+fn lazy_metadata_lookups_by_directory_ignore_siblings_with_a_common_prefix() {
+    let server = FakeReapiServer::new();
+    install_upper(&server);
+    let ws = tmp("lazy-prefix");
+    std::fs::write(ws.join("a.txt"), "lazy").unwrap();
+    let r = runner(
+        &server,
+        true,
+        &["--remote_download_outputs=toplevel"],
+        counting(),
+    );
+    let s1 = spawn(&["upper", "a.txt", "mid.txt"], &["a.txt"], &["mid.txt"]);
+    assert_eq!(run(&r, &s1, &ws).status, SpawnStatus::Success);
+    assert_eq!(r.pending_remote_outputs(), 1);
+    // Paths that sort next to `mid.txt` (before and after the `mid.txt/` range) are not under it.
+    for other in [
+        "mid",
+        "mid.tx",
+        "mid.txt.bak",
+        "mid.txt-",
+        "mid.txt0",
+        "zzz",
+    ] {
+        assert!(!r.is_pending_output(other), "{other}");
+        assert!(r.remote_tree_entries(other).is_empty(), "{other}");
+    }
+    assert!(r.is_pending_output("mid.txt"));
+    // A file has no children, however many other outputs there are.
+    assert!(r.remote_tree_entries("mid.txt").is_empty());
+    assert!(r.remote_file_entry("mid.txt").is_some());
+    r.invalidate_outputs(&["mid.txt".to_string()]);
+    assert_eq!(r.pending_remote_outputs(), 0);
+    assert!(!r.is_pending_output("mid.txt"));
+}

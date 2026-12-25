@@ -27,7 +27,7 @@ fn fixture() -> (RemoteActionFileSystem, std::path::PathBuf, Arc<AtomicUsize>) {
     std::fs::create_dir(&root).unwrap();
     std::fs::create_dir(root.join("tree")).unwrap();
     std::fs::write(root.join("tree/local"), b"local").unwrap();
-    let outputs = Arc::new(Mutex::new(HashMap::from([
+    let outputs = Arc::new(Mutex::new(BTreeMap::from([
         (
             "tree/remote".into(),
             RemoteOutput {
@@ -167,4 +167,21 @@ fn writing_through_directory_alias_supersedes_remote_target() {
     assert_eq!(reads.load(Ordering::Relaxed), 0);
     assert!(!fs.outputs.lock().unwrap().contains_key("tree/remote"));
     std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn entries_under_and_remove_tree_only_touch_the_directory() {
+    let mut m: BTreeMap<String, u32> = BTreeMap::new();
+    for (i, k) in ["a", "a-b", "a.b", "a/b", "a/b/c", "a/c", "a0", "b/a"]
+        .iter()
+        .enumerate()
+    {
+        m.insert((*k).to_string(), i as u32);
+    }
+    let under: Vec<&str> = entries_under(&m, "a/").map(|(k, _)| k.as_str()).collect();
+    assert_eq!(under, ["a/b", "a/b/c", "a/c"]);
+    assert_eq!(entries_under(&m, "zz/").count(), 0);
+    remove_tree(&mut m, "a");
+    let left: Vec<&str> = m.keys().map(String::as_str).collect();
+    assert_eq!(left, ["a-b", "a.b", "a0", "b/a"]);
 }

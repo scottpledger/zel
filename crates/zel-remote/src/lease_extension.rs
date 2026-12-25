@@ -143,7 +143,7 @@ mod tests {
     use crate::fake_server::FakeReapiServer;
     use crate::grpc::Channel;
     use crate::reapi_client::{ReapiClient, ReapiConfig};
-    use std::collections::HashMap;
+    use std::collections::BTreeMap;
 
     #[test]
     fn extends_only_outputs_that_are_still_alive_remotely() {
@@ -162,7 +162,7 @@ mod tests {
             executable: false,
             expires_at: soon,
         };
-        let outputs: RemoteOutputs = Arc::new(Mutex::new(HashMap::from([
+        let outputs: RemoteOutputs = Arc::new(Mutex::new(BTreeMap::from([
             ("out/alive".to_string(), entry(alive)),
             ("out/evicted".to_string(), entry(evicted)),
         ])));
