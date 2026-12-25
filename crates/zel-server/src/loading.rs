@@ -673,7 +673,7 @@ impl ServerRuntime {
         let Some(resolver) = self.last_resolver.lock().unwrap().clone() else {
             return false;
         };
-        let Some(inv) = resolver.invalidate_packages_forced(&pkgs, &forced) else {
+        let Some(inv) = resolver.invalidate_packages_forced(&pkgs, &forced, bzl_changed) else {
             return false;
         };
         {

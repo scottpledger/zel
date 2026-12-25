@@ -95,17 +95,19 @@ impl TargetResolver {
         &self,
         candidates: &HashSet<PackageIdentifier>,
     ) -> Option<PackageInvalidation> {
-        self.invalidate_packages_forced(candidates, &HashSet::new())
+        self.invalidate_packages_forced(candidates, &HashSet::new(), false)
     }
 
     /// [`invalidate_packages`](Self::invalidate_packages) where the packages in `forced` (an
     /// edited `.bzl` file was loaded while evaluating them) are forgotten even when their
     /// evaluated contents compare equal: a rule implementation or helper function is not part of
-    /// the comparison.
+    /// the comparison. `bzl_edited` says a `.bzl` file changed (whether or not a package loaded
+    /// it), so cached modules are validated again before the candidates are reloaded.
     pub fn invalidate_packages_forced(
         &self,
         candidates: &HashSet<PackageIdentifier>,
         forced: &HashSet<PackageIdentifier>,
+        bzl_edited: bool,
     ) -> Option<PackageInvalidation> {
         if self.has_cli_aspects() {
             return None;
@@ -149,7 +151,7 @@ impl TargetResolver {
         //    load failure is only tolerated for packages this resolver never analyzed.
         let mut pkgs: HashSet<PackageIdentifier> = HashSet::new();
         let mut unchanged = 0usize;
-        if !forced.is_empty() {
+        if bzl_edited || !forced.is_empty() {
             // Modules validated earlier in the previous command are trusted until the next epoch;
             // the edited file must be looked at again.
             self.loader.begin_validation_epoch();
