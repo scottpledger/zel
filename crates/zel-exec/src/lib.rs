@@ -1816,21 +1816,66 @@ fn record_dep(path: &PathFragment) {
     });
 }
 
+/// Records every path the operating system visits while resolving the absolute `path`: each
+/// prefix and every link target met on the way, also below a missing component.
+fn record_os_resolution_deps(path: &str) {
+    use std::path::{Component, Path, PathBuf};
+    let path = Path::new(path);
+    if !path.is_absolute() {
+        return;
+    }
+    let split = |p: &Path| -> Vec<PathBuf> {
+        p.components()
+            .rev()
+            .map(|c| PathBuf::from(c.as_os_str()))
+            .collect()
+    };
+    let mut pending = split(path);
+    let mut cur = PathBuf::new();
+    let mut links = 0;
+    while let Some(part) = pending.pop() {
+        match Path::new(&part).components().next() {
+            Some(Component::Prefix(_) | Component::RootDir) => cur.push(&part),
+            Some(Component::ParentDir) => {
+                cur.pop();
+            }
+            Some(Component::Normal(name)) => {
+                cur.push(name);
+                let link = std::fs::read_link(&cur);
+                // Plain existing directories are left out: they cannot change where the path
+                // leads, and recording them would make every write below them a dependency hit.
+                if link.is_ok() || std::fs::symlink_metadata(&cur).is_err() || pending.is_empty() {
+                    if let Some(p) = cur.to_str() {
+                        record_dep(&PathFragment::create(p));
+                    }
+                }
+                if let Ok(target) = link {
+                    links += 1;
+                    if links > 40 {
+                        DIGEST_DEPS.with(|d| *d.borrow_mut() = None);
+                        return;
+                    }
+                    cur.pop();
+                    if target.is_absolute() {
+                        cur = PathBuf::new();
+                    }
+                    pending.extend(split(&target));
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 /// Records where `path` resolves to (all symlinks followed) as a dependency of the digest being
 /// computed; when it cannot be resolved, the digest depends on everything.
 fn record_resolved_dep(fs: &dyn FileSystem, path: &PathFragment) {
     match resolve_symlink_path(fs, path) {
         Ok(real) => {
-            // The resolution collapses `..` lexically; when `path` is on the local disk the
-            // operating system's answer is a dependency too (they differ when a link target
-            // goes through another link and then `..`).
-            if let Ok(os_real) = std::fs::canonicalize(path.path_string()) {
-                if let Some(os_real) = os_real.to_str() {
-                    if os_real != real.path_string() {
-                        record_dep(&PathFragment::create(os_real));
-                    }
-                }
-            }
+            // The resolution collapses `..` lexically; the operating system's resolution can
+            // differ (a link target that goes through another link and then `..`), so the
+            // links it actually walks are dependencies too, existing or not.
+            record_os_resolution_deps(path.path_string());
             record_dep(&real);
         }
         Err(_) => DIGEST_DEPS.with(|d| *d.borrow_mut() = None),
@@ -6739,6 +6784,29 @@ mod tests {
             .path_string()
             .to_string()]);
         assert_ne!(digest(Some(&store)), first);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn os_resolution_deps_cover_skipped_links_and_missing_targets() {
+        let root = std::fs::canonicalize(std::env::temp_dir())
+            .unwrap()
+            .join(format!("zel-os-resolution-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("real/inner")).unwrap();
+        std::fs::create_dir_all(root.join("other")).unwrap();
+        // `via` is a link; `via/../missing` goes through it and then up from its target.
+        std::os::unix::fs::symlink(root.join("real/inner"), root.join("via")).unwrap();
+        let path = root.join("via/../missing");
+        let (_, deps) = with_recorded_deps(|| {
+            record_os_resolution_deps(path.to_str().unwrap());
+        });
+        let deps = deps.expect("deps stay known");
+        let want = |p: std::path::PathBuf| p.to_str().unwrap().to_string();
+        assert!(deps.contains(&want(root.join("via"))), "{deps:?}");
+        // Where the OS looks for the missing entry: below the link's target's parent.
+        assert!(deps.contains(&want(root.join("real/missing"))), "{deps:?}");
         let _ = std::fs::remove_dir_all(&root);
     }
 
