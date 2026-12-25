@@ -54,7 +54,23 @@ impl std::fmt::Debug for KeyIndex {
 }
 
 /// Dicts with fewer entries are scanned.
-const INDEX_MIN_ENTRIES: usize = 32;
+const INDEX_MIN_ENTRIES: usize = 8;
+
+/// FNV-1a: the index never leaves the process and its keys are short, so a keyed hash would only
+/// cost time.
+struct Fnv(u64);
+
+impl std::hash::Hasher for Fnv {
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0 ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
 
 /// Hash of a key such that equal keys (`Value::eq`, so `1 == 1.0`) hash alike, or `None` for kinds
 /// that are only ever scanned for (structs, depsets, functions, tuples holding them, ...). A key
@@ -62,7 +78,7 @@ const INDEX_MIN_ENTRIES: usize = 32;
 /// no place in the index.
 fn key_hash(key: &Value) -> Option<u64> {
     use std::hash::{Hash, Hasher};
-    fn feed(key: &Value, h: &mut std::collections::hash_map::DefaultHasher) -> bool {
+    fn feed(key: &Value, h: &mut Fnv) -> bool {
         match key {
             Value::None => 0u8.hash(h),
             Value::Bool(b) => {
@@ -117,7 +133,7 @@ fn key_hash(key: &Value) -> Option<u64> {
         }
         true
     }
-    let mut h = std::collections::hash_map::DefaultHasher::new();
+    let mut h = Fnv(0xcbf2_9ce4_8422_2325);
     feed(key, &mut h).then(|| h.finish())
 }
 
