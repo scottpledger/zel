@@ -107,6 +107,11 @@ pub trait RepoResolver: Send + Sync {
     fn resolve_repo_root(&self, repo: &RepositoryName) -> Result<PathFragment, RepoRootError> {
         self.repo_root(repo).ok_or(RepoRootError::NotFound)
     }
+    /// Fetches `repo` now, ignoring the outcome. Called without holding any evaluator lock so
+    /// that a slow download does not stop unrelated package loads; the later
+    /// [`resolve_repo_root`](Self::resolve_repo_root) then finds it fetched (or reports the
+    /// failure itself). Resolvers that fetch nothing keep the default.
+    fn prefetch_repo(&self, _repo: &RepositoryName) {}
     /// Repository mapping used when parsing labels that appear in files of `owner`.
     fn mapping(&self, owner: &RepositoryName) -> RepositoryMapping;
     /// Optional `(module_name, module_version)` associated with `repo` (`module_name()` /

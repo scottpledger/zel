@@ -64,6 +64,12 @@ impl RepoResolver for BzlmodRepoResolver {
         }
     }
 
+    fn prefetch_repo(&self, repo: &RepositoryName) {
+        if repo.is_visible() && !repo.is_main() && repo.name() != "_main" {
+            let _ = self.rt.fetch_repo_detailed(repo.name());
+        }
+    }
+
     fn mapping(&self, owner: &RepositoryName) -> RepositoryMapping {
         self.rt.repo_mapping_for_owner(owner)
     }
@@ -310,6 +316,14 @@ impl RepoResolver for LazyBzlmodResolver {
                 Err(zel_packages::lookup::RepoRootError::FetchFailed(
                     zel_packages::lookup::RepoFetchError::repo_rule(e),
                 ))
+            }
+        }
+    }
+
+    fn prefetch_repo(&self, repo: &RepositoryName) {
+        if repo.is_visible() && !repo.is_main() && repo.name() != "_main" {
+            if let Some(s) = self.session() {
+                let _ = s.rt.fetch_repo_detailed(repo.name());
             }
         }
     }
