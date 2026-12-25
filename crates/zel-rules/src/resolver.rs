@@ -1264,13 +1264,33 @@ impl TargetResolver {
 
     /// Waits (bounded) while another thread is analyzing `k`, so the same target is not
     /// analyzed twice at once. A timeout just falls back to analyzing it here.
-    fn wait_for_inflight(&self, k: &NodeKey) {
+    /// Returns `Err` when waiting for `k` could never finish: its holder is this thread or
+    /// waits (through other holders) on a key this thread holds. The caller then gives up
+    /// (a queued job) or analyzes `k` itself.
+    fn wait_for_inflight(&self, k: &NodeKey) -> Result<(), ()> {
         let mut inflight = self.spec.inflight.lock().unwrap();
         let Some(holder) = inflight.get(k).cloned() else {
-            return;
+            return Ok(());
         };
         let log = std::env::var_os("ZEL_WAIT_LOG").is_some();
         let me = format!("{:?}", std::thread::current().id());
+        {
+            // Wait-for chain: holder -> key it waits on -> that key's holder -> ...
+            let waiting = self.spec.waiting_on.lock().unwrap();
+            let mut cur = holder.clone();
+            for _ in 0..1000 {
+                if cur == me {
+                    return Err(());
+                }
+                let Some(next_key) = waiting.get(&cur) else {
+                    break;
+                };
+                let Some(next) = inflight.get(next_key) else {
+                    break;
+                };
+                cur = next.clone();
+            }
+        }
         let start = std::time::Instant::now();
         let holder_phase = if log {
             zel_util::phase_timing::current_phases(&holder)
@@ -1282,9 +1302,7 @@ impl TargetResolver {
         } else {
             false
         };
-        if log {
-            self.spec.waiting_on.lock().unwrap().insert(me.clone(), *k);
-        }
+        let prev_wait = self.spec.waiting_on.lock().unwrap().insert(me.clone(), *k);
         self.spec
             .waiters
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -1323,8 +1341,14 @@ impl TargetResolver {
         self.spec
             .waiters
             .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        {
+            let mut w = self.spec.waiting_on.lock().unwrap();
+            match prev_wait {
+                Some(p) => w.insert(me.clone(), p),
+                None => w.remove(&me),
+            };
+        }
         if log {
-            self.spec.waiting_on.lock().unwrap().remove(&me);
             let ms = start.elapsed().as_secs_f64() * 1000.0;
             if ms >= 5.0 {
                 use std::io::Write as _;
@@ -1346,6 +1370,7 @@ impl TargetResolver {
                 }
             }
         }
+        Ok(())
     }
 
     pub fn package(&self, id: &PackageIdentifier) -> Result<Arc<Package>, String> {
@@ -1998,7 +2023,9 @@ impl TargetResolver {
             return Ok(restored);
         }
         if self.spec.threads > 0 {
-            self.wait_for_inflight(&k);
+            if self.wait_for_inflight(&k).is_err() && IN_JOB.with(std::cell::Cell::get) {
+                return Err("cycle (speculative)".to_string());
+            }
             if let Some(c) = self.cache.lock().unwrap().get(&k) {
                 return Ok(c.clone());
             }
