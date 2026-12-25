@@ -72,6 +72,12 @@ impl RepoResolver for SlotRepoResolver {
             .ok_or(zel_packages::lookup::RepoRootError::NotFound)
     }
 
+    fn prefetch_repo(&self, repo: &RepositoryName) {
+        if let Some(r) = self.slot.get() {
+            r.prefetch_repo(repo);
+        }
+    }
+
     fn mapping(&self, owner: &RepositoryName) -> RepositoryMapping {
         if let Some(r) = self.slot.get() {
             return r.mapping(owner);
