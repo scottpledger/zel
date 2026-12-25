@@ -3440,6 +3440,22 @@ impl TargetResolver {
 
 impl DepResolver for TargetResolver {
     fn prefetch_configured_targets(&self, labels: &[Label], cfg: &BuildConfigurationKey) {
+        {
+            // Load the packages of the dependencies as one batch, so that their repository
+            // fetches and loads run in parallel.
+            let todo: Vec<PackageIdentifier> = {
+                let loaded = self.packages.lock().unwrap();
+                let mut seen = std::collections::HashSet::new();
+                labels
+                    .iter()
+                    .map(|l| l.package_identifier().clone())
+                    .filter(|id| !loaded.contains_key(id) && seen.insert(id.clone()))
+                    .collect()
+            };
+            if todo.len() > 1 {
+                self.loader.prefetch_packages(&todo);
+            }
+        }
         if self.parallel_enabled() {
             self.queue_dependencies(labels, cfg);
         }
