@@ -421,6 +421,23 @@ pub(crate) fn resolve_ctx_toolchains(
         },
         _ => resolved.execution_platform.label.canonical_form(),
     };
+    // The resolved toolchain implementations of all requested types are known at once, like
+    // Bazel's `DependencyProducer` requests them as one batch of Skyframe keys. Queue them for the
+    // analysis workers so that their repositories (a C++ and a Rust toolchain, each a large
+    // download) are fetched together instead of one after the other.
+    {
+        let mut impls: Vec<Label> = Vec::new();
+        for (_, real_label, _) in &type_aliases {
+            if let Some(Some(l)) = resolved.toolchains.get(&real_label.canonical_form()) {
+                if !impls.contains(l) {
+                    impls.push(l.clone());
+                }
+            }
+        }
+        if impls.len() > 1 {
+            resolver.prefetch_configured_targets(&impls, cfg);
+        }
+    }
     let mut out = ToolchainCtx {
         exec_platform: exec_label,
         toolchains: BTreeMap::new(),
