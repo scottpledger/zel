@@ -1418,6 +1418,11 @@ struct DigestCache {
 }
 
 impl DigestCache {
+    /// The entry used in this build, if any, without touching the cache (shared lock).
+    fn peek(&self, key: &DigestKey) -> Option<&DigestEntry> {
+        self.current.get(key)
+    }
+
     fn get(&mut self, key: &DigestKey) -> Option<&DigestEntry> {
         if !self.current.contains_key(key) {
             let e = self.previous.remove(key)?;
@@ -1550,15 +1555,25 @@ pub(crate) fn cached_file_digest_bytes(
         && st.last_modified_time_ms != 0
         && now_ms.saturating_sub(st.last_modified_time_ms) >= 2000;
     let key = (digest, path.path_string().to_string());
+    let matches = |e: &DigestEntry| {
+        e.0 == st.node_id
+            && e.1 == st.size
+            && e.2 == st.last_modified_time_ms
+            && e.3 == st.last_change_time_ms
+    };
     let lookup = || -> Option<Vec<u8>> {
-        // A write lock is needed because a hit refreshes the entry's recency.
+        // Entries already used in this build are read under a shared lock, so the many
+        // concurrent lookups of one build do not queue behind each other.
+        {
+            let r = COMPUTED_DIGEST_CACHE.read().ok()?;
+            if let Some(e) = r.peek(&key) {
+                return matches(e).then(|| e.4.clone());
+            }
+        }
+        // An entry of the previous build moves into this one: that needs the exclusive lock.
         let mut r = COMPUTED_DIGEST_CACHE.write().ok()?;
-        let (nid, sz, mt, ct, cached) = r.get(&key)?;
-        (*nid == st.node_id
-            && *sz == st.size
-            && *mt == st.last_modified_time_ms
-            && *ct == st.last_change_time_ms)
-            .then(|| cached.clone())
+        let e = r.get(&key)?;
+        matches(e).then(|| e.4.clone())
     };
     if cacheable {
         if let Some(hit) = lookup() {
