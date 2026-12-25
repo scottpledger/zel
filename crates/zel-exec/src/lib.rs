@@ -1555,12 +1555,33 @@ pub fn set_computed_digest_cache_capacity(max_entries: usize) {
     }
 }
 
+/// `ZEL_WALK_DIAG`: what happened to each lookup of the computed file digest cache in the current
+/// build: hit, not cached, cached entry differs, too recent to cache, uncacheable.
+static DIGEST_STATS: [std::sync::atomic::AtomicU64; 5] = [
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+];
+
 /// Counts builds (commands that reached execution) for `ZEL_WALK_DIAG` logs.
 static BUILD_SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Marks the start of a build for the computed digest cache: digests that the previous build did
 /// not use are released.
 pub fn begin_computed_digest_cache_build() {
+    if artifact_metadata::walk_diag() {
+        let n = |i: usize| DIGEST_STATS[i].swap(0, std::sync::atomic::Ordering::Relaxed);
+        eprintln!(
+            "[zel-walk] file digests of the last build: cache hits {}, not cached {}, entry differs {}, too recent to cache {}, uncacheable {}",
+            n(0),
+            n(1),
+            n(2),
+            n(3),
+            n(4)
+        );
+    }
     BUILD_SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     COMPUTED_DIGEST_CACHE.begin_build();
 }
@@ -1645,8 +1666,22 @@ pub(crate) fn cached_file_digest_bytes(
     };
     if cacheable {
         if let Some(hit) = lookup() {
+            DIGEST_STATS[0].fetch_add(1, Ordering::Relaxed);
             return Ok(hit);
         }
+        if artifact_metadata::walk_diag() {
+            let known = COMPUTED_DIGEST_CACHE
+                .shard(&key)
+                .read()
+                .is_ok_and(|r| r.peek(&key).is_some() || r.previous.contains_key(&key));
+            DIGEST_STATS[if known { 2 } else { 1 }].fetch_add(1, Ordering::Relaxed);
+        }
+    } else if artifact_metadata::walk_diag() {
+        let recent = max_entries > 0
+            && st.node_id != 0
+            && st.last_modified_time_ms != 0
+            && now_ms.saturating_sub(st.last_modified_time_ms) < 2000;
+        DIGEST_STATS[if recent { 3 } else { 4 }].fetch_add(1, Ordering::Relaxed);
     }
     // Concurrent actions that need the same (large) file hash it once: the others wait for the
     // first and then hit the cache, instead of each reading the whole file at the same time.
