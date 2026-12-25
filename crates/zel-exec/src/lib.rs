@@ -4766,12 +4766,7 @@ fn execute_action_inner(
                 let tool_exe_set: std::collections::BTreeSet<String> = action_tools
                     .iter()
                     .map(|a| a.exec_path.path_string().to_string())
-                    .filter(|p| {
-                        opts.tool_runfiles.get(p).is_some()
-                            && attempt_inputs
-                                .iter()
-                                .any(|i| i.path_string() == format!("{p}.runfiles_manifest"))
-                    })
+                    .filter(|p| opts.tool_runfiles.get(p).is_some())
                     .collect();
                 for tp in action_tools {
                     let Some(spec) = opts.tool_runfiles.get(tp.exec_path.path_string()) else {
