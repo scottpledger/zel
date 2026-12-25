@@ -650,6 +650,22 @@ fn epoch_millis() -> u64 {
         .unwrap_or(0)
 }
 
+/// The remote-only outputs of the last finished build of this server (see
+/// [`RemoteSpawnRunner::carry_outputs`]).
+struct CarriedOutputs {
+    scope: String,
+    outputs: BTreeMap<String, RemoteOutput>,
+}
+
+static CARRIED_OUTPUTS: Mutex<Option<CarriedOutputs>> = Mutex::new(None);
+
+/// Forgets the remote-only outputs carried between builds (`clean`, `clean --expunge`).
+pub fn clear_carried_remote_outputs() {
+    *CARRIED_OUTPUTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+}
+
 pub struct RemoteSpawnRunner {
     pub opts: RemoteOptions,
     client: Option<Arc<ReapiClient>>,
@@ -1013,6 +1029,76 @@ impl RemoteSpawnRunner {
             }
         }
         restored
+    }
+
+    /// What identifies the build state remote output metadata belongs to: the output base and
+    /// every remote option (cache endpoint, instance, TTL, ...). Metadata is only carried to a
+    /// build with the same scope.
+    fn carry_scope(&self, execroot: &Path) -> String {
+        // Per-command state (request id, shared log sink, circuit breaker) is not part of what
+        // the metadata depends on.
+        let mut opts = self.opts.clone();
+        opts.build_request_id = None;
+        opts.circuit_breaker = None;
+        opts.grpc_log_sink = Default::default();
+        format!("{}\0{:?}", execroot.display(), opts)
+    }
+
+    /// Start of a build: re-adopts the remote-only outputs the previous build of this server left
+    /// behind (Bazel keeps them in the Skyframe graph between builds), unless their lease has
+    /// expired. Anything doubtful is simply not adopted: the persisted action cache re-teaches
+    /// the runner when each action is checked. The carried state is always taken, so a build that
+    /// is interrupted before it finishes leaves nothing for the next one to trust.
+    /// Returns how many outputs were adopted.
+    pub fn adopt_carried_outputs(&self, execroot: &Path) -> usize {
+        let carried = CARRIED_OUTPUTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        let Some(carried) = carried else { return 0 };
+        if self.output_service_active() || carried.scope != self.carry_scope(execroot) {
+            return 0;
+        }
+        let now = Instant::now();
+        let mut adopted = 0;
+        {
+            let mut lazy = self.lazy.write().unwrap();
+            for (path, o) in carried.outputs {
+                if o.expires_at <= now || lazy.contains_key(&path) {
+                    continue;
+                }
+                lazy.insert(path, o);
+                adopted += 1;
+            }
+        }
+        if adopted > 0 && self.opts.remote_cache_lease_extension {
+            if let Some(client) = &self.client {
+                self.lease_extension.start(
+                    self.lazy.clone(),
+                    client.clone(),
+                    self.opts.remote_cache_ttl,
+                );
+            }
+        }
+        adopted
+    }
+
+    /// End of a build: keeps the remote-only outputs for the next build of this server, when this
+    /// one succeeded. After a failure nothing is kept (what failed actions left is not trusted).
+    pub fn carry_outputs(&self, execroot: &Path, build_successful: bool) {
+        if !build_successful || self.output_service_active() {
+            *CARRIED_OUTPUTS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            return;
+        }
+        let outputs = self.lazy.read().unwrap().clone();
+        *CARRIED_OUTPUTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(CarriedOutputs {
+            scope: self.carry_scope(execroot),
+            outputs,
+        });
     }
 
     /// Number of outputs currently known only by digest (not downloaded).

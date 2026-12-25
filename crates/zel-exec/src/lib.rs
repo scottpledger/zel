@@ -4028,7 +4028,6 @@ fn execute_action_inner(
     if let Some(primary) = outputs.first() {
         // Remote-only outputs recorded by an earlier server are trusted again while their lease
         // lasts (`ActionCacheChecker` honoring the expiration time of remote metadata).
-        let mut restored_remote = 0;
         if let (Some(r), Some(e)) = (
             remote_runner,
             action_cache.get_entry(primary.exec_path.path_string()),
@@ -4040,7 +4039,7 @@ fn execute_action_inner(
                     .filter(|(p, _)| fs.stat(&execroot.get_relative_str(p), false).is_err())
                     .map(|(p, o)| (p.clone(), o.clone()))
                     .collect();
-                restored_remote = r.restore_remote_outputs(&absent);
+                let restored_remote = r.restore_remote_outputs(&absent);
                 if restored_remote > 0 {
                     // `ZEL_ANALYSIS_TIMING`: actions whose remote outputs were restored.
                     drop(zel_util::phase_timing::span("ac.restored_remote_outputs"));
@@ -4101,8 +4100,10 @@ fn execute_action_inner(
             }
             return Ok(ActionExecutionOutcome::ok(true));
         }
-        // The action is going to run (`--check_up_to_date` never runs it): outputs restored from the persisted entry are stale.
-        if restored_remote > 0 && !opts.check_up_to_date {
+        // The action is going to run (`--check_up_to_date` never runs it): remote metadata of its
+        // outputs (restored from the persisted entry, or carried over from an earlier build) is
+        // stale.
+        if !opts.check_up_to_date {
             if let Some(r) = remote_runner {
                 let stale: Vec<String> = outputs
                     .iter()
