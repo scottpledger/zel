@@ -45,8 +45,12 @@ impl StructValue {
     /// Like [`StructValue::new_attr`] over fields that are already a compact map.
     pub fn from_compact_attr(fields: zel_util::compact_map::CompactMap<Value>) -> Self {
         Self {
+            fields,
             is_attr: true,
-            ..Self::from_compact(fields)
+            is_native: false,
+            opaque_class: Some(
+                "com.google.devtools.build.lib.bazel.repository.RepoDefinition".to_string(),
+            ),
         }
     }
 
@@ -70,14 +74,7 @@ impl StructValue {
 
     /// The `attr` of a `repository_ctx`: an opaque `RepoDefinition` for Bazel.
     pub fn new_attr(fields: BTreeMap<String, Value>) -> Self {
-        Self {
-            fields: fields.into(),
-            is_attr: true,
-            is_native: false,
-            opaque_class: Some(
-                "com.google.devtools.build.lib.bazel.repository.RepoDefinition".to_string(),
-            ),
-        }
+        Self::from_compact_attr(fields.into())
     }
 
     /// A struct-like value that Bazel represents as an opaque object of the given Java class.
