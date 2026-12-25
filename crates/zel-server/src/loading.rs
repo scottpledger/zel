@@ -1935,6 +1935,21 @@ mod tests {
                 .unwrap();
         }
 
+        // Edits get their own old modification time: a file modified within the racy window of
+        // being observed is always reported as changed (see `RACY_WINDOW_MS`), which would make
+        // the exact package-load counts below depend on how fast the builds run.
+        let edit = |path: std::path::PathBuf, text: &str, age_secs: u64| {
+            std::fs::write(&path, text).unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(
+                    std::time::SystemTime::now() - std::time::Duration::from_secs(age_secs),
+                )
+                .unwrap();
+        };
+
         let fs: Arc<dyn FileSystem> = Arc::new(zel_vfs::LocalFileSystem::default());
         let dirs = ServerDirectories {
             workspace_dir: PathFragment::create(ws_dir.to_str().unwrap()),
@@ -1978,11 +1993,11 @@ mod tests {
         assert_eq!(rt.skyframe.package_loads(), loads_1);
 
         // 3. Edit a/BUILD while --watchfs is active -> only //a reloads.
-        std::fs::write(
+        edit(
             ws_dir.join("a").join("BUILD"),
             "filegroup(name = 'a1', srcs = [])\nfilegroup(name = 'a2', srcs = [])\n",
-        )
-        .unwrap();
+            3500,
+        );
         let o = run(
             &rt,
             &[
@@ -1998,11 +2013,11 @@ mod tests {
         assert_eq!(rt.skyframe.package_loads(), loads_1 + 1);
 
         // 4. Switch from --watchfs to --nowatchfs after editing b/BUILD -> must not miss edit.
-        std::fs::write(
+        edit(
             ws_dir.join("b").join("BUILD"),
             "filegroup(name = 'b1', srcs = glob(['*.txt']))\nfilegroup(name = 'b2', srcs = [])\n",
-        )
-        .unwrap();
+            3400,
+        );
         let o = run(
             &rt,
             &[
@@ -2020,11 +2035,7 @@ mod tests {
 
         // 5. Edit a/BUILD while --nowatchfs is active, then switch back to --watchfs ->
         //    must still detect the edit made while watching was off!
-        std::fs::write(
-            ws_dir.join("a").join("BUILD"),
-            "filegroup(name = 'a1', srcs = [])\nfilegroup(name = 'a2', srcs = [])\nfilegroup(name = 'a3', srcs = [])\n",
-        )
-        .unwrap();
+        edit(ws_dir.join("a").join("BUILD"), "filegroup(name = 'a1', srcs = [])\nfilegroup(name = 'a2', srcs = [])\nfilegroup(name = 'a3', srcs = [])\n", 3300);
         let o = run(
             &rt,
             &[
@@ -2041,11 +2052,7 @@ mod tests {
         assert_eq!(rt.skyframe.package_loads(), loads_1 + 3);
 
         // 6. Another edit while --watchfs is active again -> detected cleanly.
-        std::fs::write(
-            ws_dir.join("b").join("BUILD"),
-            "filegroup(name = 'b1', srcs = glob(['*.txt']))\nfilegroup(name = 'b2', srcs = [])\nfilegroup(name = 'b3', srcs = [])\n",
-        )
-        .unwrap();
+        edit(ws_dir.join("b").join("BUILD"), "filegroup(name = 'b1', srcs = glob(['*.txt']))\nfilegroup(name = 'b2', srcs = [])\nfilegroup(name = 'b3', srcs = [])\n", 3200);
         let o = run(
             &rt,
             &[
