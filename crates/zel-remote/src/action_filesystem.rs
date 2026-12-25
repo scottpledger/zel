@@ -18,7 +18,7 @@ use crate::spawn_runner::MaterializeError;
 use std::collections::BTreeMap;
 use std::io;
 use std::path::{Component, Path};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, RwLock};
 use std::time::Instant;
 use zel_proto::reapi::Digest;
 use zel_vfs::{DigestHashFunction, Dirent, DirentType, FileStatus, FileSystem, PathFragment};
@@ -30,7 +30,7 @@ pub(crate) struct RemoteOutput {
     pub expires_at: Instant,
 }
 
-pub(crate) type RemoteOutputs = Arc<Mutex<BTreeMap<String, RemoteOutput>>>;
+pub(crate) type RemoteOutputs = Arc<RwLock<BTreeMap<String, RemoteOutput>>>;
 
 /// The entries of `map` whose key starts with `prefix`, found by a range scan so the cost depends
 /// on the number of matches, not on the size of the map (it holds every unmaterialized output of
@@ -138,7 +138,7 @@ impl<'a> SubtreeMaterializer<'a> {
         };
         // Hold the metadata lock through commit so a newer remote result cannot be
         // removed or overwritten by an older in-flight materialization.
-        let mut outputs = self.outputs.lock().unwrap();
+        let mut outputs = self.outputs.write().unwrap();
         let items: Vec<_> = outputs
             .get_key_value(path)
             .into_iter()
@@ -277,7 +277,7 @@ impl RemoteActionFileSystem {
         if let Some(relative) = relative {
             let prefix = format!("{relative}/");
             self.outputs
-                .lock()
+                .write()
                 .unwrap()
                 .retain(|key, _| *key != relative && !key.starts_with(&prefix));
         }
@@ -310,7 +310,7 @@ impl FileSystem for RemoteActionFileSystem {
 
     fn stat(&self, path: &PathFragment, follow: bool) -> io::Result<FileStatus> {
         if let Some(relative) = self.remote_relative(path, follow)? {
-            let outputs = self.outputs.lock().unwrap();
+            let outputs = self.outputs.read().unwrap();
             let remote = outputs.get(&relative);
             let directory = remote.is_none()
                 && entries_under(&outputs, &format!("{relative}/"))
@@ -371,7 +371,7 @@ impl FileSystem for RemoteActionFileSystem {
             } else {
                 format!("{relative}/")
             };
-            for key in self.outputs.lock().unwrap().keys() {
+            for key in self.outputs.read().unwrap().keys() {
                 if let Some(rest) = key.strip_prefix(&prefix) {
                     if let Some((name, _)) = rest.split_once('/') {
                         entries.insert(name.into(), DirentType::Directory);
@@ -434,7 +434,7 @@ impl FileSystem for RemoteActionFileSystem {
     }
     fn get_fast_digest(&self, path: &PathFragment) -> io::Result<Option<Vec<u8>>> {
         if let Some(relative) = self.remote_relative(path, true)? {
-            if let Some(output) = self.outputs.lock().unwrap().get(&relative) {
+            if let Some(output) = self.outputs.read().unwrap().get(&relative) {
                 if Instant::now() < output.expires_at {
                     return Ok(zel_util::from_hex(&output.digest.hash));
                 }

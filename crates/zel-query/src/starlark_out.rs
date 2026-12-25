@@ -174,7 +174,7 @@ fn config_option_to_starlark(opt: &ConfigOption, val: &ConfigValue) -> Option<Va
 }
 
 fn build_options_entries(cfg: &zel_analysis::BuildConfigurationKey) -> Vec<(Value, Value)> {
-    let bo = cfg.build_options();
+    let bo = cfg.build_options_arc();
     let mut entries = Vec::new();
     for (cls, opts) in CONFIG_OPTION_CLASSES {
         let Some(fmap) = bo.fragments.get(*cls) else {

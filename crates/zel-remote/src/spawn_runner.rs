@@ -29,7 +29,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Instant, UNIX_EPOCH};
 use zel_proto::reapi::*;
 use zel_sandbox::{Spawn, SpawnResult, SpawnStatus};
@@ -659,7 +659,7 @@ pub struct RemoteSpawnRunner {
     scrubber: Scrubber,
     download_regexes: Vec<Regex>,
     fallback: Arc<dyn SpawnRunner>,
-    lazy: Arc<Mutex<BTreeMap<String, RemoteOutput>>>,
+    lazy: Arc<RwLock<BTreeMap<String, RemoteOutput>>>,
     lease_extension: crate::lease_extension::LeaseExtension,
     output_service: std::sync::OnceLock<crate::output_service::OutputServiceSession>,
     toplevel_paths: Mutex<HashSet<String>>,
@@ -747,7 +747,7 @@ impl RemoteSpawnRunner {
             scrubber,
             download_regexes,
             fallback,
-            lazy: Arc::new(Mutex::new(BTreeMap::new())),
+            lazy: Arc::new(RwLock::new(BTreeMap::new())),
             lease_extension: Default::default(),
             output_service: std::sync::OnceLock::new(),
             toplevel_paths: Mutex::new(HashSet::new()),
@@ -787,7 +787,7 @@ impl RemoteSpawnRunner {
         .map_err(|e| format!("Bazel output service StartBuild failed: {e}"))?;
         crate::output_service::mount_output_tree(execroot, session.output_path())?;
         {
-            let mut lazy = self.lazy.lock().unwrap();
+            let mut lazy = self.lazy.write().unwrap();
             for prefix in modified {
                 let prefix = format!(
                     "{}/{}",
@@ -826,7 +826,7 @@ impl RemoteSpawnRunner {
         let prefix = format!("{}/", crate::output_service::OUTPUT_TREE_LINK);
         let mut files: Vec<(String, Digest)> = self
             .lazy
-            .lock()
+            .read()
             .unwrap()
             .iter()
             .filter_map(|(key, output)| {
@@ -900,7 +900,7 @@ impl RemoteSpawnRunner {
     /// Whether the exec-root-relative `path` (or a child under `path/` for a tree artifact) is
     /// known by remote metadata (`RemoteActionFileSystem.exists`), independent of TTL.
     pub fn is_pending_output(&self, path: &str) -> bool {
-        let lazy = self.lazy.lock().unwrap();
+        let lazy = self.lazy.read().unwrap();
         if lazy.contains_key(path) {
             return true;
         }
@@ -916,7 +916,7 @@ impl RemoteSpawnRunner {
     pub fn remote_file_entry(&self, path: &str) -> Option<(String, bool)> {
         let now = Instant::now();
         self.lazy
-            .lock()
+            .read()
             .unwrap()
             .get(path)
             .map(|o| (o.digest.hash.clone(), now < o.expires_at))
@@ -927,7 +927,7 @@ impl RemoteSpawnRunner {
     pub fn remote_tree_entries(&self, path: &str) -> Vec<(String, String, bool)> {
         let now = Instant::now();
         let prefix = format!("{path}/");
-        let lazy = self.lazy.lock().unwrap();
+        let lazy = self.lazy.read().unwrap();
         crate::action_filesystem::entries_under(&lazy, &prefix)
             .map(|(k, o)| {
                 (
@@ -948,7 +948,7 @@ impl RemoteSpawnRunner {
     ) -> BTreeMap<String, PersistedRemoteOutput> {
         let paths: Vec<(&str, String)> = paths.into_iter().map(|p| (p, format!("{p}/"))).collect();
         let (now, now_ms) = (Instant::now(), epoch_millis());
-        let lazy = self.lazy.lock().unwrap();
+        let lazy = self.lazy.read().unwrap();
         let mut out = BTreeMap::new();
         for (k, o) in lazy.iter() {
             if paths
@@ -981,7 +981,7 @@ impl RemoteSpawnRunner {
         let (now, now_ms) = (Instant::now(), epoch_millis());
         let mut restored = 0;
         {
-            let mut lazy = self.lazy.lock().unwrap();
+            let mut lazy = self.lazy.write().unwrap();
             for (path, o) in entries {
                 if o.expires_at_ms <= now_ms || lazy.contains_key(path) {
                     continue;
@@ -1017,7 +1017,7 @@ impl RemoteSpawnRunner {
 
     /// Number of outputs currently known only by digest (not downloaded).
     pub fn pending_remote_outputs(&self) -> usize {
-        self.lazy.lock().unwrap().len()
+        self.lazy.read().unwrap().len()
     }
 
     // ------------------------------------------------------------------- remote backend dispatch
@@ -1092,7 +1092,7 @@ impl RemoteSpawnRunner {
         execroot: &Path,
         scrub_rule: Option<&CompiledScrubRule>,
     ) -> Result<Vec<MerkleInput>, ActionBuildError> {
-        let lazy = self.lazy.lock().unwrap();
+        let lazy = self.lazy.read().unwrap();
         let mut out = Vec::new();
         let mut missing = Vec::new();
         let mut covered_roots: HashSet<String> = HashSet::new();
@@ -1437,6 +1437,16 @@ impl RemoteSpawnRunner {
         };
         let action_bytes = action.encode_to_vec();
         let action_digest = self.opts.digest_fn.digest(&action_bytes);
+        if let Some(dir) = std::env::var_os("ZEL_DUMP_ACTION_KEYS") {
+            Self::dump_action_key(
+                Path::new(&dir),
+                spawn,
+                &command,
+                &action,
+                &action_digest,
+                &tree,
+            );
+        }
         Ok(RemoteAction {
             meta: ActionMeta {
                 action_id: action_digest.hash.clone(),
@@ -1454,6 +1464,64 @@ impl RemoteSpawnRunner {
     }
 
     // ------------------------------------------------------------------- cache reads
+
+    /// `ZEL_DUMP_ACTION_KEYS=<dir>`: writes what makes up the key of every cacheable spawn
+    /// (command line, environment, outputs, platform and the flat input tree with file digests)
+    /// to `<dir>/<mnemonic>-<action digest>.txt`, to diff against Bazel's action. Debugging aid.
+    fn dump_action_key(
+        dir: &Path,
+        spawn: &Spawn,
+        command: &Command,
+        action: &Action,
+        action_digest: &Digest,
+        tree: &MerkleTree,
+    ) {
+        use std::fmt::Write as _;
+        let mut text = String::new();
+        let _ = writeln!(
+            text,
+            "action {}/{}",
+            action_digest.hash, action_digest.size_bytes
+        );
+        let _ = writeln!(
+            text,
+            "input_root {}/{}",
+            tree.root_digest.hash, tree.root_digest.size_bytes
+        );
+        let _ = writeln!(text, "owner {}", spawn.owner_label);
+        // The rest of what the action digest covers besides the command and the input root.
+        let _ = writeln!(
+            text,
+            "timeout {:?}",
+            action.timeout.as_ref().map(|t| t.seconds)
+        );
+        let _ = writeln!(text, "do_not_cache {}", action.do_not_cache);
+        let salt_hex: String = action.salt.iter().map(|b| format!("{b:02x}")).collect();
+        let _ = writeln!(text, "salt {salt_hex}");
+        for a in &command.arguments {
+            let _ = writeln!(text, "arg {a}");
+        }
+        for e in &command.environment_variables {
+            let _ = writeln!(text, "env {}={}", e.name, e.value);
+        }
+        for o in command.output_paths.iter().chain(&command.output_files) {
+            let _ = writeln!(text, "output {o}");
+        }
+        for o in &command.output_directories {
+            let _ = writeln!(text, "output_dir {o}");
+        }
+        let _ = writeln!(text, "working_directory {}", command.working_directory);
+        if let Some(p) = &command.platform {
+            for prop in &p.properties {
+                let _ = writeln!(text, "platform {}={}", prop.name, prop.value);
+            }
+        }
+        text.push_str("--- inputs\n");
+        text.push_str(&tree.describe());
+        let _ = std::fs::create_dir_all(dir);
+        let name = format!("{}-{}.txt", spawn.mnemonic, action_digest.hash);
+        let _ = std::fs::write(dir.join(name), text);
+    }
 
     fn read_policy(&self, spawn: &Spawn) -> (bool, bool) {
         if has(spawn, "zel-rewind") {
@@ -2013,7 +2081,7 @@ impl RemoteSpawnRunner {
             crate::merkle::plant_symlink(&execroot.join(rel_path), target, hint)?;
         }
 
-        let mut lazy = self.lazy.lock().unwrap();
+        let mut lazy = self.lazy.write().unwrap();
         // Fresh outputs supersede any stale lazy entries with the same prefix.
         for o in &spawn.outputs {
             let p = o.path_string();
@@ -2137,7 +2205,7 @@ impl RemoteSpawnRunner {
 
     /// Forget stale remote metadata before a producer is rerun.
     pub fn invalidate_outputs(&self, outputs: &[String]) {
-        let mut lazy = self.lazy.lock().unwrap();
+        let mut lazy = self.lazy.write().unwrap();
         for path in outputs {
             crate::action_filesystem::remove_tree(&mut lazy, path);
         }
@@ -2487,7 +2555,7 @@ impl RemoteSpawnRunner {
         };
         if res.status == SpawnStatus::Success && res.exit_code == 0 {
             {
-                let mut lazy = self.lazy.lock().unwrap();
+                let mut lazy = self.lazy.write().unwrap();
                 for o in &spawn.outputs {
                     let p = o.path_string();
                     crate::action_filesystem::remove_tree(&mut lazy, p);
@@ -3026,7 +3094,7 @@ impl RemoteSpawnRunner {
                             if is_missing_blobs_failure(status) {
                                 let grpc = crate::grpc::GrpcStatus::from_rpc_status(status.clone());
                                 if let Some(failure) = grpc.precondition_failure() {
-                                    let lazy = self.lazy.lock().unwrap();
+                                    let lazy = self.lazy.read().unwrap();
                                     let missing: Vec<String> = lazy
                                         .iter()
                                         .filter(|(path, output)| {

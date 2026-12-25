@@ -124,9 +124,100 @@ fn write_allocator_stats(path: &std::path::Path) {
     let _ = std::fs::write(path, line);
 }
 
+/// CPU-profiling builds: sample every thread's stack at 499 Hz (SIGPROF, process CPU time) and
+/// write folded stacks (`thread;outer;...;inner count`, the input of `flamegraph.pl` and
+/// `inferno-flamegraph`) to `$ZEL_CPU_PROFILE_DIR/cpu.<pid>.<n>.<name>.folded` whenever
+/// `$ZEL_CPU_PROFILE_DIR/request` is (re)written. A request whose text is `reset` starts a new
+/// sampling window instead of writing. The client and the daemon each run this (the
+/// environment is inherited); take the daemon's file.
+#[cfg(all(feature = "cpu-profile", unix))]
+fn start_cpu_profile_watcher() {
+    use std::io::Write;
+    let Some(dir) = std::env::var_os("ZEL_CPU_PROFILE_DIR") else {
+        return;
+    };
+    let dir = std::path::PathBuf::from(dir);
+    let start = || {
+        pprof::ProfilerGuardBuilder::default()
+            .frequency(499)
+            .build()
+            .ok()
+    };
+    let Some(first) = start() else {
+        eprintln!("cpu profile: could not start the sampler");
+        return;
+    };
+    let mut guard = Some(first);
+    std::thread::spawn(move || {
+        let mut n = 0u32;
+        // A request file left by an earlier run is not a request for this process.
+        let mut seen = std::fs::metadata(dir.join("request"))
+            .and_then(|m| m.modified())
+            .ok();
+        loop {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            let req = dir.join("request");
+            let Ok(modified) = std::fs::metadata(&req).and_then(|m| m.modified()) else {
+                continue;
+            };
+            if seen == Some(modified) {
+                continue;
+            }
+            seen = Some(modified);
+            let name = std::fs::read_to_string(&req).unwrap_or_default();
+            let name = name.trim();
+            if name == "reset" {
+                // pprof keeps one global profiler: stop the running one before starting another.
+                drop(guard.take());
+                guard = start();
+                continue;
+            }
+            let Some(Ok(report)) = guard.as_ref().map(|g| g.report().build()) else {
+                eprintln!("cpu profile: could not build the report");
+                continue;
+            };
+            let out = dir.join(format!(
+                "cpu.{}.{n}.{}.folded",
+                std::process::id(),
+                if name.is_empty() { "dump" } else { name }
+            ));
+            n += 1;
+            let mut text = String::new();
+            for (frames, count) in &report.data {
+                let mut line = frames.thread_name.clone();
+                // Innermost first: drop the sampler's own frames (the signal handler and the
+                // trampoline below it) so the first frame is the code that was interrupted.
+                let names: Vec<String> = frames
+                    .frames
+                    .iter()
+                    .flat_map(|symbols| symbols.iter().map(pprof::Symbol::name))
+                    .collect();
+                let skip = names
+                    .iter()
+                    .rposition(|n| n.contains("perf_signal_handler"))
+                    .map_or(0, |i| i + 1);
+                let skip =
+                    skip + usize::from(names.get(skip).is_some_and(|n| n.contains("restore_rt")));
+                for name in names[skip.min(names.len())..].iter().rev() {
+                    line.push(';');
+                    line.push_str(name);
+                }
+                {
+                    use std::fmt::Write as _;
+                    let _ = writeln!(text, "{line} {count}");
+                }
+            }
+            let r = std::fs::File::create(&out).and_then(|mut f| f.write_all(text.as_bytes()));
+            eprintln!("cpu profile {}: {r:?}", out.display());
+        }
+    });
+}
+
 fn main() {
     #[cfg(feature = "heap-profile")]
     start_heap_dump_watcher();
+    #[cfg(all(feature = "cpu-profile", unix))]
+    start_cpu_profile_watcher();
     {
         #[cfg(windows)]
         use zel_client::daemon_client::run_async_expunge_leftover;

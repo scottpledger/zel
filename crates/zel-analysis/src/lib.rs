@@ -84,6 +84,8 @@ struct DerivedConfigData {
     /// [`REGISTRY_EPOCH`] this configuration was last recorded in the registry at, so
     /// `short_hash()` takes the registry lock once per configuration, not once per call.
     registered_epoch: std::sync::atomic::AtomicU64,
+    /// [`BuildConfigurationKey::build_options`] of this configuration, built on first use.
+    options: std::sync::OnceLock<Arc<build_options::BuildOptions>>,
 }
 
 /// Hashes a `u64` that is already a hash.
@@ -1169,7 +1171,7 @@ impl BuildConfigurationKey {
         {
             return None;
         }
-        let to = self.build_options();
+        let to = self.build_options_uncached();
         let mut chosen_native: Vec<String> = Vec::new();
         let mut chosen_starlark: Vec<String> = Vec::new();
         if scheme == OutputDirectoryNamingScheme::Legacy {
@@ -1706,7 +1708,20 @@ impl BuildConfigurationKey {
     }
 
     /// The options of the configuration non-test targets are analysed in (`TestTrimmingLogic.trim`).
+    /// An owned copy; prefer [`build_options_arc`](Self::build_options_arc) to only read them.
     pub fn build_options(&self) -> build_options::BuildOptions {
+        (*self.build_options_arc()).clone()
+    }
+
+    /// [`build_options`](Self::build_options), built once per distinct configuration and shared.
+    pub fn build_options_arc(&self) -> Arc<build_options::BuildOptions> {
+        self.derived()
+            .options
+            .get_or_init(|| Arc::new(self.build_options_uncached()))
+            .clone()
+    }
+
+    fn build_options_uncached(&self) -> build_options::BuildOptions {
         if self.core_only {
             return self.untrimmed_build_options().core_only();
         }
@@ -1759,7 +1774,8 @@ impl BuildConfigurationKey {
         if let Some(hit) = find(shard.read().unwrap().get(&h)) {
             return hit;
         }
-        let checksum = self.build_options().checksum();
+        let options = Arc::new(self.build_options_uncached());
+        let checksum = options.checksum();
         // A baseline entry of `None` for a setting that is unset here reverts nothing in
         // `top_level_baseline`, so two configurations that differ only in such entries (a
         // transition that touched a setting without leaving a value behind) are the same node.
@@ -1787,6 +1803,7 @@ impl BuildConfigurationKey {
             node_id: serialization::ConfigId::intern(&node_key),
             node_key,
             registered_epoch: std::sync::atomic::AtomicU64::new(0),
+            options: std::sync::OnceLock::from(options),
         });
         let mut guard = shard.write().unwrap();
         if let Some(raced) = find(guard.get(&h)) {
@@ -1820,7 +1837,7 @@ impl BuildConfigurationKey {
 
     /// Global `--features` (or `--host_features` in an exec configuration).
     pub fn global_features(&self) -> Vec<String> {
-        let bo = self.build_options();
+        let bo = self.build_options_arc();
         if let Some(build_options::ConfigValue::List(l)) = bo.get("features") {
             if !l.is_empty() {
                 return l.clone();
@@ -4653,6 +4670,27 @@ mod tests {
         // Recorded again although its memo entry survived the reset.
         assert_eq!(c.short_hash(), hash);
         assert!(registered_configurations().contains_key(&hash));
+    }
+
+    #[test]
+    fn shared_build_options_match_a_fresh_build_and_follow_the_key() {
+        let mut cfg = BuildConfigurationKey::target("k8", "fastbuild");
+        assert_eq!(*cfg.build_options_arc(), cfg.build_options());
+        assert_eq!(cfg.build_options().checksum(), cfg.checksum());
+        // The same content shares one result; a changed key gets its own.
+        let same = cfg.clone();
+        assert!(Arc::ptr_eq(
+            &cfg.build_options_arc(),
+            &same.build_options_arc()
+        ));
+        cfg.compilation_mode = "opt".to_string();
+        assert_eq!(
+            cfg.build_options_arc()
+                .get("compilation_mode")
+                .map(super::build_options::ConfigValue::display),
+            Some("opt".into())
+        );
+        assert_ne!(cfg.checksum(), same.checksum());
     }
 
     #[test]

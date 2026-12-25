@@ -85,7 +85,7 @@ fn java_native(
                 let Value::ProviderInstance { fields, .. } = &l else { continue };
                 let f = ["interface_library", "dynamic_library"]
                     .iter()
-                    .find_map(|k| fields.get(*k).and_then(artifact_of));
+                    .find_map(|k| fields.get(k).and_then(artifact_of));
                 let Some(art) = f else { continue };
                 let fname = art.exec_path.path_string().rsplit('/').next().unwrap_or("").to_string();
                 if fname.ends_with(".ifso") || fname.ends_with(".tbd") || fname.ends_with(".lib") || fname.ends_with(".dll.a") {
@@ -862,7 +862,7 @@ fn java_classpath_mode(st: &Arc<CtxState>) -> String {
         .options
         .get("experimental_java_classpath")
         .cloned()
-        .or_else(|| match st.cfg.build_options().get("experimental_java_classpath") {
+        .or_else(|| match st.cfg.build_options_arc().get("experimental_java_classpath") {
             Some(crate::build_options::ConfigValue::Scalar(s)) => Some(s.clone()),
             _ => None,
         })
@@ -1267,7 +1267,7 @@ fn java_create_compile_action(st: &Arc<CtxState>, pos: &[Value], kw: &BTreeMap<S
         .options
         .get("experimental_fix_deps_tool")
         .cloned()
-        .or_else(|| match st.cfg.build_options().get("experimental_fix_deps_tool") {
+        .or_else(|| match st.cfg.build_options_arc().get("experimental_fix_deps_tool") {
             Some(crate::build_options::ConfigValue::Scalar(s)) if !s.is_empty() => Some(s.clone()),
             _ => None,
         })

@@ -63,7 +63,7 @@ fn cross_thread_wait_cycle(
 }
 
 enum ExtClaim<'a> {
-    Cached(ExtensionResult),
+    Cached(Arc<ExtensionResult>),
     Mine(Option<ExtClaimGuard<'a>>),
 }
 
@@ -1630,7 +1630,8 @@ impl Rt {
         let usages = res.usages_of(id);
         let cached = self.state.lock().unwrap().ext_results.get(id).cloned();
         let result = if let Some(r) = cached {
-            r
+            // Copied outside the state lock.
+            (*r).clone()
         } else {
             // One thread evaluates an extension; the others wait for its result. A thread that is
             // already inside this extension (a nested lookup) evaluates it again as before.
@@ -1639,7 +1640,12 @@ impl Rt {
             } else {
                 match self.claim_extension(id)? {
                     ExtClaim::Cached(r) => {
-                        return self.finish_extension_eval(id, r, &usages, verify_imports);
+                        return self.finish_extension_eval(
+                            id,
+                            (*r).clone(),
+                            &usages,
+                            verify_imports,
+                        );
                     }
                     ExtClaim::Mine(guard) => guard,
                 }
@@ -1658,7 +1664,8 @@ impl Rt {
             // result while the holder is still evaluating (or after it fails).
             if _claim.is_some() {
                 let mut st = self.state.lock().unwrap();
-                st.ext_results.insert(id.clone(), computed.clone());
+                st.ext_results
+                    .insert(id.clone(), Arc::new(computed.clone()));
                 st.mapping_cache.clear();
                 st.mapping_epoch += 1;
             }
@@ -6736,13 +6743,13 @@ inspect_repo(name = "via_use_repo_rule")
             let mut st = rt.state.lock().unwrap();
             st.ext_results.insert(
                 long_id.clone(),
-                ExtensionResult {
+                Arc::new(ExtensionResult {
                     generated: vec![("unrelated".into(), dummy_spec.clone())],
                     metadata: None,
                     env_variables: BTreeMap::new(),
                     recorded_file_inputs: BTreeMap::new(),
                     recorded_inputs: Vec::new(),
-                },
+                }),
             );
             crate::rt::EXT_EVALUATING.with(|e| e.borrow_mut().push(short_id.clone()));
         }
@@ -6780,13 +6787,13 @@ inspect_repo(name = "via_use_repo_rule")
             crate::rt::EXT_EVALUATING.with(|e| e.borrow_mut().push(long_id.clone()));
             st.ext_results.insert(
                 short_id.clone(),
-                ExtensionResult {
+                Arc::new(ExtensionResult {
                     generated: vec![("++iso_ext+only_short".into(), dummy_spec.clone())],
                     metadata: None,
                     env_variables: BTreeMap::new(),
                     recorded_file_inputs: BTreeMap::new(),
                     recorded_inputs: Vec::new(),
-                },
+                }),
             );
         }
         assert_eq!(
@@ -6800,13 +6807,13 @@ inspect_repo(name = "via_use_repo_rule")
             crate::rt::EXT_EVALUATING.with(|e| e.borrow_mut().clear());
             st.ext_results.insert(
                 long_id,
-                ExtensionResult {
+                Arc::new(ExtensionResult {
                     generated: vec![("unrelated".into(), dummy_spec)],
                     metadata: None,
                     env_variables: BTreeMap::new(),
                     recorded_file_inputs: BTreeMap::new(),
                     recorded_inputs: Vec::new(),
-                },
+                }),
             );
         }
         let ghost = "+_tool+++iso_ext+ghost";

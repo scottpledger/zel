@@ -1771,6 +1771,11 @@ impl ServerRuntime {
             };
             let analyzed =
                 resolver.analyze_with_aspects(&effective_label, key, &aspects, &aspect_params);
+            if zel_rules::toolchain::resolution_debug_enabled() {
+                // A worker that resolved a shared toolchain context first reports its trace
+                // when it finishes, possibly after this analysis returned.
+                resolver.settle_workers();
+            }
             flush_toolchain_resolution_debug(stderr);
             match analyzed {
                 Ok(ct) => {

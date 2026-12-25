@@ -1246,7 +1246,7 @@ fn merge_default_info(ct: &mut ConfiguredTarget, v: &Value) -> Result<(), String
 fn merge_output_groups(ct: &mut ConfiguredTarget, v: &Value) -> Result<(), String> {
     let Value::ProviderInstance { fields, .. } = v else { return Ok(()) };
     let mut explicit_groups: BTreeSet<String> = match ct.providers.get("OutputGroupInfo") {
-        Some(Value::ProviderInstance { fields: existing, .. }) => existing.keys().cloned().collect(),
+        Some(Value::ProviderInstance { fields: existing, .. }) => existing.keys().map(ToString::to_string).collect(),
         _ => BTreeSet::new(),
     };
     for (g, val) in fields {
@@ -1261,8 +1261,8 @@ fn merge_output_groups(ct: &mut ConfiguredTarget, v: &Value) -> Result<(), Strin
                 ))
             }
         };
-        explicit_groups.insert(g.clone());
-        let entry = ct.output_groups.groups.entry(g.clone()).or_default();
+        explicit_groups.insert(g.to_string());
+        let entry = ct.output_groups.groups.entry(g.to_string()).or_default();
         entry.extend(files);
         let merged = dedup(std::mem::take(entry));
         *entry = merged;

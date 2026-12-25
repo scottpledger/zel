@@ -2519,7 +2519,7 @@ fn configuration_msg(env: &PostEnv<'_>, id: &str, idx: u32) -> Msg {
         }
         // `ConfigurationForOutput`: fragments (name + sorted option class names) whose required
         // options classes are all present, then every options class (sorted) with its options.
-        let o = k.build_options();
+        let o = k.build_options_arc();
         for (frag, classes) in zel_analysis::build_options::CONFIG_FRAGMENTS {
             // Evidence (9.3.2 cquery protos): the Python fragments are never part of the
             // configuration value although their options classes are.
@@ -2638,8 +2638,8 @@ fn resolved_info(env: &mut PostEnv<'_>, n: &Node) -> Option<TInfo> {
 fn options_diff(from_cfg: &BuildConfigurationKey, to_cfg: &BuildConfigurationKey) -> Vec<String> {
     // `OptionsDiff`: for every fragment options class present on both sides (class name order), the
     // options (name order) whose value changed: `<name>:<old> -> [<new>]`.
-    let from = from_cfg.build_options();
-    let to = to_cfg.build_options();
+    let from = from_cfg.build_options_arc();
+    let to = to_cfg.build_options_arc();
     let mut diffs = Vec::new();
     for (cls, o1) in &from.fragments {
         let Some(o2) = to.fragments.get(cls) else {
@@ -3305,7 +3305,7 @@ fn format_cquery(
                                 }
                             }
                         } else {
-                            let from_bo = from_cfg.build_options();
+                            let from_bo = from_cfg.build_options_arc();
                             let to_bos: Vec<_> = g
                                 .to_cfgs
                                 .iter()
