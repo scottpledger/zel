@@ -750,6 +750,25 @@ impl Rt {
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default();
+        // A repository reused from a marker, the contents cache or a vendor directory never ran
+        // its rule, so its declared `environ` may be missing from the recorded inputs.
+        let mut recorded_inputs = recorded_inputs;
+        if let Ok(Some(spec)) = self.repo_spec_for(canonical) {
+            let env_now = self.client_env();
+            let mut declared = self.rule_environ(&spec).unwrap_or_default();
+            declared.sort();
+            declared.dedup();
+            for e in declared {
+                let input = format!("ENV:{}", crate::ctx::escape_input(&e));
+                let prefix = format!("{input} ");
+                if !recorded_inputs.iter().any(|l| l.starts_with(&prefix)) {
+                    recorded_inputs.push(crate::ctx::format_recorded(
+                        &input,
+                        env_now.get(&e).map(String::as_str),
+                    ));
+                }
+            }
+        }
         // `_in_flight` drops after this, waking waiters only once `fetched` is recorded.
         let mut st = self.state.lock().unwrap();
         st.fetched.insert(canonical.to_string());
