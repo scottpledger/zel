@@ -178,6 +178,62 @@ fn attr_to_value(
     Ok(ConvertedAttr { value, deps, split: Some(mk_dict(split)) })
 }
 
+/// Announces every dependency a rule's attributes will look up, as soon as the rule starts
+/// analysis: Bazel requests a target's dependencies together (`ConfiguredTargetFunction`'s
+/// `computeDependencies`), so the workers can analyze them concurrently instead of finding them
+/// one attribute at a time while the rule's attributes are converted. Only attributes that keep
+/// the rule's own configuration are covered (no exec or transition attributes); anything else
+/// is looked up, and queued, when its attribute is converted. Errors are left to that
+/// conversion.
+pub fn prefetch_rule_dependencies(rule: &RuleInstance, cfg: &BuildConfigurationKey, resolver: &dyn DepResolver) {
+    let Some(rc) = rule.extra.rule_class.as_ref() else { return };
+    let mut labels: Vec<Label> = Vec::new();
+    // Declared attributes first, then the implicit (underscore) ones, as conversion does.
+    for implicit in [false, true] {
+        for (name, attr) in &rc.attrs {
+            if name.starts_with('_') != implicit
+                || attr.dormant
+                || attr.materializer.is_some()
+                || attr.cfg_exec
+                || attr.cfg_transition.is_some()
+                || attr.late_bound.is_some()
+                || (attr.computed_default.is_some() && !rule.extra.attr_values.contains_key(name))
+                || HIDDEN_ATTRS.contains(&name.as_str())
+                || !matches!(
+                    attr.ty,
+                    AttrType::Label
+                        | AttrType::LabelList
+                        | AttrType::LabelKeyedStringDict
+                        | AttrType::StringKeyedLabelDict
+                        | AttrType::LabelListDict
+                )
+            {
+                continue;
+            }
+            let av = match rule.extra.attr_values.get(name) {
+                Some(v) => match crate::select::resolve_select_unset(v, name, rule, cfg, resolver) {
+                    Ok(AttrValue::Unset) => attr.default_value(),
+                    Ok(v) => v,
+                    Err(_) => continue,
+                },
+                None => attr.default_value(),
+            };
+            let Ok(av) = crate::select::resolve_default_value(&av, name, rule, cfg, resolver) else { continue };
+            match &av {
+                AttrValue::Label(Some(l)) => labels.push(l.clone()),
+                AttrValue::LabelList(ls) => labels.extend(ls.iter().cloned()),
+                AttrValue::LabelListDict(d) => labels.extend(d.iter().flat_map(|(_, ls)| ls.iter().cloned())),
+                AttrValue::LabelKeyedStrDict(items) => labels.extend(items.iter().map(|(l, _)| l.clone())),
+                AttrValue::StrKeyedLabelDict(items) => labels.extend(items.iter().map(|(_, l)| l.clone())),
+                _ => {}
+            }
+        }
+    }
+    if !labels.is_empty() {
+        resolver.prefetch_configured_targets(&labels, cfg);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn attr_to_value_in(
     attr: &Attribute,

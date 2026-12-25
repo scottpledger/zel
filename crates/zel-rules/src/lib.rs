@@ -660,6 +660,7 @@ fn analyze_rule_inner(
                 cfg = resolver.scope_configuration(&rule.label, &cfg)?;
             }
         }
+        zel_analysis::starlark_rule::prefetch_rule_dependencies(rule, &cfg, resolver.as_ref());
         let mut inputs = AnalysisInputs::new(resolver.clone());
         if let Some(loader) = resolver.package_loader() {
             inputs.nested_set_depth_limit = loader.config().semantics.nested_set_depth_limit;
