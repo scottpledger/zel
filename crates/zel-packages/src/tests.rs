@@ -4167,3 +4167,34 @@ fn dependency_labels_dedups_in_first_seen_order_and_scales() {
     assert_eq!(labels.len(), 60002);
     assert_eq!(&labels[..3], ["//:a.txt", "//:z.txt", "//:f0.txt"]);
 }
+
+#[test]
+fn transitive_closure_walk_is_unchanged_by_batched_loading() {
+    // The closure is loaded level by level before the depth-first walk: the walk's order and
+    // errors stay as they were, and packages outside the closure are never loaded.
+    let ws = Ws::new(&[
+        ("BUILD", "filegroup(name = 'root', srcs = ['//a:a', '//b:b'])"),
+        ("a/BUILD", "filegroup(name = 'a', srcs = ['//c:c'])"),
+        (
+            "b/BUILD",
+            "filegroup(name = 'b', srcs = ['//c:c', '//missing:x'])",
+        ),
+        ("c/BUILD", "filegroup(name = 'c')"),
+        ("unused/BUILD", "this is not valid starlark"),
+    ]);
+    let r = resolver(&ws, "");
+    let outcome = r.resolve_patterns(&["//:root".to_string()]);
+    assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+    let (order, errors) = r.load_transitive_closure(&outcome.targets);
+    let order: Vec<String> = order.iter().map(|t| t.label().canonical_form()).collect();
+    assert_eq!(order, ["//c:c", "//a:a", "//b:b", "//:root"]);
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert_eq!(errors[0].0.canonical_form(), "//b:b");
+    assert_eq!(errors[0].1.canonical_form(), "//missing:x");
+    assert!(
+        r.drain_new_events()
+            .iter()
+            .all(|e| !e.render().contains("unused")),
+        "a package outside the closure was loaded"
+    );
+}
