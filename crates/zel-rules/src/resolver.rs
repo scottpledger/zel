@@ -627,6 +627,11 @@ thread_local! {
     static SPECULATIVE_WORKER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+thread_local! {
+    /// Set while this thread runs a queued job (its result is only a head start).
+    static IN_JOB: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 type AnalysisJob = (Label, BuildConfigurationKey);
 
 /// Spike: worker threads that analyze a target's dependencies ahead of the analysis thread
@@ -637,7 +642,9 @@ struct SpeculativeAnalysis {
     /// Only the analysis thread's first `max_depth` call-stack levels hand dependencies to workers;
     /// below that a worker walks whole subtrees itself, which keeps the unit of work coarse.
     max_depth: usize,
-    jobs: Mutex<Option<std::sync::mpsc::Sender<AnalysisJob>>>,
+    queue: Mutex<std::collections::VecDeque<AnalysisJob>>,
+    queue_cv: std::sync::Condvar,
+    started: std::sync::atomic::AtomicBool,
     seen: Mutex<HashSet<NodeKey>>,
     inflight: Mutex<HashMap<NodeKey, String>>,
     /// Diagnostics (`ZEL_WAIT_LOG`): the key each thread is waiting for, and queued jobs.
@@ -661,7 +668,9 @@ impl SpeculativeAnalysis {
         Self {
             threads,
             max_depth,
-            jobs: Mutex::new(None),
+            queue: Mutex::new(std::collections::VecDeque::new()),
+            queue_cv: std::sync::Condvar::new(),
+            started: std::sync::atomic::AtomicBool::new(false),
             seen: Mutex::new(HashSet::new()),
             inflight: Mutex::new(HashMap::new()),
             waiting_on: Mutex::new(HashMap::new()),
@@ -1179,43 +1188,78 @@ impl TargetResolver {
         SPECULATIVE_WORKER.with(std::cell::Cell::get)
     }
 
+    fn pop_job(&self) -> Option<AnalysisJob> {
+        let job = self.spec.queue.lock().unwrap().pop_front();
+        if job.is_some() {
+            self.spec
+                .queued
+                .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        job
+    }
+
+    fn run_job(&self, job: AnalysisJob) {
+        let (label, cfg) = job;
+        let prev = IN_JOB.with(|c| c.replace(true));
+        let _ = self.analyze(&label, &cfg);
+        IN_JOB.with(|c| c.set(prev));
+    }
+
     /// Queues `deps` (analyzed in `cfg`) for the worker threads, starting them on first use.
     fn speculate(&self, deps: Vec<Label>, cfg: &BuildConfigurationKey) {
-        let mut jobs = self.spec.jobs.lock().unwrap();
-        if jobs.is_none() {
-            let (tx, rx) = std::sync::mpsc::channel::<AnalysisJob>();
-            let rx = Arc::new(Mutex::new(rx));
+        if !self
+            .spec
+            .started
+            .swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
             for i in 0..self.spec.threads {
                 let me = self.me.clone();
-                let rx = rx.clone();
                 let _ = std::thread::Builder::new()
                     .name(format!("zel-analysis-{i}"))
                     .stack_size(256 << 20)
                     .spawn(move || {
                         SPECULATIVE_WORKER.with(|w| w.set(true));
                         loop {
-                            let job = rx.lock().unwrap().recv();
-                            let Ok((label, cfg)) = job else { break };
-                            if let Some(r) = me.upgrade() {
-                                r.spec.queued.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
-                            }
-                            if let Some(resolver) = me.upgrade() {
-                                let _ = resolver.analyze(&label, &cfg);
-                            }
+                            let Some(r) = me.upgrade() else { break };
+                            let job = {
+                                let mut q = r.spec.queue.lock().unwrap();
+                                loop {
+                                    if let Some(j) = q.pop_front() {
+                                        break Some(j);
+                                    }
+                                    let (g, t) = r
+                                        .spec
+                                        .queue_cv
+                                        .wait_timeout(q, std::time::Duration::from_millis(200))
+                                        .unwrap();
+                                    q = g;
+                                    if t.timed_out() && me.strong_count() == 0 {
+                                        break None;
+                                    }
+                                }
+                            };
+                            let Some(job) = job else { break };
+                            r.spec
+                                .queued
+                                .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                            r.run_job(job);
                         }
                     });
             }
-            *jobs = Some(tx);
         }
-        let tx = jobs.as_ref().unwrap();
         let mut seen = self.spec.seen.lock().unwrap();
+        let mut q = self.spec.queue.lock().unwrap();
         for dep in deps {
             let k = key(&dep, cfg);
-            if seen.insert(k.clone()) && !self.cache.lock().unwrap().contains_key(&k) {
-                self.spec.queued.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let _ = tx.send((dep, cfg.clone()));
+            if seen.insert(k) && !self.cache.lock().unwrap().contains_key(&k) {
+                self.spec
+                    .queued
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                q.push_back((dep, cfg.clone()));
             }
         }
+        drop(q);
+        self.spec.queue_cv.notify_all();
     }
 
     /// Waits (bounded) while another thread is analyzing `k`, so the same target is not
@@ -1244,16 +1288,38 @@ impl TargetResolver {
         self.spec
             .waiters
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let deadline = start + std::time::Duration::from_secs(60);
         let mut waited = 0;
-        while inflight.contains_key(k) && waited < 500 {
+        let mut helped = 0u32;
+        let mut helped_ms = 0.0f64;
+        while inflight.contains_key(k) && std::time::Instant::now() < deadline {
+            // Run queued work instead of idling while the key is analyzed elsewhere.
+            drop(inflight);
+            if let Some(job) = self.pop_job() {
+                let t0 = std::time::Instant::now();
+                self.run_job(job);
+                helped += 1;
+                helped_ms += t0.elapsed().as_secs_f64() * 1000.0;
+                inflight = self.spec.inflight.lock().unwrap();
+                continue;
+            }
+            inflight = self.spec.inflight.lock().unwrap();
+            if !inflight.contains_key(k) {
+                break;
+            }
             let (g, _) = self
                 .spec
                 .done
-                .wait_timeout(inflight, std::time::Duration::from_millis(10))
+                .wait_timeout(inflight, std::time::Duration::from_millis(2))
                 .unwrap();
             inflight = g;
             waited += 1;
         }
+        let waited = if inflight.contains_key(k) {
+            500
+        } else {
+            0.min(waited)
+        };
         self.spec
             .waiters
             .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
@@ -1264,13 +1330,17 @@ impl TargetResolver {
                 use std::io::Write as _;
                 let name = std::thread::current().name().unwrap_or("main").to_string();
                 let line = format!(
-                    "WAIT\t{ms:.1}\t{name}\t{}\tholder_phase={holder_phase}\tholder_waits={holder_waits}\tqueued={}\ttimed_out={}\n",
+                    "WAIT\t{ms:.1}\t{name}\t{}\tholder_phase={holder_phase}\tholder_waits={holder_waits}\tqueued={}\ttimed_out={}\thelped={helped}\thelped_ms={helped_ms:.1}\n",
                     k.strings().0,
                     self.spec.queued.load(std::sync::atomic::Ordering::Relaxed),
                     waited >= 500
                 );
                 if let Some(p) = std::env::var_os("ZEL_WAIT_LOG") {
-                    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(p) {
+                    if let Ok(mut f) = std::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(p)
+                    {
                         let _ = f.write_all(line.as_bytes());
                     }
                 }
@@ -1936,7 +2006,7 @@ impl TargetResolver {
         {
             let mut st = self.stack.lock().unwrap();
             if let Some(pos) = st.iter().position(|x| *x == k) {
-                if Self::is_speculative_worker() {
+                if Self::is_speculative_worker() || IN_JOB.with(std::cell::Cell::get) {
                     // A speculative walk that meets a cycle is dropped; the analysis thread
                     // reports the cycle itself.
                     return Err("cycle (speculative)".to_string());
