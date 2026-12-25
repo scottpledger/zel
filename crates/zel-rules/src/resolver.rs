@@ -3441,7 +3441,13 @@ impl TargetResolver {
 impl DepResolver for TargetResolver {
     fn prefetch_configured_targets(&self, labels: &[Label], cfg: &BuildConfigurationKey) {
         if self.parallel_enabled() {
-            self.queue_dependencies(labels, cfg);
+            self.queue_dependencies(labels, cfg, false);
+        }
+    }
+
+    fn prefetch_configured_targets_urgent(&self, labels: &[Label], cfg: &BuildConfigurationKey) {
+        if self.parallel_enabled() {
+            self.queue_dependencies(labels, cfg, true);
         }
     }
 

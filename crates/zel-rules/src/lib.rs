@@ -434,8 +434,8 @@ pub(crate) fn resolve_ctx_toolchains(
                 }
             }
         }
-        if impls.len() > 1 {
-            resolver.prefetch_configured_targets(&impls, cfg);
+        if !impls.is_empty() {
+            resolver.prefetch_configured_targets_urgent(&impls, cfg);
         }
     }
     let mut out = ToolchainCtx {

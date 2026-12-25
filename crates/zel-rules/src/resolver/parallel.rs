@@ -509,7 +509,12 @@ impl TargetResolver {
     }
 
     /// Queues `deps` (analyzed in `cfg`) for the workers, starting them on first use.
-    pub(super) fn queue_dependencies(&self, deps: &[Label], cfg: &BuildConfigurationKey) {
+    pub(super) fn queue_dependencies(
+        &self,
+        deps: &[Label],
+        cfg: &BuildConfigurationKey,
+        urgent: bool,
+    ) {
         let pool = &self.par.pool;
         if pool.quiescing.load(SeqCst) {
             return;
@@ -526,7 +531,11 @@ impl TargetResolver {
             let k = key(dep, cfg);
             if seen.insert(k) && !self.cache.lock().unwrap().contains_key(&k) {
                 pool.queued.fetch_add(1, SeqCst);
-                q.push_back((dep.clone(), cfg.clone()));
+                if urgent {
+                    q.push_front((dep.clone(), cfg.clone()));
+                } else {
+                    q.push_back((dep.clone(), cfg.clone()));
+                }
             }
         }
         drop(q);

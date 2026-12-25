@@ -54,6 +54,12 @@ pub trait DepResolver: Send + Sync {
     /// and produce the results and errors.
     fn prefetch_configured_targets(&self, _labels: &[Label], _cfg: &BuildConfigurationKey) {}
 
+    /// Like [`Self::prefetch_configured_targets`], for targets the caller is about to wait on:
+    /// they are queued ahead of the speculative prefetches.
+    fn prefetch_configured_targets_urgent(&self, labels: &[Label], cfg: &BuildConfigurationKey) {
+        self.prefetch_configured_targets(labels, cfg);
+    }
+
     /// Applies platform mappings to a newly created configuration.
     fn map_platform_configuration(
         &self,
