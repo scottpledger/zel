@@ -1555,9 +1555,13 @@ pub fn set_computed_digest_cache_capacity(max_entries: usize) {
     }
 }
 
+/// Counts builds (commands that reached execution) for `ZEL_WALK_DIAG` logs.
+static BUILD_SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Marks the start of a build for the computed digest cache: digests that the previous build did
 /// not use are released.
 pub fn begin_computed_digest_cache_build() {
+    BUILD_SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     COMPUTED_DIGEST_CACHE.begin_build();
 }
 
@@ -2579,6 +2583,25 @@ fn hybrid_tree_digest(
                 record_dep(canon_abs);
                 walk()
             });
+            if artifact_metadata::walk_diag() {
+                static WALKS: std::sync::LazyLock<
+                    std::sync::Mutex<std::collections::HashMap<String, u32>>,
+                > = std::sync::LazyLock::new(Default::default);
+                let nth = {
+                    let mut w = WALKS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let build = BUILD_SERIAL.load(std::sync::atomic::Ordering::Relaxed);
+                    let n = w.entry(format!("{build}\0{rel}")).or_insert(0);
+                    *n += 1;
+                    *n
+                };
+                eprintln!(
+                    "[zel-walk] build={} walk {rel} nth={nth} record_eligible={} deps={} found={} ttl={check_ttl}",
+                    BUILD_SERIAL.load(std::sync::atomic::Ordering::Relaxed),
+                    result.1,
+                    if deps.is_some() { "known" } else { "unknown" },
+                    result.0.is_some()
+                );
+            }
             match result {
                 (Some(d), true) => artifact_metadata::DigestOutcome::Recorded(d, deps),
                 (Some(d), false) => artifact_metadata::DigestOutcome::Shared(d),
