@@ -1,0 +1,16 @@
+# TEMPORARY debug workflow (deleted with its branch).
+name: win-vm-debug
+on:
+  pull_request:
+    paths:
+      - .github/workflows/win-vm-debug.yml
+jobs:
+  debug:
+    runs-on: [self-hosted, Windows, zel-windows-vm]
+    timeout-minutes: 10
+    steps:
+      - shell: pwsh
+        run: |
+          $os = Get-CimInstance Win32_OperatingSystem
+          $cs = Get-CimInstance Win32_ComputerSystem
+          "TotalVisibleMemoryMB=$([int]($os.TotalVisibleMemorySize/1KB)) FreePhysicalMB=$([int]($os.FreePhysicalMemory/1KB)) CsTotalPhysicalMB=$([int]($cs.TotalPhysicalMemory/1MB)) cpus=$($cs.NumberOfLogicalProcessors)"
