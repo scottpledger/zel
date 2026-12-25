@@ -2322,6 +2322,31 @@ fn hybrid_path_digest(
         return local_digest(&abs_path);
     };
 
+    // With nothing unmaterialized (no remote outputs pending), what is on disk is all there is, so
+    // resolving symlinks, looking at the path and digesting it can all be memoized together:
+    // later actions that share this input only look it up. Anything else (a path that does not
+    // exist locally, or remote state) takes the full path below.
+    if let Some(st) = store {
+        if r.pending_remote_outputs() == 0 {
+            let found = st.get_or_compute_with_deps(rel, || {
+                let (d, deps) = with_recorded_deps(|| {
+                    record_dep(&abs_path);
+                    let canon_abs = match canonicalize_in_execroot(fs, execroot, &abs_path) {
+                        Some((cr, true)) => execroot.get_relative_str(&cr),
+                        _ => abs_path.clone(),
+                    };
+                    fs.stat(&canon_abs, true)
+                        .ok()
+                        .and_then(|_| path_digest(digest, fs, &canon_abs))
+                });
+                d.map(|d| (d, deps))
+            });
+            if found.is_some() {
+                return found;
+            }
+        }
+    }
+
     let (canon_rel, canon_abs) = match canonicalize_in_execroot(fs, execroot, &abs_path) {
         Some((cr, true)) => {
             let ca = execroot.get_relative_str(&cr);
@@ -3421,12 +3446,22 @@ fn execute_action_inner(
         }
         _ => None,
     };
+    // Cleared once the action is committed to running: from then on its own sub-actions and
+    // post-execution digests (discovered inputs) must observe the filesystem, not the store.
+    let memoize_inputs = std::cell::Cell::new(true);
     let missing_generated_inputs = || -> Vec<String> {
         let mut missing: Vec<String> = action_inputs
             .iter()
             .filter(|input| {
                 !input.is_source
                     && builtin_ijar_exe != Some(input.exec_path.path_string())
+                    // A digest recorded for the input in this build means it was there then, and
+                    // anything that removes an output also drops its entry.
+                    && !opts
+                        .output_metadata
+                        .as_deref()
+                        .filter(|_| memoize_inputs.get())
+                        .is_some_and(|st| st.contains(input.exec_path.path_string()))
                     && !exists_in_action_fs(
                         fs,
                         execroot,
@@ -3444,9 +3479,6 @@ fn execute_action_inner(
         }
         missing
     };
-    // Cleared once the action is committed to running: from then on its own sub-actions and
-    // post-execution digests (discovered inputs) must observe the filesystem, not the store.
-    let memoize_inputs = std::cell::Cell::new(true);
     let input_digest_with = |p: &str, check_ttl: bool| -> Option<String> {
         let _timing = zel_util::phase_timing::span("ac.input_digest");
         let lookup_hybrid = || {
@@ -6050,6 +6082,55 @@ mod tests {
         // A new computation starts fresh instead of being treated as nested in the failed one.
         let ((), deps) = with_recorded_deps(|| record_dep(&PathFragment::create("/y")));
         assert_eq!(deps, Some(vec!["/y".to_string()]));
+    }
+
+    #[test]
+    fn memoized_inputs_cost_no_filesystem_calls_with_a_remote_runner() {
+        use crate::file_cache::tests::CountingFs;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use zel_remote::options::{options_from_args, RemoteOptions};
+        use zel_remote::spawn_runner::{LocalSpawnRunner, RemoteSpawnRunner};
+        let root = std::env::temp_dir().join(format!("zel-hybrid-fast-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("a/b/c")).unwrap();
+        std::fs::write(root.join("a/b/c/f.h"), "f").unwrap();
+        let root = std::fs::canonicalize(&root).unwrap();
+        let execroot = PathFragment::create(root.to_str().unwrap());
+        let remote = RemoteSpawnRunner::new(
+            RemoteOptions::from_source(&options_from_args(&[])).unwrap(),
+            None,
+            std::sync::Arc::new(LocalSpawnRunner),
+        )
+        .unwrap();
+        let fs = CountingFs {
+            inner: zel_vfs::LocalFileSystem::default(),
+            reads: std::sync::Arc::new(AtomicUsize::new(0)),
+            stats: AtomicUsize::new(0),
+        };
+        let store = artifact_metadata::ArtifactMetadataStore::new();
+        let digest = || {
+            super::hybrid_path_digest(
+                DigestFunction::Sha256,
+                &fs,
+                &execroot,
+                "a/b/c/f.h",
+                Some(&remote),
+                true,
+                Some(&store),
+            )
+        };
+        let first = digest();
+        assert!(first.is_some());
+        let after_first = fs.stats.load(Ordering::SeqCst);
+        assert!(after_first > 0);
+        assert!(store.contains("a/b/c/f.h"));
+        assert_eq!(digest(), first);
+        assert_eq!(
+            fs.stats.load(Ordering::SeqCst),
+            after_first,
+            "a memoized input must not be resolved or stat'ed again"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
