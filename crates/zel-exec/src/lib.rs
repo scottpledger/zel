@@ -4766,13 +4766,29 @@ fn execute_action_inner(
                 let tool_exe_set: std::collections::BTreeSet<String> = action_tools
                     .iter()
                     .map(|a| a.exec_path.path_string().to_string())
-                    .filter(|p| opts.tool_runfiles.get(p).is_some())
+                    .filter(|p| {
+                        opts.tool_runfiles.get(p).is_some()
+                            && attempt_inputs
+                                .iter()
+                                .any(|i| i.path_string() == format!("{p}.runfiles_manifest"))
+                    })
                     .collect();
                 for tp in action_tools {
                     let Some(spec) = opts.tool_runfiles.get(tp.exec_path.path_string()) else {
                         continue;
                     };
                     if !spec.enable_runfiles {
+                        continue;
+                    }
+                    // Only a tool passed as a `FilesToRunProvider` brings its runfiles along (its
+                    // manifest files are inputs then); a plain executable file in `tools` is just
+                    // that file, and its runfiles sources need not even be built.
+                    let manifest_input =
+                        format!("{}.runfiles_manifest", tp.exec_path.path_string());
+                    if !attempt_inputs
+                        .iter()
+                        .any(|p| p.path_string() == manifest_input)
+                    {
                         continue;
                     }
                     let tree_keys: std::collections::BTreeSet<String> =
