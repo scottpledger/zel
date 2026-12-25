@@ -201,11 +201,13 @@ pub struct DeferredArgs {
 
 type ExpandedArgs = (Vec<String>, Vec<(usize, usize)>);
 
-/// Digests of expanded deferred arguments, by what they were built from (see
-/// [`DeferredArgs::expanded_digest`]). The entries keep the `map_each` functions of their key
-/// alive so that an address in a key is never reused; the map is emptied when it grows past
-/// [`EXPANDED_DIGESTS_MAX`].
+/// Values that keep the `map_each` functions of a key alive, so that an address in the key is
+/// never reused (see [`DeferredArgs::identity`]).
 pub type Pins = Vec<std::sync::Arc<dyn std::any::Any + Send + Sync>>;
+
+/// Digests of expanded deferred arguments, by what they were built from (see
+/// [`DeferredArgs::expanded_digest`]). The entries carry the [`Pins`] of their key; the map is
+/// emptied when it grows past `EXPANDED_DIGESTS_MAX`.
 static EXPANDED_DIGESTS: std::sync::LazyLock<std::sync::Mutex<BTreeMap<String, (Pins, String)>>> =
     std::sync::LazyLock::new(|| std::sync::Mutex::new(BTreeMap::new()));
 
