@@ -5180,8 +5180,7 @@ my_ext = _make_ext()
         let rt = Rt::new(opts, res);
         // A repository fetch runs on a worker thread, which sees only the process-wide install
         // base (here: nothing a runtime of this test could have set).
-        let worker = rt.clone();
-        std::thread::spawn(move || worker.fetch_repo("bazel_tools").unwrap())
+        std::thread::spawn(move || rt.fetch_repo("bazel_tools").unwrap())
             .join()
             .unwrap();
         let target = std::fs::read_link(base.join("ob/external/bazel_tools")).unwrap();
