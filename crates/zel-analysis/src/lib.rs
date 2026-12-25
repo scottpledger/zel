@@ -670,6 +670,17 @@ impl BuildConfigurationKey {
     /// execution platform, `--compilation_mode` to `--host_compilation_mode` (`opt`) and the
     /// platform suffix `exec`. The baseline for the `ST-<hash>` diff stays the original
     /// top-level configuration.
+    /// `--host_compilation_mode` (default `opt`): the `--compilation_mode` every exec transition
+    /// sets, also on a configuration that is already an exec one but whose Starlark transitions
+    /// changed the compilation mode (the `fastbuild-exec` family).
+    fn host_compilation_mode(&self) -> String {
+        self.native
+            .get("host_compilation_mode")
+            .map(|s| s.value.display())
+            .or_else(|| self.options.get("host_compilation_mode").cloned())
+            .unwrap_or_else(|| "opt".to_string())
+    }
+
     pub fn to_exec_for(&self, exec_platform: &str) -> Self {
         self.try_to_exec_for(exec_platform)
             .unwrap_or_else(|_| self.to_exec_for_builtin(exec_platform).finish_exec(self))
@@ -682,6 +693,7 @@ impl BuildConfigurationKey {
             && self.platforms.len() == 1
             && self.platforms[0] == exec_platform
             && self.post_exec.is_empty()
+            && self.compilation_mode == self.host_compilation_mode()
         {
             // Already an exec configuration for this platform (the custom transition, if any,
             // has been applied).
@@ -767,6 +779,7 @@ impl BuildConfigurationKey {
             && self.platforms.len() == 1
             && self.platforms[0] == exec_platform
             && self.post_exec.is_empty()
+            && self.compilation_mode == self.host_compilation_mode()
         {
             return self.clone();
         }
@@ -941,9 +954,7 @@ impl BuildConfigurationKey {
         out.transition_changes.retain(|k, _| keep_change(k));
         out.transition_baseline.retain(|k, _| keep_change(k));
         let native = |n: &str| self.native.get(n).map(|s| s.value.display());
-        out.compilation_mode = native("host_compilation_mode")
-            .or_else(|| self.options.get("host_compilation_mode").cloned())
-            .unwrap_or_else(|| "opt".to_string());
+        out.compilation_mode = self.host_compilation_mode();
         out.is_exec = true;
         out.platform_mapping_applied = false;
         out.keep_test = false;
@@ -4235,6 +4246,24 @@ mod tests {
         assert_eq!(
             parse_workspace_status_file(b"DUP_KEY a\nDUP_KEY b\n", &mut bad),
             Err("DUP_KEY is duplicated in the file.".to_string())
+        );
+    }
+
+    #[test]
+    fn exec_transition_resets_the_compilation_mode_of_an_exec_configuration() {
+        // A Starlark transition inside an exec configuration can set `--compilation_mode`
+        // (`fastbuild-exec`); the exec transition of a dependency goes back to
+        // `--host_compilation_mode` like `ExecutionTransitionFactory` does.
+        let mut fastbuild_exec = BuildConfigurationKey::target("k8", "fastbuild").to_exec();
+        assert_eq!(fastbuild_exec.compilation_mode, "opt");
+        fastbuild_exec.compilation_mode = "fastbuild".to_string();
+        assert!(fastbuild_exec.base_mnemonic().contains("fastbuild-exec"));
+        let again = fastbuild_exec.to_exec();
+        assert_eq!(again.compilation_mode, "opt");
+        assert!(
+            again.base_mnemonic().contains("opt-exec"),
+            "{}",
+            again.base_mnemonic()
         );
     }
 
