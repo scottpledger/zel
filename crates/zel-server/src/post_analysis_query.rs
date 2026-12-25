@@ -208,6 +208,7 @@ impl ServerRuntime {
             }
         };
         tr.set_exec_aspects(exec_aspects, aspect_params.clone());
+        self.apply_analysis_threads(&tr, parsed);
         if !aquery && parsed.get_str("output").is_none() && popts.transitions != "none" {
             popts.output = "transitions".into();
         }
