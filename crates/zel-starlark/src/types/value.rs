@@ -149,7 +149,7 @@ pub enum Value {
     },
     ProviderInstance {
         provider_name: String,
-        fields: zel_util::shared_map::SharedMap<String, Value>,
+        fields: zel_util::compact_map::CompactMap<Value>,
     },
     RuleCallable {
         rule_class: String,
