@@ -41,7 +41,7 @@ use crate::{SkyFunction, SkyFunctionError, SkyFunctionName, SkyKey, SkyValue};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 
 pub type Version = u64;
 
@@ -190,6 +190,11 @@ enum Dirty {
     CheckDeps,
     /// The node itself was invalidated (or never evaluated).
     NeedsRebuild,
+}
+
+thread_local! {
+    /// Depth of `SkyFunction::compute` calls on this thread.
+    static IN_COMPUTE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 struct Node {
@@ -497,6 +502,10 @@ struct RunState {
 struct Core {
     graph: Graph,
     run: RunState,
+    /// Calls of `evaluate_shared` that are inside the shared run.
+    shared_callers: usize,
+    /// Invalidations asked for while the shared run was active; applied when it goes idle.
+    deferred_invalidations: Vec<SkyKey>,
     transient_errors: HashSet<SkyKey>,
     /// Changes accumulated by every evaluation since the last [`InMemoryMemoizingEvaluator::reset_change_log`]
     /// (`dump --skyframe=changed` reports on the whole command, which evaluates several times).
@@ -546,9 +555,9 @@ pub struct InMemoryMemoizingEvaluator {
     functions: HashMap<SkyFunctionName, Arc<dyn SkyFunction>>,
     core: Mutex<Core>,
     cv: Condvar,
-    eval_lock: Mutex<()>,
-    /// Roots of threads that wait for `eval_lock` in `evaluate_grouped`.
-    group: Mutex<Vec<SkyKey>>,
+    /// Evaluations that join the shared run (`evaluate_shared`) hold it for reading; every other
+    /// evaluation and structural change (`focus`) holds it for writing.
+    eval_lock: RwLock<()>,
     version: Mutex<Version>,
     pub options: Mutex<EvaluationOptions>,
 }
@@ -575,12 +584,13 @@ impl InMemoryMemoizingEvaluator {
             core: Mutex::new(Core {
                 graph: Graph::default(),
                 run: RunState::empty(),
+                shared_callers: 0,
+                deferred_invalidations: Vec::new(),
                 transient_errors: HashSet::new(),
                 change_log: ChangeLog::default(),
             }),
             cv: Condvar::new(),
-            eval_lock: Mutex::new(()),
-            group: Mutex::new(Vec::new()),
+            eval_lock: RwLock::new(()),
             version: Mutex::new(0),
             options: Mutex::new(EvaluationOptions::default()),
         }
@@ -837,7 +847,7 @@ impl InMemoryMemoizingEvaluator {
     /// they keep their values but lose their own dependency edges, so everything below them is
     /// swept. Returns the computed sets and the number of removed nodes.
     pub fn focus(&self, is_active: impl Fn(&SkyKey) -> bool) -> FocusResult {
-        let _serial = self.eval_lock.lock().unwrap();
+        let _serial = self.eval_lock.write().unwrap();
         let mut core = self.core.lock().unwrap();
         let mut working: HashSet<SkyKey> = core
             .graph
@@ -1101,52 +1111,148 @@ impl InMemoryMemoizingEvaluator {
         self.evaluate_with(roots, &opts)
     }
 
-    pub fn evaluate_with(&self, roots: &[SkyKey], opts: &EvaluationOptions) -> EvaluationResult {
-        self.evaluate_inner(roots, opts, false)
-    }
-
-    /// Like [`Self::evaluate_with`], for callers that evaluate independent roots on several
-    /// threads at the same moment (package loads of an analysis on several threads). The
-    /// evaluator runs one evaluation at a time, so the thread that gets `eval_lock` also
-    /// evaluates the roots of every thread waiting for it, as one batch whose independent
-    /// nodes (and repository fetches) run in parallel. The other threads then find their roots
-    /// done. Errors of the roots of other threads do not abort this evaluation.
-    pub fn evaluate_grouped(&self, roots: &[SkyKey], opts: &EvaluationOptions) -> EvaluationResult {
-        self.group.lock().unwrap().extend(roots.iter().cloned());
-        self.evaluate_inner(roots, opts, true)
-    }
-
-    fn evaluate_inner(
-        &self,
-        roots: &[SkyKey],
-        opts: &EvaluationOptions,
-        grouped: bool,
-    ) -> EvaluationResult {
-        let _serial = self.eval_lock.lock().unwrap();
-        let mut grouped_roots: Vec<SkyKey> = Vec::new();
-        let mut grouped_opts;
-        let (roots, opts) = if grouped {
-            let waiting: Vec<SkyKey> = self.group.lock().unwrap().drain(..).collect();
-            let own: HashSet<&SkyKey> = roots.iter().collect();
-            let extra: Vec<SkyKey> = {
-                let mut seen = HashSet::new();
-                waiting
-                    .into_iter()
-                    .filter(|k| !own.contains(k) && seen.insert(k.clone()))
-                    .collect()
-            };
-            if extra.is_empty() {
-                (roots, opts)
-            } else {
-                grouped_roots.extend(roots.iter().cloned());
-                grouped_roots.extend(extra);
-                grouped_opts = opts.clone();
-                grouped_opts.keep_going = true;
-                (&grouped_roots[..], &grouped_opts)
+    /// Evaluates `roots` in the run that every `evaluate_shared` call joins, so independent
+    /// calls (package loads of an analysis on several threads, each possibly fetching a
+    /// repository) overlap instead of queueing on `eval_lock`. The calling thread helps compute
+    /// ready nodes, also those of other calls, until its own roots are done. The shared run
+    /// always keeps going after an error. Everything else (`evaluate_with`, `focus`) waits until
+    /// no call is inside, and no call starts while one of those runs.
+    pub fn evaluate_shared(&self, roots: &[SkyKey], opts: &EvaluationOptions) -> EvaluationResult {
+        if IN_COMPUTE.with(std::cell::Cell::get) > 0 {
+            eprintln!("NESTED evaluate_shared inside a compute");
+        }
+        let _gate = self.eval_lock.read().unwrap();
+        let mut seen_roots = HashSet::new();
+        let unique_roots: Vec<SkyKey> = roots
+            .iter()
+            .filter(|k| seen_roots.insert((*k).clone()))
+            .cloned()
+            .collect();
+        let version;
+        {
+            let mut core = self.core.lock().unwrap();
+            if core.shared_callers == 0 {
+                let v = {
+                    let mut v = self.version.lock().unwrap();
+                    *v += 1;
+                    *v
+                };
+                let transient: Vec<SkyKey> = core.transient_errors.drain().collect();
+                core.graph.mark_dirty(&transient, true);
+                let mut run = RunState::empty();
+                run.keep_going = true;
+                run.version = v;
+                core.run = run;
             }
-        } else {
-            (roots, opts)
+            core.shared_callers += 1;
+            core.run.done = false;
+            core.run.cycle_checked = false;
+            version = core.run.version;
+            for r in &unique_roots {
+                Self::schedule(&mut core, r);
+            }
+        }
+        self.cv.notify_all();
+        let helpers = opts
+            .threads
+            .max(1)
+            .min(unique_roots.len())
+            .saturating_sub(1);
+        std::thread::scope(|s| {
+            for _ in 0..helpers {
+                s.spawn(|| self.worker(None, Some(&unique_roots)));
+            }
+            self.worker(None, Some(&unique_roots));
+        });
+        let mut core = self.core.lock().unwrap();
+        core.shared_callers -= 1;
+        if core.shared_callers == 0 {
+            let run = std::mem::replace(&mut core.run, RunState::empty());
+            core.change_log
+                .changed
+                .extend(run.stats.changed.iter().cloned());
+            core.change_log
+                .pruned
+                .extend(run.stats.pruned.iter().cloned());
+            {
+                let t = &mut core.graph.tally;
+                let bump = |m: &mut std::collections::BTreeMap<&'static str, i64>, k: &SkyKey| {
+                    *m.entry(k.function_name().0).or_insert(0) += 1;
+                };
+                for k in run.stats.evaluated.iter().chain(&run.stats.cleaned) {
+                    bump(&mut t.evaluated, k);
+                }
+                for c in &run.stats.changed {
+                    bump(&mut t.changed, &c.key);
+                    bump(&mut t.built, &c.key);
+                }
+                for k in run.stats.cleaned.iter().chain(&run.stats.pruned) {
+                    bump(&mut t.cleaned, k);
+                }
+            }
+            let deferred: Vec<SkyKey> = core.deferred_invalidations.drain(..).collect();
+            if !deferred.is_empty() {
+                core.graph.mark_dirty(&deferred, true);
+            }
+        }
+        let mut result = EvaluationResult {
+            values: HashMap::new(),
+            errors: HashMap::new(),
+            error_infos: HashMap::new(),
+            cycles: vec![],
+            root_cycles: vec![],
+            stats: EvaluationStats::default(),
+            version,
+            aborted: false,
+            catastrophic: false,
         };
+        for r in &unique_roots {
+            if let Some(n) = core.graph.nodes.get(r) {
+                if n.is_done() {
+                    match n.value.as_ref().unwrap() {
+                        NodeValue::Value(v) => {
+                            result.values.insert(r.clone(), Arc::clone(v));
+                        }
+                        NodeValue::Error(e) => {
+                            result.error_infos.insert(r.clone(), e.clone());
+                        }
+                    }
+                }
+            }
+        }
+        let infos: Vec<(SkyKey, ErrorInfo)> = result
+            .error_infos
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        for (k, info) in infos {
+            if info.is_catastrophic() {
+                result.catastrophic = true;
+            }
+            if let Some(e) = &info.error {
+                result.errors.insert(k, e.clone());
+            } else if !info.cycles.is_empty() {
+                result
+                    .errors
+                    .insert(k, SkyFunctionError::persistent(info.message()));
+            }
+        }
+        result
+    }
+
+    /// Marks `keys` as changed, now, or when the shared run goes idle.
+    pub fn invalidate_when_idle(&self, keys: &[SkyKey]) -> usize {
+        let mut core = self.core.lock().unwrap();
+        if core.shared_callers == 0 {
+            core.graph.mark_dirty(keys, true)
+        } else {
+            core.deferred_invalidations.extend(keys.iter().cloned());
+            0
+        }
+    }
+
+    pub fn evaluate_with(&self, roots: &[SkyKey], opts: &EvaluationOptions) -> EvaluationResult {
+        let _serial = self.eval_lock.write().unwrap();
         let version = {
             let mut v = self.version.lock().unwrap();
             *v += 1;
@@ -1200,7 +1306,7 @@ impl InMemoryMemoizingEvaluator {
         let cancel = opts.cancel.clone();
         std::thread::scope(|s| {
             for _ in 0..threads {
-                s.spawn(|| self.worker(cancel.as_deref()));
+                s.spawn(|| self.worker(cancel.as_deref(), None));
             }
         });
         let mut core = self.core.lock().unwrap();
@@ -1309,12 +1415,21 @@ impl InMemoryMemoizingEvaluator {
         core.run.ready.push_back(key.clone());
     }
 
-    fn worker(&self, cancel: Option<&AtomicBool>) {
+    /// Computes ready nodes. With `until`, the thread belongs to a call of `evaluate_shared`
+    /// and returns once all of `until` are done; otherwise it returns when the run is done.
+    fn worker(&self, cancel: Option<&AtomicBool>, until: Option<&[SkyKey]>) {
         loop {
             let key = {
                 let mut core = self.core.lock().unwrap();
                 loop {
-                    if core.run.done || core.run.aborted {
+                    if let Some(roots) = until {
+                        if roots
+                            .iter()
+                            .all(|r| core.graph.nodes.get(r).is_some_and(Node::is_done))
+                        {
+                            return;
+                        }
+                    } else if core.run.done || core.run.aborted {
                         self.cv.notify_all();
                         return;
                     }
@@ -1347,6 +1462,11 @@ impl InMemoryMemoizingEvaluator {
                         Self::fail_stalled(&mut core);
                         core.run.done = true;
                         self.cv.notify_all();
+                        if until.is_some() {
+                            // The failed nodes include this call's roots; the check at the top
+                            // of the loop returns.
+                            continue;
+                        }
                         return;
                     }
                     core = match cancel {
@@ -1393,7 +1513,12 @@ impl InMemoryMemoizingEvaluator {
         let _ = version;
         let view = LookupView { core: &self.core };
         let mut env = Environment::new(&view);
-        let outcome = catch_unwind(AssertUnwindSafe(|| func_opt.compute(&key, &mut env)));
+        let outcome = catch_unwind(AssertUnwindSafe(|| {
+            IN_COMPUTE.with(|c| c.set(c.get() + 1));
+            let r = func_opt.compute(&key, &mut env);
+            IN_COMPUTE.with(|c| c.set(c.get() - 1));
+            r
+        }));
         let mut core = self.core.lock().unwrap();
         core.run.stats.function_calls += 1;
         if core.run.aborted {

@@ -518,13 +518,15 @@ impl PackageCache for SkyframePackageCache {
         let res = self
             .exec
             .evaluator
-            .evaluate_grouped(std::slice::from_ref(&key), &opts);
+            .evaluate_shared(std::slice::from_ref(&key), &opts);
         match res.get::<PackageLoadValue>(&key) {
             Some(v) => {
                 if matches!(&v.0, Err(e) if e.repo_fetch_error.is_some()) {
                     // Repository fetch failures depend on external/Bzlmod state outside the
                     // recording FS, so do not memoize them across commands.
-                    self.exec.evaluator.invalidate(std::slice::from_ref(&key));
+                    self.exec
+                        .evaluator
+                        .invalidate_when_idle(std::slice::from_ref(&key));
                 }
                 v.0.clone()
             }
@@ -559,7 +561,7 @@ impl PackageCache for SkyframePackageCache {
                 kept.remove(id);
             }
         }
-        let res = self.exec.evaluator.evaluate_with(&keys, &opts);
+        let res = self.exec.evaluator.evaluate_shared(&keys, &opts);
         for (id, key) in ids.iter().zip(&keys) {
             // Same rule as `load`: fetch failures depend on state outside the recording FS.
             if let Some(Err(e)) = res.get::<PackageLoadValue>(key).map(|v| &v.0) {
@@ -568,7 +570,9 @@ impl PackageCache for SkyframePackageCache {
                         .lock()
                         .unwrap()
                         .insert(id.clone(), e.clone());
-                    self.exec.evaluator.invalidate(std::slice::from_ref(key));
+                    self.exec
+                        .evaluator
+                        .invalidate_when_idle(std::slice::from_ref(key));
                 }
             }
         }
@@ -590,11 +594,13 @@ impl PackageCache for SkyframePackageCache {
         let res = self
             .exec
             .evaluator
-            .evaluate_with(std::slice::from_ref(&key), &opts);
+            .evaluate_shared(std::slice::from_ref(&key), &opts);
         match res.get::<PackagePieceValue>(&key) {
             Some(value) => {
                 if matches!(&value.0, Err(error) if error.repo_fetch_error.is_some()) {
-                    self.exec.evaluator.invalidate(std::slice::from_ref(&key));
+                    self.exec
+                        .evaluator
+                        .invalidate_when_idle(std::slice::from_ref(&key));
                 }
                 value.0.clone()
             }
