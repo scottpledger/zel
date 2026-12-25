@@ -393,7 +393,7 @@ impl Decode for Value {
             tag::LABEL => Value::Label(zel_cmdline::Label::decode(r)?),
             tag::STRUCT => Value::Struct(r.read_arc(|r| {
                 Ok(StructValue {
-                    fields: BTreeMap::decode(r)?,
+                    fields: zel_util::compact_map::CompactMap::decode(r)?,
                     is_attr: r.read_bool()?,
                     is_native: r.read_bool()?,
                     opaque_class: Option::decode(r)?,
