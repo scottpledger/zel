@@ -175,6 +175,15 @@ impl ArtifactMetadataStore {
         Self::default()
     }
 
+    /// The digest recorded for `rel` in this build, if any (counted as a hit). Never waits for a
+    /// computation in progress and never computes.
+    pub fn recorded(&self, rel: &str) -> Option<String> {
+        let m = self.digests.lock().ok()?;
+        let d = m.1.get(rel)?.value.clone();
+        self.hits.fetch_add(1, Ordering::Relaxed);
+        Some(d)
+    }
+
     /// Whether a value computed from `deps` since generation `started` is still good in the
     /// current generation `now`: nothing was invalidated, or every invalidation since lay
     /// elsewhere than what the computation read. Unknown dependencies never survive one.
@@ -395,6 +404,7 @@ impl ArtifactMetadataStore {
                 );
             }
             m.0 += 1;
+            crate::PLAIN_DIRS_EPOCH.fetch_add(1, Ordering::AcqRel);
             if let Ok(mut log) = self.log.lock() {
                 log.floor = m.0;
                 log.entries.clear();
@@ -415,6 +425,7 @@ impl ArtifactMetadataStore {
     pub fn invalidate_outputs(&self, outputs: &[String]) {
         if let Ok(mut m) = self.digests.lock() {
             m.0 += 1;
+            crate::PLAIN_DIRS_EPOCH.fetch_add(1, Ordering::AcqRel);
             if let Ok(mut log) = self.log.lock() {
                 log.entries.push_back((m.0, outputs.to_vec()));
                 if log.entries.len() > INVALIDATION_LOG_CAP {
