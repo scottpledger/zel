@@ -64,6 +64,23 @@ shard_map() {
 
 sha256_of() { if command -v sha256sum >/dev/null; then sha256sum "$1" | cut -d' ' -f1; else shasum -a 256 "$1" | cut -d' ' -f1; fi; }
 
+# Downloads one upstream file. GitHub answers 503 for minutes during an outage, so this retries
+# for several minutes and tries a second host for the same commit before giving up. The caller
+# checks the sha256 against upstream.lock, so a mirror cannot substitute different content.
+download_upstream() {
+  local path="$1" out="$2" attempt max="${PARITY_FETCH_ATTEMPTS:-8}" url
+  for ((attempt = 1; attempt <= max; attempt++)); do
+    for url in "https://raw.githubusercontent.com/bazelbuild/bazel/${COMMIT}/${path}" \
+               "https://github.com/bazelbuild/bazel/raw/${COMMIT}/${path}"; do
+      if curl -fsSL --retry 3 --retry-all-errors --connect-timeout 20 --max-time 180 -o "${out}" "${url}"; then
+        return 0
+      fi
+    done
+    [[ ${attempt} -lt ${max} ]] && { echo "fetch of ${path} failed (attempt ${attempt}/${max}); retrying" >&2; sleep $((attempt * 15)); }
+  done
+  return 1
+}
+
 fetch_upstream() {
   mkdir -p "${CACHE}"
   while read -r sum path; do
@@ -71,9 +88,7 @@ fetch_upstream() {
     local dest="${CACHE}/${path}"
     if [[ ! -f "${dest}" || "$(sha256_of "${dest}")" != "${sum}" ]]; then
       mkdir -p "$(dirname "${dest}")"
-      curl -fsSL --retry 5 -o "${dest}.tmp" \
-        "https://raw.githubusercontent.com/bazelbuild/bazel/${COMMIT}/${path}" \
-        || { echo "failed to fetch ${path}" >&2; exit 2; }
+      download_upstream "${path}" "${dest}.tmp" || { echo "failed to fetch ${path}" >&2; exit 2; }
       mv "${dest}.tmp" "${dest}"
       [[ "$(sha256_of "${dest}")" == "${sum}" ]] \
         || { echo "checksum mismatch for ${path}" >&2; rm -f "${dest}"; exit 2; }
