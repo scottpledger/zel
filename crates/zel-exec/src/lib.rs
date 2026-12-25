@@ -2367,13 +2367,16 @@ fn hybrid_tree_digest(
     fs: &dyn FileSystem,
     execroot: &PathFragment,
     rel: &str,
+    canon_rel: &str,
     canon_abs: &PathFragment,
-    rtree: &RemoteTreeNode,
     remote: &zel_remote::spawn_runner::RemoteSpawnRunner,
     check_ttl: bool,
     store: Option<&artifact_metadata::ArtifactMetadataStore>,
 ) -> Option<String> {
     let walk = || {
+        // Remote metadata is read here, after the store entry was claimed: an invalidation that
+        // follows a change of that metadata (restored outputs) then discards what this computes.
+        let rtree = RemoteTreeNode::from_entries(remote.remote_tree_entries(canon_rel));
         let mut expired = false;
         let mut remote_used = !rtree.is_empty();
         let mut buf = Vec::new();
@@ -2383,7 +2386,7 @@ fn hybrid_tree_digest(
             execroot,
             canon_abs,
             "",
-            (!rtree.is_empty()).then_some(rtree),
+            (!rtree.is_empty()).then_some(&rtree),
             Some(remote),
             check_ttl,
             &mut expired,
@@ -2489,17 +2492,15 @@ fn hybrid_path_digest(
             if remote_children.is_empty() && r.pending_remote_outputs() == 0 {
                 return local_digest(&canon_abs);
             }
-            let rtree = RemoteTreeNode::from_entries(remote_children);
             hybrid_tree_digest(
-                digest, fs, execroot, rel, &canon_abs, &rtree, r, check_ttl, store,
+                digest, fs, execroot, rel, &canon_rel, &canon_abs, r, check_ttl, store,
             )
         }
         Ok(_) => local_digest(&canon_abs),
         Err(_) => {
             if !remote_children.is_empty() {
-                let rtree = RemoteTreeNode::from_entries(remote_children);
                 return hybrid_tree_digest(
-                    digest, fs, execroot, rel, &canon_abs, &rtree, r, check_ttl, store,
+                    digest, fs, execroot, rel, &canon_rel, &canon_abs, r, check_ttl, store,
                 );
             }
             if let Some((hash, valid)) = r.remote_file_entry(&canon_rel) {
