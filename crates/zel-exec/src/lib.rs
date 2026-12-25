@@ -1418,6 +1418,11 @@ struct DigestCache {
 }
 
 impl DigestCache {
+    /// The entry used in this build, if any, without touching the cache (shared lock).
+    fn peek(&self, key: &DigestKey) -> Option<&DigestEntry> {
+        self.current.get(key)
+    }
+
     fn get(&mut self, key: &DigestKey) -> Option<&DigestEntry> {
         if !self.current.contains_key(key) {
             let e = self.previous.remove(key)?;
@@ -1431,13 +1436,20 @@ impl DigestCache {
         self.current.insert(key, entry);
     }
 
-    /// Starts a build: digests the previous build did not use are dropped.
+    /// Starts a build: digests the previous build did not use are dropped. (The process-wide
+    /// cache decides across all its shards instead; see `ShardedDigestCache::begin_build`.)
+    #[cfg(test)]
     fn begin_build(&mut self) {
         // A start without any digest used since the previous one (execution set up twice, or a
         // command that never reached the file cache) must not discard the last real build.
         if self.current.is_empty() {
             return;
         }
+        self.rotate();
+    }
+
+    /// Makes this build's digests the previous ones, dropping what the previous build left.
+    fn rotate(&mut self) {
         self.previous = std::mem::take(&mut self.current);
     }
 
@@ -1462,8 +1474,71 @@ impl DigestCache {
     }
 }
 
-static COMPUTED_DIGEST_CACHE: std::sync::LazyLock<std::sync::RwLock<DigestCache>> =
-    std::sync::LazyLock::new(|| std::sync::RwLock::new(DigestCache::default()));
+/// The process-wide computed-digest cache, split into shards by path so that the hundreds of
+/// executor threads of a build do not queue on one lock (a hit on an entry of the previous build
+/// moves it, which needs the exclusive lock of its shard).
+struct ShardedDigestCache {
+    shards: Vec<std::sync::RwLock<DigestCache>>,
+}
+
+impl ShardedDigestCache {
+    const SHARDS: usize = 64;
+
+    fn new() -> Self {
+        Self {
+            shards: (0..Self::SHARDS).map(|_| Default::default()).collect(),
+        }
+    }
+
+    fn shard(&self, key: &DigestKey) -> &std::sync::RwLock<DigestCache> {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        key.1.hash(&mut h);
+        &self.shards[(h.finish() as usize) % self.shards.len()]
+    }
+
+    fn begin_build(&self) {
+        // Like `DigestCache::begin_build`, a start without any digest used since the previous
+        // one must not discard the last real build: decided over all shards.
+        let used = self
+            .shards
+            .iter()
+            .any(|s| s.read().is_ok_and(|c| !c.current.is_empty()));
+        if !used {
+            return;
+        }
+        for s in &self.shards {
+            if let Ok(mut c) = s.write() {
+                c.rotate();
+            }
+        }
+    }
+
+    fn clear(&self) {
+        for s in &self.shards {
+            if let Ok(mut c) = s.write() {
+                c.clear();
+            }
+        }
+    }
+
+    fn remove(&self, key: &DigestKey) {
+        if let Ok(mut c) = self.shard(key).write() {
+            c.remove(key);
+        }
+    }
+
+    fn retain(&self, f: impl Fn(&DigestKey) -> bool) {
+        for s in &self.shards {
+            if let Ok(mut c) = s.write() {
+                c.retain(&f);
+            }
+        }
+    }
+}
+
+static COMPUTED_DIGEST_CACHE: std::sync::LazyLock<ShardedDigestCache> =
+    std::sync::LazyLock::new(ShardedDigestCache::new);
 
 /// `--cache_computed_file_digests` default (Bazel: 50,000).
 pub const DEFAULT_COMPUTED_DIGEST_CACHE_CAPACITY: usize = 50_000;
@@ -1483,9 +1558,7 @@ pub fn set_computed_digest_cache_capacity(max_entries: usize) {
 /// Marks the start of a build for the computed digest cache: digests that the previous build did
 /// not use are released.
 pub fn begin_computed_digest_cache_build() {
-    if let Ok(mut w) = COMPUTED_DIGEST_CACHE.write() {
-        w.begin_build();
-    }
+    COMPUTED_DIGEST_CACHE.begin_build();
 }
 
 fn computed_digest_cache_capacity() -> usize {
@@ -1494,16 +1567,12 @@ fn computed_digest_cache_capacity() -> usize {
 
 /// Drops every entry of the process-wide computed digest cache (`clean --expunge`).
 pub fn clear_computed_digests() {
-    if let Ok(mut w) = COMPUTED_DIGEST_CACHE.write() {
-        w.clear();
-    }
+    COMPUTED_DIGEST_CACHE.clear();
 }
 
 pub fn invalidate_computed_digest(path: &str) {
-    if let Ok(mut w) = COMPUTED_DIGEST_CACHE.write() {
-        for df in DigestFunction::ALL {
-            w.remove(&(df, path.to_string()));
-        }
+    for df in DigestFunction::ALL {
+        COMPUTED_DIGEST_CACHE.remove(&(df, path.to_string()));
     }
 }
 
@@ -1516,8 +1585,8 @@ pub fn invalidate_computed_digests_under_prefix(prefix: &str) {
         return;
     }
     let with_slash = format!("{trimmed}/");
-    if let Ok(mut w) = COMPUTED_DIGEST_CACHE.write() {
-        w.retain(|(_, key_path)| {
+    {
+        COMPUTED_DIGEST_CACHE.retain(|(_, key_path)| {
             let norm = key_path.replace('\\', "/");
             if cfg!(windows) {
                 let lower = norm.to_ascii_lowercase();
@@ -1550,15 +1619,25 @@ pub(crate) fn cached_file_digest_bytes(
         && st.last_modified_time_ms != 0
         && now_ms.saturating_sub(st.last_modified_time_ms) >= 2000;
     let key = (digest, path.path_string().to_string());
+    let matches = |e: &DigestEntry| {
+        e.0 == st.node_id
+            && e.1 == st.size
+            && e.2 == st.last_modified_time_ms
+            && e.3 == st.last_change_time_ms
+    };
     let lookup = || -> Option<Vec<u8>> {
-        // A write lock is needed because a hit refreshes the entry's recency.
-        let mut r = COMPUTED_DIGEST_CACHE.write().ok()?;
-        let (nid, sz, mt, ct, cached) = r.get(&key)?;
-        (*nid == st.node_id
-            && *sz == st.size
-            && *mt == st.last_modified_time_ms
-            && *ct == st.last_change_time_ms)
-            .then(|| cached.clone())
+        // Entries already used in this build are read under a shared lock, so the many
+        // concurrent lookups of one build do not queue behind each other.
+        {
+            let r = COMPUTED_DIGEST_CACHE.shard(&key).read().ok()?;
+            if let Some(e) = r.peek(&key) {
+                return matches(e).then(|| e.4.clone());
+            }
+        }
+        // An entry of the previous build moves into this one: that needs the exclusive lock.
+        let mut r = COMPUTED_DIGEST_CACHE.shard(&key).write().ok()?;
+        let e = r.get(&key)?;
+        matches(e).then(|| e.4.clone())
     };
     if cacheable {
         if let Some(hit) = lookup() {
@@ -1595,7 +1674,7 @@ pub(crate) fn cached_file_digest_bytes(
         })
     })();
     if let (true, Ok(sum)) = (cacheable, &computed) {
-        if let Ok(mut w) = COMPUTED_DIGEST_CACHE.write() {
+        if let Ok(mut w) = COMPUTED_DIGEST_CACHE.shard(&key).write() {
             w.insert(
                 key.clone(),
                 (
@@ -2132,6 +2211,33 @@ fn canonicalize_in_execroot(
     execroot: &PathFragment,
     start: &PathFragment,
 ) -> Option<(String, bool)> {
+    canonicalize_in_execroot_with(fs, execroot, start, None)
+}
+
+/// [`canonicalize_in_execroot`] that remembers the plain directories it walks through in the
+/// per-build `store`, so the many inputs below one directory do not stat each ancestor again.
+fn canonicalize_in_execroot_with(
+    fs: &dyn FileSystem,
+    execroot: &PathFragment,
+    start: &PathFragment,
+    store: Option<&artifact_metadata::ArtifactMetadataStore>,
+) -> Option<(String, bool)> {
+    let generation = store.map(artifact_metadata::ArtifactMetadataStore::generation);
+    let mut seen_plain: Vec<String> = Vec::new();
+    let result = canonicalize_walk(fs, execroot, start, store, &mut seen_plain);
+    if let (Some(st), Some(g)) = (store, generation) {
+        st.note_plain_dirs(g, seen_plain);
+    }
+    result
+}
+
+fn canonicalize_walk(
+    fs: &dyn FileSystem,
+    execroot: &PathFragment,
+    start: &PathFragment,
+    store: Option<&artifact_metadata::ArtifactMetadataStore>,
+    seen_plain: &mut Vec<String>,
+) -> Option<(String, bool)> {
     let er_prefix = format!("{}/", execroot.path_string());
     let mut cur = start.clone();
     let mut hops = 0usize;
@@ -2142,9 +2248,15 @@ fn canonicalize_in_execroot(
         let mut redirected = None;
         for (i, seg) in segs.iter().enumerate() {
             acc = acc.get_relative_str(seg);
+            if i + 1 < segs.len() && store.is_some_and(|s| s.is_plain_dir(acc.path_string())) {
+                continue;
+            }
             let Ok(st) = fs.stat(&acc, false) else {
                 break;
             };
+            if !st.is_symlink && st.is_directory && i + 1 < segs.len() {
+                seen_plain.push(acc.path_string().to_string());
+            }
             if st.is_symlink {
                 hops += 1;
                 if hops > 32 {
@@ -2199,6 +2311,7 @@ fn walk_hybrid_dir(
     if *expired || depth > 256 {
         return;
     }
+    let readdir_span = zel_util::phase_timing::span("ac.walk_readdir");
     let local_entries: BTreeMap<String, zel_vfs::Dirent> = fs
         .readdir(dir_abs)
         .unwrap_or_default()
@@ -2208,6 +2321,7 @@ fn walk_hybrid_dir(
         .filter(|e| !(e.name.starts_with(".zel-dl-") && e.name.ends_with(".tmp")))
         .map(|e| (e.name.clone(), e))
         .collect();
+    drop(readdir_span);
     let mut names: std::collections::BTreeSet<String> = local_entries.keys().cloned().collect();
     if let Some(rn) = rnode {
         names.extend(rn.files.keys().cloned());
@@ -2221,13 +2335,21 @@ fn walk_hybrid_dir(
         let child_rdir = rnode.and_then(|rn| rn.dirs.get(&name));
         let child_rfile = rnode.and_then(|rn| rn.files.get(&name));
         if let Some(dirent) = local_entries.get(&name) {
-            match fs.stat(&p, true) {
+            let stat_span = zel_util::phase_timing::span("ac.walk_stat");
+            let stat = fs.stat(&p, true);
+            drop(stat_span);
+            match stat {
                 Ok(s) if s.is_directory => {
                     let resolved_link = (dirent.dirent_type == zel_vfs::DirentType::Symlink)
                         .then(|| canonicalize_in_execroot(fs, execroot, &p))
                         .flatten()
                         .filter(|(_, traversed)| *traversed);
                     *remote_used |= remote.is_some() && resolved_link.is_some();
+                    if dirent.dirent_type == zel_vfs::DirentType::Symlink {
+                        // A linked directory (possibly outside the execroot) is walked through
+                        // its target, which this entry cannot name: any action may change it.
+                        DIGEST_DEPS.with(|d| *d.borrow_mut() = None);
+                    }
                     let next_dir_abs;
                     let linked_tree;
                     let (sub_abs, sub_rnode) = if let Some((target_rel, _)) = resolved_link {
@@ -2256,9 +2378,30 @@ fn walk_hybrid_dir(
                         depth + 1,
                     );
                 }
-                Ok(_) => {
-                    if let Ok(b) = fs.read_file(&p) {
-                        out.extend_from_slice(digest.hex(&b).as_bytes());
+                Ok(st) => {
+                    // A file that is a symlink also depends on where it points.
+                    if dirent.dirent_type == zel_vfs::DirentType::Symlink {
+                        match resolve_symlink_path(fs, &p) {
+                            Ok(real) => record_dep(&real),
+                            Err(_) => DIGEST_DEPS.with(|d| *d.borrow_mut() = None),
+                        }
+                    }
+                    // Unchanged files are served from the computed-digest cache (keyed by the
+                    // stat), like `path_digest`, instead of being read and hashed in every build.
+                    let _file_span = zel_util::phase_timing::span("ac.walk_file_digest");
+                    match cached_file_digest_bytes(
+                        digest,
+                        fs,
+                        &p,
+                        &st,
+                        computed_digest_cache_capacity(),
+                    ) {
+                        Ok(d) => out.extend_from_slice(zel_util::to_hex(&d).as_bytes()),
+                        Err(_) => {
+                            if let Ok(b) = fs.read_file(&p) {
+                                out.extend_from_slice(digest.hex(&b).as_bytes());
+                            }
+                        }
                     }
                 }
                 Err(_) => {
@@ -2358,9 +2501,8 @@ fn exists_in_action_fs(
 /// the directory, no symlink or missing path that remote metadata could resolve), it is memoized
 /// per build when a store is given: without that every action that has the directory as an input
 /// reads and hashes all of its files again. Such a digest has no expiry and cannot change when
-/// remote outputs are restored, so the TTL check does not matter for it. The entry has no
-/// dependency paths, so any action that runs drops it, like every other entry whose inputs are
-/// not known.
+/// remote outputs are restored, so the TTL check does not matter for it. Its dependency paths are
+/// the directory and the symlinks involved, so only actions that write there drop it.
 #[allow(clippy::too_many_arguments)]
 fn hybrid_tree_digest(
     digest: DigestFunction,
@@ -2399,20 +2541,35 @@ fn hybrid_tree_digest(
     let Some(st) = store else {
         return walk().0;
     };
-    // Digests that involve remote metadata are returned but not recorded.
-    let mut unrecorded = None;
-    let recorded = st.get_or_compute_with_deps(
+    let abs_path = execroot.get_relative_str(rel);
+    // Digests that involve remote metadata are not recorded (they can expire), but threads that
+    // were already waiting for this walk share its result instead of walking the tree again.
+    st.get_or_compute_outcome(
         // The NUL keeps the key apart from any artifact path.
         &format!("\0hybrid-tree\0{rel}"),
-        || match walk() {
-            (Some(d), true) => Some((d, None)),
-            (d, _) => {
-                unrecorded = d;
-                None
+        // An unrecorded digest is only shared with callers using the same TTL mode: one computed
+        // without TTL checks must not satisfy a caller that requires them.
+        u8::from(check_ttl),
+        || {
+            // The digest depends on the directory (so an action writing anywhere inside it, or
+            // replacing it, drops the entry) and on every symlink resolved to reach it or found
+            // among its files; other actions leave it alone.
+            let (result, deps) = with_recorded_deps(|| {
+                record_dep(&abs_path);
+                if canonicalize_in_execroot_with(fs, execroot, &abs_path, Some(st)).is_none() {
+                    // The directory is reached through a path that leaves the execroot.
+                    DIGEST_DEPS.with(|d| *d.borrow_mut() = None);
+                }
+                record_dep(canon_abs);
+                walk()
+            });
+            match result {
+                (Some(d), true) => artifact_metadata::DigestOutcome::Recorded(d, deps),
+                (Some(d), false) => artifact_metadata::DigestOutcome::Shared(d),
+                (None, _) => artifact_metadata::DigestOutcome::Missing,
             }
         },
-    );
-    recorded.or(unrecorded)
+    )
 }
 
 /// Computes the digest of an exec-root-relative artifact path over the union of `fs` (local disk)
@@ -2437,7 +2594,7 @@ fn hybrid_path_digest(
                 // The entry is keyed by `rel` but may be computed from the canonical path, so
                 // it also depends on `rel` itself and on every symlink resolved to get there.
                 record_dep(&abs_path);
-                let _ = canonicalize_in_execroot(fs, execroot, &abs_path);
+                let _ = canonicalize_in_execroot_with(fs, execroot, &abs_path, store);
                 path_digest(digest, fs, path)
             });
             d.map(|d| (d, deps))
@@ -2457,10 +2614,11 @@ fn hybrid_path_digest(
             let found = st.get_or_compute_with_deps(rel, || {
                 let (d, deps) = with_recorded_deps(|| {
                     record_dep(&abs_path);
-                    let canon_abs = match canonicalize_in_execroot(fs, execroot, &abs_path) {
-                        Some((cr, true)) => execroot.get_relative_str(&cr),
-                        _ => abs_path.clone(),
-                    };
+                    let canon_abs =
+                        match canonicalize_in_execroot_with(fs, execroot, &abs_path, store) {
+                            Some((cr, true)) => execroot.get_relative_str(&cr),
+                            _ => abs_path.clone(),
+                        };
                     fs.stat(&canon_abs, true)
                         .ok()
                         .and_then(|_| path_digest(digest, fs, &canon_abs))
@@ -2473,7 +2631,10 @@ fn hybrid_path_digest(
         }
     }
 
-    let (canon_rel, canon_abs) = match canonicalize_in_execroot(fs, execroot, &abs_path) {
+    // `ZEL_ANALYSIS_TIMING`: how often an input takes the full path (remote outputs pending).
+    let _slow_span = zel_util::phase_timing::span("ac.hybrid_slow_path");
+    let (canon_rel, canon_abs) = match canonicalize_in_execroot_with(fs, execroot, &abs_path, store)
+    {
         Some((cr, true)) => {
             let ca = execroot.get_relative_str(&cr);
             (cr, ca)
@@ -3756,9 +3917,18 @@ fn execute_action_inner(
                     .collect();
                 restored_remote = r.restore_remote_outputs(&absent);
                 if restored_remote > 0 {
-                    // Restored outputs are visible through remote metadata only.
+                    // `ZEL_ANALYSIS_TIMING`: actions whose remote outputs were restored.
+                    drop(zel_util::phase_timing::span("ac.restored_remote_outputs"));
+                    // Restored outputs are visible through remote metadata only: what was
+                    // memoized about them is stale, the rest of the store is not (hundreds of
+                    // actions restore their outputs in a build; dropping everything each time
+                    // makes the others recompute the digests of all their inputs).
                     if let Some(store) = opts.output_metadata.as_deref() {
-                        store.invalidate_all();
+                        let restored: Vec<String> = absent
+                            .keys()
+                            .map(|p| execroot.get_relative_str(p).path_string().to_string())
+                            .collect();
+                        store.invalidate_outputs(&restored);
                     }
                 }
             }
@@ -6398,11 +6568,202 @@ mod tests {
             assert!(dangling(&store).is_some());
             assert_eq!(store.computes() - before, 2, "not memoized");
         }
+        // A linked directory outside the execroot cannot be named as a dependency, so the entry
+        // is dropped by any action, though it is still reused until one runs.
+        #[cfg(unix)]
+        {
+            let outside = std::env::temp_dir()
+                .join(format!("zel-hybrid-tree-outside-{}", std::process::id()));
+            std::fs::create_dir_all(&outside).unwrap();
+            std::fs::write(outside.join("x.h"), "x").unwrap();
+            std::fs::create_dir_all(root.join("ext")).unwrap();
+            std::os::unix::fs::symlink(&outside, root.join("ext/link")).unwrap();
+            let ext = |store: &artifact_metadata::ArtifactMetadataStore| {
+                super::hybrid_path_digest(
+                    DigestFunction::Sha256,
+                    &fs,
+                    &execroot,
+                    "ext",
+                    Some(&remote),
+                    true,
+                    Some(store),
+                )
+            };
+            let before = store.computes();
+            assert!(ext(&store).is_some());
+            assert!(ext(&store).is_some());
+            assert_eq!(store.computes() - before, 1, "reused until an action runs");
+            store.invalidate_outputs(&[execroot
+                .get_relative_str("elsewhere/out.o")
+                .path_string()
+                .to_string()]);
+            assert!(ext(&store).is_some());
+            assert_eq!(store.computes() - before, 2, "dropped by any action");
+            let _ = std::fs::remove_dir_all(&outside);
+        }
         // The same value without a store, and a change followed by an invalidation is seen.
         assert_eq!(digest(None), first);
+        // An action that writes somewhere else leaves the entry alone.
+        let reads_before = fs.reads.load(Ordering::SeqCst);
+        store.invalidate_outputs(&[execroot
+            .get_relative_str("elsewhere/out.o")
+            .path_string()
+            .to_string()]);
+        assert_eq!(digest(Some(&store)), first);
+        assert_eq!(fs.reads.load(Ordering::SeqCst), reads_before);
         std::fs::write(root.join("dir/b.h"), "changed").unwrap();
-        store.invalidate_outputs(&[root.join("dir/b.h").to_str().unwrap().to_string()]);
+        store.invalidate_outputs(&[execroot
+            .get_relative_str("dir/b.h")
+            .path_string()
+            .to_string()]);
         assert_ne!(digest(Some(&store)), first);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn hybrid_directory_walk_reuses_cached_file_digests() {
+        use crate::file_cache::tests::CountingFs;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use zel_remote::options::{options_from_args, RemoteOptions};
+        use zel_remote::spawn_runner::{LocalSpawnRunner, RemoteSpawnRunner};
+        let root = std::env::temp_dir().join(format!("zel-hybrid-walk-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("dir/sub")).unwrap();
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        for f in ["dir/sub/a.h", "dir/b.h"] {
+            std::fs::write(root.join(f), f).unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(root.join(f))
+                .unwrap()
+                .set_modified(old)
+                .unwrap();
+        }
+        let root = std::fs::canonicalize(&root).unwrap();
+        let execroot = PathFragment::create(root.to_str().unwrap());
+        let remote = RemoteSpawnRunner::new(
+            RemoteOptions::from_source(&options_from_args(&[])).unwrap(),
+            None,
+            std::sync::Arc::new(LocalSpawnRunner),
+        )
+        .unwrap();
+        // An output known only by digest elsewhere makes directory inputs take the hybrid walk.
+        remote.restore_remote_outputs(&std::collections::BTreeMap::from([(
+            "out/remote.bin".to_string(),
+            zel_remote::spawn_runner::PersistedRemoteOutput {
+                hash: "0".repeat(64),
+                size_bytes: 1,
+                executable: false,
+                expires_at_ms: std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_millis() as u64
+                    + 3_600_000,
+            },
+        )]));
+        assert_eq!(remote.pending_remote_outputs(), 1);
+        let fs = CountingFs {
+            inner: zel_vfs::LocalFileSystem::default(),
+            reads: std::sync::Arc::new(AtomicUsize::new(0)),
+            stats: AtomicUsize::new(0),
+        };
+        // Without a store nothing is memoized per build, as for the first digest of a new build.
+        let digest = || {
+            super::hybrid_path_digest(
+                DigestFunction::Sha256,
+                &fs,
+                &execroot,
+                "dir",
+                Some(&remote),
+                true,
+                None,
+            )
+        };
+        let first = digest();
+        assert!(first.is_some());
+        let reads = fs.reads.load(Ordering::SeqCst);
+        assert_eq!(digest(), first);
+        assert_eq!(
+            fs.reads.load(Ordering::SeqCst),
+            reads,
+            "unchanged files are not read again"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    #[ignore = "timing probe, run by hand"]
+    fn probe_repeated_builds_over_many_directory_inputs() {
+        use zel_remote::options::{options_from_args, RemoteOptions};
+        use zel_remote::spawn_runner::{
+            LocalSpawnRunner, PersistedRemoteOutput, RemoteSpawnRunner,
+        };
+        let root = std::env::temp_dir().join(format!("zel-probe-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (dirs, files) = (200usize, 300usize);
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        for d in 0..dirs {
+            std::fs::create_dir_all(root.join(format!("d{d}/sub"))).unwrap();
+            for f in 0..files {
+                let p = root.join(format!("d{d}/sub/f{f}.h"));
+                std::fs::write(&p, format!("{d} {f}")).unwrap();
+                std::fs::File::options()
+                    .write(true)
+                    .open(&p)
+                    .unwrap()
+                    .set_modified(old)
+                    .unwrap();
+            }
+        }
+        let root = std::fs::canonicalize(&root).unwrap();
+        let execroot = PathFragment::create(root.to_str().unwrap());
+        let remote = RemoteSpawnRunner::new(
+            RemoteOptions::from_source(&options_from_args(&[])).unwrap(),
+            None,
+            std::sync::Arc::new(LocalSpawnRunner),
+        )
+        .unwrap();
+        remote.restore_remote_outputs(&std::collections::BTreeMap::from([(
+            "out/remote.bin".to_string(),
+            PersistedRemoteOutput {
+                hash: "0".repeat(64),
+                size_bytes: 1,
+                executable: false,
+                expires_at_ms: std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_millis() as u64
+                    + 3_600_000,
+            },
+        )]));
+        let fs = zel_vfs::LocalFileSystem::default();
+        for build in 0..5 {
+            begin_computed_digest_cache_build();
+            let store = artifact_metadata::ArtifactMetadataStore::new();
+            let started = std::time::Instant::now();
+            std::thread::scope(|s| {
+                for t in 0..64usize {
+                    let (fs, execroot, remote, store) = (&fs, &execroot, &remote, &store);
+                    s.spawn(move || {
+                        // Every thread asks for every directory, as actions sharing inputs do.
+                        for i in 0..dirs {
+                            let d = (i + t) % dirs;
+                            let r = super::hybrid_path_digest(
+                                DigestFunction::Sha256,
+                                fs,
+                                execroot,
+                                &format!("d{d}"),
+                                Some(remote),
+                                true,
+                                Some(store),
+                            );
+                            assert!(r.is_some());
+                        }
+                    });
+                }
+            });
+            eprintln!("build {build}: {:?}", started.elapsed());
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -6570,6 +6931,47 @@ mod tests {
             }
             c.begin_build();
         }
+    }
+
+    #[test]
+    fn digests_used_in_every_build_survive_any_number_of_builds() {
+        // A private cache: rotating the process-wide one would evict other tests' digests.
+        let cache = ShardedDigestCache::new();
+        let keys: Vec<DigestKey> = (0..200)
+            .map(|i| (DigestFunction::Sha256, format!("dir/file{i}")))
+            .collect();
+        for k in &keys {
+            let mut shard = cache.shard(k).write().unwrap();
+            shard.insert(k.clone(), (1, 2, 3, 4, vec![9]));
+        }
+        for build in 2..=6 {
+            cache.begin_build();
+            for k in &keys {
+                let hit = cache.shard(k).write().unwrap().get(k).is_some();
+                assert!(hit, "build {build}: {k:?} was dropped");
+            }
+        }
+    }
+
+    #[test]
+    fn sharded_digest_cache_drops_unused_entries_in_every_shard() {
+        let c = ShardedDigestCache::new();
+        let key = |i: u64| (DigestFunction::Sha256, format!("f{i}"));
+        let put = |k: DigestKey, i: u64| c.shard(&k).write().unwrap().insert(k, digest_entry(i));
+        let has = |k: &DigestKey| c.shard(k).write().unwrap().get(k).is_some();
+        for i in 0..200 {
+            put(key(i), i);
+        }
+        c.begin_build();
+        // Only some files are used during the next build, so most shards see few or no hits.
+        assert!(has(&key(0)));
+        c.begin_build();
+        assert!(has(&key(0)));
+        assert!(
+            !has(&key(1)),
+            "an unused entry is dropped wherever it lives"
+        );
+        assert!((2..200).all(|i| !has(&key(i))));
     }
 
     #[test]
