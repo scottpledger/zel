@@ -119,6 +119,67 @@ pub struct MerkleTree {
     pub input_bytes: i64,
 }
 
+impl MerkleTree {
+    /// A flat, sorted text listing of the input tree for debugging action keys
+    /// (`F <path> <size> <hash> <x|->`, `S <path> -> <target>`, `D <path>`): the directory
+    /// blobs of `self.blobs` are walked from the root. Directories whose blob is not held
+    /// (an empty one) list no children.
+    pub fn describe(&self) -> String {
+        let mut by_hash: HashMap<&str, Directory> = HashMap::new();
+        for (d, src) in &self.blobs {
+            if let BlobSource::Bytes(b) = src {
+                if let Ok(dir) = <Directory as zel_proto::reapi::Message>::decode(b.as_slice()) {
+                    by_hash.insert(d.hash.as_str(), dir);
+                }
+            }
+        }
+        fn walk(
+            dir: &Directory,
+            prefix: &str,
+            by: &HashMap<&str, Directory>,
+            out: &mut Vec<String>,
+        ) {
+            let join = |n: &str| {
+                if prefix.is_empty() {
+                    n.to_string()
+                } else {
+                    format!("{prefix}/{n}")
+                }
+            };
+            for f in &dir.files {
+                let (hash, size) = f
+                    .digest
+                    .as_ref()
+                    .map(|d| (d.hash.as_str(), d.size_bytes))
+                    .unwrap_or(("-", 0));
+                out.push(format!(
+                    "F {} {} {} {}",
+                    join(&f.name),
+                    size,
+                    hash,
+                    if f.is_executable { "x" } else { "-" }
+                ));
+            }
+            for l in &dir.symlinks {
+                out.push(format!("S {} -> {}", join(&l.name), l.target));
+            }
+            for d in &dir.directories {
+                let p = join(&d.name);
+                out.push(format!("D {p}"));
+                if let Some(child) = d.digest.as_ref().and_then(|dd| by.get(dd.hash.as_str())) {
+                    walk(child, &p, by, out);
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(&self.root, "", &by_hash, &mut out);
+        out.sort();
+        let mut text = out.join("\n");
+        text.push('\n');
+        text
+    }
+}
+
 #[derive(Default)]
 struct DirBuilder {
     dirs: BTreeMap<String, DirBuilder>,

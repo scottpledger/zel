@@ -1437,6 +1437,9 @@ impl RemoteSpawnRunner {
         };
         let action_bytes = action.encode_to_vec();
         let action_digest = self.opts.digest_fn.digest(&action_bytes);
+        if let Some(dir) = std::env::var_os("ZEL_DUMP_ACTION_KEYS") {
+            Self::dump_action_key(Path::new(&dir), spawn, &command, &action_digest, &tree);
+        }
         Ok(RemoteAction {
             meta: ActionMeta {
                 action_id: action_digest.hash.clone(),
@@ -1454,6 +1457,54 @@ impl RemoteSpawnRunner {
     }
 
     // ------------------------------------------------------------------- cache reads
+
+    /// `ZEL_DUMP_ACTION_KEYS=<dir>`: writes what makes up the key of every cacheable spawn
+    /// (command line, environment, outputs, platform and the flat input tree with file digests)
+    /// to `<dir>/<mnemonic>-<action digest>.txt`, to diff against Bazel's action. Debugging aid.
+    fn dump_action_key(
+        dir: &Path,
+        spawn: &Spawn,
+        command: &Command,
+        action_digest: &Digest,
+        tree: &MerkleTree,
+    ) {
+        use std::fmt::Write as _;
+        let mut text = String::new();
+        let _ = writeln!(
+            text,
+            "action {}/{}",
+            action_digest.hash, action_digest.size_bytes
+        );
+        let _ = writeln!(
+            text,
+            "input_root {}/{}",
+            tree.root_digest.hash, tree.root_digest.size_bytes
+        );
+        let _ = writeln!(text, "owner {}", spawn.owner_label);
+        for a in &command.arguments {
+            let _ = writeln!(text, "arg {a}");
+        }
+        for e in &command.environment_variables {
+            let _ = writeln!(text, "env {}={}", e.name, e.value);
+        }
+        for o in command.output_paths.iter().chain(&command.output_files) {
+            let _ = writeln!(text, "output {o}");
+        }
+        for o in &command.output_directories {
+            let _ = writeln!(text, "output_dir {o}");
+        }
+        let _ = writeln!(text, "working_directory {}", command.working_directory);
+        if let Some(p) = &command.platform {
+            for prop in &p.properties {
+                let _ = writeln!(text, "platform {}={}", prop.name, prop.value);
+            }
+        }
+        text.push_str("--- inputs\n");
+        text.push_str(&tree.describe());
+        let _ = std::fs::create_dir_all(dir);
+        let name = format!("{}-{}.txt", spawn.mnemonic, action_digest.hash);
+        let _ = std::fs::write(dir.join(name), text);
+    }
 
     fn read_policy(&self, spawn: &Spawn) -> (bool, bool) {
         if has(spawn, "zel-rewind") {
