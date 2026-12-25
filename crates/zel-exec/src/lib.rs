@@ -1467,8 +1467,71 @@ impl DigestCache {
     }
 }
 
-static COMPUTED_DIGEST_CACHE: std::sync::LazyLock<std::sync::RwLock<DigestCache>> =
-    std::sync::LazyLock::new(|| std::sync::RwLock::new(DigestCache::default()));
+/// The process-wide computed-digest cache, split into shards by path so that the hundreds of
+/// executor threads of a build do not queue on one lock (a hit on an entry of the previous build
+/// moves it, which needs the exclusive lock of its shard).
+struct ShardedDigestCache {
+    shards: Vec<std::sync::RwLock<DigestCache>>,
+}
+
+impl ShardedDigestCache {
+    const SHARDS: usize = 64;
+
+    fn new() -> Self {
+        Self {
+            shards: (0..Self::SHARDS).map(|_| Default::default()).collect(),
+        }
+    }
+
+    fn shard(&self, key: &DigestKey) -> &std::sync::RwLock<DigestCache> {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        key.1.hash(&mut h);
+        &self.shards[(h.finish() as usize) % self.shards.len()]
+    }
+
+    fn begin_build(&self) {
+        // Like `DigestCache::begin_build`, a start without any digest used since the previous
+        // one must not discard the last real build: decided over all shards.
+        let used = self
+            .shards
+            .iter()
+            .any(|s| s.read().is_ok_and(|c| !c.current.is_empty()));
+        if !used {
+            return;
+        }
+        for s in &self.shards {
+            if let Ok(mut c) = s.write() {
+                c.begin_build();
+            }
+        }
+    }
+
+    fn clear(&self) {
+        for s in &self.shards {
+            if let Ok(mut c) = s.write() {
+                c.clear();
+            }
+        }
+    }
+
+    fn remove(&self, key: &DigestKey) {
+        if let Ok(mut c) = self.shard(key).write() {
+            c.remove(key);
+        }
+    }
+
+    fn retain(&self, f: impl Fn(&DigestKey) -> bool) {
+        for s in &self.shards {
+            if let Ok(mut c) = s.write() {
+                c.retain(&f);
+            }
+        }
+    }
+}
+
+static COMPUTED_DIGEST_CACHE: std::sync::LazyLock<ShardedDigestCache> =
+    std::sync::LazyLock::new(ShardedDigestCache::new);
 
 /// `--cache_computed_file_digests` default (Bazel: 50,000).
 pub const DEFAULT_COMPUTED_DIGEST_CACHE_CAPACITY: usize = 50_000;
@@ -1488,9 +1551,7 @@ pub fn set_computed_digest_cache_capacity(max_entries: usize) {
 /// Marks the start of a build for the computed digest cache: digests that the previous build did
 /// not use are released.
 pub fn begin_computed_digest_cache_build() {
-    if let Ok(mut w) = COMPUTED_DIGEST_CACHE.write() {
-        w.begin_build();
-    }
+    COMPUTED_DIGEST_CACHE.begin_build();
 }
 
 fn computed_digest_cache_capacity() -> usize {
@@ -1499,16 +1560,12 @@ fn computed_digest_cache_capacity() -> usize {
 
 /// Drops every entry of the process-wide computed digest cache (`clean --expunge`).
 pub fn clear_computed_digests() {
-    if let Ok(mut w) = COMPUTED_DIGEST_CACHE.write() {
-        w.clear();
-    }
+    COMPUTED_DIGEST_CACHE.clear();
 }
 
 pub fn invalidate_computed_digest(path: &str) {
-    if let Ok(mut w) = COMPUTED_DIGEST_CACHE.write() {
-        for df in DigestFunction::ALL {
-            w.remove(&(df, path.to_string()));
-        }
+    for df in DigestFunction::ALL {
+        COMPUTED_DIGEST_CACHE.remove(&(df, path.to_string()));
     }
 }
 
@@ -1521,8 +1578,8 @@ pub fn invalidate_computed_digests_under_prefix(prefix: &str) {
         return;
     }
     let with_slash = format!("{trimmed}/");
-    if let Ok(mut w) = COMPUTED_DIGEST_CACHE.write() {
-        w.retain(|(_, key_path)| {
+    {
+        COMPUTED_DIGEST_CACHE.retain(|(_, key_path)| {
             let norm = key_path.replace('\\', "/");
             if cfg!(windows) {
                 let lower = norm.to_ascii_lowercase();
@@ -1565,13 +1622,13 @@ pub(crate) fn cached_file_digest_bytes(
         // Entries already used in this build are read under a shared lock, so the many
         // concurrent lookups of one build do not queue behind each other.
         {
-            let r = COMPUTED_DIGEST_CACHE.read().ok()?;
+            let r = COMPUTED_DIGEST_CACHE.shard(&key).read().ok()?;
             if let Some(e) = r.peek(&key) {
                 return matches(e).then(|| e.4.clone());
             }
         }
         // An entry of the previous build moves into this one: that needs the exclusive lock.
-        let mut r = COMPUTED_DIGEST_CACHE.write().ok()?;
+        let mut r = COMPUTED_DIGEST_CACHE.shard(&key).write().ok()?;
         let e = r.get(&key)?;
         matches(e).then(|| e.4.clone())
     };
@@ -1610,7 +1667,7 @@ pub(crate) fn cached_file_digest_bytes(
         })
     })();
     if let (true, Ok(sum)) = (cacheable, &computed) {
-        if let Ok(mut w) = COMPUTED_DIGEST_CACHE.write() {
+        if let Ok(mut w) = COMPUTED_DIGEST_CACHE.shard(&key).write() {
             w.insert(
                 key.clone(),
                 (
@@ -6479,6 +6536,82 @@ mod tests {
             reads,
             "unchanged files are not read again"
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    #[ignore = "timing probe, run by hand"]
+    fn probe_repeated_builds_over_many_directory_inputs() {
+        use zel_remote::options::{options_from_args, RemoteOptions};
+        use zel_remote::spawn_runner::{
+            LocalSpawnRunner, PersistedRemoteOutput, RemoteSpawnRunner,
+        };
+        let root = std::env::temp_dir().join(format!("zel-probe-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (dirs, files) = (200usize, 300usize);
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        for d in 0..dirs {
+            std::fs::create_dir_all(root.join(format!("d{d}/sub"))).unwrap();
+            for f in 0..files {
+                let p = root.join(format!("d{d}/sub/f{f}.h"));
+                std::fs::write(&p, format!("{d} {f}")).unwrap();
+                std::fs::File::options()
+                    .write(true)
+                    .open(&p)
+                    .unwrap()
+                    .set_modified(old)
+                    .unwrap();
+            }
+        }
+        let root = std::fs::canonicalize(&root).unwrap();
+        let execroot = PathFragment::create(root.to_str().unwrap());
+        let remote = RemoteSpawnRunner::new(
+            RemoteOptions::from_source(&options_from_args(&[])).unwrap(),
+            None,
+            std::sync::Arc::new(LocalSpawnRunner),
+        )
+        .unwrap();
+        remote.restore_remote_outputs(&std::collections::BTreeMap::from([(
+            "out/remote.bin".to_string(),
+            PersistedRemoteOutput {
+                hash: "0".repeat(64),
+                size_bytes: 1,
+                executable: false,
+                expires_at_ms: std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_millis() as u64
+                    + 3_600_000,
+            },
+        )]));
+        let fs = zel_vfs::LocalFileSystem::default();
+        for build in 0..5 {
+            begin_computed_digest_cache_build();
+            let store = artifact_metadata::ArtifactMetadataStore::new();
+            let started = std::time::Instant::now();
+            std::thread::scope(|s| {
+                for t in 0..64usize {
+                    let (fs, execroot, remote, store) = (&fs, &execroot, &remote, &store);
+                    s.spawn(move || {
+                        // Every thread asks for every directory, as actions sharing inputs do.
+                        for i in 0..dirs {
+                            let d = (i + t) % dirs;
+                            let r = super::hybrid_path_digest(
+                                DigestFunction::Sha256,
+                                fs,
+                                execroot,
+                                &format!("d{d}"),
+                                Some(remote),
+                                true,
+                                Some(store),
+                            );
+                            assert!(r.is_some());
+                        }
+                    });
+                }
+            });
+            eprintln!("build {build}: {:?}", started.elapsed());
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 
