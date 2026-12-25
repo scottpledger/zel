@@ -16,6 +16,10 @@ path = "src/main.rs"
 # Linux only.
 heap-profile = ["tikv-jemallocator/profiling", "tikv-jemallocator/unprefixed_malloc_on_supported_platforms", "dep:tikv-jemalloc-ctl"]
 
+# CPU profiling build: a sampling profiler in the client and the server daemon (see
+# docs/cpu-profiling.md). Unix only.
+cpu-profile = ["dep:pprof"]
+
 [dependencies]
 zel-cmdline = { workspace = true }
 zel-options = { workspace = true }
@@ -34,3 +38,6 @@ ureq = { workspace = true }
 [target.'cfg(target_os = "linux")'.dependencies]
 tikv-jemallocator = "0.6"
 tikv-jemalloc-ctl = { version = "0.6", optional = true, features = ["use_std"] }
+
+[target.'cfg(unix)'.dependencies]
+pprof = { version = "0.15", optional = true, default-features = false }
