@@ -3193,7 +3193,7 @@ mod tests {
                 let via_str = base.get_relative_str(tail);
                 assert_eq!(
                     via_str,
-                    reference(&PathFragment::create_normalized(tail, false)),
+                    reference(&PathFragment::create(tail)),
                     "{base:?} + {tail:?}"
                 );
             }
