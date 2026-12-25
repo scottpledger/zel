@@ -1342,6 +1342,7 @@ impl PatternResolver {
         &self,
         roots: &[Target],
     ) -> (Vec<Target>, Vec<(Label, Label, String)>) {
+        self.prefetch_closure(roots);
         let mut order: Vec<Target> = Vec::new();
         let mut visited: HashSet<Label> = HashSet::new();
         let mut errors: Vec<(Label, Label, String)> = Vec::new();
@@ -1349,6 +1350,59 @@ impl PatternResolver {
             self.visit(r, &mut visited, &mut order, &mut errors);
         }
         (order, errors)
+    }
+
+    /// Loads the packages of the closure of `roots` one dependency level at a time, each level as
+    /// one batch, so that independent package loads (and the repository fetches they trigger) run
+    /// in parallel. The depth-first walk in [`Self::visit`] then finds every package cached, so
+    /// its order, errors and events are unchanged. Only packages the walk would load anyway are
+    /// requested: the levels follow the same dependency edges, never whole packages.
+    fn prefetch_closure(&self, roots: &[Target]) {
+        let mut seen: HashSet<Label> = roots.iter().map(|r| r.label().clone()).collect();
+        let mut frontier: Vec<Label> = Vec::new();
+        for r in roots {
+            Self::closure_edges(r, &mut seen, &mut frontier);
+        }
+        while !frontier.is_empty() {
+            // After an interruption nothing more is loaded here, so no interrupted load is
+            // remembered for a package that the walk would have loaded normally.
+            if zel_util::cancel::global_cancel_requested() {
+                return;
+            }
+            let ids: Vec<PackageIdentifier> = frontier
+                .iter()
+                .map(|l| l.package_identifier().clone())
+                .collect();
+            self.prefetch(&ids);
+            if zel_util::cancel::global_cancel_requested() {
+                return;
+            }
+            let mut next: Vec<Label> = Vec::new();
+            for label in &frontier {
+                // Errors are reported by the walk that follows, in its order.
+                if let Ok(t) = self.get_target(label) {
+                    Self::closure_edges(&t, &mut seen, &mut next);
+                }
+            }
+            frontier = next;
+        }
+    }
+
+    /// Appends the labels `t` leads the walk to that have not been seen yet.
+    fn closure_edges(t: &Target, seen: &mut HashSet<Label>, out: &mut Vec<Label>) {
+        match t {
+            Target::Rule(r) => {
+                for dep in r.dependency_labels() {
+                    if seen.insert(dep.clone()) {
+                        out.push(dep);
+                    }
+                }
+            }
+            Target::OutputFile {
+                generating_rule, ..
+            } if seen.insert(generating_rule.clone()) => out.push(generating_rule.clone()),
+            _ => {}
+        }
     }
 
     fn visit(
