@@ -540,6 +540,8 @@ impl ServerRuntime {
             let cache = &*self.action_cache;
             cache.clear();
         }
+        // Remote-only outputs known from earlier builds belong to the outputs removed here.
+        zel_remote::spawn_runner::clear_carried_remote_outputs();
         self.repo_resolver.invalidate_cache();
         self.invalidate_analysis_cache("clean command");
         *self
