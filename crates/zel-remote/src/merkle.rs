@@ -139,15 +139,16 @@ impl MerkleTree {
             let Some(p) = p else {
                 return String::new();
             };
+            use std::fmt::Write as _;
             let mut text = String::new();
             for prop in &p.properties {
-                text.push_str(&format!(" {}={}", prop.name, prop.value));
+                let _ = write!(text, " {}={}", prop.name, prop.value);
             }
             if let Some(m) = &p.mtime {
-                text.push_str(&format!(" mtime={m:?}"));
+                let _ = write!(text, " mtime={m:?}");
             }
             if let Some(m) = &p.unix_mode {
-                text.push_str(&format!(" unix_mode={m:?}"));
+                let _ = write!(text, " unix_mode={m:?}");
             }
             if text.is_empty() {
                 text
