@@ -42,6 +42,8 @@ pub(super) enum OutEntry {
     Warn(String),
     /// The analysis looked up this key at this point (its output goes here when first replayed).
     Dep(NodeKey),
+    /// The analysis stored this aspect result (dropped again if the walk is given up).
+    Aspect(String),
 }
 
 type Job = (Label, BuildConfigurationKey);
@@ -62,6 +64,8 @@ struct Pool {
     idle: AtomicUsize,
     nthreads: AtomicUsize,
     shutdown: AtomicBool,
+    /// Set while a reset waits for the workers: nothing new is queued.
+    quiescing: AtomicBool,
 }
 
 pub(super) struct ParallelAnalysis {
@@ -108,6 +112,7 @@ impl ParallelAnalysis {
                 idle: AtomicUsize::new(0),
                 nthreads: AtomicUsize::new(0),
                 shutdown: AtomicBool::new(false),
+                quiescing: AtomicBool::new(false),
             }),
             seen: Mutex::new(HashSet::new()),
             inflight: Mutex::new(HashMap::new()),
@@ -193,6 +198,27 @@ impl TargetResolver {
         }
     }
 
+    /// A worker stored an aspect result under `key`.
+    pub(super) fn record_aspect(key: &str) {
+        if Self::is_worker() {
+            FRAMES.with(|f| {
+                if let Some((_, top)) = f.borrow_mut().last_mut() {
+                    top.push(OutEntry::Aspect(key.to_string()));
+                }
+            });
+        }
+    }
+
+    /// The walk was given up: aspect results it stored are removed again.
+    pub(super) fn forget_aspects(&self, entries: &[OutEntry]) {
+        let mut aspects = self.aspects.lock().unwrap();
+        for e in entries {
+            if let OutEntry::Aspect(k) = e {
+                aspects.remove(k);
+            }
+        }
+    }
+
     /// Reports analysis-time rule warnings.
     pub(super) fn report_warnings(&self, ws: impl IntoIterator<Item = String>) {
         for w in ws {
@@ -211,19 +237,26 @@ impl TargetResolver {
         }
     }
 
-    /// A worker finished analyzing `k` (a new cache entry): keep its outputs until the analysis
-    /// thread asks for it. Must run before the cache insert.
-    pub(super) fn park_outputs(&self, k: NodeKey, entries: Vec<OutEntry>) {
-        if self
-            .par
-            .pending
-            .lock()
-            .unwrap()
-            .insert(k, entries)
-            .is_none()
-        {
+    /// A worker finished analyzing `k`: adds the cache entry together with its parked outputs
+    /// (one step, so a reader of the entry finds them). Returns the entry already there, if any;
+    /// then the outputs are dropped.
+    pub(super) fn publish_from_worker(
+        &self,
+        k: NodeKey,
+        ct: &std::sync::Arc<zel_analysis::ConfiguredTarget>,
+        entries: Vec<OutEntry>,
+    ) -> Option<std::sync::Arc<zel_analysis::ConfiguredTarget>> {
+        let mut pending = self.par.pending.lock().unwrap();
+        let mut cache = self.cache.lock().unwrap();
+        if let Some(e) = cache.get(&k) {
+            return Some(e.clone());
+        }
+        cache.insert(k, ct.clone());
+        drop(cache);
+        if pending.insert(k, entries).is_none() {
             self.par.pending_len.fetch_add(1, SeqCst);
         }
+        None
     }
 
     fn take_pending(&self, k: NodeKey) -> Option<Vec<OutEntry>> {
@@ -245,6 +278,7 @@ impl TargetResolver {
         while let Some((cur, it)) = work.last_mut() {
             match it.next() {
                 Some(OutEntry::Warn(w)) => self.warnings.lock().unwrap().push(w),
+                Some(OutEntry::Aspect(_)) => {}
                 Some(OutEntry::Dep(d)) => {
                     if let Some(e) = self.take_pending(d) {
                         work.push((d, e.into_iter()));
@@ -269,17 +303,29 @@ impl TargetResolver {
             return;
         }
         let pool = &self.par.pool;
-        let dropped = {
+        let drain = || {
             let mut q = pool.queue.lock().unwrap();
             let n = q.len();
             q.clear();
-            n
+            pool.queued.fetch_sub(n, SeqCst);
         };
-        pool.queued.fetch_sub(dropped, SeqCst);
+        // Workers still inside an analysis may queue more; refuse that while waiting.
+        pool.quiescing.store(true, SeqCst);
+        drain();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(300);
         while pool.active.load(SeqCst) > 0 && std::time::Instant::now() < deadline {
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
+        drain();
+        pool.quiescing.store(false, SeqCst);
+    }
+
+    /// Drops the parked outputs of entries that left the cache (an invalidation forgot them).
+    pub(super) fn prune_parked_outputs(&self) {
+        let mut pending = self.par.pending.lock().unwrap();
+        let cache = self.cache.lock().unwrap();
+        pending.retain(|k, _| cache.contains_key(k));
+        self.par.pending_len.store(pending.len(), SeqCst);
     }
 
     /// Forgets what workers analyzed ahead and the analysis thread never asked for: their cache
@@ -320,6 +366,7 @@ impl TargetResolver {
         let worker = Self::is_worker();
         let mut inflight = self.par.inflight.lock().unwrap();
         let mut registered: Option<Option<NodeKey>> = None;
+        let started = std::time::Instant::now();
         let result = loop {
             let Some(holder) = inflight.get(k).copied() else {
                 if self.cache.lock().unwrap().contains_key(k) {
@@ -358,7 +405,6 @@ impl TargetResolver {
                     continue;
                 }
             }
-            let start = std::time::Instant::now();
             // A holder blocked on something this table does not know (a lock outside it) would
             // hang the build; give up after a long time and let the caller analyze it itself.
             inflight = self
@@ -367,7 +413,7 @@ impl TargetResolver {
                 .wait_timeout(inflight, std::time::Duration::from_millis(5))
                 .unwrap()
                 .0;
-            if start.elapsed() > std::time::Duration::from_secs(600) {
+            if started.elapsed() > std::time::Duration::from_secs(600) {
                 break Claim::Refused;
             }
         };
@@ -452,6 +498,9 @@ impl TargetResolver {
     /// Queues `deps` (analyzed in `cfg`) for the workers, starting them on first use.
     pub(super) fn queue_dependencies(&self, deps: &[Label], cfg: &BuildConfigurationKey) {
         let pool = &self.par.pool;
+        if pool.quiescing.load(SeqCst) {
+            return;
+        }
         while pool.nthreads.load(SeqCst) < self.par.workers() {
             self.spawn_worker();
         }

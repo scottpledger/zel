@@ -218,6 +218,7 @@ impl TargetResolver {
                 !dirty
             });
         }
+        self.prune_parked_outputs();
         self.order
             .lock()
             .unwrap()

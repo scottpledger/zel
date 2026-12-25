@@ -1929,6 +1929,9 @@ impl TargetResolver {
         self.stack.lock().unwrap().pop();
         self.stack_cfg.lock().unwrap().pop();
         let (outputs, aborted) = Self::end_frame();
+        if aborted {
+            self.forget_aspects(&outputs);
+        }
         // A walk that gave up below this target may have turned the abort into an analysis
         // failure of this one (`--allow_analysis_failures`); such a result is not kept.
         let r = if aborted {
@@ -1956,13 +1959,11 @@ impl TargetResolver {
             }
         }
         let worker = Self::is_worker();
-        if worker {
-            // Parked before the cache entry exists, so a reader of the entry finds the outputs.
-            self.park_outputs(k, outputs);
-        }
-        // An analysis that ran without the claim (a refused wait) must not replace an entry a
-        // worker made meanwhile: its outputs are parked under that entry.
-        let existing = {
+        // An analysis that ran without the claim (a refused wait) must not replace an entry
+        // made meanwhile; a worker's outputs are parked together with its entry.
+        let existing = if worker {
+            self.publish_from_worker(k, &ct, outputs)
+        } else {
             let mut cache = zel_util::phase_timing::locked(&self.cache, "lock:cache");
             match cache.get(&k) {
                 Some(e) => Some(e.clone()),
@@ -3611,6 +3612,7 @@ impl DepResolver for TargetResolver {
     }
 
     fn aspect_cache_put(&self, key: String, value: Arc<ConfiguredTarget>) {
+        Self::record_aspect(&key);
         self.aspects.lock().unwrap().insert(key, value);
         self.bump_reach_epoch();
     }
