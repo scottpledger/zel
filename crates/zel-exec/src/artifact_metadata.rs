@@ -23,7 +23,8 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::ThreadId;
 
 /// (generation, digests by path, tree listings by directory)
 type StoreState = (
@@ -48,11 +49,55 @@ fn paths_related(a: &str, b: &str) -> bool {
             && (short.ends_with('/') || long.as_bytes().get(short.len()) == Some(&b'/')))
 }
 
+/// A computation of one store key in progress. Other threads that need the same key wait for it
+/// instead of repeating the work (an action's inputs are shared by hundreds of concurrent actions,
+/// and walking one large tree artifact takes seconds).
+#[derive(Debug)]
+struct Flight {
+    owner: ThreadId,
+    done: Mutex<bool>,
+    finished: Condvar,
+}
+
+/// Removes the flight and wakes its waiters when the computation ends, also when it panics.
+struct FlightGuard<'a> {
+    store: &'a ArtifactMetadataStore,
+    key: (bool, String),
+    flight: Arc<Flight>,
+}
+
+impl Drop for FlightGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut f) = self.store.flights.lock() {
+            f.remove(&self.key);
+        }
+        let mut done = self
+            .flight
+            .done
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *done = true;
+        self.flight.finished.notify_all();
+    }
+}
+
+/// What a lookup found: the value, or the right to compute it.
+enum Claim<'a, T> {
+    Hit(T),
+    Compute {
+        generation: u64,
+        /// `None` when this thread is already computing the key (a nested lookup).
+        _guard: Option<FlightGuard<'a>>,
+    },
+}
+
 /// Memoized digests of generated artifacts keyed by exec-root-relative path.
 #[derive(Debug, Default)]
 pub struct ArtifactMetadataStore {
     /// `(generation, digests)`; the generation advances on every `invalidate_all`.
     digests: Mutex<StoreState>,
+    /// Keys being computed right now, `(is_listing, key)`. Always taken before `digests`.
+    flights: Mutex<HashMap<(bool, String), Arc<Flight>>>,
     hits: AtomicU64,
     computes: AtomicU64,
 }
@@ -80,15 +125,17 @@ impl ArtifactMetadataStore {
         rel: &str,
         compute: impl FnOnce() -> Option<(String, Option<Vec<String>>)>,
     ) -> Option<String> {
-        let generation = match self.digests.lock() {
-            Ok(m) => {
-                if let Some(d) = m.1.get(rel) {
-                    self.hits.fetch_add(1, Ordering::Relaxed);
-                    return Some(d.value.clone());
-                }
-                m.0
+        let _guard;
+        let generation = match self.claim(false, rel, |m| m.1.get(rel).map(|e| e.value.clone())) {
+            Some(Claim::Hit(d)) => return Some(d),
+            Some(Claim::Compute {
+                generation,
+                _guard: g,
+            }) => {
+                _guard = g;
+                generation
             }
-            Err(_) => return compute().map(|(d, _)| d),
+            None => return compute().map(|(d, _)| d),
         };
         self.computes.fetch_add(1, Ordering::Relaxed);
         let (d, deps) = compute()?;
@@ -104,6 +151,76 @@ impl ArtifactMetadataStore {
             }
         }
         Some(d)
+    }
+
+    /// Looks `key` up with `lookup`; on a miss either claims the computation or, when another
+    /// thread is already computing it, waits for that thread and looks again (the result may have
+    /// been discarded by an invalidation, in which case the waiter computes it itself).
+    /// `None` means the store is unusable (poisoned) and the caller should just compute.
+    fn claim<T>(
+        &self,
+        is_listing: bool,
+        key: &str,
+        lookup: impl Fn(&StoreState) -> Option<T>,
+    ) -> Option<Claim<'_, T>> {
+        {
+            let m = self.digests.lock().ok()?;
+            if let Some(v) = lookup(&m) {
+                self.hits.fetch_add(1, Ordering::Relaxed);
+                return Some(Claim::Hit(v));
+            }
+        }
+        let me = std::thread::current().id();
+        loop {
+            let mut flights = self.flights.lock().ok()?;
+            let generation = {
+                let m = self.digests.lock().ok()?;
+                if let Some(v) = lookup(&m) {
+                    self.hits.fetch_add(1, Ordering::Relaxed);
+                    return Some(Claim::Hit(v));
+                }
+                m.0
+            };
+            match flights.get(&(is_listing, key.to_string())) {
+                Some(f) if f.owner == me => {
+                    return Some(Claim::Compute {
+                        generation,
+                        _guard: None,
+                    });
+                }
+                Some(f) => {
+                    let f = f.clone();
+                    drop(flights);
+                    let mut done = f
+                        .done
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    while !*done {
+                        done = f
+                            .finished
+                            .wait(done)
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    }
+                }
+                None => {
+                    let flight = Arc::new(Flight {
+                        owner: me,
+                        done: Mutex::new(false),
+                        finished: Condvar::new(),
+                    });
+                    let key = (is_listing, key.to_string());
+                    flights.insert(key.clone(), flight.clone());
+                    return Some(Claim::Compute {
+                        generation,
+                        _guard: Some(FlightGuard {
+                            store: self,
+                            key,
+                            flight,
+                        }),
+                    });
+                }
+            }
+        }
     }
 
     /// Forgets every recorded digest. Called when an action ran (or failed): its outputs may
@@ -153,15 +270,17 @@ impl ArtifactMetadataStore {
         dir: &str,
         compute: impl FnOnce() -> Result<(Vec<String>, Option<Vec<String>>), String>,
     ) -> Result<Arc<Vec<String>>, String> {
-        let generation = match self.digests.lock() {
-            Ok(m) => {
-                if let Some(l) = m.2.get(dir) {
-                    self.hits.fetch_add(1, Ordering::Relaxed);
-                    return Ok(l.value.clone());
-                }
-                m.0
+        let _guard;
+        let generation = match self.claim(true, dir, |m| m.2.get(dir).map(|e| e.value.clone())) {
+            Some(Claim::Hit(l)) => return Ok(l),
+            Some(Claim::Compute {
+                generation,
+                _guard: g,
+            }) => {
+                _guard = g;
+                generation
             }
-            Err(_) => return compute().map(|(l, _)| Arc::new(l)),
+            None => return compute().map(|(l, _)| Arc::new(l)),
         };
         self.computes.fetch_add(1, Ordering::Relaxed);
         let (l, deps) = compute()?;
@@ -294,5 +413,81 @@ mod tests {
             s.get_or_compute("x", || Some("d".into())).as_deref(),
             Some("d")
         );
+    }
+
+    #[test]
+    fn concurrent_lookups_of_one_key_compute_it_once() {
+        let s = Arc::new(ArtifactMetadataStore::new());
+        let runs = Arc::new(AtomicU64::new(0));
+        let handles: Vec<_> = (0..16)
+            .map(|_| {
+                let (s, runs) = (s.clone(), runs.clone());
+                std::thread::spawn(move || {
+                    s.get_or_compute("bazel-out/tree", || {
+                        runs.fetch_add(1, Ordering::SeqCst);
+                        std::thread::sleep(std::time::Duration::from_millis(200));
+                        Some("d".into())
+                    })
+                })
+            })
+            .collect();
+        for h in handles {
+            assert_eq!(h.join().unwrap().as_deref(), Some("d"));
+        }
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+        assert_eq!(s.computes(), 1);
+    }
+
+    #[test]
+    fn waiters_compute_themselves_when_the_value_was_discarded_or_missing() {
+        let s = Arc::new(ArtifactMetadataStore::new());
+        let runs = Arc::new(AtomicU64::new(0));
+        // A missing artifact is never recorded: every waiter looks for itself afterwards.
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                let (s, runs) = (s.clone(), runs.clone());
+                std::thread::spawn(move || {
+                    s.get_or_compute("gone", || {
+                        runs.fetch_add(1, Ordering::SeqCst);
+                        std::thread::sleep(std::time::Duration::from_millis(50));
+                        None
+                    })
+                })
+            })
+            .collect();
+        for h in handles {
+            assert!(h.join().unwrap().is_none());
+        }
+        assert_eq!(runs.load(Ordering::SeqCst), 4);
+    }
+
+    #[test]
+    fn a_panicking_computation_releases_its_waiters() {
+        let s = Arc::new(ArtifactMetadataStore::new());
+        let s2 = s.clone();
+        let started = Arc::new(std::sync::Barrier::new(2));
+        let b2 = started.clone();
+        let t = std::thread::spawn(move || {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                s2.get_or_compute("k", || {
+                    b2.wait();
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                    panic!("boom");
+                })
+            }));
+        });
+        started.wait();
+        assert_eq!(
+            s.get_or_compute("k", || Some("ok".into())).as_deref(),
+            Some("ok")
+        );
+        t.join().unwrap();
+    }
+
+    #[test]
+    fn nested_lookup_of_the_key_being_computed_does_not_deadlock() {
+        let s = ArtifactMetadataStore::new();
+        let d = s.get_or_compute("k", || s.get_or_compute("k", || Some("inner".into())));
+        assert_eq!(d.as_deref(), Some("inner"));
     }
 }
