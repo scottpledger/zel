@@ -60,7 +60,7 @@ struct Flight {
     /// A digest the owner computed but chose not to record (it involves remote metadata), with
     /// the store generation it was computed in. Threads that were already waiting for this
     /// flight may use it instead of each walking the same tree again, one after the other.
-    shared: Mutex<Option<(u64, String)>>,
+    shared: Mutex<Option<(u64, u8, String)>>,
 }
 
 /// Removes the flight and wakes its waiters when the computation ends, also when it panics.
@@ -140,7 +140,7 @@ impl ArtifactMetadataStore {
         rel: &str,
         compute: impl FnOnce() -> Option<(String, Option<Vec<String>>)>,
     ) -> Option<String> {
-        self.get_or_compute_outcome(rel, || match compute() {
+        self.get_or_compute_outcome(rel, 0, || match compute() {
             Some((d, deps)) => DigestOutcome::Recorded(d, deps),
             None => DigestOutcome::Missing,
         })
@@ -153,6 +153,7 @@ impl ArtifactMetadataStore {
     pub fn get_or_compute_outcome(
         &self,
         rel: &str,
+        share_scope: u8,
         compute: impl FnOnce() -> DigestOutcome,
     ) -> Option<String> {
         let _guard;
@@ -163,8 +164,8 @@ impl ArtifactMetadataStore {
             |f, g| {
                 let s = f.shared.lock().ok()?;
                 s.as_ref()
-                    .filter(|(sg, _)| *sg == g)
-                    .map(|(_, v)| v.clone())
+                    .filter(|(sg, sc, _)| *sg == g && *sc == share_scope)
+                    .map(|(_, _, v)| v.clone())
             },
         ) {
             Some(Claim::Hit(d)) => return Some(d),
@@ -188,7 +189,7 @@ impl ArtifactMetadataStore {
             DigestOutcome::Shared(d) => {
                 if let Some(g) = _guard.as_ref() {
                     if let Ok(mut shared) = g.flight.shared.lock() {
-                        *shared = Some((generation, d.clone()));
+                        *shared = Some((generation, share_scope, d.clone()));
                     }
                 }
                 return Some(d);
@@ -523,7 +524,7 @@ mod tests {
             .map(|_| {
                 let (s, runs) = (s.clone(), runs.clone());
                 std::thread::spawn(move || {
-                    s.get_or_compute_outcome("tree", || {
+                    s.get_or_compute_outcome("tree", 0, || {
                         runs.fetch_add(1, Ordering::SeqCst);
                         std::thread::sleep(std::time::Duration::from_millis(200));
                         DigestOutcome::Shared("d".into())
@@ -537,8 +538,30 @@ mod tests {
         // The threads that arrived while it was computed did not compute it again, and nothing
         // was recorded for later lookups.
         assert!(runs.load(Ordering::SeqCst) < 16);
-        let again = s.get_or_compute_outcome("tree", || DigestOutcome::Shared("e".into()));
+        let again = s.get_or_compute_outcome("tree", 0, || DigestOutcome::Shared("e".into()));
         assert_eq!(again.as_deref(), Some("e"), "a later lookup computes again");
+    }
+
+    #[test]
+    fn unrecorded_digests_are_not_shared_across_scopes() {
+        let s = Arc::new(ArtifactMetadataStore::new());
+        let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
+        let owner = {
+            let s = s.clone();
+            std::thread::spawn(move || {
+                s.get_or_compute_outcome("tree", 0, || {
+                    started_tx.send(()).unwrap();
+                    std::thread::sleep(std::time::Duration::from_millis(300));
+                    DigestOutcome::Shared("lenient".into())
+                })
+            })
+        };
+        started_rx.recv().unwrap();
+        let waiter = std::thread::spawn(move || {
+            s.get_or_compute_outcome("tree", 1, || DigestOutcome::Shared("strict".into()))
+        });
+        assert_eq!(owner.join().unwrap().as_deref(), Some("lenient"));
+        assert_eq!(waiter.join().unwrap().as_deref(), Some("strict"));
     }
 
     #[test]
@@ -548,7 +571,7 @@ mod tests {
         let owner = {
             let s = s.clone();
             std::thread::spawn(move || {
-                s.get_or_compute_outcome("tree", || {
+                s.get_or_compute_outcome("tree", 0, || {
                     started_tx.send(()).unwrap();
                     std::thread::sleep(std::time::Duration::from_millis(300));
                     DigestOutcome::Shared("old".into())
@@ -559,7 +582,7 @@ mod tests {
         let waiter = {
             let s = s.clone();
             std::thread::spawn(move || {
-                s.get_or_compute_outcome("tree", || DigestOutcome::Shared("new".into()))
+                s.get_or_compute_outcome("tree", 0, || DigestOutcome::Shared("new".into()))
             })
         };
         std::thread::sleep(std::time::Duration::from_millis(100));
