@@ -267,6 +267,13 @@ impl<V> FieldLookup<V> for CompactMap<V> {
     }
 }
 
+impl<V> std::ops::Index<&str> for CompactMap<V> {
+    type Output = V;
+    fn index(&self, key: &str) -> &V {
+        self.get(key).expect("no entry found for key")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -295,12 +302,5 @@ mod tests {
         assert_eq!(c.remove("aa"), Some(5));
         assert!(Arc::ptr_eq(&c.0.keys, &a.0.keys));
         assert_ne!(a, c);
-    }
-}
-
-impl<V> std::ops::Index<&str> for CompactMap<V> {
-    type Output = V;
-    fn index(&self, key: &str) -> &V {
-        self.get(key).expect("no entry found for key")
     }
 }
