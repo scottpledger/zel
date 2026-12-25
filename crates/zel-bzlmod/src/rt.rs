@@ -460,7 +460,8 @@ pub(crate) struct RtState {
     pub ext_metadatas: Vec<ExtensionMetadata>,
     pub tag_class_defs: Vec<Vec<(String, AttrDef)>>,
     pub bzl_cache: HashMap<String, BTreeMap<String, Value>>,
-    pub ext_results: HashMap<ExtensionId, ExtensionResult>,
+    /// `Arc` so that reading a (large) result under the state lock does not copy it.
+    pub ext_results: HashMap<ExtensionId, Arc<ExtensionResult>>,
     pub fetched: HashSet<String>,
     /// Recorded marker input lines (lines after line 0 of `@<canonical>.marker`) for each repo
     /// currently cached in `fetched`.
