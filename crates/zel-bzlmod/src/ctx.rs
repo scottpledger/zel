@@ -187,6 +187,22 @@ fn finish_download(
 }
 
 thread_local! {
+    /// Indices (into `Rt::state.ctxs`) of the repository/module contexts this thread is running,
+    /// outermost first.
+    static THREAD_CTXS: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The innermost live context registered on this thread, if any.
+fn current_ctx_on_thread(ctxs: &[Option<CtxData>]) -> Option<CtxData> {
+    THREAD_CTXS.with(|s| {
+        s.borrow()
+            .iter()
+            .rev()
+            .find_map(|i| ctxs.get(*i).and_then(std::clone::Clone::clone))
+    })
+}
+
+thread_local! {
     /// Repository-cache hits of downloads done by repository rules of the repo currently being fetched
     /// (`CacheHitReportingModule`): `(hash, url)`.
     pub(crate) static CTX_CACHE_HITS: std::cell::RefCell<Vec<(String, String)>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -1881,15 +1897,17 @@ fn dispatch_object_inner(
                     ))
                     }
                 }
-                let active: Vec<CtxData> = rt
-                    .state
-                    .lock()
-                    .unwrap()
-                    .ctxs
-                    .iter()
-                    .flatten()
-                    .cloned()
-                    .collect();
+                // Like Bazel, whose `StarlarkPath` belongs to the context that created it, the
+                // directory is recorded as an input of the context this thread is running, not
+                // of other repositories whose fetch merely overlaps in time (they would otherwise
+                // record every directory the python toolchain repo reads while it is created).
+                let active: Vec<CtxData> = {
+                    let st = rt.state.lock().unwrap();
+                    match current_ctx_on_thread(&st.ctxs) {
+                        Some(c) => vec![c],
+                        None => st.ctxs.iter().flatten().cloned().collect(),
+                    }
+                };
                 for c in &active {
                     maybe_watch_dirents(rt, c, &p, &watch)?;
                 }
@@ -3705,13 +3723,16 @@ impl Rt {
     pub(crate) fn register_ctx(&self, data: CtxData) -> usize {
         let mut st = self.state.lock().unwrap();
         st.ctxs.push(Some(data));
-        st.ctxs.len() - 1
+        let idx = st.ctxs.len() - 1;
+        THREAD_CTXS.with(|s| s.borrow_mut().push(idx));
+        idx
     }
 
     pub(crate) fn drop_ctx(&self, idx: usize) {
         if let Some(c) = self.state.lock().unwrap().ctxs.get_mut(idx) {
             *c = None;
         }
+        THREAD_CTXS.with(|s| s.borrow_mut().retain(|i| *i != idx));
     }
 }
 
@@ -3843,6 +3864,50 @@ mod tests {
         .unwrap();
         assert_eq!(std::fs::read_to_string(dir.join("dst")).unwrap(), "content");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn readdir_is_recorded_only_for_the_context_running_it() {
+        let root = std::env::temp_dir().join(format!("zel-ctx-readdir-{}", std::process::id()));
+        let (outer_dir, inner_dir, watched) =
+            (root.join("outer"), root.join("inner"), root.join("watched"));
+        for d in [&outer_dir, &inner_dir, &watched] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(watched.join("f"), "x").unwrap();
+        let rt = Rt::new(
+            ExternalOptions::default(),
+            Arc::new(crate::resolve::Resolution::empty()),
+        );
+        // The outer repository is waiting on the inner one, which runs on this thread.
+        let outer = rt.register_ctx(test_context(outer_dir));
+        let inner = rt.register_ctx(test_context(inner_dir));
+        dispatch_object(
+            &rt,
+            &mut EvalContext::default(),
+            "method:path.readdir",
+            vec![Value::Host("path".into(), watched.display().to_string())],
+            BTreeMap::new(),
+        )
+        .unwrap();
+        let recorded = |idx: usize| -> Vec<String> {
+            let st = rt.state.lock().unwrap();
+            let c = st.ctxs[idx].as_ref().unwrap();
+            let rec = c.rec.lock().unwrap();
+            rec.iter().map(|(k, _)| k.clone()).collect()
+        };
+        assert!(
+            recorded(inner).iter().any(|k| k.starts_with("DIRENTS:")),
+            "the running context records the directory"
+        );
+        assert!(
+            recorded(outer).is_empty(),
+            "an overlapping context does not: {:?}",
+            recorded(outer)
+        );
+        rt.drop_ctx(inner);
+        rt.drop_ctx(outer);
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
