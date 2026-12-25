@@ -31,9 +31,9 @@ impl std::fmt::Debug for KeyObserver {
 #[derive(Debug)]
 pub struct StarlarkDict {
     pub entries: Vec<(Value, Value)>,
-    /// Positions of the string keys by hash, for dicts big enough that scanning `entries` per
+    /// Positions of the entries with simple keys (see `key_hash`) by hash, for dicts big enough that scanning `entries` per
     /// lookup is quadratic. Built on first use and rebuilt when `entries` changed behind it.
-    index: std::sync::Mutex<Option<StringIndex>>,
+    index: std::sync::Mutex<Option<KeyIndex>>,
     pub frozen: bool,
     pub iter_count: usize,
     pub mutability: Arc<Mutability>,
@@ -41,26 +41,83 @@ pub struct StarlarkDict {
     pub observer: Option<KeyObserver>,
 }
 
-/// Entries covered by the index, and the positions of the string keys by hash.
-struct StringIndex {
+/// Entries covered by the index, and the positions of those with simple keys by hash.
+struct KeyIndex {
     covered: usize,
     by_hash: std::collections::HashMap<u64, Vec<usize>>,
 }
 
-impl std::fmt::Debug for StringIndex {
+impl std::fmt::Debug for KeyIndex {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "StringIndex({})", self.covered)
+        write!(f, "KeyIndex({})", self.covered)
     }
 }
 
 /// Dicts with fewer entries are scanned.
 const INDEX_MIN_ENTRIES: usize = 32;
 
-fn string_hash(s: &str) -> u64 {
+/// Hash of a key such that equal keys (`Value::eq`, so `1 == 1.0`) hash alike, or `None` for kinds
+/// that are only ever scanned for (structs, depsets, functions, tuples holding them, ...). A key
+/// of an indexed kind can only equal an entry of an indexed kind, so entries of other kinds need
+/// no place in the index.
+fn key_hash(key: &Value) -> Option<u64> {
     use std::hash::{Hash, Hasher};
+    fn feed(key: &Value, h: &mut std::collections::hash_map::DefaultHasher) -> bool {
+        match key {
+            Value::None => 0u8.hash(h),
+            Value::Bool(b) => {
+                1u8.hash(h);
+                b.hash(h);
+            }
+            Value::Int(i) => match i.to_i64() {
+                Some(i) => {
+                    2u8.hash(h);
+                    i.hash(h);
+                }
+                // Only a float can equal an int this large, and then exactly.
+                None => {
+                    9u8.hash(h);
+                    i.to_f64().to_bits().hash(h);
+                }
+            },
+            Value::Float(f) => {
+                if f.is_nan() {
+                    3u8.hash(h);
+                } else if *f == 0.0 {
+                    2u8.hash(h);
+                    0i64.hash(h);
+                } else if f.is_finite() && f.fract() == 0.0 {
+                    if f.abs() < 9.0e18 {
+                        2u8.hash(h);
+                        (*f as i64).hash(h);
+                    } else {
+                        9u8.hash(h);
+                        f.to_bits().hash(h);
+                    }
+                } else {
+                    8u8.hash(h);
+                    f.to_bits().hash(h);
+                }
+            }
+            Value::String(s) => {
+                4u8.hash(h);
+                s.hash(h);
+            }
+            Value::Label(l) => {
+                6u8.hash(h);
+                l.hash(h);
+            }
+            Value::Tuple(items) => {
+                5u8.hash(h);
+                items.len().hash(h);
+                return items.iter().all(|item| feed(item, h));
+            }
+            _ => return false,
+        }
+        true
+    }
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    s.hash(&mut h);
-    h.finish()
+    feed(key, &mut h).then(|| h.finish())
 }
 
 impl Clone for StarlarkDict {
@@ -154,12 +211,14 @@ impl StarlarkDict {
 
     /// Position of the entry whose key equals `key`.
     fn position(&self, key: &Value) -> Option<usize> {
-        let Value::String(wanted) = key else {
+        let hash = if self.entries.len() < INDEX_MIN_ENTRIES {
+            None
+        } else {
+            key_hash(key)
+        };
+        let Some(hash) = hash else {
             return self.entries.iter().position(|(k, _)| k == key);
         };
-        if self.entries.len() < INDEX_MIN_ENTRIES {
-            return self.entries.iter().position(|(k, _)| k == key);
-        }
         let mut guard = self
             .index
             .lock()
@@ -171,30 +230,27 @@ impl StarlarkDict {
             let mut by_hash: std::collections::HashMap<u64, Vec<usize>> =
                 std::collections::HashMap::with_capacity(self.entries.len());
             for (i, (k, _)) in self.entries.iter().enumerate() {
-                if let Value::String(s) = k {
-                    by_hash.entry(string_hash(s)).or_default().push(i);
+                if let Some(h) = key_hash(k) {
+                    by_hash.entry(h).or_default().push(i);
                 }
             }
-            *guard = Some(StringIndex {
+            *guard = Some(KeyIndex {
                 covered: self.entries.len(),
                 by_hash,
             });
         }
         let ix = guard.as_ref().expect("index was just built");
         ix.by_hash
-            .get(&string_hash(wanted))?
+            .get(&hash)?
             .iter()
             .copied()
-            .find(|&i| matches!(&self.entries[i].0, Value::String(s) if s == wanted))
+            .find(|&i| &self.entries[i].0 == key)
     }
 
     /// Appends an entry whose key is not present, keeping the index current.
     fn push_entry(&mut self, key: Value, value: Value) {
         let at = self.entries.len();
-        let hash = match &key {
-            Value::String(s) => Some(string_hash(s)),
-            _ => None,
-        };
+        let hash = key_hash(&key);
         self.entries.push((key, value));
         let slot = self
             .index
@@ -458,5 +514,67 @@ mod index_tests {
         d.clear().unwrap();
         assert!(!d.contains_key(&s("fresh")));
         assert!(d.is_empty());
+    }
+
+    fn int(i: i64) -> Value {
+        Value::Int(crate::bigint::BigInt::from_i64(i))
+    }
+
+    fn filler(d: &mut StarlarkDict) {
+        for i in 0..64 {
+            d.insert(s(&format!("filler{i}")), Value::None).unwrap();
+        }
+    }
+
+    #[test]
+    fn numbers_labels_and_tuples_keep_starlark_equality() {
+        let mut d = StarlarkDict::new();
+        filler(&mut d);
+        d.insert(int(1), s("int one")).unwrap();
+        d.insert(Value::Bool(true), s("true")).unwrap();
+        d.insert(int(0), s("zero")).unwrap();
+        d.insert(Value::Float(2.5), s("two and a half")).unwrap();
+        d.insert(Value::Float(f64::NAN), s("nan")).unwrap();
+        let big = crate::bigint::BigInt::from_u64(1).shl_bits(80);
+        d.insert(Value::Int(big.clone()), s("2**80")).unwrap();
+        let label = |t: &str| Value::Label(zel_cmdline::Label::parse_canonical(t).unwrap());
+        d.insert(label("//a:b"), s("label")).unwrap();
+        d.insert(Value::Tuple(vec![int(1), s("x")]), s("tuple"))
+            .unwrap();
+        // 1 == 1.0 and 0 == 0.0 == -0.0, but True is not 1.
+        assert_eq!(d.get(&Value::Float(1.0)), Some(&s("int one")));
+        assert_eq!(d.get(&Value::Float(-0.0)), Some(&s("zero")));
+        assert_eq!(d.get(&Value::Bool(true)), Some(&s("true")));
+        assert_eq!(d.get(&Value::Bool(false)), None);
+        assert_eq!(d.get(&int(2)), None);
+        assert_eq!(d.get(&Value::Float(2.5)), Some(&s("two and a half")));
+        assert_eq!(d.get(&Value::Float(f64::NAN)), Some(&s("nan")));
+        assert_eq!(d.get(&Value::Float(2f64.powi(80))), Some(&s("2**80")));
+        assert_eq!(d.get(&Value::Int(big)), Some(&s("2**80")));
+        assert_eq!(d.get(&label("//a:b")), Some(&s("label")));
+        assert_eq!(d.get(&label("//a:c")), None);
+        assert_eq!(
+            d.get(&Value::Tuple(vec![Value::Float(1.0), s("x")])),
+            Some(&s("tuple"))
+        );
+        assert_eq!(d.get(&Value::Tuple(vec![int(1)])), None);
+        // Replacing through an equal key keeps the original key and its position.
+        d.insert(Value::Float(1.0), s("replaced")).unwrap();
+        assert_eq!(d.get(&int(1)), Some(&s("replaced")));
+        assert_eq!(d.entries[64].0, int(1));
+        assert_eq!(d.len(), 64 + 8);
+    }
+
+    #[test]
+    fn unhashable_keys_still_error() {
+        let mut d = StarlarkDict::new();
+        filler(&mut d);
+        let list = Value::List(Arc::new(std::sync::Mutex::new(
+            crate::types::list::StarlarkList::new(vec![int(1)]),
+        )));
+        assert!(d.get_checked(&list).is_err());
+        assert!(d.contains_key_checked(&list).is_err());
+        assert!(d.insert(list, Value::None).is_err());
+        assert_eq!(d.len(), 64);
     }
 }
