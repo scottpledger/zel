@@ -3473,15 +3473,22 @@ fn execute_action_inner(
                 .ok()
                 .map(|t| digest.hex_unresolved_symlink(&t))
         } else if let Some(fc) = &opts.file_cache {
-            let _source = zel_util::phase_timing::span("ac.input_source");
             if let Some(src_art) = source_by_exec.get(p) {
-                match fc.get_artifact_metadata(src_art) {
+                let cached = {
+                    let _source = zel_util::phase_timing::span("ac.input_source");
+                    fc.get_artifact_metadata(src_art)
+                };
+                match cached {
                     Ok(m) => Some(zel_util::to_hex(&m.digest)),
                     Err(file_cache::FileCacheError::Directory(_)) => lookup_hybrid(),
                     Err(_) => None,
                 }
             } else if !p.starts_with("bazel-out/") {
-                match fc.get_input_metadata(&PathFragment::create(p)) {
+                let cached = {
+                    let _source = zel_util::phase_timing::span("ac.input_source");
+                    fc.get_input_metadata(&PathFragment::create(p))
+                };
+                match cached {
                     Ok(m) => Some(zel_util::to_hex(&m.digest)),
                     Err(file_cache::FileCacheError::Directory(_)) => lookup_hybrid(),
                     Err(_) if remote_runner.is_some() => lookup_hybrid(),
