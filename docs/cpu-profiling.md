@@ -13,6 +13,8 @@ echo after-build > $ZEL_CPU_PROFILE_DIR/request     # writes cpu.<daemon pid>.0.
 echo reset > $ZEL_CPU_PROFILE_DIR/request           # starts a new sampling window instead
 ```
 
+A `request` file that already exists when a process starts is treated as left over from an earlier run and ignored, so write requests after the build has started (the usual case is after it returns).
+
 A dump covers everything since the start (or the last `reset`), so to profile only a restart
 (analysis from a cold server), start the server with the variable set, run the build, then
 write the request. Symbolizing takes about a minute and the file is large (hundreds of MB for
