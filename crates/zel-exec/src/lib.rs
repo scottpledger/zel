@@ -7025,7 +7025,10 @@ mod tests {
                     + 3_600_000,
             },
         )]));
-        store.invalidate_outputs(&[root.join("dir/remote.o").to_str().unwrap().to_string()]);
+        store.invalidate_outputs(&[execroot
+            .get_relative_str("dir/remote.o")
+            .path_string()
+            .to_string()]);
         assert_ne!(digest(), local_only);
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -7100,7 +7103,10 @@ mod tests {
         assert_eq!(fs.stats.load(Ordering::SeqCst), stats);
         // A write to the file drops its entry, and the new content is seen.
         std::fs::write(root.join("dir/b.h"), "changed!").unwrap();
-        store.invalidate_outputs(&[root.join("dir/b.h").to_str().unwrap().to_string()]);
+        store.invalidate_outputs(&[execroot
+            .get_relative_str("dir/b.h")
+            .path_string()
+            .to_string()]);
         assert_ne!(digest("dir/b.h"), file);
         assert_ne!(digest("dir"), tree);
         let _ = std::fs::remove_dir_all(&root);
