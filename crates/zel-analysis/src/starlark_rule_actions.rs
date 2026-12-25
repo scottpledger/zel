@@ -2043,12 +2043,13 @@ fn depset_digest_key(d: &zel_starlark::Depset) -> DepsetDigestKey {
 
 // Depsets and shared functions/modules whose digest is being computed on this thread.
 //
-// Digests are cached for the whole process, so each cached digest must depend only on the node
-// it belongs to and not on where a walk started or on what was cached at the time. Only a walk
-// that starts with an empty stack (a top-level walk) reads or writes the caches; everything it
-// reaches is walked inline, with the ordinary cycle handling of [`StarlarkFingerprintState`].
-// Walks nested inside it (a depset's elements are fingerprinted with a state of their own) only
-// need the stack to cut a depset reached again from its own elements.
+// Digests are cached for the whole process, so a cached digest must depend only on the node it
+// belongs to. Depset digests are cached at any depth (depsets nest through their elements, and
+// walking them again for every outer depset is exponential) unless they were cut short at a
+// depset further up the stack. Function and module digests cover cyclic structures (a module
+// and its functions reach each other), so only a walk that starts with an empty stack reads or
+// fills those caches; everything it reaches is walked inline, with the ordinary cycle handling
+// of [`StarlarkFingerprintState`].
 thread_local! {
     static DIGEST_STACK: std::cell::RefCell<Vec<DepsetDigestKey>> = const { std::cell::RefCell::new(Vec::new()) };
     /// Depset back edges cut on this thread; digests computed while it changed depend on where
@@ -2091,9 +2092,6 @@ fn shared_stack_key(ptr: usize) -> DepsetDigestKey {
 fn depset_digest(root: &Arc<zel_starlark::Depset>) -> Arc<str> {
     let top_level = digest_stack_is_empty();
     let cached = |key: &DepsetDigestKey| {
-        if !top_level {
-            return None;
-        }
         DEPSET_DIGESTS
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -2161,11 +2159,13 @@ fn depset_digest(root: &Arc<zel_starlark::Depset>) -> Arc<str> {
         .get(&depset_digest_key(root))
         .cloned()
         .expect("the root was digested");
-    if !top_level {
-        return digest;
-    }
     if DEPSET_CYCLE_CUTS.with(std::cell::Cell::get) != cuts_before {
-        // The nodes below were cut at the root; only the root's digest is its own.
+        // A digest cut short at a depset further up depends on where the walk started. Only a
+        // walk that started with nothing in progress cuts at its own root, whose digest is then
+        // its own; the nodes below were cut at the root.
+        if !top_level {
+            return digest;
+        }
         computed.retain(|key, _| *key == root_key);
     }
     let mut shared = DEPSET_DIGESTS
