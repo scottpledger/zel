@@ -215,7 +215,7 @@ impl<'a> SingleBuildFileCache<'a> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use zel_cmdline::Label;
     use zel_vfs::LocalFileSystem;
@@ -283,12 +283,15 @@ mod tests {
 
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    struct CountingFs {
-        inner: LocalFileSystem,
-        reads: Arc<AtomicUsize>,
+    pub(crate) struct CountingFs {
+        pub(crate) inner: LocalFileSystem,
+        pub(crate) reads: Arc<AtomicUsize>,
+        /// Number of `stat` calls.
+        pub(crate) stats: AtomicUsize,
     }
     impl FileSystem for CountingFs {
         fn stat(&self, path: &PathFragment, follow: bool) -> io::Result<zel_vfs::FileStatus> {
+            self.stats.fetch_add(1, Ordering::SeqCst);
             self.inner.stat(path, follow)
         }
         fn read_file(&self, path: &PathFragment) -> io::Result<Vec<u8>> {
@@ -355,6 +358,7 @@ mod tests {
         let fs: Arc<dyn FileSystem> = Arc::new(CountingFs {
             inner: LocalFileSystem::default(),
             reads: Arc::clone(&reads),
+            stats: AtomicUsize::new(0),
         });
         let art = Artifact::source(
             PathFragment::create("pkg/stable.txt"),
@@ -417,6 +421,7 @@ mod tests {
         let fs: Arc<dyn FileSystem> = Arc::new(CountingFs {
             inner: LocalFileSystem::default(),
             reads: Arc::clone(&reads),
+            stats: AtomicUsize::new(0),
         });
         // A capacity of 8 is far below the 40 files each build uses: every build still finds
         // the digests of the previous one instead of evicting them in a cycle.

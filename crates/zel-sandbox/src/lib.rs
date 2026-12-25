@@ -69,8 +69,29 @@ impl From<&str> for HierarchicalPath {
     }
 }
 
-/// Recursively deletes `path` without following symlinks (`Path.deleteTree`), retrying after
-/// `chmod 0700` if a directory is not readable or writable. Does nothing if `path` does not exist.
+/// Makes `dir` readable, writable and searchable by its owner (`chmod u+rwx`), keeping other bits.
+#[cfg(unix)]
+fn make_owner_rwx(dir: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    match std::fs::symlink_metadata(dir) {
+        Ok(md) if md.is_dir() => {
+            let mode = md.permissions().mode();
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode | 0o700)).is_ok()
+        }
+        _ => false,
+    }
+}
+
+#[cfg(not(unix))]
+fn make_owner_rwx(_dir: &Path) -> bool {
+    false
+}
+
+/// Recursively deletes `path` without following symlinks (`Path.deleteTree`), making read-only
+/// or unreadable directories writable (`chmod u+rwx`) and retrying when a deletion is denied.
+/// Bazel makes every output directory read-only (`0555`), and unlinking an entry needs write
+/// permission on its parent, so a plain recursive delete fails on such trees. Does nothing if
+/// `path` does not exist.
 pub fn delete_tree(path: &Path) -> io::Result<()> {
     let md = match std::fs::symlink_metadata(path) {
         Ok(m) => m,
@@ -79,47 +100,53 @@ pub fn delete_tree(path: &Path) -> io::Result<()> {
     };
     let is_link = zel_vfs::is_junction_or_symlink(path);
     if is_link || !md.is_dir() {
-        let rm = if is_link {
-            zel_vfs::remove_junction_or_symlink(path)
-        } else {
-            std::fs::remove_file(path)
+        let remove = || {
+            if is_link {
+                zel_vfs::remove_junction_or_symlink(path)
+            } else {
+                std::fs::remove_file(path)
+            }
         };
-        match rm {
+        match remove() {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+                // A read-only parent directory blocks the unlink.
+                match path.parent() {
+                    Some(parent) if make_owner_rwx(parent) => match remove() {
+                        Err(e2) if e2.kind() == io::ErrorKind::NotFound => Ok(()),
+                        other => other,
+                    },
+                    _ => Err(e),
+                }
+            }
             Err(e) => Err(e),
         }
     } else {
         let entries = match std::fs::read_dir(path) {
             Ok(rd) => rd,
             Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700));
-                }
+                make_owner_rwx(path);
                 std::fs::read_dir(path)?
             }
             Err(e) => return Err(e),
         };
         for entry in entries {
             let entry = entry?;
-            delete_tree(&entry.path())?;
+            match delete_tree(&entry.path()) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::PermissionDenied && make_owner_rwx(path) => {
+                    delete_tree(&entry.path())?;
+                }
+                Err(e) => return Err(e),
+            }
         }
         match std::fs::remove_dir(path) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
             Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
-                #[cfg(unix)]
                 if let Some(parent) = path.parent() {
-                    use std::os::unix::fs::PermissionsExt;
-                    if let Ok(pmd) = std::fs::symlink_metadata(parent) {
-                        let mode = pmd.permissions().mode();
-                        let _ = std::fs::set_permissions(
-                            parent,
-                            std::fs::Permissions::from_mode(mode | 0o700),
-                        );
-                    }
+                    make_owner_rwx(parent);
                 }
                 std::fs::remove_dir(path)
             }
