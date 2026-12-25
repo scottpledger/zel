@@ -1673,7 +1673,24 @@ impl ActionGraph {
                 }
             }
             // Prefix conflict against outputs already in the graph (exempting runfiles-manifest).
-            for (other, prev) in &self.generating {
+            // Only registered outputs that are a proper ancestor of `p` or live below `p/` can
+            // conflict, so look those up in the sorted map instead of scanning every output
+            // (which made registering all actions quadratic). Candidates are visited in key
+            // order, as a full scan would: ancestors (shortest first), then descendants.
+            let ancestors = p
+                .match_indices('/')
+                .filter(|(i, _)| *i > 0)
+                .map(|(i, _)| &p[..i])
+                .filter_map(|anc| self.generating.get_key_value(anc));
+            let below = format!("{p}/");
+            let descendants = self
+                .generating
+                .range::<str, _>((
+                    std::ops::Bound::Included(below.as_str()),
+                    std::ops::Bound::Unbounded,
+                ))
+                .take_while(|(k, _)| k.starts_with(below.as_str()));
+            for (other, prev) in ancestors.chain(descendants) {
                 let (short, long, first_a, second_a, short_art, long_art) = if p.len() < other.len()
                 {
                     (
@@ -2087,6 +2104,25 @@ mod tests {
         let e = g.register(&write("//a:c", "a/x/y", "1")).unwrap_err();
         assert!(e.is_prefix_conflict);
         assert!(e.message.contains("is a prefix of the other"));
+    }
+
+    #[test]
+    fn prefix_conflict_is_found_against_ancestors_and_descendants_only() {
+        // An output below an existing output, an output above existing outputs, and unrelated
+        // siblings that merely share a string prefix (`a/xy`, `a/x.o`) must be classified the
+        // same as a scan over every registered output would.
+        let mut g = ActionGraph::new();
+        g.register(&write("//a:b", "a/x/y/z", "1")).unwrap();
+        g.register(&write("//a:b", "a/xy", "1")).unwrap();
+        g.register(&write("//a:b", "a/x.o", "1")).unwrap();
+        let below = g.register(&write("//a:c", "a/x/y/z/w", "1")).unwrap_err();
+        assert!(below.is_prefix_conflict, "{}", below.message);
+        let above = g.register(&write("//a:d", "a/x/y", "1")).unwrap_err();
+        assert!(above.is_prefix_conflict, "{}", above.message);
+        let top = g.register(&write("//a:e", "a/x", "1")).unwrap_err();
+        assert!(top.is_prefix_conflict, "{}", top.message);
+        g.register(&write("//a:f", "a/xz", "1")).unwrap();
+        assert_eq!(g.size(), 4);
     }
 
     #[test]
