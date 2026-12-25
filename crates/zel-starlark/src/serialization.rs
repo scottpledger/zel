@@ -350,13 +350,10 @@ impl Decode for Value {
             tag::TUPLE => Value::Tuple(Vec::decode(r)?),
             tag::DICT => Value::Dict(r.read_arc(|r| {
                 let frozen = r.read_bool()?;
-                Ok(Mutex::new(StarlarkDict {
+                Ok(Mutex::new(StarlarkDict::from_decoded(
                     frozen,
-                    entries: Vec::<(Value, Value)>::decode(r)?,
-                    iter_count: 0,
-                    mutability: Mutability::create(),
-                    observer: None,
-                }))
+                    Vec::<(Value, Value)>::decode(r)?,
+                )))
             })?),
             tag::SET => Value::Set(r.read_arc(|r| {
                 let frozen = r.read_bool()?;

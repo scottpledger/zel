@@ -15,7 +15,9 @@
 use crate::types::list::StarlarkError;
 use crate::types::mutability::Mutability;
 use crate::types::value::Value;
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
+use std::sync::{Arc, OnceLock};
 
 /// Callback told about every key looked up with `get`/`in` (`ImmutableKeyTrackingDict`).
 #[derive(Clone)]
@@ -27,8 +29,100 @@ impl std::fmt::Debug for KeyObserver {
     }
 }
 
-/// Insertion-ordered dictionary supporting any hashable key.
+/// Dicts at least this long get a hash index for `string` keys; shorter ones are scanned.
+const INDEX_MIN_LEN: usize = 8;
+const NO_NEXT: u32 = u32::MAX;
+
+/// FNV-1a: strings are short and the index never leaves the process.
+#[derive(Default)]
+struct Fnv(u64);
+
+impl Hasher for Fnv {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = if self.0 == 0 {
+            0xcbf2_9ce4_8422_2325
+        } else {
+            self.0
+        };
+        for b in bytes {
+            h ^= u64::from(*b);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        self.0 = h;
+    }
+}
+
+/// Positions of the entries whose key is a string, found by the hash of the key: `heads` holds
+/// the first position of each hash and `next` chains the later entries with the same hash
+/// (indexed by entry position). Built on the first lookup in a long dict and kept up to date by
+/// appends; any other change drops it. A string equals only a string, so a lookup of a string key
+/// needs nothing else; other keys scan the entries.
 #[derive(Debug, Clone)]
+struct StrIndex {
+    heads: HashMap<u64, u32, BuildHasherDefault<Fnv>>,
+    next: Vec<u32>,
+}
+
+fn str_hash(s: &str) -> u64 {
+    let mut h = Fnv::default();
+    h.write(s.as_bytes());
+    h.finish()
+}
+
+impl StrIndex {
+    fn build(entries: &[(Value, Value)]) -> Self {
+        let mut idx = Self {
+            heads: HashMap::with_capacity_and_hasher(entries.len(), BuildHasherDefault::default()),
+            next: Vec::with_capacity(entries.len()),
+        };
+        for (pos, (k, _)) in entries.iter().enumerate() {
+            idx.push(pos, k);
+        }
+        idx
+    }
+
+    /// Records the entry that was just appended at `pos`.
+    fn push(&mut self, pos: usize, key: &Value) {
+        let mut next = NO_NEXT;
+        if let Value::String(s) = key {
+            let h = str_hash(s);
+            // Keep the chain in position order: the new entry goes last.
+            match self.heads.get(&h) {
+                None => {
+                    self.heads.insert(h, pos as u32);
+                }
+                Some(&first) => {
+                    let mut cur = first as usize;
+                    while self.next[cur] != NO_NEXT {
+                        cur = self.next[cur] as usize;
+                    }
+                    self.next[cur] = pos as u32;
+                }
+            }
+            next = NO_NEXT;
+        }
+        self.next.push(next);
+    }
+
+    fn find(&self, entries: &[(Value, Value)], key: &str) -> Option<usize> {
+        let mut cur = *self.heads.get(&str_hash(key))?;
+        while cur != NO_NEXT {
+            if let Value::String(k) = &entries[cur as usize].0 {
+                if k == key {
+                    return Some(cur as usize);
+                }
+            }
+            cur = self.next[cur as usize];
+        }
+        None
+    }
+}
+
+/// Insertion-ordered dictionary supporting any hashable key.
+#[derive(Debug)]
 pub struct StarlarkDict {
     pub entries: Vec<(Value, Value)>,
     pub frozen: bool,
@@ -36,6 +130,23 @@ pub struct StarlarkDict {
     pub mutability: Arc<Mutability>,
     /// Tracks looked-up keys (`ctx.var` when required config fragments are reported).
     pub observer: Option<KeyObserver>,
+    /// Lookup index for string keys of long dicts (see [`StrIndex`]).
+    index: OnceLock<StrIndex>,
+}
+
+impl Clone for StarlarkDict {
+    /// A copy builds its own index on first use: copying the index would cost more than the
+    /// lookups that most copies (`dict(d)`, `d | e`) ever make.
+    fn clone(&self) -> Self {
+        Self {
+            entries: self.entries.clone(),
+            frozen: self.frozen,
+            iter_count: self.iter_count,
+            mutability: self.mutability.clone(),
+            observer: self.observer.clone(),
+            index: OnceLock::new(),
+        }
+    }
 }
 
 impl PartialEq for StarlarkDict {
@@ -44,12 +155,7 @@ impl PartialEq for StarlarkDict {
             return false;
         }
         for (k, v) in &self.entries {
-            match other
-                .entries
-                .iter()
-                .find(|(k2, _)| k2 == k)
-                .map(|(_, v2)| v2)
-            {
+            match other.position(k).map(|p| &other.entries[p].1) {
                 Some(v2) if v2 == v => {}
                 _ => return false,
             }
@@ -74,6 +180,7 @@ impl StarlarkDict {
             iter_count: 0,
             mutability: Mutability::create(),
             observer: None,
+            index: OnceLock::new(),
         }
     }
 
@@ -84,6 +191,7 @@ impl StarlarkDict {
             iter_count: 0,
             mutability,
             observer: None,
+            index: OnceLock::new(),
         }
     }
 
@@ -94,6 +202,7 @@ impl StarlarkDict {
             iter_count: 0,
             mutability: Mutability::immutable(),
             observer: None,
+            index: OnceLock::new(),
         }
     }
 
@@ -109,6 +218,43 @@ impl StarlarkDict {
             dict.insert(k, v)?;
         }
         Ok(dict)
+    }
+
+    /// A dict read back from a snapshot.
+    pub fn from_decoded(frozen: bool, entries: Vec<(Value, Value)>) -> Self {
+        Self {
+            entries,
+            frozen,
+            iter_count: 0,
+            mutability: Mutability::create(),
+            observer: None,
+            index: OnceLock::new(),
+        }
+    }
+
+    /// The position of `key`, through the string index when the dict is long enough.
+    fn position(&self, key: &Value) -> Option<usize> {
+        if let Value::String(s) = key {
+            if self.entries.len() >= INDEX_MIN_LEN {
+                let idx = self.index.get_or_init(|| StrIndex::build(&self.entries));
+                return idx.find(&self.entries, s);
+            }
+        }
+        self.entries.iter().position(|(k, _)| k == key)
+    }
+
+    /// Forgets the index after a change other than an append.
+    fn drop_index(&mut self) {
+        self.index = OnceLock::new();
+    }
+
+    /// Appends an entry whose key is not in the dict.
+    fn push_new(&mut self, key: Value, value: Value) {
+        let pos = self.entries.len();
+        if let Some(idx) = self.index.get_mut() {
+            idx.push(pos, &key);
+        }
+        self.entries.push((key, value));
     }
 
     pub fn is_frozen(&self) -> bool {
@@ -168,7 +314,7 @@ impl StarlarkDict {
         if let Some(o) = &self.observer {
             (o.0)(key);
         }
-        self.entries.iter().find(|(k, _)| k == key).map(|(_, v)| v)
+        self.position(key).map(|p| &self.entries[p].1)
     }
 
     pub fn get_checked(&self, key: &Value) -> Result<Option<&Value>, StarlarkError> {
@@ -185,7 +331,7 @@ impl StarlarkDict {
         if let Some(o) = &self.observer {
             (o.0)(key);
         }
-        self.entries.iter().any(|(k, _)| k == key)
+        self.position(key).is_some()
     }
 
     pub fn contains_key_checked(&self, key: &Value) -> Result<bool, StarlarkError> {
@@ -206,17 +352,18 @@ impl StarlarkDict {
                 key.type_name()
             )));
         }
-        if let Some(pos) = self.entries.iter().position(|(k, _)| k == &key) {
+        if let Some(pos) = self.position(&key) {
             let old = std::mem::replace(&mut self.entries[pos].1, value);
             Ok(Some(old))
         } else {
-            self.entries.push((key, value));
+            self.push_new(key, value);
             Ok(None)
         }
     }
 
     pub fn clear(&mut self) -> Result<(), StarlarkError> {
         self.check_mutable()?;
+        self.drop_index();
         self.entries.clear();
         Ok(())
     }
@@ -235,7 +382,8 @@ impl StarlarkDict {
                 key.type_name()
             )));
         }
-        if let Some(pos) = self.entries.iter().position(|(k, _)| k == key) {
+        if let Some(pos) = self.position(key) {
+            self.drop_index();
             Ok(self.entries.remove(pos).1)
         } else if let Some(def) = default {
             Ok(def)
@@ -252,6 +400,7 @@ impl StarlarkDict {
             return Err(StarlarkError("popitem: empty dictionary".to_string()));
         }
         self.check_mutable()?;
+        self.drop_index();
         Ok(self.entries.remove(0))
     }
 
@@ -263,10 +412,10 @@ impl StarlarkDict {
                 key.type_name()
             )));
         }
-        if let Some(pos) = self.entries.iter().position(|(k, _)| k == &key) {
+        if let Some(pos) = self.position(&key) {
             Ok(self.entries[pos].1.clone())
         } else {
-            self.entries.push((key, default.clone()));
+            self.push_new(key, default.clone());
             Ok(default)
         }
     }
@@ -304,5 +453,63 @@ impl StarlarkDict {
             let _ = res.insert(k.clone(), v.clone());
         }
         res
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn s(v: &str) -> Value {
+        Value::String(v.to_string())
+    }
+
+    #[test]
+    fn indexed_lookups_match_a_scan_through_inserts_overwrites_and_removals() {
+        let mut d = StarlarkDict::new();
+        for i in 0..40 {
+            d.insert(s(&format!("k{i}")), Value::Int(i.into())).unwrap();
+            if i % 7 == 0 {
+                d.insert(Value::Int(i.into()), s("int")).unwrap();
+            }
+        }
+        // Overwrites keep the position; the index sees the same key.
+        assert_eq!(
+            d.insert(s("k3"), s("x")).unwrap(),
+            Some(Value::Int(3.into()))
+        );
+        assert_eq!(d.get(&s("k3")), Some(&s("x")));
+        assert_eq!(d.get(&s("k39")), Some(&Value::Int(39.into())));
+        assert_eq!(d.get(&s("missing")), None);
+        assert_eq!(d.get(&Value::Int(14.into())), Some(&s("int")));
+        // setdefault appends after the index exists.
+        assert_eq!(d.setdefault(s("new"), s("v")).unwrap(), s("v"));
+        assert_eq!(d.get(&s("new")), Some(&s("v")));
+        assert_eq!(d.setdefault(s("new"), s("w")).unwrap(), s("v"));
+        // Removal shifts positions, so lookups after it must still find every key.
+        assert_eq!(d.pop(&s("k5"), None).unwrap(), Value::Int(5.into()));
+        assert!(!d.contains_key(&s("k5")));
+        for i in (0..40).filter(|i| *i != 5 && *i != 3) {
+            assert_eq!(
+                d.get(&s(&format!("k{i}"))),
+                Some(&Value::Int(i.into())),
+                "k{i}"
+            );
+        }
+        d.popitem().unwrap();
+        assert!(!d.contains_key(&s("k0")));
+        assert!(d.contains_key(&s("k1")));
+        d.clear().unwrap();
+        assert!(!d.contains_key(&s("k1")));
+        d.insert(s("again"), s("1")).unwrap();
+        assert_eq!(d.get(&s("again")), Some(&s("1")));
+        // A clone looks up on its own.
+        for i in 0..20 {
+            d.insert(s(&format!("c{i}")), Value::Int(i.into())).unwrap();
+        }
+        let c = d.clone();
+        d.insert(s("only_in_original"), s("1")).unwrap();
+        assert_eq!(c.get(&s("only_in_original")), None);
+        assert_eq!(c.get(&s("c19")), Some(&Value::Int(19.into())));
     }
 }
