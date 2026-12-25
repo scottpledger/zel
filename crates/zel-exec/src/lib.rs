@@ -1666,7 +1666,9 @@ pub(crate) fn cached_file_digest_bytes(
     };
     if cacheable {
         if let Some(hit) = lookup() {
-            DIGEST_STATS[0].fetch_add(1, Ordering::Relaxed);
+            if artifact_metadata::walk_diag() {
+                DIGEST_STATS[0].fetch_add(1, Ordering::Relaxed);
+            }
             return Ok(hit);
         }
     }
@@ -1683,7 +1685,9 @@ pub(crate) fn cached_file_digest_bytes(
         .map(|g| g.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
     if cacheable {
         if let Some(hit) = lookup() {
-            DIGEST_STATS[0].fetch_add(1, Ordering::Relaxed);
+            if artifact_metadata::walk_diag() {
+                DIGEST_STATS[0].fetch_add(1, Ordering::Relaxed);
+            }
             drop(_held);
             release_digest_gate(&key, gate);
             return Ok(hit);
