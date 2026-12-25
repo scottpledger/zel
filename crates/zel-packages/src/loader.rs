@@ -2389,7 +2389,13 @@ impl PackageLoader {
         let work = || loop {
             let i = next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let Some(l) = todo.get(i) else { break };
-            let _ = self.load_bzl(l, chain);
+            if self.load_bzl(l, chain).is_err() {
+                // What a failed load reports is decided by the sequential pass, which
+                // evaluates it again and reports it in source order.
+                let key = l.canonical_form();
+                self.caches.bzl_cache.lock().unwrap().remove(&key);
+                self.caches.bzl_validated.lock().unwrap().remove(&key);
+            }
         };
         let threads = todo.len().min(BZL_PREFETCH_THREADS);
         std::thread::scope(|s| {
