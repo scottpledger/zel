@@ -57,6 +57,10 @@ struct Flight {
     owner: ThreadId,
     done: Mutex<bool>,
     finished: Condvar,
+    /// A digest the owner computed but chose not to record (it involves remote metadata), with
+    /// the store generation it was computed in. Threads that were already waiting for this
+    /// flight may use it instead of each walking the same tree again, one after the other.
+    shared: Mutex<Option<(u64, String)>>,
 }
 
 /// Removes the flight and wakes its waiters when the computation ends, also when it panics.
@@ -89,6 +93,17 @@ enum Claim<'a, T> {
         /// `None` when this thread is already computing the key (a nested lookup).
         _guard: Option<FlightGuard<'a>>,
     },
+}
+
+/// What a digest computation produced (see [`ArtifactMetadataStore::get_or_compute_outcome`]).
+pub enum DigestOutcome {
+    /// A digest to record, with the paths it depends on.
+    Recorded(String, Option<Vec<String>>),
+    /// A digest that is returned (and shared with threads already waiting for it) but not
+    /// recorded.
+    Shared(String),
+    /// Nothing: the artifact does not exist.
+    Missing,
 }
 
 /// Memoized digests of generated artifacts keyed by exec-root-relative path.
@@ -125,8 +140,33 @@ impl ArtifactMetadataStore {
         rel: &str,
         compute: impl FnOnce() -> Option<(String, Option<Vec<String>>)>,
     ) -> Option<String> {
+        self.get_or_compute_outcome(rel, || match compute() {
+            Some((d, deps)) => DigestOutcome::Recorded(d, deps),
+            None => DigestOutcome::Missing,
+        })
+    }
+
+    /// Like [`get_or_compute_with_deps`](Self::get_or_compute_with_deps), but the computation may
+    /// also return a digest that must not be recorded for later lookups (it involves remote
+    /// metadata that can expire) yet can be handed to the threads that were already waiting for
+    /// it, so that they do not compute it again one after another.
+    pub fn get_or_compute_outcome(
+        &self,
+        rel: &str,
+        compute: impl FnOnce() -> DigestOutcome,
+    ) -> Option<String> {
         let _guard;
-        let generation = match self.claim(false, rel, |m| m.1.get(rel).map(|e| e.value.clone())) {
+        let generation = match self.claim(
+            false,
+            rel,
+            |m| m.1.get(rel).map(|e| e.value.clone()),
+            |f, g| {
+                let s = f.shared.lock().ok()?;
+                s.as_ref()
+                    .filter(|(sg, _)| *sg == g)
+                    .map(|(_, v)| v.clone())
+            },
+        ) {
             Some(Claim::Hit(d)) => return Some(d),
             Some(Claim::Compute {
                 generation,
@@ -135,10 +175,26 @@ impl ArtifactMetadataStore {
                 _guard = g;
                 generation
             }
-            None => return compute().map(|(d, _)| d),
+            None => {
+                return match compute() {
+                    DigestOutcome::Recorded(d, _) | DigestOutcome::Shared(d) => Some(d),
+                    DigestOutcome::Missing => None,
+                }
+            }
         };
         self.computes.fetch_add(1, Ordering::Relaxed);
-        let (d, deps) = compute()?;
+        let (d, deps) = match compute() {
+            DigestOutcome::Missing => return None,
+            DigestOutcome::Shared(d) => {
+                if let Some(g) = _guard.as_ref() {
+                    if let Ok(mut shared) = g.flight.shared.lock() {
+                        *shared = Some((generation, d.clone()));
+                    }
+                }
+                return Some(d);
+            }
+            DigestOutcome::Recorded(d, deps) => (d, deps),
+        };
         if let Ok(mut m) = self.digests.lock() {
             if m.0 == generation {
                 m.1.insert(
@@ -162,6 +218,7 @@ impl ArtifactMetadataStore {
         is_listing: bool,
         key: &str,
         lookup: impl Fn(&StoreState) -> Option<T>,
+        adopt: impl Fn(&Flight, u64) -> Option<T>,
     ) -> Option<Claim<'_, T>> {
         {
             let m = self.digests.lock().ok()?;
@@ -201,12 +258,21 @@ impl ArtifactMetadataStore {
                             .wait(done)
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
                     }
+                    drop(done);
+                    // Nothing was recorded, but the owner may have shared what it computed; it
+                    // is only good if no invalidation happened since.
+                    let generation = self.digests.lock().ok()?.0;
+                    if let Some(v) = adopt(&f, generation) {
+                        self.hits.fetch_add(1, Ordering::Relaxed);
+                        return Some(Claim::Hit(v));
+                    }
                 }
                 None => {
                     let flight = Arc::new(Flight {
                         owner: me,
                         done: Mutex::new(false),
                         finished: Condvar::new(),
+                        shared: Mutex::new(None),
                     });
                     let key = (is_listing, key.to_string());
                     flights.insert(key.clone(), flight.clone());
@@ -271,7 +337,12 @@ impl ArtifactMetadataStore {
         compute: impl FnOnce() -> Result<(Vec<String>, Option<Vec<String>>), String>,
     ) -> Result<Arc<Vec<String>>, String> {
         let _guard;
-        let generation = match self.claim(true, dir, |m| m.2.get(dir).map(|e| e.value.clone())) {
+        let generation = match self.claim(
+            true,
+            dir,
+            |m| m.2.get(dir).map(|e| e.value.clone()),
+            |_, _| None,
+        ) {
             Some(Claim::Hit(l)) => return Ok(l),
             Some(Claim::Compute {
                 generation,
@@ -442,6 +513,59 @@ mod tests {
         }
         assert_eq!(runs.load(Ordering::SeqCst), 1);
         assert_eq!(s.computes(), 1);
+    }
+
+    #[test]
+    fn unrecorded_digests_are_shared_with_threads_already_waiting() {
+        let s = Arc::new(ArtifactMetadataStore::new());
+        let runs = Arc::new(AtomicU64::new(0));
+        let handles: Vec<_> = (0..16)
+            .map(|_| {
+                let (s, runs) = (s.clone(), runs.clone());
+                std::thread::spawn(move || {
+                    s.get_or_compute_outcome("tree", || {
+                        runs.fetch_add(1, Ordering::SeqCst);
+                        std::thread::sleep(std::time::Duration::from_millis(200));
+                        DigestOutcome::Shared("d".into())
+                    })
+                })
+            })
+            .collect();
+        for h in handles {
+            assert_eq!(h.join().unwrap().as_deref(), Some("d"));
+        }
+        // The threads that arrived while it was computed did not compute it again, and nothing
+        // was recorded for later lookups.
+        assert!(runs.load(Ordering::SeqCst) < 16);
+        let again = s.get_or_compute_outcome("tree", || DigestOutcome::Shared("e".into()));
+        assert_eq!(again.as_deref(), Some("e"), "a later lookup computes again");
+    }
+
+    #[test]
+    fn an_invalidation_during_the_computation_stops_waiters_from_using_its_result() {
+        let s = Arc::new(ArtifactMetadataStore::new());
+        let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
+        let owner = {
+            let s = s.clone();
+            std::thread::spawn(move || {
+                s.get_or_compute_outcome("tree", || {
+                    started_tx.send(()).unwrap();
+                    std::thread::sleep(std::time::Duration::from_millis(300));
+                    DigestOutcome::Shared("old".into())
+                })
+            })
+        };
+        started_rx.recv().unwrap();
+        let waiter = {
+            let s = s.clone();
+            std::thread::spawn(move || {
+                s.get_or_compute_outcome("tree", || DigestOutcome::Shared("new".into()))
+            })
+        };
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        s.invalidate_all();
+        assert_eq!(owner.join().unwrap().as_deref(), Some("old"));
+        assert_eq!(waiter.join().unwrap().as_deref(), Some("new"));
     }
 
     #[test]

@@ -2509,9 +2509,9 @@ fn hybrid_tree_digest(
         return walk().0;
     };
     let abs_path = execroot.get_relative_str(rel);
-    // Digests that involve remote metadata are returned but not recorded.
-    let mut unrecorded = None;
-    let recorded = st.get_or_compute_with_deps(
+    // Digests that involve remote metadata are not recorded (they can expire), but threads that
+    // were already waiting for this walk share its result instead of walking the tree again.
+    st.get_or_compute_outcome(
         // The NUL keeps the key apart from any artifact path.
         &format!("\0hybrid-tree\0{rel}"),
         || {
@@ -2528,15 +2528,12 @@ fn hybrid_tree_digest(
                 walk()
             });
             match result {
-                (Some(d), true) => Some((d, deps)),
-                (d, _) => {
-                    unrecorded = d;
-                    None
-                }
+                (Some(d), true) => artifact_metadata::DigestOutcome::Recorded(d, deps),
+                (Some(d), false) => artifact_metadata::DigestOutcome::Shared(d),
+                (None, _) => artifact_metadata::DigestOutcome::Missing,
             }
         },
-    );
-    recorded.or(unrecorded)
+    )
 }
 
 /// Computes the digest of an exec-root-relative artifact path over the union of `fs` (local disk)
