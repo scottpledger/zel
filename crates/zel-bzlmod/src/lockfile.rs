@@ -109,6 +109,41 @@ pub fn extension_key(id: &ExtensionId) -> String {
     }
 }
 
+/// Splits an [`extension_key`] into the sort key of `ModuleExtensionId.LEXICOGRAPHIC_COMPARATOR`:
+/// the `.bzl` label's repository name, package and file name, then the extension name, then the
+/// isolation key (usages without one first).
+fn extension_sort_key(key: &str) -> (String, String, String, String, Option<(String, String)>) {
+    let (bzl, rest) = key.split_once('%').unwrap_or((key, ""));
+    let (ext_name, isolation) = match rest.split_once('%') {
+        Some((n, i)) => (n, Some(i)),
+        None => (rest, None),
+    };
+    let bzl = bzl.strip_prefix("@@").unwrap_or(bzl);
+    let (repo, pkg_and_name) = bzl.split_once("//").unwrap_or(("", bzl));
+    let (pkg, name) = pkg_and_name.split_once(':').unwrap_or((pkg_and_name, ""));
+    let isolation = isolation.map(|i| match i.rsplit_once('+') {
+        Some((module, usage)) => (module.to_string(), usage.to_string()),
+        None => (i.to_string(), String::new()),
+    });
+    (
+        repo.to_string(),
+        pkg.to_string(),
+        name.to_string(),
+        ext_name.to_string(),
+        isolation,
+    )
+}
+
+/// Orders extension keys like Bazel's `ModuleExtensionId.LEXICOGRAPHIC_COMPARATOR`
+/// (`Label.compareTo` by repository, then package, then name; then the extension name; then the
+/// isolation key), which differs from comparing the key strings: `//a:x.bzl` sorts before
+/// `//a/b:y.bzl`, although `:` follows `/` bytewise.
+pub fn compare_extension_keys(a: &str, b: &str) -> std::cmp::Ordering {
+    extension_sort_key(a)
+        .cmp(&extension_sort_key(b))
+        .then_with(|| a.cmp(b))
+}
+
 pub fn digest_b64(parts: &[&str]) -> Vec<u8> {
     let mut data = Vec::new();
     for p in parts {
@@ -261,7 +296,8 @@ impl Lockfile {
             .iter()
             .map(|(k, v)| (k.to_string(), Json::str(v.clone())))
             .collect();
-        let exts: Vec<(String, Json)> = self
+        // Bazel keeps these maps sorted by `ModuleExtensionId`, not by the key strings.
+        let mut exts: Vec<(String, Json)> = self
             .module_extensions
             .iter()
             .map(|(id, f)| {
@@ -271,16 +307,19 @@ impl Lockfile {
                 )
             })
             .collect();
-        let facts: Vec<(String, Json)> = self
+        exts.sort_by(|a, b| compare_extension_keys(&a.0, &b.0));
+        let mut facts: Vec<(String, Json)> = self
             .facts
             .iter()
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
-        let facts_versions: Vec<(String, Json)> = self
+        facts.sort_by(|a, b| compare_extension_keys(&a.0, &b.0));
+        let mut facts_versions: Vec<(String, Json)> = self
             .facts_versions
             .iter()
             .map(|(k, v)| (k.clone(), Json::int(*v)))
             .collect();
+        facts_versions.sort_by(|a, b| compare_extension_keys(&a.0, &b.0));
         Json::Obj(vec![
             ("lockFileVersion".into(), Json::int(self.version)),
             ("registryFileHashes".into(), Json::Obj(hashes)),
@@ -779,6 +818,32 @@ pub fn recorded_inputs_outdated_with_lookup(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn extension_keys_sort_like_module_extension_id_not_like_strings() {
+        // `:` (0x3A) follows `/` (0x2F) bytewise, but Bazel compares packages before names.
+        let a = "@@rules_rust+//crate_universe:extensions.bzl%crate";
+        let b = "@@rules_rust+//crate_universe/private:internal_extensions.bzl%cu_nr";
+        assert!(a > b, "plain string order puts the private extension first");
+        assert_eq!(compare_extension_keys(a, b), std::cmp::Ordering::Less);
+        // The main repository (empty name) comes first; extension names break ties.
+        let main = "//:ext.bzl%e";
+        assert_eq!(compare_extension_keys(main, a), std::cmp::Ordering::Less);
+        assert_eq!(
+            compare_extension_keys("@@x+//:e.bzl%a", "@@x+//:e.bzl%b"),
+            std::cmp::Ordering::Less
+        );
+        // Usages without an isolation key come before isolated ones.
+        assert_eq!(
+            compare_extension_keys("@@x+//:e.bzl%a", "@@x+//:e.bzl%a%m+u"),
+            std::cmp::Ordering::Less
+        );
+        let mut lf = Lockfile::default();
+        lf.module_extensions.insert(a.into(), BTreeMap::new());
+        lf.module_extensions.insert(b.into(), BTreeMap::new());
+        let text = lf.to_text();
+        assert!(text.find("extensions.bzl%crate").unwrap() < text.find("cu_nr").unwrap());
+    }
 
     #[cfg(unix)]
     #[test]
