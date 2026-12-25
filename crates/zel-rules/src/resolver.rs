@@ -2505,6 +2505,19 @@ impl TargetResolver {
         shared
     }
 
+    /// Drops interned configurations and attribute names no edge record refers to any more, so a
+    /// reused resolver does not keep discarded configurations alive.
+    fn prune_edge_configs(&self) {
+        self.edge_configs
+            .lock()
+            .unwrap()
+            .retain(|c| Arc::strong_count(c) > 1);
+        self.edge_attrs
+            .lock()
+            .unwrap()
+            .retain(|a| Arc::strong_count(a) > 1);
+    }
+
     /// The shared copy of an attribute name for edge records.
     fn intern_edge_attr(&self, attr: &str) -> Arc<str> {
         let mut all = self.edge_attrs.lock().unwrap();
@@ -2580,6 +2593,7 @@ impl TargetResolver {
             .lock()
             .unwrap()
             .retain(|k, _| kept_keys.contains(k));
+        self.prune_edge_configs();
         zel_util::phase_timing::locked(&self.all_deps, "lock:all_deps")
             .retain(|k, _| kept_keys.contains(k));
         self.pkg_sets
@@ -2617,6 +2631,7 @@ impl TargetResolver {
             .lock()
             .unwrap()
             .retain(|k, _| kept_keys.contains(k));
+        self.prune_edge_configs();
         zel_util::phase_timing::locked(&self.all_deps, "lock:all_deps")
             .retain(|k, _| kept_keys.contains(k));
         self.pkg_sets
