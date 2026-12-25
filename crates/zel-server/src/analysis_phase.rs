@@ -3007,7 +3007,7 @@ pub(crate) fn platform_incompatibility(
                     reason: dep_inc.reason,
                 };
                 incompat.insert(ct_key.clone(), info.clone());
-                indirect = Some((ct_key.clone(), info));
+                indirect = Some((ct_key, info));
                 break;
             }
         }
