@@ -2344,11 +2344,18 @@ fn walk_hybrid_dir(
                         .then(|| canonicalize_in_execroot(fs, execroot, &p))
                         .flatten()
                         .filter(|(_, traversed)| *traversed);
-                    *remote_used |= remote.is_some() && resolved_link.is_some();
                     if dirent.dirent_type == zel_vfs::DirentType::Symlink {
-                        // A linked directory (possibly outside the execroot) is walked through
-                        // its target, which this entry cannot name: any action may change it.
-                        DIGEST_DEPS.with(|d| *d.borrow_mut() = None);
+                        match &resolved_link {
+                            // A link inside the execroot: the digest depends on the link and on
+                            // its target (the links resolved on the way were recorded already).
+                            Some((target_rel, _)) => {
+                                record_dep(&p);
+                                record_dep(&execroot.get_relative_str(target_rel));
+                            }
+                            // A linked directory outside the execroot is walked through its
+                            // target, which this entry cannot name: any action may change it.
+                            None => DIGEST_DEPS.with(|d| *d.borrow_mut() = None),
+                        }
                     }
                     let next_dir_abs;
                     let linked_tree;
@@ -2359,6 +2366,9 @@ fn walk_hybrid_dir(
                                 RemoteTreeNode::from_entries(r.remote_tree_entries(&target_rel))
                             })
                             .filter(|t| !t.is_empty());
+                        // Only remote entries under the target make the digest depend on remote
+                        // metadata; a link between local directories does not.
+                        *remote_used |= linked_tree.is_some();
                         (&next_dir_abs, linked_tree.as_ref())
                     } else {
                         (&p, child_rdir)
@@ -2405,13 +2415,18 @@ fn walk_hybrid_dir(
                     }
                 }
                 Err(_) => {
-                    // A path that does not resolve locally may be found in remote metadata now
-                    // or after outputs are restored.
-                    *remote_used |= remote.is_some();
-                    if let (Some(r), Some((target_rel, true))) =
-                        (remote, canonicalize_in_execroot(fs, execroot, &p))
-                    {
+                    // A path that does not resolve locally may be found in remote metadata. When
+                    // it is not found there either, the digest depends only on the link and on
+                    // where it points (it changes when something is written there, which drops
+                    // the entry); only an entry that is found makes it depend on remote metadata.
+                    let resolved = remote.and_then(|_| canonicalize_in_execroot(fs, execroot, &p));
+                    match &resolved {
+                        Some((target_rel, _)) => record_dep(&execroot.get_relative_str(target_rel)),
+                        None => DIGEST_DEPS.with(|d| *d.borrow_mut() = None),
+                    }
+                    if let (Some(r), Some((target_rel, true))) = (remote, resolved) {
                         if let Some((hash, valid)) = r.remote_file_entry(&target_rel) {
+                            *remote_used = true;
                             if check_ttl && !valid {
                                 *expired = true;
                                 return;
@@ -2421,6 +2436,7 @@ fn walk_hybrid_dir(
                             let target_tree =
                                 RemoteTreeNode::from_entries(r.remote_tree_entries(&target_rel));
                             if !target_tree.is_empty() {
+                                *remote_used = true;
                                 let target_abs = execroot.get_relative_str(&target_rel);
                                 walk_hybrid_dir(
                                     digest,
@@ -6546,8 +6562,9 @@ mod tests {
         std::fs::write(root.join("dir/.zel-dl-b.h-1-0.tmp"), "partial").unwrap();
         assert_eq!(digest(None), first);
         std::fs::remove_file(root.join("dir/.zel-dl-b.h-1-0.tmp")).unwrap();
-        // A directory with a path that does not resolve locally may be resolved by remote
-        // metadata later, so its digest is computed each time and not recorded.
+        // A path that does not resolve locally and is not in remote metadata either does not make
+        // the digest depend on remote metadata: it is recorded, with the link and its target as
+        // dependencies, and dropped when something is written at the target.
         #[cfg(unix)]
         {
             std::fs::create_dir_all(root.join("dang")).unwrap();
@@ -6564,9 +6581,69 @@ mod tests {
                 )
             };
             let before = store.computes();
-            assert!(dangling(&store).is_some());
+            let d1 = dangling(&store);
+            assert!(d1.is_some());
+            assert_eq!(dangling(&store), d1);
+            assert_eq!(store.computes() - before, 1, "memoized");
+            store.invalidate_outputs(&[root.join("unrelated").to_str().unwrap().to_string()]);
+            assert_eq!(dangling(&store), d1);
+            assert_eq!(store.computes() - before, 1, "an unrelated write keeps it");
+            store.invalidate_outputs(&[root.join("nowhere").to_str().unwrap().to_string()]);
+            assert_eq!(dangling(&store), d1);
+            assert_eq!(
+                store.computes() - before,
+                2,
+                "a write at the target drops it"
+            );
+            // Once remote metadata resolves the target, the digest depends on it and on its
+            // lease, so it is no longer recorded.
+            remote.restore_remote_outputs(&std::collections::BTreeMap::from([(
+                "nowhere".to_string(),
+                PersistedRemoteOutput {
+                    hash: "1".repeat(64),
+                    size_bytes: 1,
+                    executable: false,
+                    expires_at_ms: far_future,
+                },
+            )]));
+            store.invalidate_outputs(&[root.join("nowhere").to_str().unwrap().to_string()]);
+            let before = store.computes();
+            let d2 = dangling(&store);
+            assert_ne!(d2, d1, "the remote entry is part of the digest");
             assert!(dangling(&store).is_some());
             assert_eq!(store.computes() - before, 2, "not memoized");
+        }
+        // A link between directories of the execroot does not involve remote metadata: the tree
+        // is digested once per build (it used to be walked again by every action).
+        #[cfg(unix)]
+        {
+            std::fs::create_dir_all(root.join("inl/real")).unwrap();
+            std::fs::write(root.join("inl/real/y.h"), "y").unwrap();
+            std::fs::create_dir_all(root.join("inl2")).unwrap();
+            std::os::unix::fs::symlink(root.join("inl/real"), root.join("inl2/link")).unwrap();
+            let inl = |store: &artifact_metadata::ArtifactMetadataStore| {
+                super::hybrid_path_digest(
+                    DigestFunction::Sha256,
+                    &fs,
+                    &execroot,
+                    "inl2",
+                    Some(&remote),
+                    true,
+                    Some(store),
+                )
+            };
+            let before = store.computes();
+            let d = inl(&store);
+            assert!(d.is_some());
+            assert_eq!(inl(&store), d);
+            assert_eq!(store.computes() - before, 1, "memoized");
+            // Unrelated writes keep it; a write below the link's target drops it.
+            store.invalidate_outputs(&[root.join("unrelated").to_str().unwrap().to_string()]);
+            assert_eq!(inl(&store), d);
+            assert_eq!(store.computes() - before, 1, "an unrelated write keeps it");
+            std::fs::write(root.join("inl/real/y.h"), "changed").unwrap();
+            store.invalidate_outputs(&[root.join("inl/real/y.h").to_str().unwrap().to_string()]);
+            assert_ne!(inl(&store), d, "a write at the target is seen");
         }
         // A linked directory outside the execroot cannot be named as a dependency, so the entry
         // is dropped by any action, though it is still reused until one runs.
