@@ -1644,3 +1644,126 @@ fn lazy_metadata_lookups_by_directory_ignore_siblings_with_a_common_prefix() {
     assert_eq!(r.pending_remote_outputs(), 0);
     assert!(!r.is_pending_output("mid.txt"));
 }
+
+// --- Remote-only outputs carried from one build to the next ------------------------------------
+
+/// The carried state is process-wide: tests that use it take turns.
+static CARRY_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn persisted(lease_ms: i64) -> BTreeMap<String, PersistedRemoteOutput> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    BTreeMap::from([(
+        "out/a.o".to_string(),
+        PersistedRemoteOutput {
+            hash: "a".repeat(64),
+            size_bytes: 3,
+            executable: false,
+            expires_at_ms: (now + lease_ms) as u64,
+        },
+    )])
+}
+
+fn carry_runner(server: &FakeReapiServer, args: &[&str]) -> RemoteSpawnRunner {
+    runner(server, true, args, counting())
+}
+
+#[test]
+fn remote_only_outputs_carry_to_the_next_build() {
+    let _g = CARRY_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    clear_carried_remote_outputs();
+    let server = FakeReapiServer::new();
+    let ws = tmp("carry-basic");
+    let first = carry_runner(&server, &[]);
+    assert_eq!(first.restore_remote_outputs(&persisted(3_600_000)), 1);
+    first.carry_outputs(&ws, true);
+    let second = carry_runner(&server, &[]);
+    assert_eq!(second.adopt_carried_outputs(&ws), 1);
+    assert!(second.is_pending_output("out/a.o"));
+    assert_eq!(
+        second.remote_file_entry("out/a.o").map(|(h, _)| h),
+        Some("a".repeat(64))
+    );
+    // The same state is not handed out twice: a build that never finishes leaves nothing.
+    let third = carry_runner(&server, &[]);
+    assert_eq!(third.adopt_carried_outputs(&ws), 0);
+    assert_eq!(third.pending_remote_outputs(), 0);
+}
+
+#[test]
+fn carried_outputs_are_dropped_when_unsure() {
+    let _g = CARRY_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let server = FakeReapiServer::new();
+    let ws = tmp("carry-drop");
+    let seed = |args: &[&str]| {
+        let r = carry_runner(&server, args);
+        assert_eq!(r.restore_remote_outputs(&persisted(3_600_000)), 1);
+        r
+    };
+    // A failed build carries nothing.
+    seed(&[]).carry_outputs(&ws, false);
+    assert_eq!(carry_runner(&server, &[]).adopt_carried_outputs(&ws), 0);
+    // A different output base.
+    seed(&[]).carry_outputs(&ws, true);
+    let other_ws = tmp("carry-drop-other");
+    assert_eq!(
+        carry_runner(&server, &[]).adopt_carried_outputs(&other_ws),
+        0
+    );
+    // Different remote options (instance name, TTL).
+    seed(&[]).carry_outputs(&ws, true);
+    assert_eq!(
+        carry_runner(&server, &["--remote_instance_name=other"]).adopt_carried_outputs(&ws),
+        0
+    );
+    seed(&[]).carry_outputs(&ws, true);
+    assert_eq!(
+        carry_runner(&server, &["--experimental_remote_cache_ttl=1m"]).adopt_carried_outputs(&ws),
+        0
+    );
+    // `clean`.
+    seed(&[]).carry_outputs(&ws, true);
+    clear_carried_remote_outputs();
+    assert_eq!(carry_runner(&server, &[]).adopt_carried_outputs(&ws), 0);
+    // An expired lease is not adopted.
+    let r = carry_runner(&server, &[]);
+    assert_eq!(r.restore_remote_outputs(&persisted(400)), 1);
+    r.carry_outputs(&ws, true);
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    assert_eq!(carry_runner(&server, &[]).adopt_carried_outputs(&ws), 0);
+}
+
+#[test]
+fn carried_outputs_do_not_override_what_the_build_already_knows() {
+    let _g = CARRY_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    clear_carried_remote_outputs();
+    let server = FakeReapiServer::new();
+    let ws = tmp("carry-existing");
+    let first = carry_runner(&server, &[]);
+    first.restore_remote_outputs(&persisted(3_600_000));
+    first.carry_outputs(&ws, true);
+    let second = carry_runner(&server, &[]);
+    // An action that reran in this build and produced new metadata for the path keeps it.
+    let mut newer = persisted(3_600_000);
+    newer.get_mut("out/a.o").unwrap().hash = "b".repeat(64);
+    second.restore_remote_outputs(&newer);
+    assert_eq!(second.adopt_carried_outputs(&ws), 0);
+    assert_eq!(
+        second.remote_file_entry("out/a.o").map(|(h, _)| h),
+        Some("b".repeat(64))
+    );
+    // And invalidating the outputs of a rerun action forgets what was carried.
+    let third = carry_runner(&server, &[]);
+    first.carry_outputs(&ws, true);
+    assert_eq!(third.adopt_carried_outputs(&ws), 1);
+    third.invalidate_outputs(&["out/a.o".to_string()]);
+    assert!(!third.is_pending_output("out/a.o"));
+}
