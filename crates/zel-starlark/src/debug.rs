@@ -620,11 +620,12 @@ fn children(value: &Value) -> Vec<(String, Value)> {
         Value::Struct(s) => s
             .fields
             .iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
+            .map(|(k, v)| (k.to_string(), v.clone()))
             .collect(),
-        Value::ProviderInstance { fields, .. } => {
-            fields.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
-        }
+        Value::ProviderInstance { fields, .. } => fields
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.clone()))
+            .collect(),
         _ => Vec::new(),
     }
 }

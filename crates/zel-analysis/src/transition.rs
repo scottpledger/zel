@@ -454,19 +454,19 @@ fn norm_key(k: &str) -> String {
     k.to_string()
 }
 
-fn parse_transition_ctx(
-    fields: &BTreeMap<String, Value>,
+fn parse_transition_ctx<F: zel_util::compact_map::FieldLookup<Value>>(
+    fields: &F,
 ) -> Option<(
     zel_cmdline::PackageIdentifier,
     zel_cmdline::RepositoryMapping,
 )> {
-    let pkg_str = fields.get("_defining_pkg").and_then(|v| v.as_str())?;
+    let pkg_str = fields.field("_defining_pkg").and_then(|v| v.as_str())?;
     let pkg = zel_cmdline::Label::parse_canonical(&format!("{pkg_str}:_"))
         .ok()?
         .package_identifier()
         .clone();
     let mut entries = std::collections::HashMap::new();
-    if let Some(Value::Dict(d)) = fields.get("_repo_map") {
+    if let Some(Value::Dict(d)) = fields.field("_repo_map") {
         for (k, v) in d.lock().unwrap().items() {
             if let (Some(ks), Some(vs)) = (k.as_str(), v.as_str()) {
                 entries.insert(
@@ -1214,7 +1214,7 @@ fn memoizable_transition(s: &zel_starlark::StructValue) -> bool {
             "_config_feature_flag_transition",
         ]
         .iter()
-        .all(|k| !s.fields.contains_key(*k))
+        .all(|k| !s.fields.contains_key(k))
 }
 
 pub fn apply_transition_split_with_exec_ctx(

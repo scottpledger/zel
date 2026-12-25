@@ -1125,6 +1125,10 @@ pub(crate) fn build_runtime(
                 ) {
                     return Err(RuntimeError::Remote(msg));
                 }
+                // The remote-only outputs the previous build of this server ended with are
+                // still known (Bazel keeps them in the Skyframe graph), so actions need not
+                // re-learn them from the persisted action cache one by one.
+                runner.adopt_carried_outputs(Path::new(execroot.path_string()));
                 Some(Arc::new(runner))
             }
             Err(msg)
@@ -1642,6 +1646,10 @@ pub(crate) fn prepare_execution(
         }
     }
     if explain_failed || !opt_bool(parsed, "build", true) {
+        // Nothing ran, so what the previous build left behind is still what is known.
+        if let Some(remote) = runtime.as_ref().and_then(|rt| rt.remote.as_ref()) {
+            remote.carry_outputs(Path::new(execroot.path_string()), true);
+        }
         return Err(Box::new(BuildOutcome {
             success: true,
             total_actions: 0,
@@ -1871,6 +1879,7 @@ pub(crate) fn finish_execution(
         let build_successful = sched.actions.iter().all(|a| {
             a.io_error.is_none() && a.outcome.as_ref().is_none_or(|o| o.failure.is_none())
         });
+        remote.carry_outputs(Path::new(execroot.path_string()), build_successful);
         if let Err(msg) = remote.finalize_output_service(build_successful) {
             writeln(stderr, &format!("ERROR: {msg}"));
             if fatal.is_none() {

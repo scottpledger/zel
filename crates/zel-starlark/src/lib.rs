@@ -1944,7 +1944,7 @@ impl EvalContext {
                         },
                         Value::String(n),
                     ) => fields
-                        .get(&n)
+                        .get(n.as_str())
                         .filter(|_| !types::value::is_hidden_provider_field(&provider_name, &n))
                         .cloned()
                         .ok_or_else(|| {
@@ -2181,7 +2181,7 @@ impl EvalContext {
                 };
                 let avail: Vec<&str> = fields
                     .keys()
-                    .map(std::string::String::as_str)
+                    .map(zel_util::field_key::FieldKey::as_str)
                     .filter(|k| !platforms_api_guarded(&provider_name, k, &self.semantics))
                     .collect();
                 StarlarkError(format!(

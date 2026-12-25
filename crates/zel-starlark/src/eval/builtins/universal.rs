@@ -109,8 +109,10 @@ pub fn label_attr_enabled(name: &str, semantics: &StarlarkSemantics) -> bool {
 pub fn dir_attrs(x: &Value) -> Vec<String> {
     let mut attrs = Vec::new();
     match x {
-        Value::Struct(s) => attrs.extend(s.visible_fields().map(|(k, _)| k.clone())),
-        Value::ProviderInstance { fields, .. } => attrs.extend(fields.keys().cloned()),
+        Value::Struct(s) => attrs.extend(s.visible_fields().map(|(k, _)| k.to_string())),
+        Value::ProviderInstance { fields, .. } => {
+            attrs.extend(fields.keys().map(ToString::to_string))
+        }
         Value::Dict(_) => attrs.extend(DICT_METHODS.iter().map(|s| (*s).to_string())),
         Value::List(_) => attrs.extend(LIST_METHODS.iter().map(|s| (*s).to_string())),
         Value::Set(_) => attrs.extend(SET_METHODS.iter().map(|s| (*s).to_string())),
@@ -645,8 +647,10 @@ pub fn eval_universal_function_with_semantics(
                     None => match default {
                         Some(d) => Ok(Some(d)),
                         None => {
-                            let dym =
-                                did_you_mean(name, fields.keys().map(std::string::String::as_str));
+                            let dym = did_you_mean(
+                                name,
+                                fields.keys().map(zel_util::field_key::FieldKey::as_str),
+                            );
                             Err(StarlarkError(format!(
                                 "'{}' value has no field or method '{name}'{dym}",
                                 x.type_name()
@@ -740,7 +744,7 @@ pub fn eval_universal_function_with_semantics(
                 })?;
 
             let res = match x {
-                Value::Struct(s) => s.visible_fields().any(|(k, _)| k == name),
+                Value::Struct(s) => s.visible_fields().any(|(k, _)| k.as_str() == name),
                 Value::Dict(_) => DICT_METHODS.contains(&name),
                 Value::ProviderInstance {
                     fields,
@@ -1246,9 +1250,10 @@ pub fn value_to_sequence(val: &Value) -> Result<Vec<Value>, StarlarkError> {
         Value::ProviderInstance {
             provider_name,
             fields,
-        } if provider_name == "OutputGroupInfo" => {
-            Ok(fields.keys().cloned().map(Value::String).collect())
-        }
+        } if provider_name == "OutputGroupInfo" => Ok(fields
+            .keys()
+            .map(|k| Value::String(k.to_string()))
+            .collect()),
         other => Err(StarlarkError(format!(
             "got value of type '{}', want 'iterable'",
             other.type_name()

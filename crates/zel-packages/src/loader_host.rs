@@ -3806,11 +3806,11 @@ impl PackageLoader {
                     let mut f = st.fields.clone();
                     if let Some(Value::String(n)) = f.get("name").cloned() {
                         if let Ok(l) = conv_aspect_str(&n) {
-                            f.insert("name".into(), Value::Label(l.clone()));
-                            f.insert("toolchain_type".into(), Value::Label(l));
+                            f.insert("name", Value::Label(l.clone()));
+                            f.insert("toolchain_type", Value::Label(l));
                         }
                     }
-                    Value::Struct(Arc::new(zel_starlark::StructValue::new(f)))
+                    Value::Struct(Arc::new(zel_starlark::StructValue::from_compact(f)))
                 }
                 o => o.clone(),
             }
@@ -3884,7 +3884,7 @@ impl PackageLoader {
                             }
                         }
                     }
-                    new_entries.push((gk, Value::Struct(Arc::new(zel_starlark::StructValue::new(gf)))));
+                    new_entries.push((gk, Value::Struct(Arc::new(zel_starlark::StructValue::from_compact(gf)))));
                 }
                 Some(mk_dict(new_entries))
             }
@@ -4232,11 +4232,11 @@ impl PackageLoader {
                         for fnm in ["toolchain_type", "name"] {
                             if let Some(Value::String(n)) = f.get(fnm).cloned() {
                                 if let Ok(l) = conv_str(&n) {
-                                    f.insert(fnm.into(), Value::Label(l));
+                                    f.insert(fnm, Value::Label(l));
                                 }
                             }
                         }
-                        Value::Struct(Arc::new(zel_starlark::StructValue::new(f)))
+                        Value::Struct(Arc::new(zel_starlark::StructValue::from_compact(f)))
                     }
                     o => o.clone(),
                 }
@@ -4283,7 +4283,7 @@ impl PackageLoader {
                                         }
                                     }
                                 }
-                                new_entries.push((gk, Value::Struct(Arc::new(zel_starlark::StructValue::new(gf)))));
+                                new_entries.push((gk, Value::Struct(Arc::new(zel_starlark::StructValue::from_compact(gf)))));
                             } else {
                                 new_entries.push((gk, gv));
                             }

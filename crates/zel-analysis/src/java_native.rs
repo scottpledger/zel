@@ -85,7 +85,7 @@ fn java_native(
                 let Value::ProviderInstance { fields, .. } = &l else { continue };
                 let f = ["interface_library", "dynamic_library"]
                     .iter()
-                    .find_map(|k| fields.get(*k).and_then(artifact_of));
+                    .find_map(|k| fields.get(k).and_then(artifact_of));
                 let Some(art) = f else { continue };
                 let fname = art.exec_path.path_string().rsplit('/').next().unwrap_or("").to_string();
                 if fname.ends_with(".ifso") || fname.ends_with(".tbd") || fname.ends_with(".lib") || fname.ends_with(".dll.a") {

@@ -174,7 +174,7 @@ pub fn starlark_to_json(v: &Value) -> Json {
         Value::Struct(s) => {
             let mut obj = Vec::new();
             for (k, v) in &s.fields {
-                obj.push((k.clone(), starlark_to_json(v)));
+                obj.push((k.to_string(), starlark_to_json(v)));
             }
             Json::Obj(obj)
         }

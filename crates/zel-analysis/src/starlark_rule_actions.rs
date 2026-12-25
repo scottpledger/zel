@@ -1935,17 +1935,20 @@ fn is_valid_starlark_ident(s: &str) -> bool {
     (first.is_ascii_alphabetic() || first == '_') && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
-fn add_files_to_run_inputs(fields: &BTreeMap<String, Value>, out: &mut Vec<Artifact>) {
-    if let Some(e) = fields.get("executable").and_then(artifact_of) {
+fn add_files_to_run_inputs<F: zel_util::compact_map::FieldLookup<Value>>(
+    fields: &F,
+    out: &mut Vec<Artifact>,
+) {
+    if let Some(e) = fields.field("executable").and_then(artifact_of) {
         out.push(e);
     }
-    if let Some(m) = fields.get("runfiles_manifest").and_then(artifact_of) {
+    if let Some(m) = fields.field("runfiles_manifest").and_then(artifact_of) {
         out.push(m);
     }
-    if let Some(rm) = fields.get("repo_mapping_manifest").and_then(artifact_of) {
+    if let Some(rm) = fields.field("repo_mapping_manifest").and_then(artifact_of) {
         out.push(rm);
     }
-    if let Some(r) = fields.get("_runfiles").and_then(runfiles_of) {
+    if let Some(r) = fields.field("_runfiles").and_then(runfiles_of) {
         out.extend(r.artifacts.iter().cloned());
         out.extend(r.symlinks.values().cloned());
         out.extend(r.root_symlinks.values().cloned());

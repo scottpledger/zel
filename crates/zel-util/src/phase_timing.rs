@@ -65,6 +65,10 @@ pub struct SpanStats {
     pub own: Duration,
     /// Time during which at least one thread was inside the span.
     pub wall: Duration,
+    /// CPU time of the threads inside the span, nested spans excluded (zero where the platform
+    /// does not report it). Compared with `own`, it shows how much of a span's time is spent
+    /// blocked (locks, other threads, I/O) instead of computing.
+    pub cpu_own: Duration,
 }
 
 #[derive(Default)]
@@ -84,22 +88,52 @@ fn totals() -> std::sync::MutexGuard<'static, BTreeMap<&'static str, Entry>> {
 }
 
 thread_local! {
-    /// Time spent in already-finished child spans, one slot per open span on this thread.
-    static OPEN: RefCell<Vec<Duration>> = const { RefCell::new(Vec::new()) };
+    /// Wall and CPU time spent in already-finished child spans, one slot per open span on this
+    /// thread.
+    static OPEN: RefCell<Vec<(Duration, Duration)>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Guard returned by [`span`]; records on drop.
 pub struct Span {
     name: &'static str,
     start: Option<Instant>,
+    cpu_start: Duration,
+}
+
+/// CPU time of the calling thread so far, where the platform reports it.
+fn thread_cpu_time() -> Duration {
+    #[cfg(unix)]
+    {
+        // SAFETY: `clock_gettime` fills the zeroed `timespec` it is given.
+        let ts = unsafe {
+            let mut ts: libc::timespec = std::mem::zeroed();
+            if libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) != 0 {
+                return Duration::ZERO;
+            }
+            ts
+        };
+        Duration::new(
+            u64::try_from(ts.tv_sec).unwrap_or(0),
+            u32::try_from(ts.tv_nsec).unwrap_or(0),
+        )
+    }
+    #[cfg(not(unix))]
+    {
+        Duration::ZERO
+    }
 }
 
 /// Starts a named span. Cheap no-op unless [`enabled`].
 pub fn span(name: &'static str) -> Span {
     if !enabled() {
-        return Span { name, start: None };
+        return Span {
+            name,
+            start: None,
+            cpu_start: Duration::ZERO,
+        };
     }
-    OPEN.with(|o| o.borrow_mut().push(Duration::ZERO));
+    OPEN.with(|o| o.borrow_mut().push((Duration::ZERO, Duration::ZERO)));
+    let cpu_start = thread_cpu_time();
     // The clock is read under the lock, in the same critical section that updates the busy
     // interval, so concurrent entries and exits cannot double count an interval.
     let mut t = totals();
@@ -113,6 +147,7 @@ pub fn span(name: &'static str) -> Span {
     Span {
         name,
         start: Some(now),
+        cpu_start,
     }
 }
 
@@ -122,11 +157,13 @@ impl Drop for Span {
         let mut t = totals();
         let now = Instant::now();
         let inclusive = now.saturating_duration_since(start);
-        let children = OPEN.with(|o| {
+        let cpu = thread_cpu_time().saturating_sub(self.cpu_start);
+        let (children, children_cpu) = OPEN.with(|o| {
             let mut o = o.borrow_mut();
             let children = o.pop().unwrap_or_default();
             if let Some(parent) = o.last_mut() {
-                *parent += inclusive;
+                parent.0 += inclusive;
+                parent.1 += cpu;
             }
             children
         });
@@ -134,6 +171,7 @@ impl Drop for Span {
         e.stats.count += 1;
         e.stats.inclusive += inclusive;
         e.stats.own += inclusive.saturating_sub(children);
+        e.stats.cpu_own += cpu.saturating_sub(children_cpu);
         // A `take` while the span was open reset `active`; the entry then starts over.
         e.active = e.active.saturating_sub(1);
         if e.active == 0 {
@@ -272,16 +310,17 @@ pub fn render_titled(
     }
     let _ = writeln!(
         out,
-        "{:<28} {:>9} {:>10} {:>10} {:>10}",
-        "span", "count", "self(s)", "incl(s)", "wall(s)"
+        "{:<28} {:>9} {:>10} {:>10} {:>10} {:>10}",
+        "span", "count", "self(s)", "cpu(s)", "incl(s)", "wall(s)"
     );
     for (name, s) in rows {
         let _ = writeln!(
             out,
-            "{:<28} {:>9} {:>10.3} {:>10.3} {:>10.3}",
+            "{:<28} {:>9} {:>10.3} {:>10.3} {:>10.3} {:>10.3}",
             name,
             s.count,
             s.own.as_secs_f64(),
+            s.cpu_own.as_secs_f64(),
             s.inclusive.as_secs_f64(),
             s.wall.as_secs_f64()
         );

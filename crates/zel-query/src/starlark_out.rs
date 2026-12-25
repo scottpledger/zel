@@ -458,7 +458,7 @@ pub(crate) fn run(
                                 providers_ordered.push((
                                     "DefaultInfo".into(),
                                     Value::Struct(Arc::new(zel_starlark::StructValue {
-                                        fields: def_fields,
+                                        fields: def_fields.into(),
                                         is_attr: false,
                                         is_native: false,
                                         opaque_class: None,
@@ -550,7 +550,7 @@ pub(crate) fn run(
                                     providers_ordered.push((
                                         "InstrumentedFilesInfo".into(),
                                         Value::Struct(Arc::new(zel_starlark::StructValue {
-                                            fields: if_fields,
+                                            fields: if_fields.into(),
                                             is_attr: false,
                                             is_native: false,
                                             opaque_class: None,
@@ -643,7 +643,7 @@ pub(crate) fn run(
                                 }
                                 let og_struct =
                                     Value::Struct(Arc::new(zel_starlark::StructValue {
-                                        fields: og_fields,
+                                        fields: og_fields.into(),
                                         is_attr: false,
                                         is_native: false,
                                         opaque_class: None,
@@ -660,7 +660,7 @@ pub(crate) fn run(
                                 providers_ordered.push((
                                     "DefaultInfo".into(),
                                     Value::Struct(Arc::new(zel_starlark::StructValue {
-                                        fields: def_fields,
+                                        fields: def_fields.into(),
                                         is_attr: false,
                                         is_native: false,
                                         opaque_class: None,
@@ -733,7 +733,7 @@ pub(crate) fn run(
                     providers_ordered.push((
                         "DefaultInfo".into(),
                         Value::Struct(Arc::new(zel_starlark::StructValue {
-                            fields: def_fields,
+                            fields: def_fields.into(),
                             is_attr: false,
                             is_native: false,
                             opaque_class: None,
@@ -749,7 +749,7 @@ pub(crate) fn run(
                             if_fields.insert("instrumented_files".into(), empty_ds.clone());
                             if_fields.insert("metadata_files".into(), empty_ds.clone());
                             Value::Struct(Arc::new(zel_starlark::StructValue {
-                                fields: if_fields,
+                                fields: if_fields.into(),
                                 is_attr: false,
                                 is_native: false,
                                 opaque_class: None,
@@ -773,7 +773,7 @@ pub(crate) fn run(
                                 );
                                 let og_struct =
                                     Value::Struct(Arc::new(zel_starlark::StructValue {
-                                        fields: og_fields,
+                                        fields: og_fields.into(),
                                         is_attr: false,
                                         is_native: false,
                                         opaque_class: None,
@@ -846,7 +846,7 @@ pub(crate) fn run(
                 providers_ordered.push((
                     "DefaultInfo".into(),
                     Value::Struct(Arc::new(zel_starlark::StructValue {
-                        fields: def_fields,
+                        fields: def_fields.into(),
                         is_attr: false,
                         is_native: false,
                         opaque_class: None,
