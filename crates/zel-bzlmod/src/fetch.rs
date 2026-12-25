@@ -369,7 +369,7 @@ impl Rt {
         let environ = self.rule_environ(spec).unwrap_or_default();
         let mut env_inputs: Vec<(String, Option<String>)> = environ
             .iter()
-            .map(|e| (e.clone(), self.opts.client_env.get(e).cloned()))
+            .map(|e| (e.clone(), self.client_env().get(e).cloned()))
             .collect();
         env_inputs.sort();
         env_inputs.dedup_by(|a, b| a.0 == b.0);
@@ -863,7 +863,7 @@ impl Rt {
             marker_is_current_with_lookup(
                 m,
                 &fp,
-                &self.opts.client_env,
+                &self.client_env(),
                 &self.opts.workspace_root,
                 &self.external_dir(),
                 Some(&lookup),
@@ -1389,6 +1389,21 @@ impl Rt {
         };
         let reproducible_flag = Arc::new(Mutex::new(false));
         let rec = Arc::new(Mutex::new(Vec::new()));
+        // The rule's declared `environ` is an input of the repository: record each variable (the
+        // reused-session revalidation compares recorded inputs against the current environment).
+        {
+            let env_now = self.client_env();
+            let mut declared: Vec<&String> = def.environ.iter().collect();
+            declared.sort();
+            declared.dedup();
+            let mut r = rec.lock().unwrap();
+            for e in declared {
+                r.push((
+                    format!("ENV:{}", crate::ctx::escape_input(e)),
+                    env_now.get(e).cloned(),
+                ));
+            }
+        }
         let data = CtxData {
             kind: CtxKind::Repository,
             name: canonical.to_string(),
@@ -2145,7 +2160,7 @@ impl Rt {
                 let lookup = |src: &str| self.try_repo_mapping_of(src);
                 if let Some(r) = crate::lockfile::recorded_inputs_outdated_with_lookup(
                     &le.recorded_inputs,
-                    &self.opts.client_env,
+                    &self.client_env(),
                     &self.opts.workspace_root,
                     &self.external_dir(),
                     Some(&lookup),
@@ -2513,7 +2528,7 @@ impl Rt {
             for e in envs {
                 data.record(
                     format!("ENV:{}", crate::ctx::escape_input(e)),
-                    self.opts.client_env.get(e).cloned(),
+                    self.client_env().get(e).cloned(),
                 );
             }
         }
@@ -2736,7 +2751,7 @@ impl Rt {
         for e in &def.environ {
             out.env_variables
                 .entry(e.clone())
-                .or_insert_with(|| self.opts.client_env.get(e).cloned());
+                .or_insert_with(|| self.client_env().get(e).cloned());
         }
         out.recorded_file_inputs = file_inputs.lock().unwrap().clone();
         let reproducible = out.metadata.as_ref().is_some_and(|m| m.reproducible);
