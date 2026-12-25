@@ -1777,6 +1777,7 @@ impl ServerRuntime {
                 resolver.settle_workers();
             }
             flush_toolchain_resolution_debug(stderr);
+            resolver.write_analysis_trace();
             match analyzed {
                 Ok(ct) => {
                     if parsed.get_bool("enforce_constraints").unwrap_or(true)

@@ -595,18 +595,19 @@ thread_local! {
 static TRACE_ENABLED: std::sync::LazyLock<bool> =
     std::sync::LazyLock::new(|| std::env::var_os("ZEL_ANALYSIS_TRACE").is_some());
 
-impl Drop for TargetResolver {
-    /// `ZEL_ANALYSIS_TRACE=<file>`: writes every analyzed target's exclusive time (K lines) and the
-    /// dependency edges seen (E lines), to compute the critical path of the analysis offline.
-    fn drop(&mut self) {
+impl TargetResolver {
+    /// `ZEL_ANALYSIS_TRACE=<file>`: writes every analyzed target's exclusive time and whether a
+    /// worker ran it (K lines) and the dependency edges seen (E lines), to compute the critical
+    /// path of the analysis offline (`critical_path.py`).
+    pub fn write_analysis_trace(&self) {
         let Some(path) = std::env::var_os("ZEL_ANALYSIS_TRACE") else {
             return;
         };
         use std::fmt::Write as _;
         let mut out = String::new();
-        for (k, ns) in self.trace.lock().unwrap().iter() {
+        for (k, ns, worker) in self.trace.lock().unwrap().iter() {
             let (l, c) = k.strings();
-            let _ = writeln!(out, "K\t{l}|{c}\t{ns}");
+            let _ = writeln!(out, "K\t{l}|{c}\t{ns}\t{}", u8::from(*worker));
         }
         for (o, deps) in self.all_deps.lock().unwrap().iter() {
             let (ol, oc) = o.strings();
@@ -615,7 +616,9 @@ impl Drop for TargetResolver {
                 let _ = writeln!(out, "E\t{ol}|{oc}\t{dl}|{dc}");
             }
         }
-        let _ = std::fs::write(path, out);
+        if !out.is_empty() {
+            let _ = std::fs::write(path, out);
+        }
     }
 }
 
@@ -646,7 +649,7 @@ pub struct TargetResolver {
     /// `CyclesReporter`: cycles (as sorted `label (config)` sets) already printed in full.
     reported_cycles: Mutex<std::collections::HashSet<Vec<String>>>,
     /// Exclusive analysis time per analyzed key (`ZEL_ANALYSIS_TRACE`).
-    trace: Mutex<Vec<(NodeKey, u128)>>,
+    trace: Mutex<Vec<(NodeKey, u128, bool)>>,
     /// Post-analysis queries print cycles in key-hash order themselves: report every cycle in full.
     defer_cycle_dedup: std::sync::atomic::AtomicBool,
     /// Analysis completion order (dependencies before dependents).
@@ -2022,7 +2025,7 @@ impl TargetResolver {
             self.trace
                 .lock()
                 .unwrap()
-                .push((k, total.saturating_sub(children)));
+                .push((k, total.saturating_sub(children), Self::is_worker()));
         }
         // A failed analysis must not leave staged warnings for a later analysis of this target.
         self.edge_warnings.lock().unwrap().remove(&k);

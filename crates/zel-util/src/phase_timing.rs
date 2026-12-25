@@ -182,6 +182,11 @@ impl Drop for Span {
     }
 }
 
+/// Threads currently inside the span `name` (pool sampling).
+pub fn active_threads(name: &str) -> u32 {
+    totals().get(name).map_or(0, |e| e.active)
+}
+
 /// Whether `name` is an execution-phase span (`exec.`, `ac.` or `spawn.`).
 pub fn is_execution_span(name: &str) -> bool {
     name.starts_with("exec.") || name.starts_with("ac.") || name.starts_with("spawn.")

@@ -449,6 +449,43 @@ impl TargetResolver {
     fn spawn_worker(&self) {
         let pool = self.par.pool.clone();
         let i = pool.nthreads.fetch_add(1, SeqCst);
+        if i == 0 {
+            if let Some(path) = std::env::var_os("ZEL_ANALYSIS_TRACE") {
+                // Samples the pool every 50 ms (`<trace>.samples`): milliseconds, running,
+                // active, queued, idle, threads, threads in package_load, threads in
+                // starlark_rule_impl, process CPU milliseconds. Span counts need
+                // `ZEL_ANALYSIS_TIMING=1`.
+                let pool = pool.clone();
+                let _ = std::thread::Builder::new()
+                    .name("zel-pool-sampler".into())
+                    .spawn(move || {
+                        use std::io::Write as _;
+                        let mut path = path;
+                        path.push(".samples");
+                        let t0 = std::time::Instant::now();
+                        let Ok(mut f) = std::fs::File::create(&path) else {
+                            return;
+                        };
+                        while !pool.shutdown.load(SeqCst) {
+                            let _ = writeln!(
+                                f,
+                                "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                                t0.elapsed().as_millis(),
+                                pool.running.load(SeqCst),
+                                pool.active.load(SeqCst),
+                                pool.queued.load(SeqCst),
+                                pool.idle.load(SeqCst),
+                                pool.nthreads.load(SeqCst),
+                                zel_util::phase_timing::active_threads("package_load"),
+                                zel_util::phase_timing::active_threads("starlark_rule_impl"),
+                                zel_util::phase_timing::process_cpu_time()
+                                    .map_or(0, |d| d.as_millis())
+                            );
+                            std::thread::sleep(std::time::Duration::from_millis(50));
+                        }
+                    });
+            }
+        }
         let me = self.me.clone();
         let _ = std::thread::Builder::new()
             .name(format!("zel-analysis-{i}"))
