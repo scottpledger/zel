@@ -3167,7 +3167,10 @@ pub(crate) fn select_actions(
         if acts.is_empty() && !is_root {
             continue;
         }
-        let mut c = (**ct).clone();
+        // The execution phase needs only the selected actions: the typed actions stay with the
+        // cached target (cloning them kept a second copy of every action's inputs alive for the
+        // whole build).
+        let mut c = ct.clone_without_actions();
         c.actions = acts;
         if !is_root
             || c.rule_class == "test_suite"
