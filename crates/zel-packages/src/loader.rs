@@ -411,6 +411,9 @@ pub struct LoaderCaches {
     /// see [`PackageLoader::begin_validation_epoch`].
     bzl_epoch: std::sync::atomic::AtomicU64,
     bzl_validated: Mutex<HashMap<String, u64>>,
+    /// What touching a validated module's observed files read, per module, so later loads in the
+    /// same epoch replay it instead of stat-ing every file of the module again.
+    bzl_touched: Mutex<HashMap<String, zel_vfs::Observations>>,
     /// `exported_toplevels` of `@_builtins//:exports.bzl` (computed on first use).
     builtin_toplevels: Mutex<BuiltinToplevels>,
     /// Lazily loaded autoloaded symbol values from external ruleset repositories.
@@ -922,9 +925,46 @@ impl PackageLoader {
         Ok((m.exports.clone(), modules))
     }
 
+    /// Makes the file system see the reads of `r`'s observed files, which a recording file
+    /// system turns into dependencies of whatever is loading the module. The first touch in an
+    /// epoch stats the files and remembers what was read; later ones replay that.
+    fn touch_observed_files(&self, key: &str, r: &BzlResult) {
+        let fs = self.fs();
+        if !fs.records_dependencies() {
+            let observed: Vec<&PathFragment> = match r {
+                Ok(m) => m.observed_files.iter().map(|(p, _)| p).collect(),
+                Err(e) => e.observed_files.iter().map(|(p, _)| p).collect(),
+            };
+            for p in observed {
+                let _ = fs.stat(p, true);
+            }
+            return;
+        }
+        if let Some(seen) = self.caches.bzl_touched.lock().unwrap().get(key).cloned() {
+            fs.replay_observations(&seen);
+            return;
+        }
+        fs.begin_observation_capture();
+        let observed: Vec<&PathFragment> = match r {
+            Ok(m) => m.observed_files.iter().map(|(p, _)| p).collect(),
+            Err(e) => e.observed_files.iter().map(|(p, _)| p).collect(),
+        };
+        for p in observed {
+            let _ = fs.stat(p, true);
+        }
+        if let Some(seen) = fs.end_observation_capture() {
+            self.caches
+                .bzl_touched
+                .lock()
+                .unwrap()
+                .insert(key.to_string(), seen);
+        }
+    }
+
     pub fn invalidate_bzl_cache(&self) {
         self.caches.bzl_cache.lock().unwrap().clear();
         self.caches.bzl_validated.lock().unwrap().clear();
+        self.caches.bzl_touched.lock().unwrap().clear();
         self.caches.closure_memo.lock().unwrap().clear();
         self.cfg.lookup.clear_lookup_memo();
     }
@@ -2215,13 +2255,7 @@ impl PackageLoader {
             if validated {
                 // Skip the content check but still touch each observed file: a recording file
                 // system turns these stats into dependencies of whatever is being loaded now.
-                let paths: Vec<&PathFragment> = match &r {
-                    Ok(m) => m.observed_files.iter().map(|(p, _)| p).collect(),
-                    Err(e) => e.observed_files.iter().map(|(p, _)| p).collect(),
-                };
-                for p in paths {
-                    let _ = self.fs().stat(p, true);
-                }
+                self.touch_observed_files(&key, &r);
                 // Likewise touch the `BUILD` files that locate the module's package, so every
                 // package that loads it depends on them.
                 if self.bzl_locations_valid(label, &r) {
@@ -2253,6 +2287,7 @@ impl PackageLoader {
             // Drop any earlier entry so a stale success is not left cached after a failed reload.
             self.caches.bzl_cache.lock().unwrap().remove(&key);
             self.caches.bzl_validated.lock().unwrap().remove(&key);
+            self.caches.bzl_touched.lock().unwrap().remove(&key);
             return result;
         }
         self.caches
@@ -2260,6 +2295,7 @@ impl PackageLoader {
             .lock()
             .unwrap()
             .insert(key.clone(), result.clone());
+        self.caches.bzl_touched.lock().unwrap().remove(&key);
         self.caches.bzl_validated.lock().unwrap().insert(key, epoch);
         // Closure results of other modules may name the module that was just replaced.
         self.caches.closure_memo.lock().unwrap().clear();
