@@ -1843,12 +1843,11 @@ fn record_os_resolution_deps(path: &str) {
         match Path::new(&part).components().next() {
             Some(Component::Prefix(_) | Component::RootDir) => cur.push(&part),
             Some(Component::ParentDir) => {
-                // The directory being left must stay what it is for the answer to hold. An
-                // ancestor of the path itself is covered by the path (it cannot go away without
-                // it), and recording it would make every write below it a hit.
-                if !path.starts_with(&cur) {
-                    record(&cur);
-                }
+                // A plain directory left by `..` is not recorded. Recording it ties the digest
+                // to every write below it (the execroot, `external/`, the workspace behind the
+                // source links), and a plain directory being replaced under a running build
+                // is not something build actions do; links and missing entries, which can
+                // change the answer, are recorded as they are met.
                 cur.pop();
             }
             Some(Component::Normal(name)) => {
