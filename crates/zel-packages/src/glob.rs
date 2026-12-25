@@ -284,9 +284,6 @@ pub struct GlobContext<'a> {
     pub cost: Option<&'a GlobCost>,
     pub fs: &'a dyn FileSystem,
     pub package_dir: &'a PathFragment,
-    /// Skips symlinked `bazel-*` convenience entries at the package root (set for the main repo
-    /// root package).
-    pub skip_convenience_symlinks: bool,
     /// Optional package lookup config + package ID so `.bazelignore`, `REPO.bazel`
     /// `ignore_directories()`, `--deleted_packages`, and package-name validation govern subpackage
     /// boundaries and directory pruning.
@@ -504,14 +501,6 @@ impl<'a, 'b> Walker<'a, 'b> {
             // `PatternWithoutWildcardProducer`
             let rel = Self::join(rel_dir, seg);
             let abs = self.abs_of(&rel);
-            if rel_dir.is_empty() && self.ctx.skip_convenience_symlinks && seg.starts_with("bazel-")
-            {
-                if let Ok(st) = self.ctx.fs.stat(&abs, false) {
-                    if st.is_symlink {
-                        return Ok(());
-                    }
-                }
-            }
             if let Some(c) = self.ctx.cost {
                 c.stat(&abs);
             }
@@ -551,13 +540,6 @@ impl<'a, 'b> Walker<'a, 'b> {
             }
             for e in entries {
                 if e.dirent_type == DirentType::Unknown {
-                    continue;
-                }
-                if rel_dir.is_empty()
-                    && self.ctx.skip_convenience_symlinks
-                    && e.name.starts_with("bazel-")
-                    && e.dirent_type == DirentType::Symlink
-                {
                     continue;
                 }
                 if !segment_matches(seg, &e.name) {
@@ -712,7 +694,6 @@ mod tests {
             cost: None,
             fs: fs.as_ref(),
             package_dir: &root,
-            skip_convenience_symlinks: false,
             lookup: None,
         };
         let inc: Vec<String> = inc.iter().map(std::string::ToString::to_string).collect();
@@ -785,7 +766,6 @@ mod tests {
             cost: None,
             fs: fs.as_ref(),
             package_dir: &root,
-            skip_convenience_symlinks: false,
             lookup: None,
         };
         assert!(matches!(
@@ -863,7 +843,7 @@ mod tests {
     }
 
     #[test]
-    fn symlink_cycle_and_convenience_filter() {
+    fn symlink_cycle_and_convenience_links_are_followed() {
         let (fs, root) = fs_with(&["a.txt", "target/b.txt"]);
         fs.create_symbolic_link(
             &root.get_relative_str("bazel-bin"),
@@ -874,18 +854,17 @@ mod tests {
             cost: None,
             fs: fs.as_ref(),
             package_dir: &root,
-            skip_convenience_symlinks: true,
             lookup: None,
         };
-        // Both wildcard and literal `bazel-bin/...` are skipped at main-repo root.
+        // Like Bazel's glob, convenience-named symlinks are ordinary symlinks.
         let m = evaluate_checked(&ctx_skip, &["**".into()], &[], GlobOp::Files)
             .unwrap()
             .matches;
-        assert_eq!(m, vec!["a.txt", "target/b.txt"]);
+        assert_eq!(m, vec!["a.txt", "bazel-bin/b.txt", "target/b.txt"]);
         let m2 = evaluate_checked(&ctx_skip, &["bazel-bin/b.txt".into()], &[], GlobOp::Files)
             .unwrap()
             .matches;
-        assert!(m2.is_empty());
+        assert_eq!(m2, vec!["bazel-bin/b.txt"]);
 
         // Directory symlink cycle / ancestor expansion fails the glob.
         fs.create_symbolic_link(
@@ -906,7 +885,6 @@ mod tests {
             cost: None,
             fs: fs.as_ref(),
             package_dir: &root,
-            skip_convenience_symlinks: false,
             lookup: None,
         };
         let r = evaluate_checked(

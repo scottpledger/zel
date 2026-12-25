@@ -291,7 +291,6 @@ fn glob_respects_bazelignore_and_repo_ignore_directories() {
         cost: None,
         fs: fs.as_ref(),
         package_dir: &root,
-        skip_convenience_symlinks: false,
         lookup: Some((&lcfg, &pkg_id)),
     };
     let out = evaluate(&gctx, &["**/*.js".into()], &[], GlobOp::Files).matches;
@@ -1093,7 +1092,6 @@ fn testing_execution_info_defaults_exec_group_and_glob_rejects_question_mark() {
         cost: None,
         fs: fs.as_ref(),
         package_dir: &root,
-        skip_convenience_symlinks: false,
         lookup: None,
     };
     let err = zel_packages::glob::evaluate_checked(&gctx, &["?.txt".into()], &[], GlobOp::Files)
