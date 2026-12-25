@@ -438,7 +438,11 @@ pub fn unresolved_symlink_tree_keys(
             && !k.starts_with('_')
         {
             if let Some((repo, rest)) = k.split_once('/') {
-                keys.insert(format!("{workspace_name}/external/{repo}/{rest}"));
+                // `resolve_manifest_entries_with` keeps an existing entry over the alias.
+                let alias = format!("{workspace_name}/external/{repo}/{rest}");
+                if !entries.contains_key(&alias) {
+                    keys.insert(alias);
+                }
             }
         }
     }
@@ -987,5 +991,14 @@ mod tests {
         assert_eq!(got, vec!["_main/external/repo/link", "repo/link"]);
         let keys = unresolved_symlink_tree_keys(&entries, &unresolved, "_main", false);
         assert_eq!(keys.len(), 1);
+        // An existing entry at the alias path wins over the alias, so it is not a symlink input.
+        let mut with_alias = entries;
+        with_alias.insert(
+            "_main/external/repo/link".to_string(),
+            "src/real".to_string(),
+        );
+        let keys = unresolved_symlink_tree_keys(&with_alias, &unresolved, "_main", true);
+        let got: Vec<&str> = keys.iter().map(String::as_str).collect();
+        assert_eq!(got, vec!["repo/link"]);
     }
 }
