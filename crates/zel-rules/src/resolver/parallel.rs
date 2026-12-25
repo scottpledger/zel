@@ -279,6 +279,13 @@ impl TargetResolver {
         }
     }
 
+    /// Waits until no worker is inside an analysis and drops what is still queued, so output a
+    /// worker publishes outside its frame (`--toolchain_resolution_debug` events) is complete
+    /// before the caller reads it.
+    pub fn settle_workers(&self) {
+        self.quiesce_workers();
+    }
+
     /// Stops the workers' queue and waits until none is inside an analysis, so a reset or an
     /// invalidation cannot race with a worker that inserts a stale result afterwards.
     pub(super) fn quiesce_workers(&self) {

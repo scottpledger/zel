@@ -553,6 +553,14 @@ pub fn set_resolution_debug(filter: Option<ResolutionDebugFilter>) {
         });
 }
 
+/// Whether `--toolchain_resolution_debug` is on.
+pub fn resolution_debug_enabled() -> bool {
+    RESOLUTION_DEBUG
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .is_some()
+}
+
 /// Takes the `INFO` messages produced by toolchain resolution debugging since the last call.
 pub fn take_resolution_debug_events() -> Vec<String> {
     RESOLUTION_DEBUG
