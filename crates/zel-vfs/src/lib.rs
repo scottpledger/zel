@@ -163,10 +163,56 @@ impl PathFragment {
         Self::create_internal(raw, cfg!(windows))
     }
 
+    /// Whether `raw` is already what normalization would produce, with no drive, UNC or
+    /// backslash handling involved: no `\\`, `//` (so no UNC prefix), `:` in second place (a
+    /// drive), trailing slash (except the root), and no `.` or `..` segment.
+    fn is_plain(raw: &str) -> bool {
+        let bytes = raw.as_bytes();
+        if bytes.len() > 1 && (bytes[1] == b':' || bytes[bytes.len() - 1] == b'/') {
+            return false;
+        }
+        let mut dots = 0usize;
+        let mut segment_len = 0usize;
+        let mut previous = 0u8;
+        for &b in bytes {
+            match b {
+                b'\\' => return false,
+                b'/' => {
+                    if previous == b'/' {
+                        return false;
+                    }
+                    if segment_len > 0 && segment_len == dots && dots <= 2 {
+                        return false;
+                    }
+                    dots = 0;
+                    segment_len = 0;
+                }
+                _ => {
+                    segment_len += 1;
+                    if b == b'.' {
+                        dots += 1;
+                    }
+                }
+            }
+            previous = b;
+        }
+        !(segment_len > 0 && segment_len == dots && dots <= 2)
+    }
+
     fn create_internal(raw: &str, allow_forward_slash_unc: bool) -> Self {
         if raw.is_empty() {
             return Self::empty();
         }
+        if Self::is_plain(raw) {
+            return Self {
+                normalized: std::sync::Arc::from(raw),
+                drive_str_len: u8::from(raw.starts_with('/')),
+            };
+        }
+        Self::create_normalized(raw, allow_forward_slash_unc)
+    }
+
+    fn create_normalized(raw: &str, allow_forward_slash_unc: bool) -> Self {
         let is_nt_unc = raw
             .strip_prefix(r"\\?\")
             .or_else(|| raw.strip_prefix(r"\??\"))
@@ -386,6 +432,10 @@ impl PathFragment {
         if other.is_empty() {
             return self.clone();
         }
+        if self.joins_without_normalizing() && Self::is_plain(&other.normalized) {
+            // Two normalized paths, the second with nothing to cancel: the join is normalized.
+            return self.join_normalized(&other.normalized);
+        }
         let allow_forward_slash_unc = cfg!(windows) || self.drive_str_len == 2;
         if self.normalized.ends_with('/') {
             Self::create_internal(
@@ -401,7 +451,35 @@ impl PathFragment {
     }
 
     pub fn get_relative_str(&self, other: &str) -> Self {
+        if !other.is_empty()
+            && !self.is_empty()
+            && !other.starts_with('/')
+            && self.joins_without_normalizing()
+            && Self::is_plain(other)
+        {
+            return self.join_normalized(other);
+        }
         self.get_relative(&Self::create(other))
+    }
+
+    /// Whether appending a plain relative path to `self` needs no normalization: `self` must
+    /// itself be plain (no backslash, drive, UNC or NT prefix, dot segment or trailing slash).
+    fn joins_without_normalizing(&self) -> bool {
+        Self::is_plain(&self.normalized)
+    }
+
+    /// `self` joined with the normalized relative path `other` (not containing `..`).
+    fn join_normalized(&self, other: &str) -> Self {
+        let mut joined = String::with_capacity(self.normalized.len() + 1 + other.len());
+        joined.push_str(&self.normalized);
+        if !self.normalized.ends_with('/') {
+            joined.push('/');
+        }
+        joined.push_str(other);
+        Self {
+            normalized: joined.into(),
+            drive_str_len: self.drive_str_len,
+        }
     }
 
     pub fn starts_with(&self, other: &PathFragment) -> bool {
@@ -3023,6 +3101,105 @@ pub fn resolve_symlink_chain(
 
 #[cfg(test)]
 mod tests {
+    /// Every path made of a few tokens, so the plain-path fast path and the join shortcuts are
+    /// checked against full normalization on dots, empty segments, slashes, backslashes and
+    /// drive and UNC shapes.
+    fn token_paths(max_tokens: usize) -> Vec<String> {
+        let tokens = [
+            "a", "bc", ".", "..", "...", "/", "//", "\\", "C:", "?", "x.y",
+        ];
+        let mut all = vec![String::new()];
+        let mut layer = vec![String::new()];
+        for _ in 0..max_tokens {
+            let mut next = Vec::new();
+            for prefix in &layer {
+                for t in tokens {
+                    next.push(format!("{prefix}{t}"));
+                }
+            }
+            all.extend(next.iter().cloned());
+            layer = next;
+        }
+        all
+    }
+
+    #[test]
+    fn plain_fast_path_equals_full_normalization() {
+        for raw in token_paths(5) {
+            for unc in [false, true] {
+                let fast = PathFragment::create_internal(&raw, unc);
+                let slow = PathFragment::create_normalized(&raw, unc);
+                assert_eq!(fast, slow, "{raw:?} (unc {unc})");
+                assert_eq!(fast.drive_str_len, slow.drive_str_len, "{raw:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn joins_equal_normalizing_the_concatenation() {
+        let bases: Vec<PathFragment> = token_paths(3)
+            .iter()
+            .flat_map(|r| {
+                [
+                    PathFragment::create_normalized(r, false),
+                    PathFragment::create_already_normalized(r.clone()),
+                ]
+            })
+            .collect();
+        let tails = token_paths(3);
+        for base in bases.iter().step_by(7) {
+            for tail in tails.iter().step_by(5) {
+                let reference = |other: &PathFragment| -> PathFragment {
+                    if other.is_absolute() || base.is_empty() {
+                        other.clone()
+                    } else if other.is_empty() {
+                        base.clone()
+                    } else {
+                        let allow = cfg!(windows) || base.drive_str_len == 2;
+                        let sep = if base.normalized.ends_with('/') {
+                            ""
+                        } else {
+                            "/"
+                        };
+                        PathFragment::create_normalized(
+                            &format!("{}{sep}{}", base.normalized, other.normalized),
+                            allow,
+                        )
+                    }
+                };
+                let other = PathFragment::create_normalized(tail, false);
+                let expected = if other.is_absolute() || base.is_empty() {
+                    other.clone()
+                } else if other.is_empty() {
+                    base.clone()
+                } else {
+                    let allow = cfg!(windows) || base.drive_str_len == 2;
+                    let sep = if base.normalized.ends_with('/') {
+                        ""
+                    } else {
+                        "/"
+                    };
+                    PathFragment::create_normalized(
+                        &format!("{}{sep}{}", base.normalized, other.normalized),
+                        allow,
+                    )
+                };
+                let got = base.get_relative(&other);
+                assert_eq!(got, expected, "{base:?} + {other:?}");
+                assert_eq!(
+                    got.drive_str_len, expected.drive_str_len,
+                    "{base:?} + {other:?}"
+                );
+                let via_str = base.get_relative_str(tail);
+                assert_eq!(
+                    via_str,
+                    reference(&PathFragment::create(tail)),
+                    "{base:?} + {tail:?}"
+                );
+            }
+        }
+    }
+
     use super::*;
 
     #[test]
