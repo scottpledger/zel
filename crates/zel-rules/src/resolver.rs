@@ -560,7 +560,11 @@ impl<E: EdgeLabel> EdgeVec<E> {
     fn push_unique(&mut self, label: &Label, entry: E, same: impl Fn(&E) -> bool) {
         match &mut self.by_label {
             None => {
-                if self.items.iter().any(|e| e.edge_label() == label && same(e)) {
+                if self
+                    .items
+                    .iter()
+                    .any(|e| e.edge_label() == label && same(e))
+                {
                     return;
                 }
                 self.items.push(entry);
@@ -637,7 +641,8 @@ pub struct TargetResolver {
     edges: Mutex<HashMap<NodeKey, EdgeVec<(Label, Arc<BuildConfigurationKey>)>>>,
     /// Direct dependency edges with their attribute names for environment refinement.
     #[allow(clippy::type_complexity)]
-    constraint_edges: Mutex<HashMap<NodeKey, EdgeVec<(Arc<str>, Label, Arc<BuildConfigurationKey>)>>>,
+    constraint_edges:
+        Mutex<HashMap<NodeKey, EdgeVec<(Arc<str>, Label, Arc<BuildConfigurationKey>)>>>,
     /// Attribute prerequisites of each analyzed target, excluding pseudo attributes
     /// (`$toolchains`, `[toolchain dependency: ...]`, ...) and edges added by aspects. Used for
     /// `--analysis_testing_deps_limit`.
@@ -2655,7 +2660,12 @@ impl TargetResolver {
             .lock()
             .unwrap()
             .get(&key(label, cfg))
-            .map(|e| e.items.iter().map(|(l, c)| (l.clone(), (**c).clone())).collect())
+            .map(|e| {
+                e.items
+                    .iter()
+                    .map(|(l, c)| (l.clone(), (**c).clone()))
+                    .collect()
+            })
             .unwrap_or_default()
     }
 
@@ -3633,7 +3643,12 @@ impl DepResolver for TargetResolver {
                 .lock()
                 .unwrap()
                 .get(&top)
-                .map(|e| e.items.iter().map(|(l, c)| (l.clone(), (**c).clone())).collect())
+                .map(|e| {
+                    e.items
+                        .iter()
+                        .map(|(l, c)| (l.clone(), (**c).clone()))
+                        .collect()
+                })
                 .unwrap_or_default(),
             None => self.direct_deps(label, cfg),
         };
@@ -3914,7 +3929,9 @@ impl DepResolver for TargetResolver {
                 &dep.label,
                 (edge_attr.clone(), dep.label.clone(), edge_cfg.clone()),
                 |(a, l, c)| {
-                    (Arc::ptr_eq(a, &edge_attr) || **a == *edge_attr) && *l == dep.label && (Arc::ptr_eq(c, &edge_cfg) || **c == *edge_cfg)
+                    (Arc::ptr_eq(a, &edge_attr) || **a == *edge_attr)
+                        && *l == dep.label
+                        && (Arc::ptr_eq(c, &edge_cfg) || **c == *edge_cfg)
                 },
             );
         }

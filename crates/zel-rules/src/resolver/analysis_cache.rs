@@ -99,7 +99,12 @@ impl TargetResolver {
             .lock()
             .unwrap()
             .get(&node_key)
-            .map(|e| e.items.iter().map(|(l, c)| (l.clone(), (**c).clone())).collect())
+            .map(|e| {
+                e.items
+                    .iter()
+                    .map(|(l, c)| (l.clone(), (**c).clone()))
+                    .collect()
+            })
             .unwrap_or_default();
         let link_deps = {
             let cache = self.cache.lock().unwrap();
