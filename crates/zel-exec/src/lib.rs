@@ -3129,8 +3129,12 @@ fn list_tree_dir(
 
 /// Lowered actions of deferred command lines by [`deferred_expansion_key`].
 static DEFERRED_EXPANSIONS: std::sync::LazyLock<
-    Mutex<std::collections::HashMap<String, Arc<Vec<ActionAnalysisMetadata>>>>,
+    Mutex<std::collections::HashMap<String, DeferredExpansion>>,
 > = std::sync::LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
+
+/// The lowered actions of one expansion, with the pins that keep the functions of its key alive
+/// so that an address in a key is never reused.
+type DeferredExpansion = (zel_analysis::args::Pins, Arc<Vec<ActionAnalysisMetadata>>);
 
 /// Upper bound on [`DEFERRED_EXPANSIONS`]; the map is emptied when it is reached.
 const DEFERRED_EXPANSIONS_MAX: usize = 50_000;
@@ -3138,16 +3142,23 @@ const DEFERRED_EXPANSIONS_MAX: usize = 50_000;
 /// Identifies one expansion of `original`: the action's key (which covers its deferred arguments
 /// and their `map_each` callbacks) and the contents of every tree input, the only other things
 /// the expansion reads. `None` if a tree cannot be listed; the caller then expands, and reports
-/// the error, as before.
+/// the error, as before. The functions are identified by address, not by their code, which is
+/// costly to fingerprint: the key is only good in this process, and the pins returned with it
+/// keep those addresses unique.
 fn deferred_expansion_key(
     original: &zel_analysis::action::Action,
     list_tree: &dyn Fn(&str) -> Result<Vec<String>, String>,
-) -> Option<String> {
+) -> Option<(String, zel_analysis::args::Pins)> {
     let _timing = zel_util::phase_timing::span("exec.deferred_memo_key");
+    let mut pins = zel_analysis::args::Pins::new();
     let mut fp = zel_util::Fingerprint::new();
     {
         let _key = zel_util::phase_timing::span("exec.deferred_action_key");
-        fp.add_str(&original.key());
+        fp.add_str(&original.key_with_deferred(&mut |deferred| {
+            let (identity, deferred_pins) = deferred.identity();
+            pins.extend(deferred_pins);
+            identity
+        }));
         // Expansion copies the action's owner onto the files of its trees, where `map_each`
         // can read it; `key()` does not cover it.
         fp.add_str(&format!("{:?}", original.owner));
@@ -3161,7 +3172,7 @@ fn deferred_expansion_key(
             .add_u64(listing.len() as u64);
         fp.add_strings(listing.iter());
     }
-    Some(fp.hex_digest_and_reset())
+    Some((fp.hex_digest_and_reset(), pins))
 }
 
 pub fn execute_action_with(
@@ -3374,12 +3385,12 @@ fn execute_action_inner(
         // same action and the same listings, so it reuses the lowered actions instead of running
         // the callbacks again (Bazel keys such actions without expanding the command line).
         let memo_key = deferred_expansion_key(original, &list_tree);
-        let memoized = memo_key.as_ref().and_then(|k| {
+        let memoized = memo_key.as_ref().and_then(|(k, _)| {
             DEFERRED_EXPANSIONS
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .get(k)
-                .cloned()
+                .map(|(_, lowered)| lowered.clone())
         });
         let lowered_actions = match memoized {
             Some(lowered) => lowered,
@@ -3422,14 +3433,14 @@ fn execute_action_inner(
                     }
                 };
                 let lowered = Arc::new(expanded.lower());
-                if let Some(k) = memo_key {
+                if let Some((k, pins)) = memo_key {
                     let mut memo = DEFERRED_EXPANSIONS
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                     if memo.len() >= DEFERRED_EXPANSIONS_MAX {
                         memo.clear();
                     }
-                    memo.insert(k, lowered.clone());
+                    memo.insert(k, (pins, lowered.clone()));
                 }
                 lowered
             }

@@ -644,6 +644,15 @@ impl Action {
 
     /// `Action.getKey`: fingerprint over everything affecting the action's behaviour.
     pub fn key(&self) -> String {
+        self.key_with_deferred(&mut |d| d.fingerprint())
+    }
+
+    /// [`key`](Self::key) with `deferred_fingerprint` standing in for what the deferred
+    /// arguments contribute (their content by default).
+    pub fn key_with_deferred(
+        &self,
+        deferred_fingerprint: &mut dyn FnMut(&crate::args::DeferredArgs) -> String,
+    ) -> String {
         let mut fp = Fingerprint::new();
         if self.is_pseudo {
             fp.add_str("PseudoAction")
@@ -665,7 +674,7 @@ impl Action {
                 fp.add_i32(self.min_param_file_size);
                 for a in arguments {
                     if let Some(deferred) = &a.deferred {
-                        fp.add_str(&deferred.fingerprint());
+                        fp.add_str(&deferred_fingerprint(deferred));
                     }
                     match &a.param_file {
                         Some(p) if p.format == ParamFileFormat::FlagPerLine => {
@@ -724,7 +733,7 @@ impl Action {
                 } = content
                 {
                     if let Some(deferred) = deferred {
-                        fp.add_str(&deferred.fingerprint());
+                        fp.add_str(&deferred_fingerprint(deferred));
                     }
                     if *format == ParamFileFormat::FlagPerLine && !flag_groups.is_empty() {
                         fp.add_i32(flag_groups.len() as i32);
