@@ -862,7 +862,8 @@ mod tests {
                 progress_message: None,
                 target_type: crate::SymlinkTargetType::Unspecified,
             },
-        ];
+        ]
+        .into();
         let mut action = Action::new(
             l.clone(),
             "CppCompile",
@@ -888,7 +889,8 @@ mod tests {
                     is_executable: false,
                 },
             ),
-        ];
+        ]
+        .into();
         let transitive = Arc::new(
             Depset::new(
                 DepsetOrder::Default,

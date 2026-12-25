@@ -518,6 +518,12 @@ impl<T: Encode> Encode for Vec<T> {
     }
 }
 
+impl<T: Decode> Decode for crate::shared_vec::SharedVec<T> {
+    fn decode(r: &mut Reader<'_>) -> Result<Self> {
+        Ok(Vec::<T>::decode(r)?.into())
+    }
+}
+
 impl<T: Decode> Decode for Vec<T> {
     fn decode(r: &mut Reader<'_>) -> Result<Self> {
         let len = r.read_len()?;
