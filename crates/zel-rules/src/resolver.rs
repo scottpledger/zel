@@ -653,6 +653,12 @@ struct SpeculativeAnalysis {
     done: std::sync::Condvar,
     /// Threads blocked in `wait_for_inflight`; completions only wake when there are some.
     waiters: std::sync::atomic::AtomicUsize,
+    /// Workers currently running a job (not blocked); at most `threads` at a time.
+    running: std::sync::atomic::AtomicUsize,
+    /// Workers waiting for a job or a free slot.
+    idle: std::sync::atomic::AtomicUsize,
+    /// Worker threads started so far (spares are added while others are blocked).
+    nthreads: std::sync::atomic::AtomicUsize,
 }
 
 impl SpeculativeAnalysis {
@@ -677,6 +683,9 @@ impl SpeculativeAnalysis {
             queued: std::sync::atomic::AtomicUsize::new(0),
             done: std::sync::Condvar::new(),
             waiters: std::sync::atomic::AtomicUsize::new(0),
+            running: std::sync::atomic::AtomicUsize::new(0),
+            idle: std::sync::atomic::AtomicUsize::new(0),
+            nthreads: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 }
@@ -1205,6 +1214,64 @@ impl TargetResolver {
         IN_JOB.with(|c| c.set(prev));
     }
 
+    fn spawn_worker(&self) {
+        use std::sync::atomic::Ordering::SeqCst;
+        let i = self.spec.nthreads.fetch_add(1, SeqCst);
+        let me = self.me.clone();
+        let limit = self.spec.threads;
+        let _ = std::thread::Builder::new()
+            .name(format!("zel-analysis-{i}"))
+            .stack_size(256 << 20)
+            .spawn(move || {
+                SPECULATIVE_WORKER.with(|w| w.set(true));
+                loop {
+                    let Some(r) = me.upgrade() else { break };
+                    let job = {
+                        let mut q = r.spec.queue.lock().unwrap();
+                        loop {
+                            if r.spec.running.load(SeqCst) < limit {
+                                if let Some(j) = q.pop_front() {
+                                    r.spec.running.fetch_add(1, SeqCst);
+                                    break Some(j);
+                                }
+                            }
+                            r.spec.idle.fetch_add(1, SeqCst);
+                            let (g, t) = r
+                                .spec
+                                .queue_cv
+                                .wait_timeout(q, std::time::Duration::from_millis(200))
+                                .unwrap();
+                            q = g;
+                            r.spec.idle.fetch_sub(1, SeqCst);
+                            if t.timed_out() && me.strong_count() == 0 {
+                                break None;
+                            }
+                        }
+                    };
+                    let Some(job) = job else { break };
+                    r.spec.queued.fetch_sub(1, SeqCst);
+                    r.run_job(job);
+                    r.spec.running.fetch_sub(1, SeqCst);
+                    r.spec.queue_cv.notify_all();
+                }
+            });
+    }
+
+    /// A worker about to block gives up its running slot; a spare thread takes over if there
+    /// is queued work and no idle worker.
+    fn release_slot(&self) {
+        use std::sync::atomic::Ordering::SeqCst;
+        self.spec.running.fetch_sub(1, SeqCst);
+        let queued = self.spec.queued.load(SeqCst) > 0;
+        if queued
+            && self.spec.idle.load(SeqCst) == 0
+            && self.spec.nthreads.load(SeqCst) < self.spec.threads * 8
+        {
+            self.spawn_worker();
+        }
+        self.spec.queue_cv.notify_all();
+    }
+
     /// Queues `deps` (analyzed in `cfg`) for the worker threads, starting them on first use.
     fn speculate(&self, deps: Vec<Label>, cfg: &BuildConfigurationKey) {
         if !self
@@ -1212,39 +1279,8 @@ impl TargetResolver {
             .started
             .swap(true, std::sync::atomic::Ordering::SeqCst)
         {
-            for i in 0..self.spec.threads {
-                let me = self.me.clone();
-                let _ = std::thread::Builder::new()
-                    .name(format!("zel-analysis-{i}"))
-                    .stack_size(256 << 20)
-                    .spawn(move || {
-                        SPECULATIVE_WORKER.with(|w| w.set(true));
-                        loop {
-                            let Some(r) = me.upgrade() else { break };
-                            let job = {
-                                let mut q = r.spec.queue.lock().unwrap();
-                                loop {
-                                    if let Some(j) = q.pop_front() {
-                                        break Some(j);
-                                    }
-                                    let (g, t) = r
-                                        .spec
-                                        .queue_cv
-                                        .wait_timeout(q, std::time::Duration::from_millis(200))
-                                        .unwrap();
-                                    q = g;
-                                    if t.timed_out() && me.strong_count() == 0 {
-                                        break None;
-                                    }
-                                }
-                            };
-                            let Some(job) = job else { break };
-                            r.spec
-                                .queued
-                                .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
-                            r.run_job(job);
-                        }
-                    });
+            for _ in 0..self.spec.threads {
+                self.spawn_worker();
             }
         }
         let mut seen = self.spec.seen.lock().unwrap();
@@ -1308,30 +1344,27 @@ impl TargetResolver {
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let deadline = start + std::time::Duration::from_secs(60);
         let mut waited = 0;
-        let mut helped = 0u32;
-        let mut helped_ms = 0.0f64;
-        while inflight.contains_key(k) && std::time::Instant::now() < deadline {
-            // Run queued work instead of idling while the key is analyzed elsewhere.
+        let helped = 0u32;
+        let helped_ms = 0.0f64;
+        let worker = Self::is_speculative_worker();
+        if worker {
             drop(inflight);
-            if let Some(job) = self.pop_job() {
-                let t0 = std::time::Instant::now();
-                self.run_job(job);
-                helped += 1;
-                helped_ms += t0.elapsed().as_secs_f64() * 1000.0;
-                inflight = self.spec.inflight.lock().unwrap();
-                continue;
-            }
+            self.release_slot();
             inflight = self.spec.inflight.lock().unwrap();
-            if !inflight.contains_key(k) {
-                break;
-            }
+        }
+        while inflight.contains_key(k) && std::time::Instant::now() < deadline {
             let (g, _) = self
                 .spec
                 .done
-                .wait_timeout(inflight, std::time::Duration::from_millis(2))
+                .wait_timeout(inflight, std::time::Duration::from_millis(5))
                 .unwrap();
             inflight = g;
             waited += 1;
+        }
+        if worker {
+            self.spec
+                .running
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }
         let waited = if inflight.contains_key(k) {
             500
