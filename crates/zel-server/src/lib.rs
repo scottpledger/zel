@@ -885,6 +885,9 @@ impl ServerRuntime {
     /// Executes a single Bazel command and returns a `RunResponse`.
     pub fn dispatch_command(&self, req: &RunRequest, response_cookie: &str) -> RunResponse {
         let _cmd_start_guard = CommandStartGuard::start();
+        // Keeps other commands in this process (several servers share one in tests) from emptying
+        // the process-wide analysis object table under this command's feet.
+        let _objects_guard = zel_analysis::objects::enter_command();
         remote_repo_cache::install();
         remote_downloader::install();
         repo_remote_exec::install();
