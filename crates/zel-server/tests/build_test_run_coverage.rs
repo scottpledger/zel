@@ -4470,5 +4470,8 @@ put = rule(implementation = _put)
     let res = w.run(&["build", "//:p", "//:m", "//other:g"]);
     assert_eq!(res.code, 0, "{}", res.err);
     assert_eq!(read("bazel-bin/p.txt"), "threeeee!", "{}", res.err);
-    assert_eq!(read("bazel-bin/g.txt".replace("g.txt", "other/g.txt").as_str()), "g");
+    assert_eq!(
+        read("bazel-bin/g.txt".replace("g.txt", "other/g.txt").as_str()),
+        "g"
+    );
 }
