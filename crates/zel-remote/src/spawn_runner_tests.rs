@@ -1625,7 +1625,14 @@ fn lazy_metadata_lookups_by_directory_ignore_siblings_with_a_common_prefix() {
     assert_eq!(run(&r, &s1, &ws).status, SpawnStatus::Success);
     assert_eq!(r.pending_remote_outputs(), 1);
     // Paths that sort next to `mid.txt` (before and after the `mid.txt/` range) are not under it.
-    for other in ["mid", "mid.tx", "mid.txt.bak", "mid.txt-", "mid.txt0", "zzz"] {
+    for other in [
+        "mid",
+        "mid.tx",
+        "mid.txt.bak",
+        "mid.txt-",
+        "mid.txt0",
+        "zzz",
+    ] {
         assert!(!r.is_pending_output(other), "{other}");
         assert!(r.remote_tree_entries(other).is_empty(), "{other}");
     }

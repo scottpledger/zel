@@ -39,15 +39,20 @@ pub(crate) fn entries_under<'a, V>(
     map: &'a BTreeMap<String, V>,
     prefix: &'a str,
 ) -> impl Iterator<Item = (&'a String, &'a V)> + 'a {
-    map.range::<str, _>((std::ops::Bound::Included(prefix), std::ops::Bound::Unbounded))
-        .take_while(move |(k, _)| k.starts_with(prefix))
+    map.range::<str, _>((
+        std::ops::Bound::Included(prefix),
+        std::ops::Bound::Unbounded,
+    ))
+    .take_while(move |(k, _)| k.starts_with(prefix))
 }
 
 /// Removes `path` and everything under `path/` from `map`.
 pub(crate) fn remove_tree<V>(map: &mut BTreeMap<String, V>, path: &str) {
     map.remove(path);
     let prefix = format!("{path}/");
-    let keys: Vec<String> = entries_under(map, &prefix).map(|(k, _)| k.clone()).collect();
+    let keys: Vec<String> = entries_under(map, &prefix)
+        .map(|(k, _)| k.clone())
+        .collect();
     for k in keys {
         map.remove(&k);
     }
