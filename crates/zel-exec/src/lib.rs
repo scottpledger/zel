@@ -2256,9 +2256,22 @@ fn walk_hybrid_dir(
                         depth + 1,
                     );
                 }
-                Ok(_) => {
-                    if let Ok(b) = fs.read_file(&p) {
-                        out.extend_from_slice(digest.hex(&b).as_bytes());
+                Ok(st) => {
+                    // Unchanged files are served from the computed-digest cache (keyed by the
+                    // stat), like `path_digest`, instead of being read and hashed in every build.
+                    match cached_file_digest_bytes(
+                        digest,
+                        fs,
+                        &p,
+                        &st,
+                        computed_digest_cache_capacity(),
+                    ) {
+                        Ok(d) => out.extend_from_slice(zel_util::to_hex(&d).as_bytes()),
+                        Err(_) => {
+                            if let Ok(b) = fs.read_file(&p) {
+                                out.extend_from_slice(digest.hex(&b).as_bytes());
+                            }
+                        }
                     }
                 }
                 Err(_) => {
@@ -6304,6 +6317,77 @@ mod tests {
         std::fs::write(root.join("dir/b.h"), "changed").unwrap();
         store.invalidate_outputs(&[root.join("dir/b.h").to_str().unwrap().to_string()]);
         assert_ne!(digest(Some(&store)), first);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn hybrid_directory_walk_reuses_cached_file_digests() {
+        use crate::file_cache::tests::CountingFs;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use zel_remote::options::{options_from_args, RemoteOptions};
+        use zel_remote::spawn_runner::{LocalSpawnRunner, RemoteSpawnRunner};
+        let root = std::env::temp_dir().join(format!("zel-hybrid-walk-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("dir/sub")).unwrap();
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        for f in ["dir/sub/a.h", "dir/b.h"] {
+            std::fs::write(root.join(f), f).unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(root.join(f))
+                .unwrap()
+                .set_modified(old)
+                .unwrap();
+        }
+        let root = std::fs::canonicalize(&root).unwrap();
+        let execroot = PathFragment::create(root.to_str().unwrap());
+        let remote = RemoteSpawnRunner::new(
+            RemoteOptions::from_source(&options_from_args(&[])).unwrap(),
+            None,
+            std::sync::Arc::new(LocalSpawnRunner),
+        )
+        .unwrap();
+        // An output known only by digest elsewhere makes directory inputs take the hybrid walk.
+        remote.restore_remote_outputs(&std::collections::BTreeMap::from([(
+            "out/remote.bin".to_string(),
+            zel_remote::spawn_runner::PersistedRemoteOutput {
+                hash: "0".repeat(64),
+                size_bytes: 1,
+                executable: false,
+                expires_at_ms: std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_millis() as u64
+                    + 3_600_000,
+            },
+        )]));
+        assert_eq!(remote.pending_remote_outputs(), 1);
+        let fs = CountingFs {
+            inner: zel_vfs::LocalFileSystem::default(),
+            reads: std::sync::Arc::new(AtomicUsize::new(0)),
+            stats: AtomicUsize::new(0),
+        };
+        // Without a store nothing is memoized per build, as for the first digest of a new build.
+        let digest = || {
+            super::hybrid_path_digest(
+                DigestFunction::Sha256,
+                &fs,
+                &execroot,
+                "dir",
+                Some(&remote),
+                true,
+                None,
+            )
+        };
+        let first = digest();
+        assert!(first.is_some());
+        let reads = fs.reads.load(Ordering::SeqCst);
+        assert_eq!(digest(), first);
+        assert_eq!(
+            fs.reads.load(Ordering::SeqCst),
+            reads,
+            "unchanged files are not read again"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
