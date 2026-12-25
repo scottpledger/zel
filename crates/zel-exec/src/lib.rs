@@ -4746,7 +4746,7 @@ fn execute_action_inner(
                         }
                     }
                 }
-                let symlink_inputs: Vec<PathFragment> = inputs
+                let mut symlink_inputs: Vec<PathFragment> = inputs
                     .iter()
                     .filter(|a| a.is_unresolved_symlink)
                     .map(|a| a.exec_path.clone().into_fragment())
@@ -4762,6 +4762,11 @@ fn execute_action_inner(
                 let tool_path_set: std::collections::BTreeSet<String> = action_tools
                     .iter()
                     .map(|a| a.exec_path.path_string().to_string())
+                    .collect();
+                let tool_exe_set: std::collections::BTreeSet<String> = action_tools
+                    .iter()
+                    .map(|a| a.exec_path.path_string().to_string())
+                    .filter(|p| opts.tool_runfiles.get(p).is_some())
                     .collect();
                 for tp in action_tools {
                     let Some(spec) = opts.tool_runfiles.get(tp.exec_path.path_string()) else {
@@ -4785,10 +4790,24 @@ fn execute_action_inner(
                         attempt_inputs,
                         tp.exec_path.path_string(),
                         &tool_path_set,
+                        &tool_exe_set,
                         &spec.entries,
                         &tree_keys,
                     );
                     let rf_prefix = format!("{}.runfiles/", tp.exec_path.path_string());
+                    // Tree entries that are unresolved symlinks stay symlinks, as the source
+                    // artifacts they replace did.
+                    for key in runfiles_tree::unresolved_symlink_tree_keys(
+                        &spec.entries,
+                        &spec.unresolved_symlink_paths,
+                        &spec.workspace_name,
+                        spec.legacy_external_runfiles,
+                    ) {
+                        let path = PathFragment::create(&format!("{rf_prefix}{key}"));
+                        if !symlink_inputs.contains(&path) {
+                            symlink_inputs.push(path);
+                        }
+                    }
                     let kept: std::collections::HashSet<&str> = attempt_inputs
                         .iter()
                         .map(PathFragment::path_string)
@@ -4805,6 +4824,13 @@ fn execute_action_inner(
                             tool_inputs.push(p.clone());
                         }
                     }
+                }
+                if !tool_exe_set.is_empty() {
+                    let live: std::collections::HashSet<&str> = attempt_inputs
+                        .iter()
+                        .map(PathFragment::path_string)
+                        .collect();
+                    symlink_inputs.retain(|p| live.contains(p.path_string()));
                 }
                 let mut spawn = Spawn {
                     mnemonic: mnemonic.clone(),

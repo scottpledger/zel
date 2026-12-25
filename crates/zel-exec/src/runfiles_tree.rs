@@ -418,6 +418,33 @@ pub fn compute_runfiles_artifact_map(
     Ok(map)
 }
 
+/// The tree paths (as [`build_runfiles_tree`] makes them, `--legacy_external_runfiles` aliases
+/// included) whose source is one of `unresolved_symlink_paths`: those stay symlinks as spawn inputs.
+pub fn unresolved_symlink_tree_keys(
+    entries: &BTreeMap<String, String>,
+    unresolved_symlink_paths: &BTreeSet<String>,
+    workspace_name: &str,
+    legacy_external_runfiles: bool,
+) -> BTreeSet<String> {
+    let mut keys = BTreeSet::new();
+    for (k, v) in entries {
+        if !unresolved_symlink_paths.contains(v) {
+            continue;
+        }
+        keys.insert(k.clone());
+        if legacy_external_runfiles
+            && !workspace_name.is_empty()
+            && !k.starts_with(&format!("{workspace_name}/"))
+            && !k.starts_with('_')
+        {
+            if let Some((repo, rest)) = k.split_once('/') {
+                keys.insert(format!("{workspace_name}/external/{repo}/{rest}"));
+            }
+        }
+    }
+    keys
+}
+
 /// The spawn inputs of an action that runs `tool_exe`, with the tool's runfiles expressed the way
 /// Bazel does (`FilesToRunProvider` + `SpawnInputExpander.addRunfilesToInputs`): the executable
 /// and the `<exe>.runfiles/<path>` tree entries (including `_repo_mapping` and the empty
@@ -426,13 +453,15 @@ pub fn compute_runfiles_artifact_map(
 /// The manifest lists absolute execroot paths, so keeping it as an input made the action key depend
 /// on the output base.
 ///
-/// `tool_paths` are the exec paths of the action's tools (the files a runfiles source must be a tool
-/// to be dropped, so a file the action also names as an ordinary input stays one). `tree_keys` are
-/// the runfiles-relative paths of the tree [`build_runfiles_tree`] built.
+/// `tool_paths` are the exec paths of the action's tools (a runfiles source must be one to be
+/// dropped, so a file the action also names as an ordinary input stays one) and `tool_exes` those of
+/// them that are executables with their own runfiles (kept, since their own tree does not list
+/// them). `tree_keys` are the runfiles-relative paths of the tree [`build_runfiles_tree`] built.
 pub fn spawn_inputs_with_runfiles_tree(
     inputs: Vec<PathFragment>,
     tool_exe: &str,
     tool_paths: &BTreeSet<String>,
+    tool_exes: &BTreeSet<String>,
     entries: &BTreeMap<String, String>,
     tree_keys: &BTreeSet<String>,
 ) -> Vec<PathFragment> {
@@ -442,7 +471,7 @@ pub fn spawn_inputs_with_runfiles_tree(
     drop.insert(&manifest);
     drop.insert(&repo_mapping);
     for target in entries.values() {
-        if !target.is_empty() && target != tool_exe && tool_paths.contains(target) {
+        if !target.is_empty() && !tool_exes.contains(target) && tool_paths.contains(target) {
             drop.insert(target);
         }
     }
@@ -893,7 +922,14 @@ mod tests {
             pf("lib/data.txt"),
             pf("src/in.txt"),
         ];
-        let out = spawn_inputs_with_runfiles_tree(inputs, "bin/t", &tool_paths, &entries, &keys);
+        let out = spawn_inputs_with_runfiles_tree(
+            inputs,
+            "bin/t",
+            &tool_paths,
+            &["bin/t".to_string()].into_iter().collect(),
+            &entries,
+            &keys,
+        );
         let got: Vec<&str> = out.iter().map(PathFragment::path_string).collect();
         assert_eq!(
             got,
@@ -912,9 +948,44 @@ mod tests {
             vec![pf("bin/t"), pf("lib/data.txt")],
             "bin/t",
             &only_exe,
+            &only_exe,
             &entries,
             &BTreeSet::new(),
         );
         assert_eq!(out.len(), 2);
+    }
+    #[test]
+    fn another_tools_executable_in_the_runfiles_stays_an_input() {
+        let tool_paths: BTreeSet<String> = ["a", "b"].iter().map(ToString::to_string).collect();
+        let tool_exes = tool_paths.clone();
+        let entries: BTreeMap<String, String> = [("_main/b".to_string(), "b".to_string())]
+            .into_iter()
+            .collect();
+        let keys: BTreeSet<String> = entries.keys().cloned().collect();
+        let out = spawn_inputs_with_runfiles_tree(
+            vec![PathFragment::create("a"), PathFragment::create("b")],
+            "a",
+            &tool_paths,
+            &tool_exes,
+            &entries,
+            &keys,
+        );
+        let got: Vec<&str> = out.iter().map(PathFragment::path_string).collect();
+        assert_eq!(got, vec!["a", "b", "a.runfiles/_main/b"]);
+    }
+
+    #[test]
+    fn unresolved_symlink_sources_are_found_by_tree_key_including_legacy_aliases() {
+        let entries: BTreeMap<String, String> =
+            [("repo/link", "out/link"), ("_main/file", "src/file")]
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect();
+        let unresolved: BTreeSet<String> = ["out/link".to_string()].into_iter().collect();
+        let keys = unresolved_symlink_tree_keys(&entries, &unresolved, "_main", true);
+        let got: Vec<&str> = keys.iter().map(String::as_str).collect();
+        assert_eq!(got, vec!["_main/external/repo/link", "repo/link"]);
+        let keys = unresolved_symlink_tree_keys(&entries, &unresolved, "_main", false);
+        assert_eq!(keys.len(), 1);
     }
 }
