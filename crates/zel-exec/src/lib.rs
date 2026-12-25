@@ -2214,6 +2214,7 @@ fn walk_hybrid_dir(
     if *expired || depth > 256 {
         return;
     }
+    let readdir_span = zel_util::phase_timing::span("ac.walk_readdir");
     let local_entries: BTreeMap<String, zel_vfs::Dirent> = fs
         .readdir(dir_abs)
         .unwrap_or_default()
@@ -2223,6 +2224,7 @@ fn walk_hybrid_dir(
         .filter(|e| !(e.name.starts_with(".zel-dl-") && e.name.ends_with(".tmp")))
         .map(|e| (e.name.clone(), e))
         .collect();
+    drop(readdir_span);
     let mut names: std::collections::BTreeSet<String> = local_entries.keys().cloned().collect();
     if let Some(rn) = rnode {
         names.extend(rn.files.keys().cloned());
@@ -2236,7 +2238,10 @@ fn walk_hybrid_dir(
         let child_rdir = rnode.and_then(|rn| rn.dirs.get(&name));
         let child_rfile = rnode.and_then(|rn| rn.files.get(&name));
         if let Some(dirent) = local_entries.get(&name) {
-            match fs.stat(&p, true) {
+            let stat_span = zel_util::phase_timing::span("ac.walk_stat");
+            let stat = fs.stat(&p, true);
+            drop(stat_span);
+            match stat {
                 Ok(s) if s.is_directory => {
                     let resolved_link = (dirent.dirent_type == zel_vfs::DirentType::Symlink)
                         .then(|| canonicalize_in_execroot(fs, execroot, &p))
@@ -2286,6 +2291,7 @@ fn walk_hybrid_dir(
                     }
                     // Unchanged files are served from the computed-digest cache (keyed by the
                     // stat), like `path_digest`, instead of being read and hashed in every build.
+                    let _file_span = zel_util::phase_timing::span("ac.walk_file_digest");
                     match cached_file_digest_bytes(
                         digest,
                         fs,
