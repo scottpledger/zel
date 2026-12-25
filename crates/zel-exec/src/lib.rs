@@ -2513,7 +2513,9 @@ fn hybrid_tree_digest(
     // were already waiting for this walk share its result instead of walking the tree again.
     st.get_or_compute_outcome(
         // The NUL keeps the key apart from any artifact path.
-        &format!("\0hybrid-tree\0{rel}"),
+        // Flights are per TTL mode: a digest computed without TTL checks must not satisfy a caller
+        // that requires them.
+        &format!("\0hybrid-tree\0{}\0{rel}", u8::from(check_ttl)),
         || {
             // The digest depends on the directory (so an action writing anywhere inside it, or
             // replacing it, drops the entry) and on every symlink resolved to reach it or found
