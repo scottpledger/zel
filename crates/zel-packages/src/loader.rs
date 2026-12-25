@@ -237,6 +237,16 @@ pub(crate) struct BzlInitSlot {
     pub(crate) visibility: Option<BzlVisibility>,
 }
 
+/// `StarlarkBuiltinsValue.transitiveDigest` of Bazel 9.3.2: the transitive digest of its bundled
+/// `@_builtins//:exports.bzl`. A bundled file's own digest is the SHA-256 of its virtual path
+/// (`/virtual_builtins_bzl/<path>`, `ConfiguredRuleClassProvider.BundledFileSystem`), and a file's
+/// transitive digest is SHA-256 over its digest followed by the transitive digests of its loads in
+/// load order (`BzlLoadFunction`).
+const BAZEL_BUILTINS_TRANSITIVE_DIGEST: [u8; 32] = [
+    0xb1, 0x8c, 0x6d, 0x6c, 0x28, 0x5e, 0x24, 0x8c, 0x23, 0x0b, 0xf7, 0x2d, 0xeb, 0x29, 0xc3, 0x40,
+    0x96, 0x85, 0x2a, 0xbf, 0x56, 0x32, 0x74, 0x79, 0xef, 0x42, 0x2b, 0xf2, 0x61, 0xc6, 0x47, 0x17,
+];
+
 /// An evaluated `.bzl` module.
 struct BzlModule {
     exports: BTreeMap<String, Value>,
@@ -3248,11 +3258,19 @@ impl PackageLoader {
                 fp.extend_from_slice(d);
             }
             // `BzlLoadFunction.getAndDigestPredeclaredEnvironment`: `.bzl` files loaded for BUILD
-            // files also fold in the transitive digest of `@_builtins//:exports.bzl` (no autoloads).
+            // files also fold in `StarlarkBuiltinsValue.transitiveDigest` (no autoloads). Zel's
+            // bundled `@_builtins` tree follows Bazel HEAD, so its own digest cannot equal the one
+            // of the Bazel release zel emulates; for the bundled tree use that release's value, which keeps
+            // `$rule_implementation_hash` of `query --output=proto` identical to it.
             if !is_scl
                 && label.package_identifier().repository().name() != crate::builtins::BUILTINS_REPO
             {
-                if let Ok(exports_label) = Label::parse_canonical("@@_builtins//:exports.bzl") {
+                if self.cfg.semantics.experimental_builtins_bzl_path == "%bundled%" {
+                    fp.extend_from_slice(&BAZEL_BUILTINS_TRANSITIVE_DIGEST);
+                } else if let Ok(exports_label) =
+                    Label::parse_canonical("@@_builtins//:exports.bzl")
+                {
+                    // A configured `--experimental_builtins_bzl_path` tree has its own digest.
                     if let Ok(m) = self.load_bzl(&exports_label, &[]) {
                         fp.extend_from_slice(&m.digest);
                     }
