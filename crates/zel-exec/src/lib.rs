@@ -3230,6 +3230,11 @@ fn execute_action_inner(
             for output in &outputs {
                 delete_path_recursive(fs, &execroot.get_relative(&output.exec_path));
             }
+            // Outputs were removed outside the cache-miss path, so memoized digests (and the
+            // existence they imply) of anything that may have been among them are stale.
+            if let Some(store) = opts.output_metadata.as_deref() {
+                store.invalidate_all();
+            }
             action_cache.remove_all(outputs.iter().map(|o| o.exec_path.path_string()));
             let detail = if opts.rewind_lost_inputs {
                 "attempting action rewinding"
@@ -3286,6 +3291,9 @@ fn execute_action_inner(
                     Err(message) => {
                         for output in &outputs {
                             delete_path_recursive(fs, &execroot.get_relative(&output.exec_path));
+                        }
+                        if let Some(store) = opts.output_metadata.as_deref() {
+                            store.invalidate_all();
                         }
                         action_cache.remove_all(outputs.iter().map(|o| o.exec_path.path_string()));
                         return Ok(ActionExecutionOutcome {
