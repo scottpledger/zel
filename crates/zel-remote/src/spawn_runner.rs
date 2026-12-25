@@ -659,7 +659,7 @@ pub struct RemoteSpawnRunner {
     scrubber: Scrubber,
     download_regexes: Vec<Regex>,
     fallback: Arc<dyn SpawnRunner>,
-    lazy: Arc<Mutex<HashMap<String, RemoteOutput>>>,
+    lazy: Arc<Mutex<BTreeMap<String, RemoteOutput>>>,
     lease_extension: crate::lease_extension::LeaseExtension,
     output_service: std::sync::OnceLock<crate::output_service::OutputServiceSession>,
     toplevel_paths: Mutex<HashSet<String>>,
@@ -747,7 +747,7 @@ impl RemoteSpawnRunner {
             scrubber,
             download_regexes,
             fallback,
-            lazy: Arc::new(Mutex::new(HashMap::new())),
+            lazy: Arc::new(Mutex::new(BTreeMap::new())),
             lease_extension: Default::default(),
             output_service: std::sync::OnceLock::new(),
             toplevel_paths: Mutex::new(HashSet::new()),
@@ -796,7 +796,13 @@ impl RemoteSpawnRunner {
                 );
                 let prefix = prefix.trim_end_matches('/').to_string();
                 let children = format!("{prefix}/");
-                lazy.retain(|key, _| *key != prefix && !key.starts_with(&children));
+                let nested: Vec<String> = crate::action_filesystem::entries_under(&lazy, &children)
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                lazy.remove(&prefix);
+                for k in nested {
+                    lazy.remove(&k);
+                }
             }
         }
         let path = session.output_path().to_path_buf();
@@ -899,7 +905,10 @@ impl RemoteSpawnRunner {
             return true;
         }
         let prefix = format!("{path}/");
-        lazy.keys().any(|k| k.starts_with(&prefix))
+        let found = crate::action_filesystem::entries_under(&lazy, &prefix)
+            .next()
+            .is_some();
+        found
     }
 
     /// Returns `(digest_hash, ttl_valid)` for an unmaterialized regular-file output at `path`
@@ -918,13 +927,14 @@ impl RemoteSpawnRunner {
     pub fn remote_tree_entries(&self, path: &str) -> Vec<(String, String, bool)> {
         let now = Instant::now();
         let prefix = format!("{path}/");
-        self.lazy
-            .lock()
-            .unwrap()
-            .iter()
-            .filter_map(|(k, o)| {
-                k.strip_prefix(&prefix)
-                    .map(|rel| (rel.to_string(), o.digest.hash.clone(), now < o.expires_at))
+        let lazy = self.lazy.lock().unwrap();
+        crate::action_filesystem::entries_under(&lazy, &prefix)
+            .map(|(k, o)| {
+                (
+                    k[prefix.len()..].to_string(),
+                    o.digest.hash.clone(),
+                    now < o.expires_at,
+                )
             })
             .collect()
     }
@@ -1106,21 +1116,19 @@ impl RemoteSpawnRunner {
             // Lazy outputs nested under a directory input.
             let prefix = format!("{rel}/");
             let mut had_nested = false;
-            for (k, r) in lazy.iter() {
-                if k.starts_with(&prefix) {
-                    if scrub_rule.is_some_and(|sr| sr.omits_input(k)) {
-                        continue;
-                    }
-                    had_nested = true;
-                    out.push(MerkleInput {
-                        path: k.clone(),
-                        kind: InputKind::Remote {
-                            digest: r.digest.clone(),
-                            executable: r.executable,
-                        },
-                        node_properties: None,
-                    });
+            for (k, r) in crate::action_filesystem::entries_under(&lazy, &prefix) {
+                if scrub_rule.is_some_and(|sr| sr.omits_input(k)) {
+                    continue;
                 }
+                had_nested = true;
+                out.push(MerkleInput {
+                    path: k.clone(),
+                    kind: InputKind::Remote {
+                        digest: r.digest.clone(),
+                        executable: r.executable,
+                    },
+                    node_properties: None,
+                });
             }
             let full = execroot.join(&rel);
             if spawn.symlink_inputs.iter().any(|s| s.path_string() == rel) {
@@ -2009,9 +2017,7 @@ impl RemoteSpawnRunner {
         // Fresh outputs supersede any stale lazy entries with the same prefix.
         for o in &spawn.outputs {
             let p = o.path_string();
-            lazy.remove(p);
-            let pre = format!("{p}/");
-            lazy.retain(|k, _| !k.starts_with(&pre));
+            crate::action_filesystem::remove_tree(&mut lazy, p);
         }
         for (k, v) in staged.lazy_updates {
             lazy.insert(k, v);
@@ -2133,9 +2139,7 @@ impl RemoteSpawnRunner {
     pub fn invalidate_outputs(&self, outputs: &[String]) {
         let mut lazy = self.lazy.lock().unwrap();
         for path in outputs {
-            lazy.remove(path);
-            let prefix = format!("{path}/");
-            lazy.retain(|key, _| !key.starts_with(&prefix));
+            crate::action_filesystem::remove_tree(&mut lazy, path);
         }
     }
 
@@ -2486,9 +2490,7 @@ impl RemoteSpawnRunner {
                 let mut lazy = self.lazy.lock().unwrap();
                 for o in &spawn.outputs {
                     let p = o.path_string();
-                    lazy.remove(p);
-                    let pre = format!("{p}/");
-                    lazy.retain(|k, _| !k.starts_with(&pre));
+                    crate::action_filesystem::remove_tree(&mut lazy, p);
                 }
             }
             if let Some(ra) = ra {
@@ -3113,7 +3115,7 @@ fn expand_dir(
     full: &Path,
     rel: &str,
     out: &mut Vec<MerkleInput>,
-    lazy: &HashMap<String, RemoteOutput>,
+    lazy: &BTreeMap<String, RemoteOutput>,
     scrub_rule: Option<&CompiledScrubRule>,
     ancestors: &mut crate::merkle::AncestorDirs,
 ) -> io::Result<()> {
@@ -3270,7 +3272,7 @@ mod expand_dir_cycle_tests {
             &root,
             "tree_in",
             &mut out,
-            &HashMap::new(),
+            &BTreeMap::new(),
             None,
             &mut ancestors,
         )
@@ -3288,7 +3290,7 @@ mod expand_dir_cycle_tests {
             &root,
             "tree_in",
             &mut out,
-            &HashMap::new(),
+            &BTreeMap::new(),
             None,
             &mut ancestors,
         )
@@ -3312,7 +3314,7 @@ mod expand_dir_cycle_tests {
             &root,
             "tree_in",
             &mut out,
-            &HashMap::new(),
+            &BTreeMap::new(),
             None,
             &mut ancestors,
         )

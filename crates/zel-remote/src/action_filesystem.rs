@@ -15,7 +15,7 @@
 //! Union of the local execroot and remote output metadata, with lazy subtree reads.
 
 use crate::spawn_runner::MaterializeError;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::io;
 use std::path::{Component, Path};
 use std::sync::{Arc, Mutex};
@@ -30,7 +30,28 @@ pub(crate) struct RemoteOutput {
     pub expires_at: Instant,
 }
 
-pub(crate) type RemoteOutputs = Arc<Mutex<HashMap<String, RemoteOutput>>>;
+pub(crate) type RemoteOutputs = Arc<Mutex<BTreeMap<String, RemoteOutput>>>;
+
+/// The entries of `map` whose key starts with `prefix`, found by a range scan so the cost depends
+/// on the number of matches, not on the size of the map (it holds every unmaterialized output of
+/// a build, and every input of every action asks about its descendants).
+pub(crate) fn entries_under<'a, V>(
+    map: &'a BTreeMap<String, V>,
+    prefix: &'a str,
+) -> impl Iterator<Item = (&'a String, &'a V)> + 'a {
+    map.range::<str, _>((std::ops::Bound::Included(prefix), std::ops::Bound::Unbounded))
+        .take_while(move |(k, _)| k.starts_with(prefix))
+}
+
+/// Removes `path` and everything under `path/` from `map`.
+pub(crate) fn remove_tree<V>(map: &mut BTreeMap<String, V>, path: &str) {
+    map.remove(path);
+    let prefix = format!("{path}/");
+    let keys: Vec<String> = entries_under(map, &prefix).map(|(k, _)| k.clone()).collect();
+    for k in keys {
+        map.remove(&k);
+    }
+}
 type Fetch<'a> = dyn Fn(&Digest) -> io::Result<Vec<u8>> + Send + Sync + 'a;
 
 pub struct SubtreeMaterializer<'a> {
@@ -114,8 +135,9 @@ impl<'a> SubtreeMaterializer<'a> {
         // removed or overwritten by an older in-flight materialization.
         let mut outputs = self.outputs.lock().unwrap();
         let items: Vec<_> = outputs
-            .iter()
-            .filter(|(key, _)| *key == path || key.starts_with(&prefix))
+            .get_key_value(path)
+            .into_iter()
+            .chain(entries_under(&outputs, &prefix))
             .map(|(key, value)| (key.clone(), value.clone()))
             .collect();
         let mut count = 0;
@@ -286,9 +308,9 @@ impl FileSystem for RemoteActionFileSystem {
             let outputs = self.outputs.lock().unwrap();
             let remote = outputs.get(&relative);
             let directory = remote.is_none()
-                && outputs
-                    .keys()
-                    .any(|k| k.starts_with(&format!("{relative}/")));
+                && entries_under(&outputs, &format!("{relative}/"))
+                    .next()
+                    .is_some();
             if remote.is_some() || directory {
                 return Ok(FileStatus {
                     is_file: remote.is_some(),
