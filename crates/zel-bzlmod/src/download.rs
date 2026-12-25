@@ -2397,6 +2397,9 @@ struct AgentKey {
     connect_timeout: Duration,
     io_timeout: Duration,
     global_timeout: Option<Duration>,
+    /// Whether the agent sends the default `User-Agent` (also on proxy `CONNECT`); a request that
+    /// brings its own `User-Agent` uses an agent without one.
+    default_user_agent: bool,
 }
 
 /// The TLS configuration of one registry context plus the HTTP agents built on it. The agents
@@ -2515,6 +2518,7 @@ fn native_ureq_single_hop(
                 connect_timeout,
                 io_timeout,
                 global_timeout,
+                default_user_agent: !has_user_agent,
             };
             let mut agents = cache.agents.lock().unwrap();
             agents
