@@ -66,6 +66,20 @@ struct Pool {
     quiescing: AtomicBool,
 }
 
+/// Spare threads a blocked worker may be replaced by, per analysis thread. A worker waiting for a
+/// target another thread analyzes keeps its thread; with too few, every thread ends up waiting
+/// while thousands of jobs sit queued. `ZEL_ANALYSIS_THREAD_FACTOR` overrides it.
+fn thread_cap_factor() -> usize {
+    static FACTOR: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *FACTOR.get_or_init(|| {
+        std::env::var("ZEL_ANALYSIS_THREAD_FACTOR")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .filter(|n| *n >= 1)
+            .unwrap_or(32)
+    })
+}
+
 pub(super) struct ParallelAnalysis {
     /// Threads that run analysis at the same time, the calling thread included (0 or 1: none).
     threads: AtomicUsize,
@@ -484,7 +498,7 @@ impl TargetResolver {
         pool.running.fetch_sub(1, SeqCst);
         if pool.queued.load(SeqCst) > 0
             && pool.idle.load(SeqCst) == 0
-            && pool.nthreads.load(SeqCst) < self.par.workers() * 8
+            && pool.nthreads.load(SeqCst) < self.par.workers() * thread_cap_factor()
         {
             self.spawn_worker();
         }
