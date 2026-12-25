@@ -1669,19 +1669,6 @@ pub(crate) fn cached_file_digest_bytes(
             DIGEST_STATS[0].fetch_add(1, Ordering::Relaxed);
             return Ok(hit);
         }
-        if artifact_metadata::walk_diag() {
-            let known = COMPUTED_DIGEST_CACHE
-                .shard(&key)
-                .read()
-                .is_ok_and(|r| r.peek(&key).is_some() || r.previous.contains_key(&key));
-            DIGEST_STATS[if known { 2 } else { 1 }].fetch_add(1, Ordering::Relaxed);
-        }
-    } else if artifact_metadata::walk_diag() {
-        let recent = max_entries > 0
-            && st.node_id != 0
-            && st.last_modified_time_ms != 0
-            && now_ms.saturating_sub(st.last_modified_time_ms) < 2000;
-        DIGEST_STATS[if recent { 3 } else { 4 }].fetch_add(1, Ordering::Relaxed);
     }
     // Concurrent actions that need the same (large) file hash it once: the others wait for the
     // first and then hit the cache, instead of each reading the whole file at the same time.
@@ -1696,10 +1683,34 @@ pub(crate) fn cached_file_digest_bytes(
         .map(|g| g.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
     if cacheable {
         if let Some(hit) = lookup() {
+            DIGEST_STATS[0].fetch_add(1, Ordering::Relaxed);
             drop(_held);
             release_digest_gate(&key, gate);
             return Ok(hit);
         }
+    }
+    if artifact_metadata::walk_diag() {
+        // Hashed after all: why the cache did not have it.
+        let stat = if cacheable {
+            let known = COMPUTED_DIGEST_CACHE
+                .shard(&key)
+                .read()
+                .is_ok_and(|r| r.peek(&key).is_some());
+            if known {
+                2
+            } else {
+                1
+            }
+        } else if max_entries > 0
+            && st.node_id != 0
+            && st.last_modified_time_ms != 0
+            && now_ms.saturating_sub(st.last_modified_time_ms) < 2000
+        {
+            3
+        } else {
+            4
+        };
+        DIGEST_STATS[stat].fetch_add(1, Ordering::Relaxed);
     }
     let computed = (|| -> io::Result<Vec<u8>> {
         let streamed = if digest == DigestFunction::Sha256 {
