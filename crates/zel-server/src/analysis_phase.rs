@@ -1285,6 +1285,8 @@ impl ServerRuntime {
                 TargetResolver::new(loader.clone(), acfg)
             }
         };
+        // `--loading_phase_threads` also sizes the analysis threads, as in Bazel.
+        resolver.set_analysis_threads(self.skyframe.package_load_threads());
         // A new resolver is only referenced by this command until it is stored as `last_resolver`.
         let mut release_on_failure = ReleaseOnFailure {
             resolver: miss_reason.is_some().then(|| resolver.clone()),

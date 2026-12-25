@@ -10769,3 +10769,63 @@ fn toolchain_patterns_prefetch_their_packages_together() {
         vec![vec!["a".to_string(), "b".to_string()]]
     );
 }
+
+/// Targets analyzed ahead by a worker report their warnings and join the analysis order when the
+/// analysis thread first looks them up, in the order a serial analysis produces them.
+#[test]
+fn worker_analysis_reports_in_the_serial_order() {
+    let ws = Ws::new(&[(
+        "BUILD",
+        r#"
+config_setting(name = "cs1", values = {"cpu": "k8"})
+config_setting(name = "cs2", values = {"cpu": "k9"})
+sh_library(name = "d", deps = select({":cs1": [], "//conditions:default": []}))
+sh_library(name = "e", deps = select({":cs2": [], "//conditions:default": []}))
+sh_library(name = "b", deps = [":d"])
+sh_library(name = "c", deps = [":d", ":e"])
+sh_library(name = "a", deps = [":b", ":c"])
+"#,
+    )]);
+    let cfg = BuildConfigurationKey::target("k8", "fastbuild");
+    let label = |n: &str| Label::parse_canonical(&format!("//:{n}")).unwrap();
+    let report = |r: &TargetResolver| {
+        let order: Vec<String> = r
+            .analyzed_targets()
+            .iter()
+            .map(|ct| ct.label.canonical_form())
+            .collect();
+        (order, r.take_warnings())
+    };
+
+    let serial = ws.resolver();
+    serial.analyze(&label("a"), &cfg).unwrap();
+    let (want_order, want_warnings) = report(&serial);
+    assert!(!want_warnings.is_empty(), "the graph must produce warnings");
+
+    // Workers analyze the dependencies in the reverse of the serial order, then the analysis
+    // thread asks for the root.
+    let ahead = ws.resolver();
+    TargetResolver::as_worker(|| {
+        for n in ["e", "c", "d", "b"] {
+            ahead.analyze(&label(n), &cfg).unwrap();
+        }
+    });
+    assert!(
+        ahead.analyzed_targets().is_empty(),
+        "nothing is reported before the analysis thread looks the targets up"
+    );
+    ahead.analyze(&label("a"), &cfg).unwrap();
+    let (order, warnings) = report(&ahead);
+    assert_eq!(order, want_order);
+    assert_eq!(warnings, want_warnings);
+
+    // A worker that meets a cycle gives up without reporting it.
+    let cyc = Ws::new(&[(
+        "BUILD",
+        "sh_library(name = \"x\", deps = [\":y\"])\nsh_library(name = \"y\", deps = [\":x\"])\n",
+    )]);
+    let r = cyc.resolver();
+    TargetResolver::as_worker(|| assert!(r.analyze(&label("x"), &cfg).is_err()));
+    let err = r.analyze(&label("x"), &cfg).unwrap_err();
+    assert!(err.contains("cycle in dependency graph:") && !err.contains("already-reported"));
+}

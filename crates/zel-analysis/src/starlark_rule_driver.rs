@@ -207,6 +207,20 @@ fn attr_to_value_in(
             _ => return Err(format!("internal error: unexpected value for dormant attribute '{}'", attr.name)),
         });
     }
+    {
+        let mut labels: Vec<Label> = Vec::new();
+        match av {
+            AttrValue::Label(Some(l)) => labels.push(l.clone()),
+            AttrValue::LabelList(ls) => labels.extend(ls.iter().cloned()),
+            AttrValue::LabelListDict(d) => labels.extend(d.iter().flat_map(|(_, ls)| ls.iter().cloned())),
+            AttrValue::LabelKeyedStrDict(items) => labels.extend(items.iter().map(|(l, _)| l.clone())),
+            AttrValue::StrKeyedLabelDict(items) => labels.extend(items.iter().map(|(_, l)| l.clone())),
+            _ => {}
+        }
+        if labels.len() > 1 {
+            inputs.resolver.prefetch_configured_targets(&labels, dep_cfg);
+        }
+    }
     // Checks and aspects every direct dependency of this attribute goes through, including
     // the targets a materializer returns.
     let finish = |mut ct: Arc<ConfiguredTarget>| -> Result<Arc<ConfiguredTarget>, String> {

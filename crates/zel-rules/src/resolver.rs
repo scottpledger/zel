@@ -610,6 +610,7 @@ pub struct TargetResolver {
     /// remotely restored analysis replays them.
     edge_warnings: Mutex<HashMap<NodeKey, Vec<String>>>,
     me: Weak<TargetResolver>,
+    par: parallel::ParallelAnalysis,
 }
 
 /// What a file read while scoping configuration (`PROJECT.scl`, `BUILD` probes, observed
@@ -688,6 +689,7 @@ struct ReachCache {
 }
 
 mod invalidation;
+mod parallel;
 pub use invalidation::PackageInvalidation;
 
 type NodeKey = zel_analysis::serialization::NodeKey;
@@ -1110,6 +1112,7 @@ impl TargetResolver {
             warnings: Mutex::new(Vec::new()),
             edge_warnings: Mutex::new(HashMap::new()),
             me: me.clone(),
+            par: parallel::ParallelAnalysis::from_env(),
         })
     }
 
@@ -1756,15 +1759,36 @@ impl TargetResolver {
                 self.bump_reach_epoch();
             }
         }
-        if let Some(c) = zel_util::phase_timing::locked(&self.cache, "lock:cache").get(&k) {
-            return Ok(c.clone());
+        Self::record_lookup(k);
+        let hit = zel_util::phase_timing::locked(&self.cache, "lock:cache")
+            .get(&k)
+            .cloned();
+        if let Some(c) = hit {
+            self.replay_outputs(k);
+            return Ok(c);
         }
         if let Some(restored) = self.try_restore(k) {
             return Ok(restored);
         }
+        if self.parallel_enabled() {
+            if self.wait_for_inflight(&k).is_err() && Self::is_worker() {
+                // Waiting would never end; the analysis thread analyzes this itself.
+                return Err("waiting for a target this thread is analyzing".to_string());
+            }
+            let hit = self.cache.lock().unwrap().get(&k).cloned();
+            if let Some(c) = hit {
+                self.replay_outputs(k);
+                return Ok(c);
+            }
+        }
         {
             let mut st = self.stack.lock().unwrap();
             if let Some(pos) = st.iter().position(|x| *x == k) {
+                if Self::is_worker() {
+                    // A speculative walk that meets a cycle is dropped; the analysis thread
+                    // reports the cycle itself.
+                    return Err("cycle (speculative)".to_string());
+                }
                 let cfgs = self.stack_cfg.lock().unwrap().clone();
                 let cycle_labels: Vec<String> = st[pos..]
                     .iter()
@@ -1881,6 +1905,8 @@ impl TargetResolver {
             self.stack_cfg.lock().unwrap().push(cfg.clone());
         }
         prologue.take();
+        self.mark_inflight(k);
+        Self::begin_frame();
         let r = {
             let _t = zel_util::phase_timing::span("analyze_target");
             self.analyze_uncached(label, cfg)
@@ -1889,7 +1915,15 @@ impl TargetResolver {
         self.edge_warnings.lock().unwrap().remove(&k);
         self.stack.lock().unwrap().pop();
         self.stack_cfg.lock().unwrap().pop();
-        let ct = Arc::new(r?);
+        let outputs = Self::end_frame();
+        let ct = r.map(Arc::new);
+        let ct = match ct {
+            Ok(ct) => ct,
+            Err(e) => {
+                self.finish_inflight(&k);
+                return Err(e);
+            }
+        };
         let actual_k = key(&ct.label, &ct.configuration);
         if actual_k != k {
             // Incoming rule-level transitions (e.g. `process_wrapper` in `rules_rust`) change
@@ -1908,8 +1942,22 @@ impl TargetResolver {
                 self.bump_reach_epoch();
             }
         }
-        zel_util::phase_timing::locked(&self.cache, "lock:cache").insert(k, ct.clone());
-        self.order.lock().unwrap().push(ct.clone());
+        let worker = Self::is_worker();
+        if worker {
+            // Parked before the cache entry exists, so a reader of the entry finds the outputs.
+            self.park_outputs(k, outputs);
+        }
+        let fresh = zel_util::phase_timing::locked(&self.cache, "lock:cache")
+            .insert(k, ct.clone())
+            .is_none();
+        if worker {
+            if !fresh {
+                self.drop_parked(k);
+            }
+        } else if fresh {
+            self.order.lock().unwrap().push(ct.clone());
+        }
+        self.finish_inflight(&k);
         self.bump_reach_epoch();
         Ok(ct)
     }
@@ -2126,6 +2174,7 @@ impl TargetResolver {
         self.aspect_owners.clear_all();
         self.repo_mappings.lock().unwrap().clear();
         self.reported_cycles.lock().unwrap().clear();
+        self.clear_parallel_state();
         self.warnings.lock().unwrap().clear();
         self.defer_cycle_dedup
             .store(false, std::sync::atomic::Ordering::Relaxed);
@@ -2473,6 +2522,7 @@ impl TargetResolver {
             .unwrap()
             .retain(|k, _| kept_keys.contains(k));
         self.reported_cycles.lock().unwrap().clear();
+        self.clear_parallel_state();
         self.warnings.lock().unwrap().clear();
         self.aspects.lock().unwrap().clear();
         self.bump_reach_epoch();
@@ -2494,6 +2544,7 @@ impl TargetResolver {
             return;
         }
         self.reported_cycles.lock().unwrap().clear();
+        self.clear_parallel_state();
         self.warnings.lock().unwrap().clear();
     }
 
@@ -2667,7 +2718,7 @@ impl TargetResolver {
                         let opt = k.trim_start_matches("--");
                         if matches!(opt, "cpu" | "host_cpu" | "crosstool_top") {
                             let loc = r.extra.location.clone().unwrap_or_default();
-                            self.warnings.lock().unwrap().push(format!(
+                            self.report_warning(format!(
                                 "WARNING: {loc}: in config_setting rule {}: select() on {opt} is deprecated. Use platform constraints instead: https://bazel.build/docs/configurable-attributes#platforms.",
                                 label.canonical_form().trim_start_matches("@@")
                             ));
@@ -3260,6 +3311,12 @@ impl TargetResolver {
 }
 
 impl DepResolver for TargetResolver {
+    fn prefetch_configured_targets(&self, labels: &[Label], cfg: &BuildConfigurationKey) {
+        if self.parallel_enabled() {
+            self.queue_dependencies(labels, cfg);
+        }
+    }
+
     fn check_rule_allowlists(&self, rule: &RuleInstance) -> Result<(), String> {
         self.evaluate_rule_allowlists(rule)
     }
