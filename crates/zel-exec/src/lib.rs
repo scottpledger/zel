@@ -1816,6 +1816,15 @@ fn record_dep(path: &PathFragment) {
     });
 }
 
+/// Records where `path` resolves to (all symlinks followed) as a dependency of the digest being
+/// computed; when it cannot be resolved, the digest depends on everything.
+fn record_resolved_dep(fs: &dyn FileSystem, path: &PathFragment) {
+    match resolve_symlink_path(fs, path) {
+        Ok(real) => record_dep(&real),
+        Err(_) => DIGEST_DEPS.with(|d| *d.borrow_mut() = None),
+    }
+}
+
 /// Runs `f` collecting every path it records through [`record_dep`] (nested calls share the
 /// outermost collection).
 fn with_recorded_deps<T>(f: impl FnOnce() -> T) -> (T, Option<Vec<String>>) {
@@ -2353,8 +2362,10 @@ fn walk_hybrid_dir(
                                 record_dep(&execroot.get_relative_str(target_rel));
                             }
                             // A linked directory outside the execroot is walked through its
-                            // target, which this entry cannot name: any action may change it.
-                            None => DIGEST_DEPS.with(|d| *d.borrow_mut() = None),
+                            // target: the digest depends on where the link resolves to, since
+                            // an action writing there does so through a link (the paths an
+                            // action may change include where its outputs resolve to).
+                            None => record_resolved_dep(fs, &p),
                         }
                     }
                     let next_dir_abs;
@@ -2573,8 +2584,9 @@ fn hybrid_tree_digest(
             let (result, deps) = with_recorded_deps(|| {
                 record_dep(&abs_path);
                 if canonicalize_in_execroot_with(fs, execroot, &abs_path, Some(st)).is_none() {
-                    // The directory is reached through a path that leaves the execroot.
-                    DIGEST_DEPS.with(|d| *d.borrow_mut() = None);
+                    // The directory is reached through a path that leaves the execroot: it
+                    // depends on where that resolves to.
+                    record_resolved_dep(fs, &abs_path);
                 }
                 record_dep(canon_abs);
                 walk()
@@ -6645,8 +6657,8 @@ mod tests {
             store.invalidate_outputs(&[root.join("inl/real/y.h").to_str().unwrap().to_string()]);
             assert_ne!(inl(&store), d, "a write at the target is seen");
         }
-        // A linked directory outside the execroot cannot be named as a dependency, so the entry
-        // is dropped by any action, though it is still reused until one runs.
+        // A linked directory outside the execroot: the entry depends on where the link resolves
+        // to, so an action writing elsewhere leaves it alone and one writing there drops it.
         #[cfg(unix)]
         {
             let outside = std::env::temp_dir()
@@ -6669,13 +6681,29 @@ mod tests {
             let before = store.computes();
             assert!(ext(&store).is_some());
             assert!(ext(&store).is_some());
-            assert_eq!(store.computes() - before, 1, "reused until an action runs");
+            assert_eq!(
+                store.computes() - before,
+                1,
+                "reused until something there is written"
+            );
             store.invalidate_outputs(&[execroot
                 .get_relative_str("elsewhere/out.o")
                 .path_string()
                 .to_string()]);
             assert!(ext(&store).is_some());
-            assert_eq!(store.computes() - before, 2, "dropped by any action");
+            assert_eq!(store.computes() - before, 1, "an unrelated write keeps it");
+            let canonical_outside = std::fs::canonicalize(&outside).unwrap();
+            store.invalidate_outputs(&[canonical_outside
+                .join("x.h")
+                .to_str()
+                .unwrap()
+                .to_string()]);
+            assert!(ext(&store).is_some());
+            assert_eq!(
+                store.computes() - before,
+                2,
+                "a write at the target drops it"
+            );
             let _ = std::fs::remove_dir_all(&outside);
         }
         // The same value without a store, and a change followed by an invalidation is seen.
