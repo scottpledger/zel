@@ -114,7 +114,7 @@ pub fn delete_trees_below_not_prefixed(dir: &Path, prefix: &str) -> io::Result<(
         if zel_vfs::is_junction_or_symlink(&p) {
             zel_vfs::remove_junction_or_symlink(&p)?;
         } else if md.is_dir() {
-            std::fs::remove_dir_all(&p)?;
+            zel_sandbox::delete_tree(&p)?;
         } else {
             std::fs::remove_file(&p)?;
         }
@@ -571,6 +571,12 @@ pub fn ensure_output_base_layout(
 ) -> io::Result<()> {
     for d in ["execroot", "external", "server", "action_cache"] {
         std::fs::create_dir_all(output_base.join(d))?;
+    }
+    // `BlazeDirectories`: the execroot base is marked so convenience symlinks left behind by an
+    // earlier output base are still recognized (`ProcessPackageDirectory.isInExecRoot`).
+    let marker = output_base.join("execroot").join("DO_NOT_BUILD_HERE");
+    if !marker.exists() {
+        std::fs::write(&marker, b"")?;
     }
     if let Some(ib) = install_base {
         // The install base exists in real Bazel (the client extracts the embedded binaries and

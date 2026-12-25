@@ -9,6 +9,8 @@
 use super::*;
 
 /// `(canonical label, configuration cache key)`: the identity of a configured-target node.
+use super::NodeKey;
+
 pub type AnalysisKey = (String, String);
 
 /// One configured-target node together with the resolver bookkeeping that must be restored with
@@ -71,31 +73,32 @@ impl TargetResolver {
     /// Cache keys of every node in analysis order (dependencies first).
     pub fn analysis_keys(&self) -> Vec<AnalysisKey> {
         let cache = self.cache.lock().unwrap();
-        let by_ptr: HashMap<*const ConfiguredTarget, &AnalysisKey> =
+        let by_ptr: HashMap<*const ConfiguredTarget, &NodeKey> =
             cache.iter().map(|(k, ct)| (Arc::as_ptr(ct), k)).collect();
         self.order
             .lock()
             .unwrap()
             .iter()
-            .filter_map(|ct| by_ptr.get(&Arc::as_ptr(ct)).map(|k| (*k).clone()))
+            .filter_map(|ct| by_ptr.get(&Arc::as_ptr(ct)).map(|k| k.strings()))
             .collect()
     }
 
     /// Everything needed to serialize the node cached under `key`.
     pub fn export_analysis_node(&self, key: &AnalysisKey) -> Option<AnalysisNodeExport> {
-        let target = self.cache.lock().unwrap().get(key)?.clone();
-        let all_deps = self
+        let node_key = NodeKey::from_strings(&key.0, &key.1)?;
+        let target = self.cache.lock().unwrap().get(&node_key)?.clone();
+        let all_deps: Vec<NodeKey> = self
             .all_deps
             .lock()
             .unwrap()
-            .get(key)
+            .get(&node_key)
             .cloned()
             .unwrap_or_default();
         let edges = self
             .edges
             .lock()
             .unwrap()
-            .get(key)
+            .get(&node_key)
             .map(|e| e.items.clone())
             .unwrap_or_default();
         let link_deps = {
@@ -106,7 +109,14 @@ impl TargetResolver {
             all_deps
                 .iter()
                 .filter(|dep| !cache.contains_key(*dep))
-                .map(|dep| (dep.clone(), deps.get(dep).cloned().unwrap_or_default()))
+                .map(|dep| {
+                    (
+                        dep.strings(),
+                        deps.get(dep)
+                            .map(|d| d.iter().map(|k| k.strings()).collect())
+                            .unwrap_or_default(),
+                    )
+                })
                 .collect::<Vec<_>>()
         };
         let required_packages = self.required_packages(&target);
@@ -123,7 +133,7 @@ impl TargetResolver {
             node: AnalysisNode {
                 key: key.clone(),
                 target,
-                all_deps,
+                all_deps: all_deps.iter().map(|k| k.strings()).collect(),
                 edges,
             },
             link_deps,
@@ -193,16 +203,41 @@ impl TargetResolver {
         packages.into_iter().collect()
     }
 
-    /// Inserts restored nodes as if they had just been analyzed.
+    /// Inserts restored nodes as if they had just been analyzed. All keys are converted first and
+    /// nothing is inserted unless every one converts, so a restore is all or nothing (a key that
+    /// does not round-trip, see [`NodeKey::from_strings`], makes the whole restore a miss).
     pub fn restore_analysis(&self, restored: RestoredAnalysis) {
+        let node_key = |k: &AnalysisKey| -> Option<NodeKey> { NodeKey::from_strings(&k.0, &k.1) };
+        let keys =
+            |ks: &[AnalysisKey]| -> Option<Vec<NodeKey>> { ks.iter().map(node_key).collect() };
+        let Some(link_deps) = restored
+            .link_deps
+            .iter()
+            .map(|(k, children)| Some((node_key(k)?, keys(children)?)))
+            .collect::<Option<Vec<_>>>()
+        else {
+            return;
+        };
+        let Some(nodes) = restored
+            .nodes
+            .into_iter()
+            .map(|n| {
+                let k = node_key(&n.key)?;
+                let deps = keys(&n.all_deps)?;
+                Some((k, deps, n))
+            })
+            .collect::<Option<Vec<_>>>()
+        else {
+            return;
+        };
         {
             let mut deps = self.all_deps.lock().unwrap();
-            for (key, children) in restored.link_deps {
+            for (key, children) in link_deps {
                 deps.entry(key).or_insert(children);
             }
         }
-        for node in restored.nodes {
-            if self.cache.lock().unwrap().contains_key(&node.key) {
+        for (node_key, all_deps, node) in nodes {
+            if self.cache.lock().unwrap().contains_key(&node_key) {
                 continue;
             }
             if !node.target.warnings.is_empty() {
@@ -214,32 +249,32 @@ impl TargetResolver {
             self.all_deps
                 .lock()
                 .unwrap()
-                .entry(node.key.clone())
-                .or_insert(node.all_deps);
+                .entry(node_key)
+                .or_insert(all_deps);
             self.edges
                 .lock()
                 .unwrap()
-                .entry(node.key.clone())
+                .entry(node_key)
                 .or_insert_with(|| EdgeVec::from_vec(node.edges));
             self.cache
                 .lock()
                 .unwrap()
-                .insert(node.key, node.target.clone());
+                .insert(node_key, node.target.clone());
             self.order.lock().unwrap().push(node.target);
         }
     }
 
     /// Consults the installed cache for `key`; on a hit the closure is restored into this
     /// resolver and the node returned.
-    pub(super) fn try_restore(&self, key: &AnalysisKey) -> Option<Arc<ConfiguredTarget>> {
+    pub(super) fn try_restore(&self, key: NodeKey) -> Option<Arc<ConfiguredTarget>> {
         // Aspects add providers and dependencies on top of the restored targets, and the cache
         // never holds aspect-decorated graphs.
         if self.has_aspect_state() {
             return None;
         }
         let cache = self.analysis_cache.lock().unwrap().clone()?;
-        let restored = cache.retrieve(key)?;
+        let restored = cache.retrieve(&key.strings())?;
         self.restore_analysis(restored);
-        self.cache.lock().unwrap().get(key).cloned()
+        self.cache.lock().unwrap().get(&key).cloned()
     }
 }

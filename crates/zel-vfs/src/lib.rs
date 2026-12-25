@@ -1196,6 +1196,22 @@ impl FileSystem for LocalFileSystem {
         if let Some(fast) = self.get_fast_digest(path)? {
             return Ok(fast);
         }
+        if self.digest_hash_function() == DigestHashFunction::Sha256 {
+            // Streamed: a whole-file read made the transient memory of a build proportional to the
+            // sizes of the files being hashed in parallel (toolchain binaries, static libraries).
+            use std::io::Read;
+            let mut file = fs::File::open(Self::to_std_path(path))?;
+            let mut hasher = zel_util::sha256::Hasher::new();
+            let mut buf = vec![0u8; 64 * 1024];
+            loop {
+                let n = file.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                hasher.update(&buf[..n]);
+            }
+            return Ok(hasher.finish().to_vec());
+        }
         let bytes = self.read_file(path)?;
         Ok(self.digest_hash_function().hash_bytes(&bytes))
     }
@@ -3758,5 +3774,24 @@ mod path_error_tests {
             a.get_child(""),
             Err(PathError::InvalidBaseName { .. })
         ));
+    }
+
+    #[test]
+    fn local_get_digest_streams_large_files_and_matches_the_buffered_digest() {
+        let dir =
+            std::env::temp_dir().join(format!("zel-vfs-stream-digest-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        // Larger than the 64 KiB read buffer, and not a multiple of it.
+        let data: Vec<u8> = (0..300_001u32).map(|i| (i % 251) as u8).collect();
+        let file = dir.join("big.bin");
+        fs::write(&file, &data).unwrap();
+        let lfs = LocalFileSystem::new(DigestHashFunction::Sha256);
+        let path = PathFragment::create(file.to_str().unwrap());
+        assert_eq!(
+            lfs.get_digest(&path).unwrap(),
+            DigestHashFunction::Sha256.hash_bytes(&data)
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }

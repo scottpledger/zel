@@ -724,10 +724,12 @@ impl Rt {
                     return Err(circular_error(&chain, &repeated));
                 }
                 st.fetch_waiting.insert(me, canonical.to_string());
+                let _wait_span = zel_util::phase_timing::span("repo_wait_other_fetch");
                 st = self
                     .fetch_done
                     .wait(st)
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
+                drop(_wait_span);
                 st.fetch_waiting.remove(&me);
             }
             st.fetching.insert(canonical.to_string(), me);
@@ -768,6 +770,7 @@ impl Rt {
         canonical: &str,
         dir: &Path,
     ) -> Result<(), FetchRepoError> {
+        let _fetch_span = zel_util::phase_timing::span("repo_fetch");
         let _ = std::fs::create_dir_all(self.external_dir());
         let marker = self.marker_path(canonical);
         let spec: Option<RepoSpec>;
@@ -821,6 +824,7 @@ impl Rt {
         } else if canonical == "bazel_tools" {
             return self.make_bazel_tools(dir).map_err(FetchRepoError::RepoRule);
         } else {
+            let _spec_span = zel_util::phase_timing::span("repo_spec");
             spec = self.repo_spec_for_detailed(canonical)?;
         }
         let scope = NestedExtErrorScope::enter();
@@ -1125,6 +1129,105 @@ impl Rt {
     fn make_bazel_tools(&self, dir: &Path) -> Result<(), String> {
         let marker = self.marker_path("bazel_tools");
         let digest = bazel_tools_digest();
+        // Like Bazel, `external/bazel_tools` is a link to `<install_base>/embedded_tools`:
+        // wrappers such as aspect-cli add packages there (`aspect_<hash>/aspect.bzl`) and
+        // apply them as `@bazel_tools//aspect_<hash>:aspect.bzl%name`.
+        #[cfg(unix)]
+        if let Some(ib) = self
+            .install_base
+            .clone()
+            .or_else(crate::session::install_base)
+        {
+            let shared = ib.join("embedded_tools");
+            // The digest marker lives inside the tree, so a tree renamed into place is complete and
+            // marked in one atomic step.
+            let shared_marker = shared.join(".zel_embedded_tools_digest");
+            let is_fresh = || {
+                shared.join("MODULE.bazel").exists()
+                    && shared.join("BUILD.bazel").exists()
+                    && std::fs::read_to_string(&shared_marker).is_ok_and(|m| m.trim() == digest)
+            };
+            let shared_fresh = !self.opts.force && is_fresh();
+            let linked = std::fs::read_link(dir).is_ok_and(|t| t == shared);
+            if shared_fresh
+                && linked
+                && std::fs::read_to_string(&marker).is_ok_and(|m| m.trim() == digest)
+            {
+                return Ok(());
+            }
+            if !shared_fresh {
+                // The install base is keyed by the server build, so the tree normally appears
+                // once. The tree is never modified in place: it is built beside the install base
+                // entry under a unique name and renamed in, so a reader never sees a half-written
+                // tree and the loser of a race simply discards its copy. A stale or incomplete
+                // tree is moved aside first, not deleted under active readers.
+                static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                let unique = || {
+                    let nanos = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |d| d.as_nanos());
+                    format!(
+                        "{}-{nanos}-{}",
+                        std::process::id(),
+                        SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                    )
+                };
+                let tmp = ib.join(format!("embedded_tools.tmp-{}", unique()));
+                write_bazel_tools_dir(&tmp)?;
+                std::fs::write(
+                    tmp.join(".zel_embedded_tools_digest"),
+                    format!("{digest}\n"),
+                )
+                .map_err(|e| e.to_string())?;
+                if !self.opts.force && is_fresh() {
+                    // Another server published a complete tree while this one was building.
+                    let _ = remove_any(&tmp);
+                } else {
+                    let mut old = None;
+                    let mut lost_race = false;
+                    if shared.exists() {
+                        let aside = ib.join(format!("embedded_tools.old-{}", unique()));
+                        match std::fs::rename(&shared, &aside) {
+                            Ok(()) => old = Some(aside),
+                            // Another server moved it aside first: go on to publish, which
+                            // accepts whatever fresh tree it put there.
+                            Err(_) if !shared.exists() => {}
+                            Err(e) => {
+                                let _ = remove_any(&tmp);
+                                // ... or it has already published a fresh tree.
+                                if !self.opts.force && is_fresh() {
+                                    lost_race = true;
+                                } else {
+                                    return Err(format!(
+                                        "cannot replace {}: {e}",
+                                        shared.display()
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    if lost_race {
+                        // Another server already published a fresh tree.
+                    } else if let Err(e) = std::fs::rename(&tmp, &shared) {
+                        let _ = remove_any(&tmp);
+                        if !is_fresh() {
+                            return Err(format!("cannot publish {}: {e}", shared.display()));
+                        }
+                    }
+                    if let Some(old) = old {
+                        let _ = remove_any(&old);
+                    }
+                }
+            }
+            let _ = remove_any(dir);
+            let _ = std::fs::remove_file(&marker);
+            if let Some(parent) = dir.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+            std::os::unix::fs::symlink(&shared, dir).map_err(|e| e.to_string())?;
+            let _ = std::fs::write(&marker, format!("{digest}\n"));
+            return Ok(());
+        }
         if !self.opts.force && dir.join("MODULE.bazel").exists() && dir.join("BUILD.bazel").exists()
         {
             if let Ok(m) = std::fs::read_to_string(&marker) {
@@ -1135,18 +1238,7 @@ impl Rt {
         }
         let _ = remove_any(dir);
         let _ = std::fs::remove_file(&marker);
-        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-        // Bazel's real embedded `@bazel_tools` (//tools, BUILD.tools -> BUILD).
-        zel_bazel_tools::materialize(dir)?;
-        let existing_root_build = std::fs::read_to_string(dir.join("BUILD")).unwrap_or_default();
-        let mut root_build =
-            String::from("package(default_visibility = [\"//visibility:public\"])\n");
-        if !existing_root_build.is_empty() {
-            root_build.push('\n');
-            root_build.push_str(&existing_root_build);
-        }
-        std::fs::write(dir.join("BUILD.bazel"), root_build).map_err(|e| e.to_string())?;
-        let _ = std::fs::remove_file(dir.join("BUILD"));
+        write_bazel_tools_dir(dir)?;
         let _ = std::fs::write(&marker, format!("{digest}\n"));
         Ok(())
     }
@@ -1514,6 +1606,7 @@ impl Rt {
                 }
             };
             let _evaluating = EvaluatingExt::enter(id);
+            let _ext_span = zel_util::phase_timing::span("module_extension_eval");
             let r = if id.is_innate() {
                 self.eval_innate_with_lockfile(id, &usages)
             } else {
@@ -2864,6 +2957,21 @@ fn is_safe_for_repo_contents_cache(repo_dir: &Path, workspace: &Path) -> bool {
     };
     let canon_ws = crate::canonical_no_unc(workspace).unwrap_or_else(|_| workspace.to_path_buf());
     walk(&canon_root, &canon_root, &canon_ws)
+}
+
+/// Writes Bazel's real embedded `@bazel_tools` (//tools, BUILD.tools -> BUILD) into `dir`.
+fn write_bazel_tools_dir(dir: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    zel_bazel_tools::materialize(dir)?;
+    let existing_root_build = std::fs::read_to_string(dir.join("BUILD")).unwrap_or_default();
+    let mut root_build = String::from("package(default_visibility = [\"//visibility:public\"])\n");
+    if !existing_root_build.is_empty() {
+        root_build.push('\n');
+        root_build.push_str(&existing_root_build);
+    }
+    std::fs::write(dir.join("BUILD.bazel"), root_build).map_err(|e| e.to_string())?;
+    let _ = std::fs::remove_file(dir.join("BUILD"));
+    Ok(())
 }
 
 pub fn remove_any(p: &Path) -> std::io::Result<()> {
@@ -5020,6 +5128,63 @@ my_ext = _make_ext()
             lrt2.fetch_repo("+local_repository+lr").is_err(),
             "local_repository must refetch and fail when source disappears"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bazel_tools_links_to_the_install_base_embedded_tools() {
+        let base = tmpdir("bazel_tools_link");
+        let ws = base.join("ws");
+        write(&ws, "MODULE.bazel", "module(name='root')\n");
+        let o = hermetic_opts(&ws, &base);
+        let res = Arc::new(resolve(&o).unwrap_or_else(|e| panic!("{e}")));
+        let opts = ExternalOptions {
+            output_base: base.join("ob"),
+            workspace_root: ws,
+            client_env: std::env::vars().collect(),
+            ..Default::default()
+        };
+        let ib = base.join("install");
+        let _guard = crate::session::scoped_install_base(Some(&ib));
+        let rt = Rt::new(opts, res);
+        let bt = rt.fetch_repo("bazel_tools").unwrap();
+        // Packages a wrapper adds to `<install_base>/embedded_tools` (aspect-cli's
+        // `aspect_<hash>/aspect.bzl`) are visible through `@bazel_tools`.
+        write(&ib.join("embedded_tools/aspect_x"), "aspect.bzl", "x = 1\n");
+        assert!(bt.join("aspect_x/aspect.bzl").exists());
+        assert!(bt.join("tools/build_defs/repo/http.bzl").exists());
+        assert!(base
+            .join("ob/external/bazel_tools")
+            .symlink_metadata()
+            .unwrap()
+            .file_type()
+            .is_symlink());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bazel_tools_link_uses_the_install_base_of_the_runtime_on_other_threads() {
+        let base = tmpdir("bazel_tools_link_thread");
+        let ws = base.join("ws");
+        write(&ws, "MODULE.bazel", "module(name='root')\n");
+        let o = hermetic_opts(&ws, &base);
+        let res = Arc::new(resolve(&o).unwrap_or_else(|e| panic!("{e}")));
+        let opts = ExternalOptions {
+            output_base: base.join("ob"),
+            workspace_root: ws,
+            client_env: std::env::vars().collect(),
+            ..Default::default()
+        };
+        let ib = base.join("install");
+        let _guard = crate::session::scoped_install_base(Some(&ib));
+        let rt = Rt::new(opts, res);
+        // A repository fetch runs on a worker thread, which sees only the process-wide install
+        // base (here: nothing a runtime of this test could have set).
+        std::thread::spawn(move || rt.fetch_repo("bazel_tools").unwrap())
+            .join()
+            .unwrap();
+        let target = std::fs::read_link(base.join("ob/external/bazel_tools")).unwrap();
+        assert_eq!(target, ib.join("embedded_tools"));
     }
 
     #[test]

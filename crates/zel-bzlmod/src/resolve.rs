@@ -723,6 +723,74 @@ impl Ctx<'_> {
         }
     }
 
+    /// Reads the `metadata.json` of every selected module that needs it concurrently.
+    fn prefetch_yanked(&mut self, modules: &[&InterimModule]) -> HashMap<ModuleKey, YankedFetch> {
+        let mut jobs: Vec<(&InterimModule, usize)> = Vec::new();
+        for m in modules {
+            if !yanked_needs_fetch(self.opts, m) {
+                continue;
+            }
+            let url = m
+                .registry_url
+                .as_deref()
+                .expect("checked by yanked_needs_fetch");
+            if self.registry_for(url).is_ok() {
+                jobs.push((m, self.local_registries[url]));
+            }
+        }
+        let registries = &self.registries;
+        let Some(results) = run_ordered(
+            self.opts.download_tuning.http_max_parallel_downloads,
+            jobs.len(),
+            |i| {
+                let (m, r) = jobs[i];
+                let mut hashes = FileHashes::new();
+                let y = registries[r].yanked_versions(&m.name, &mut hashes);
+                (y, crate::registry::take_registry_warnings())
+            },
+        ) else {
+            return HashMap::new();
+        };
+        jobs.iter()
+            .zip(results)
+            .map(|((m, _), r)| (m.key.clone(), r))
+            .collect()
+    }
+
+    /// Reads the `source.json` of every selected registry module concurrently.
+    fn prefetch_repo_specs(
+        &mut self,
+        modules: &[&InterimModule],
+        module_hashes: &FileHashes,
+    ) -> HashMap<ModuleKey, RepoSpecFetch> {
+        let mut jobs: Vec<(&ModuleKey, usize)> = Vec::new();
+        for m in modules {
+            let Some(url) = m.registry_url.as_deref() else {
+                continue;
+            };
+            if self.registry_for(url).is_ok() {
+                jobs.push((&m.key, self.local_registries[url]));
+            }
+        }
+        let registries = &self.registries;
+        let Some(results) = run_ordered(
+            self.opts.download_tuning.http_max_parallel_downloads,
+            jobs.len(),
+            |i| {
+                let (k, r) = jobs[i];
+                let mut h = FileHashes::new();
+                let spec = registries[r].get_repo_spec(k, module_hashes, &mut h);
+                (spec, h, crate::registry::take_registry_warnings())
+            },
+        ) else {
+            return HashMap::new();
+        };
+        jobs.iter()
+            .zip(results)
+            .map(|((k, _), r)| ((*k).clone(), r))
+            .collect()
+    }
+
     /// Looks up the module files of a whole discovery horizon concurrently, as Bazel does by
     /// requesting every `ModuleFileValue` of the horizon in one `getValuesAndExceptions` call.
     ///
@@ -786,6 +854,90 @@ impl Ctx<'_> {
             .zip(results)
             .filter_map(|((key, _), r)| r.map(|r| ((*key).clone(), r)))
             .collect()
+    }
+}
+
+/// Runs `work(i)` for `i in 0..n` on up to `--http_max_parallel_downloads` threads and returns the
+/// results in index order, so the caller consumes them exactly as a sequential loop would.
+/// Bazel gets the same overlap by requesting every `RepoSpecKey` / `YankedVersionsValue.Key` of the
+/// resolved graph in one `getValuesAndExceptions` call.
+fn run_ordered<T: Send>(
+    max_parallel: usize,
+    n: usize,
+    work: impl Fn(usize) -> T + Sync,
+) -> Option<Vec<T>> {
+    let workers = max_parallel.max(1).min(n);
+    if workers < 2 {
+        return None;
+    }
+    let auth = crate::registry::current_auth_context();
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let results: std::sync::Mutex<Vec<Option<T>>> =
+        std::sync::Mutex::new((0..n).map(|_| None).collect());
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                let _auth = crate::registry::install_auth_context(auth.clone());
+                loop {
+                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if i >= n {
+                        break;
+                    }
+                    let r = work(i);
+                    results.lock().unwrap()[i] = Some(r);
+                }
+            });
+        }
+    });
+    Some(
+        results
+            .into_inner()
+            .unwrap()
+            .into_iter()
+            .map(|r| r.expect("every index is claimed by one worker"))
+            .collect(),
+    )
+}
+
+type YankedFetch = (
+    Result<Option<BTreeMap<Version, String>>, String>,
+    Vec<String>,
+);
+type RepoSpecFetch = (Result<RepoSpec, String>, FileHashes, Vec<String>);
+
+/// Whether the yanked-version state of `m` is read from its registry's `metadata.json` (rather
+/// than taken from the lockfile or skipped).
+fn yanked_needs_fetch(opts: &ResolveOptions, m: &InterimModule) -> bool {
+    let Some(url) = &m.registry_url else {
+        return false;
+    };
+    let is_file_reg = url.starts_with("file://");
+    if is_file_reg {
+        return true;
+    }
+    match opts.known_hashes_mode {
+        KnownHashesMode::Enforce => false,
+        KnownHashesMode::UseAndUpdate if opts.locked_yanked.is_some() => {
+            if opts
+                .locked_yanked
+                .as_ref()
+                .is_some_and(|ly| ly.contains_key(&m.key))
+            {
+                return false;
+            }
+            let source_url = format!(
+                "{}/modules/{}/{}/source.json",
+                url.trim_end_matches('/'),
+                m.name,
+                m.version
+            );
+            !opts
+                .known_hashes
+                .as_ref()
+                .and_then(|kh| kh.get(&source_url))
+                .is_some_and(std::option::Option::is_some)
+        }
+        _ => true,
     }
 }
 
@@ -1063,6 +1215,7 @@ struct Discovered {
 }
 
 fn discover(ctx: &mut Ctx, root: &InterimModule) -> Result<Discovered, ResolveError> {
+    let _span = zel_util::phase_timing::span("bzlmod_discover");
     let mut prev_names: HashSet<String> = HashSet::new();
     prev_names.insert(root.name.clone());
     loop {
@@ -1667,65 +1820,26 @@ pub fn resolve(opts: &ResolveOptions) -> Result<Resolution, ResolveError> {
     // yanked versions (`YankedVersionsFunction`: I/O and parse failures fail open with a warning,
     // and lockfile modes `Error` / `Update` reuse locked yanked state without re-fetching metadata.json).
     let mut selected_yanked = BTreeMap::new();
+    let selected_modules: Vec<&InterimModule> = sel.resolved.values().collect();
+    let mut prefetched_yanked = ctx.prefetch_yanked(&selected_modules);
     for m in sel.resolved.values() {
         let Some(url) = &m.registry_url else { continue };
-        let is_file_reg = url.starts_with("file://");
-        let yanked_reason: Option<String> = if !is_file_reg
-            && opts.known_hashes_mode == KnownHashesMode::Enforce
-        {
+        let yanked_reason: Option<String> = if !yanked_needs_fetch(opts, m) {
             opts.locked_yanked
                 .as_ref()
                 .and_then(|ly| ly.get(&m.key).cloned())
-        } else if !is_file_reg
-            && opts.known_hashes_mode == KnownHashesMode::UseAndUpdate
-            && opts.locked_yanked.is_some()
-        {
-            if let Some(reason) = opts
-                .locked_yanked
-                .as_ref()
-                .and_then(|ly| ly.get(&m.key).cloned())
-            {
-                Some(reason)
-            } else {
-                let source_url = format!(
-                    "{}/modules/{}/{}/source.json",
-                    url.trim_end_matches('/'),
-                    m.name,
-                    m.version
-                );
-                let is_source_locked = opts
-                    .known_hashes
-                    .as_ref()
-                    .and_then(|kh| kh.get(&source_url))
-                    .is_some_and(std::option::Option::is_some);
-                if is_source_locked {
-                    None
-                } else {
-                    let mut hashes = FileHashes::new();
-                    let y = match ctx
-                        .registry_for(url)
-                        .and_then(|reg| reg.yanked_versions(&m.name, &mut hashes))
-                    {
-                        Ok(y) => y,
-                        Err(e) => {
-                            ctx.warnings.push(format!(
-                                "WARNING: Could not read metadata file for module {} from registry {url}: {e}",
-                                m.name
-                            ));
-                            None
-                        }
-                    };
-                    ctx.warnings
-                        .extend(crate::registry::take_registry_warnings());
-                    y.and_then(|y| y.get(&m.version).cloned())
-                }
-            }
         } else {
-            let mut hashes = FileHashes::new();
-            let y = match ctx
-                .registry_for(url)
-                .and_then(|reg| reg.yanked_versions(&m.name, &mut hashes))
-            {
+            let (y, registry_warnings) = match prefetched_yanked.remove(&m.key) {
+                Some(r) => r,
+                None => {
+                    let mut hashes = FileHashes::new();
+                    let y = ctx
+                        .registry_for(url)
+                        .and_then(|reg| reg.yanked_versions(&m.name, &mut hashes));
+                    (y, crate::registry::take_registry_warnings())
+                }
+            };
+            let y = match y {
                 Ok(y) => y,
                 Err(e) => {
                     ctx.warnings.push(format!(
@@ -1735,8 +1849,7 @@ pub fn resolve(opts: &ResolveOptions) -> Result<Resolution, ResolveError> {
                     None
                 }
             };
-            ctx.warnings
-                .extend(crate::registry::take_registry_warnings());
+            ctx.warnings.extend(registry_warnings);
             y.and_then(|y| y.get(&m.version).cloned())
         };
         if let Some(info) = yanked_reason {
@@ -1760,24 +1873,43 @@ pub fn resolve(opts: &ResolveOptions) -> Result<Resolution, ResolveError> {
     // Repo specs for registry modules.
     let mut dep_graph: OrderedMap<ModuleKey, Module> = OrderedMap::new();
     let module_hashes = ctx.hashes.clone();
+    let mut prefetched_specs = ctx.prefetch_repo_specs(&selected_modules, &module_hashes);
     for (k, m) in sel.resolved.iter() {
         let mut spec = None;
         if let Some(url) = &m.registry_url {
-            let mut h = FileHashes::new();
-            let s = {
-                let reg = ctx.registry_for(url).map_err(|e| ResolveError {
-                    message: e,
-                    warnings: vec![],
-                })?;
-                reg.get_repo_spec(k, &module_hashes, &mut h).map_err(|e| {
-                    fail(
-                        &ctx,
-                        ResolveError {
-                            message: e,
-                            warnings: vec![],
-                        },
+            let (s, h) = match prefetched_specs.remove(k) {
+                Some((spec_result, h, registry_warnings)) => {
+                    crate::registry::push_registry_warnings(registry_warnings);
+                    (
+                        spec_result.map_err(|e| {
+                            fail(
+                                &ctx,
+                                ResolveError {
+                                    message: e,
+                                    warnings: vec![],
+                                },
+                            )
+                        })?,
+                        h,
                     )
-                })?
+                }
+                None => {
+                    let mut h = FileHashes::new();
+                    let reg = ctx.registry_for(url).map_err(|e| ResolveError {
+                        message: e,
+                        warnings: vec![],
+                    })?;
+                    let s = reg.get_repo_spec(k, &module_hashes, &mut h).map_err(|e| {
+                        fail(
+                            &ctx,
+                            ResolveError {
+                                message: e,
+                                warnings: vec![],
+                            },
+                        )
+                    })?;
+                    (s, h)
+                }
             };
             for (a, b) in h {
                 ctx.hashes.insert(a, b);
@@ -2357,6 +2489,18 @@ impl Resolution {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn run_ordered_returns_results_in_index_order_and_declines_to_overlap_one_job() {
+        let out = run_ordered(4, 50, |i| {
+            std::thread::sleep(std::time::Duration::from_millis((50 - i as u64) % 7));
+            i * 2
+        })
+        .unwrap();
+        assert_eq!(out, (0..50).map(|i| i * 2).collect::<Vec<_>>());
+        assert!(run_ordered(8, 1, |i| i).is_none());
+        assert!(run_ordered(1, 10, |i| i).is_none());
+    }
+
     use super::*;
 
     #[cfg(unix)]

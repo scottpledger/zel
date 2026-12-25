@@ -2319,6 +2319,7 @@ fn extract_ar(
 
 /// Extract `archive` into `dest` following Bazel's decompressor semantics.
 pub fn extract(archive: &Path, dest: &Path, opts: &ExtractOptions) -> Result<(), String> {
+    let _span = zel_util::phase_timing::span("repo_extract");
     if opts.strip_prefix.as_ref().is_some_and(|p| !p.is_empty()) && opts.strip_components != 0 {
         return Err("Only one of 'strip_prefix' or 'strip_components' can be set".to_string());
     }

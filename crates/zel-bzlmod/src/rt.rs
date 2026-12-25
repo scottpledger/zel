@@ -363,6 +363,10 @@ pub struct Rt {
     pub(crate) log: Mutex<Vec<String>>,
     /// `report_progress` status events (UI-only; not part of the command log).
     pub(crate) progress: Mutex<Vec<String>>,
+    /// The install base of the command that created this runtime. Repository fetches run on
+    /// worker threads that do not inherit the command's thread-scoped install base, and the
+    /// process-wide fallback belongs to whichever server started last.
+    pub(crate) install_base: Option<PathBuf>,
 }
 
 #[derive(Clone)]
@@ -706,6 +710,7 @@ impl Rt {
             fetch_done: std::sync::Condvar::new(),
             log: Mutex::new(initial_log),
             progress: Mutex::new(vec![]),
+            install_base: crate::session::install_base(),
         })
     }
 
@@ -1496,6 +1501,17 @@ impl Rt {
             Arc::new(crate::resolver::BzlmodRepoResolver::new(self.clone())),
         );
         cfg.sibling_repository_layout = self.opts.experimental_sibling_repository_layout;
+        // Recursive patterns must recognize convenience symlinks like the server's loader does.
+        if !self.opts.output_base.as_os_str().is_empty() {
+            cfg.lookup.execroot = Some(zel_vfs::PathFragment::create(
+                &self
+                    .opts
+                    .output_base
+                    .join("execroot")
+                    .join("_main")
+                    .to_string_lossy(),
+            ));
+        }
         cfg.incompatible_enable_deprecated_label_apis =
             self.opts.incompatible_enable_deprecated_label_apis;
         cfg.incompatible_stop_exporting_language_modules =

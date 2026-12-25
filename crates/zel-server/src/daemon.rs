@@ -1196,7 +1196,7 @@ pub fn serve_grpc(
         // `clean --expunge` already deleted everything but the pid file; report (the client has
         // long since received the response) what still cannot be removed.
         let ob = d.rt.dirs.output_base.path_string();
-        if let Err(e) = std::fs::remove_dir_all(ob) {
+        if let Err(e) = zel_sandbox::delete_tree(std::path::Path::new(ob)) {
             if e.kind() != io::ErrorKind::NotFound {
                 eprintln!("E Cannot delete output base {ob}: {e}");
             }

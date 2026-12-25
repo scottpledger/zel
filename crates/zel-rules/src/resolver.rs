@@ -92,6 +92,10 @@ pub trait PatternExpander: Send + Sync + std::fmt::Debug {
     /// Targets of rule class `rule_class` matched by `patterns`, in order.
     fn expand(&self, patterns: &[String], rule_class: &str) -> Result<Vec<Label>, String>;
 
+    /// Hint that `patterns` are about to be expanded one by one: lets an implementation load the
+    /// packages they name together instead of one after the other.
+    fn prefetch_toolchain_patterns(&self, _patterns: &[String]) {}
+
     /// Expands a single `toolchain` pattern, also returning each matched `toolchain()` rule's
     /// statically-known `toolchain_type` label attribute when available.
     fn expand_toolchain_pattern(&self, pattern: &str) -> Result<Vec<RegisteredToolchain>, String> {
@@ -139,6 +143,23 @@ impl AnalysisConfig {
             "_main"
         } else {
             &self.workspace_name
+        }
+    }
+
+    /// Loads the packages of all registered toolchain patterns together, ahead of expanding them
+    /// one at a time (memoized expansions are skipped).
+    pub fn prefetch_toolchain_patterns(&self) {
+        let Some(e) = &self.expander else { return };
+        let pending: Vec<String> = {
+            let cache = self.expansion_cache.lock().unwrap();
+            self.toolchain_patterns
+                .iter()
+                .filter(|p| !cache.toolchain_patterns.contains_key(p.as_str()))
+                .cloned()
+                .collect()
+        };
+        if pending.len() > 1 {
+            e.prefetch_toolchain_patterns(&pending);
         }
     }
 
@@ -535,14 +556,13 @@ pub struct TargetResolver {
     project_inputs: Mutex<HashMap<zel_vfs::PathFragment, ProjectInput>>,
     project_directories: Mutex<HashMap<Label, Option<Vec<String>>>>,
     package_pieces: Mutex<HashMap<(PackageIdentifier, String), Arc<Package>>>,
-    cache: Mutex<HashMap<(String, String), Arc<ConfiguredTarget>>>,
-    stack: PerThread<(String, String)>,
+    cache: Mutex<HashMap<NodeKey, Arc<ConfiguredTarget>>>,
+    stack: PerThread<NodeKey>,
     /// The configurations of `stack` (for the full checksums printed in cycle reports).
     stack_cfg: PerThread<BuildConfigurationKey>,
     /// Memo of Starlark transition results (`StarlarkTransitionCache`).
     transition_cache: zel_analysis::transition::TransitionCache,
-    pkg_sets:
-        Mutex<HashMap<(String, String), zel_analysis::nested_set::NSet<zel_analysis::PkgMeta>>>,
+    pkg_sets: Mutex<HashMap<NodeKey, zel_analysis::nested_set::NSet<zel_analysis::PkgMeta>>>,
     /// Interned repository mappings, shared by every `PkgMeta` with equal content (see `pkg_meta`).
     #[allow(clippy::type_complexity)]
     repo_mappings:
@@ -550,7 +570,7 @@ pub struct TargetResolver {
     /// `CyclesReporter`: cycles (as sorted `label (config)` sets) already printed in full.
     reported_cycles: Mutex<std::collections::HashSet<Vec<String>>>,
     /// Exclusive analysis time per analyzed key (`ZEL_ANALYSIS_TRACE`).
-    trace: Mutex<Vec<((String, String), u128)>>,
+    trace: Mutex<Vec<(NodeKey, u128)>>,
     /// Post-analysis queries print cycles in key-hash order themselves: report every cycle in full.
     defer_cycle_dedup: std::sync::atomic::AtomicBool,
     /// Analysis completion order (dependencies before dependents).
@@ -563,7 +583,7 @@ pub struct TargetResolver {
     /// Memoized aspect applications (see `DepResolver::aspect_cache_get`).
     aspects: Mutex<HashMap<String, Arc<ConfiguredTarget>>>,
     exec_aspects: Mutex<(Vec<zel_starlark::Value>, BTreeMap<String, String>)>,
-    active_exec_aspects: PerThread<(String, String)>,
+    active_exec_aspects: PerThread<NodeKey>,
     /// Set once top-level CLI `--aspects` have been applied via `analyze_with_aspects`.
     /// Resolvers with CLI aspects must not be reused by subsequent commands without those aspects.
     has_cli_aspects: std::sync::atomic::AtomicBool,
@@ -571,30 +591,29 @@ pub struct TargetResolver {
     /// dependencies pulled in by aspects are recorded in `all_deps` under the aspected target
     /// without mutating `stack` or `edges`.
     #[allow(clippy::type_complexity)]
-    aspect_owners: PerThread<((String, String), usize)>,
+    aspect_owners: PerThread<(NodeKey, usize)>,
     /// Direct dependency edges of configured targets as seen by `check_dependency` (consumer
     /// key -> deps in attribute order); used by `cquery`.
     #[allow(clippy::type_complexity)]
-    edges: Mutex<HashMap<(String, String), EdgeVec<(Label, BuildConfigurationKey)>>>,
+    edges: Mutex<HashMap<NodeKey, EdgeVec<(Label, BuildConfigurationKey)>>>,
     /// Direct dependency edges with their attribute names for environment refinement.
     #[allow(clippy::type_complexity)]
-    constraint_edges:
-        Mutex<HashMap<(String, String), EdgeVec<(String, Label, BuildConfigurationKey)>>>,
+    constraint_edges: Mutex<HashMap<NodeKey, EdgeVec<(String, Label, BuildConfigurationKey)>>>,
     /// Attribute prerequisites of each analyzed target, excluding pseudo attributes
     /// (`$toolchains`, `[toolchain dependency: ...]`, ...) and edges added by aspects. Used for
     /// `--analysis_testing_deps_limit`.
     #[allow(clippy::type_complexity)]
-    prerequisite_edges: Mutex<HashMap<(String, String), EdgeVec<(Label, BuildConfigurationKey)>>>,
+    prerequisite_edges: Mutex<HashMap<NodeKey, EdgeVec<(Label, BuildConfigurationKey)>>>,
     /// All analysis dependency edges recorded across `analyze()` calls (including toolchains,
     /// output files, aliases, transitions, and aspect targets) for root-scoped graph queries.
     #[allow(clippy::type_complexity)]
-    all_deps: Mutex<HashMap<(String, String), Vec<(String, String)>>>,
+    all_deps: Mutex<HashMap<NodeKey, Vec<NodeKey>>>,
     /// Analysis-time rule warnings (`ruleContext.ruleWarning`), in the order they were reported.
     warnings: Mutex<Vec<String>>,
     /// Deprecated-prerequisite warnings reported while a consumer's edges were validated, keyed by
     /// the consumer's label; folded into that configured target's `warnings` so cached and
     /// remotely restored analysis replays them.
-    edge_warnings: Mutex<HashMap<(String, String), Vec<String>>>,
+    edge_warnings: Mutex<HashMap<NodeKey, Vec<String>>>,
     me: Weak<TargetResolver>,
     spec: SpeculativeAnalysis,
 }
@@ -615,8 +634,8 @@ struct SpeculativeAnalysis {
     /// below that a worker walks whole subtrees itself, which keeps the unit of work coarse.
     max_depth: usize,
     jobs: Mutex<Option<std::sync::mpsc::Sender<AnalysisJob>>>,
-    seen: Mutex<HashSet<(String, String)>>,
-    inflight: Mutex<HashSet<(String, String)>>,
+    seen: Mutex<HashSet<NodeKey>>,
+    inflight: Mutex<HashSet<NodeKey>>,
     done: std::sync::Condvar,
     /// Threads blocked in `wait_for_inflight`; completions only wake when there are some.
     waiters: std::sync::atomic::AtomicUsize,
@@ -715,15 +734,17 @@ struct ReachCache {
     /// `(order, all_deps, aspects)` lengths: a cheap second guard for code that changes the graph
     /// without bumping `epoch`.
     shape: (usize, usize, usize),
-    roots: Vec<(String, String)>,
+    roots: Vec<NodeKey>,
     result: Vec<Arc<ConfiguredTarget>>,
 }
 
 mod invalidation;
 pub use invalidation::PackageInvalidation;
 
-fn key(label: &Label, cfg: &BuildConfigurationKey) -> (String, String) {
-    zel_analysis::serialization::analysis_node_key(label, cfg)
+type NodeKey = zel_analysis::serialization::NodeKey;
+
+fn key(label: &Label, cfg: &BuildConfigurationKey) -> NodeKey {
+    NodeKey::new(label, cfg)
 }
 
 /// [`PatternExpander`] backed by a [`PackageLoader`] (`PatternResolver` semantics: `:all`,
@@ -975,6 +996,42 @@ impl LoaderExpander {
 }
 
 impl PatternExpander for LoaderExpander {
+    fn prefetch_toolchain_patterns(&self, patterns: &[String]) {
+        // Parsed exactly as the expansion parses them (main repository mapping applied), so a
+        // mapped `@apparent//pkg` prefetches the repository the expansion will load. Only patterns
+        // naming one package are batched; `/...` and exclusion patterns are left to the normal
+        // expansion.
+        let mapping = self
+            .loader
+            .config()
+            .lookup
+            .resolver
+            .mapping(&zel_cmdline::RepositoryName::main());
+        let mut ids: Vec<PackageIdentifier> = Vec::new();
+        for p in patterns {
+            let Ok(parsed) = zel_cmdline::SignedTargetPattern::parse_with(
+                p,
+                &zel_vfs::PathFragment::empty(),
+                &zel_cmdline::RepositoryName::main(),
+                &mapping,
+            ) else {
+                continue;
+            };
+            if parsed.sign != zel_cmdline::PatternSign::Positive {
+                continue;
+            }
+            let id = match parsed.pattern {
+                zel_cmdline::TargetPattern::SingleTarget(l) => l.package_identifier().clone(),
+                zel_cmdline::TargetPattern::TargetsInPackage { package, .. } => package,
+                _ => continue,
+            };
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+        self.loader.prefetch_packages(&ids);
+    }
+
     fn expand(&self, patterns: &[String], rule_class: &str) -> Result<Vec<Label>, String> {
         if rule_class == "toolchain" && patterns.iter().any(|p| p.starts_with('-')) {
             let mut labels = Vec::new();
@@ -1149,7 +1206,7 @@ impl TargetResolver {
 
     /// Waits (bounded) while another thread is analyzing `k`, so the same target is not
     /// analyzed twice at once. A timeout just falls back to analyzing it here.
-    fn wait_for_inflight(&self, k: &(String, String)) {
+    fn wait_for_inflight(&self, k: &NodeKey) {
         let mut inflight = self.spec.inflight.lock().unwrap();
         if !inflight.contains(k) {
             return;
@@ -1793,22 +1850,22 @@ impl TargetResolver {
             let st = self.stack.lock().unwrap();
             let ao = self.aspect_owners.lock().unwrap();
             match ao.last() {
-                Some((aspect_owner, depth)) if st.len() == *depth => Some(aspect_owner.clone()),
-                _ => st.last().cloned(),
+                Some((aspect_owner, depth)) if st.len() == *depth => Some(*aspect_owner),
+                _ => st.last().copied(),
             }
         };
         if let Some(owner) = owner {
             let mut deps = zel_util::phase_timing::locked(&self.all_deps, "lock:all_deps");
             let entry = deps.entry(owner).or_default();
             if !entry.contains(&k) {
-                entry.push(k.clone());
+                entry.push(k);
                 self.bump_reach_epoch();
             }
         }
         if let Some(c) = zel_util::phase_timing::locked(&self.cache, "lock:cache").get(&k) {
             return Ok(c.clone());
         }
-        if let Some(restored) = self.try_restore(&k) {
+        if let Some(restored) = self.try_restore(k) {
             return Ok(restored);
         }
         if self.spec.threads > 0 {
@@ -1826,7 +1883,10 @@ impl TargetResolver {
                     return Err("cycle (speculative)".to_string());
                 }
                 let cfgs = self.stack_cfg.lock().unwrap().clone();
-                let cycle_labels: Vec<String> = st[pos..].iter().map(|x| x.0.clone()).collect();
+                let cycle_labels: Vec<String> = st[pos..]
+                    .iter()
+                    .map(|x| x.label().canonical_form())
+                    .collect();
                 let is_pkg_group = |lbl: &str| {
                     Label::parse_canonical(lbl)
                         .ok()
@@ -1838,7 +1898,7 @@ impl TargetResolver {
                         .unwrap_or(false)
                 };
                 let hash = |i: usize| {
-                    if is_pkg_group(&st[i].0) {
+                    if is_pkg_group(&st[i].label().canonical_form()) {
                         "null".to_string()
                     } else {
                         cfgs.get(i)
@@ -1853,18 +1913,22 @@ impl TargetResolver {
                     let pre = root_cfg.untrimmed_build_options().checksum();
                     let trimmed = root_cfg.checksum();
                     if pre != trimmed {
-                        path.push(format!("    {} ({pre})", st[0].0));
+                        path.push(format!("    {} ({pre})", st[0].label().canonical_form()));
                     }
                 }
                 for i in 0..pos {
-                    path.push(format!("    {} ({})", st[i].0, hash(i)));
+                    path.push(format!(
+                        "    {} ({})",
+                        st[i].label().canonical_form(),
+                        hash(i)
+                    ));
                 }
                 let cyc: Vec<String> = (pos..st.len())
-                    .map(|i| format!("{} ({})", st[i].0, hash(i)))
+                    .map(|i| format!("{} ({})", st[i].label().canonical_form(), hash(i)))
                     .collect();
                 let first = cyc.first().cloned().unwrap_or_default();
                 let first_label = cycle_labels.first().cloned().unwrap_or_default();
-                let top_label = st[0].0.clone();
+                let top_label = st[0].label().canonical_form();
                 drop(st);
                 let mut identity = cyc.clone();
                 identity.sort();
@@ -1930,7 +1994,7 @@ impl TargetResolver {
                 }
                 return Err(lines.join("\n"));
             }
-            st.push(k.clone());
+            st.push(k);
             self.stack_cfg.lock().unwrap().push(cfg.clone());
         }
         prologue.take();
@@ -1977,19 +2041,19 @@ impl TargetResolver {
             // directions so `reachable_keys` reaches `actual_k` when this target is a dependency
             // (reached via `k`) and reaches its child deps (recorded under `k`) when it is a root.
             let mut deps = zel_util::phase_timing::locked(&self.all_deps, "lock:all_deps");
-            let fwd = deps.entry(k.clone()).or_default();
+            let fwd = deps.entry(k).or_default();
             if !fwd.contains(&actual_k) {
-                fwd.push(actual_k.clone());
+                fwd.push(actual_k);
                 self.bump_reach_epoch();
             }
             let rev = deps.entry(actual_k).or_default();
             if !rev.contains(&k) {
-                rev.push(k.clone());
+                rev.push(k);
                 self.bump_reach_epoch();
             }
         }
         let fresh = zel_util::phase_timing::locked(&self.cache, "lock:cache")
-            .insert(k.clone(), ct.clone())
+            .insert(k, ct.clone())
             .is_none();
         if fresh {
             self.order.lock().unwrap().push(ct.clone());
@@ -1999,7 +2063,7 @@ impl TargetResolver {
         Ok(ct)
     }
 
-    fn finish_inflight(&self, k: &(String, String)) {
+    fn finish_inflight(&self, k: &NodeKey) {
         if self.spec.threads > 0 {
             self.spec.inflight.lock().unwrap().remove(k);
             if self.spec.waiters.load(std::sync::atomic::Ordering::SeqCst) > 0 {
@@ -2028,11 +2092,14 @@ impl TargetResolver {
             return;
         }
         let mut out = String::new();
-        for ((l, c), ns) in trace.iter() {
+        for (k, ns) in trace.iter() {
+            let (l, c) = k.strings();
             let _ = writeln!(out, "K\t{l}|{c}\t{ns}");
         }
-        for ((ol, oc), deps) in self.all_deps.lock().unwrap().iter() {
-            for (dl, dc) in deps {
+        for (o, deps) in self.all_deps.lock().unwrap().iter() {
+            let (ol, oc) = o.strings();
+            for d in deps {
+                let (dl, dc) = d.strings();
                 let _ = writeln!(out, "E\t{ol}|{oc}\t{dl}|{dc}");
             }
         }
@@ -2057,22 +2124,21 @@ impl TargetResolver {
     fn reachable_keys(
         &self,
         roots: &[Arc<ConfiguredTarget>],
-    ) -> std::collections::HashSet<(String, String)> {
+    ) -> std::collections::HashSet<NodeKey> {
         let deps = zel_util::phase_timing::locked(&self.all_deps, "lock:all_deps");
-        let mut visited: std::collections::HashSet<(String, String)> =
-            std::collections::HashSet::new();
-        let mut work: Vec<(String, String)> = Vec::with_capacity(roots.len());
+        let mut visited: std::collections::HashSet<NodeKey> = std::collections::HashSet::new();
+        let mut work: Vec<NodeKey> = Vec::with_capacity(roots.len());
         for r in roots {
             let k = key(&r.label, &r.configuration);
-            if visited.insert(k.clone()) {
+            if visited.insert(k) {
                 work.push(k);
             }
         }
         while let Some(cur) = work.pop() {
             if let Some(children) = deps.get(&cur) {
                 for ch in children {
-                    if visited.insert(ch.clone()) {
-                        work.push(ch.clone());
+                    if visited.insert(*ch) {
+                        work.push(*ch);
                     }
                 }
             }
@@ -2112,7 +2178,7 @@ impl TargetResolver {
         // unchanged. Re-deriving it is O(graph) with a String key per node, so keep the last answer
         // until the graph changes.
         let epoch = self.reach_epoch.load(std::sync::atomic::Ordering::SeqCst);
-        let root_keys: Vec<(String, String)> = roots
+        let root_keys: Vec<NodeKey> = roots
             .iter()
             .map(|r| key(&r.label, &r.configuration))
             .collect();
@@ -2427,7 +2493,7 @@ impl TargetResolver {
         &self,
         label: &Label,
         cfg: &BuildConfigurationKey,
-        visiting: &mut Vec<(String, String)>,
+        visiting: &mut Vec<NodeKey>,
     ) -> zel_analysis::nested_set::NSet<zel_analysis::PkgMeta> {
         use zel_analysis::nested_set::{NSet, STABLE_ORDER};
         let k = key(label, cfg);
@@ -2438,7 +2504,7 @@ impl TargetResolver {
         if visiting.contains(&k) {
             return NSet::build(STABLE_ORDER, vec![own], vec![]);
         }
-        visiting.push(k.clone());
+        visiting.push(k);
         let mut deps = self.direct_deps(label, cfg);
         // Platform, constraint and toolchain-type targets are looked up by the platform/toolchain
         // resolution functions, not configured as prerequisites: they add no packages.
@@ -2498,19 +2564,19 @@ impl TargetResolver {
             if (ct.configuration.is_exec && ct.configuration.short_hash() == "04bf134")
                 || ct.configuration.core_only
             {
-                cache.insert(k.clone(), ct.clone());
+                cache.insert(*k, ct.clone());
                 order.push(ct.clone());
                 if let Some(e) = other.edges.lock().unwrap().get(k) {
-                    edges.insert(k.clone(), e.clone());
+                    edges.insert(*k, e.clone());
                 }
                 if let Some(e) = other.constraint_edges.lock().unwrap().get(k) {
-                    constraint_edges.insert(k.clone(), e.clone());
+                    constraint_edges.insert(*k, e.clone());
                 }
                 let actual_k = key(&ct.label, &ct.configuration);
                 let other_all_deps =
                     zel_util::phase_timing::locked(&other.all_deps, "lock:all_deps");
                 if let Some(d) = other_all_deps.get(k) {
-                    all_deps.insert(k.clone(), d.clone());
+                    all_deps.insert(*k, d.clone());
                 }
                 if actual_k != *k {
                     if let Some(d) = other_all_deps.get(&actual_k) {
@@ -2519,7 +2585,7 @@ impl TargetResolver {
                 }
                 drop(other_all_deps);
                 if let Some(p) = other.pkg_sets.lock().unwrap().get(k) {
-                    pkg_sets.insert(k.clone(), p.clone());
+                    pkg_sets.insert(*k, p.clone());
                 }
             }
         }
@@ -2529,8 +2595,7 @@ impl TargetResolver {
     pub fn clear_exec(&self) {
         let mut cache = zel_util::phase_timing::locked(&self.cache, "lock:cache");
         cache.retain(|_, ct| ct.configuration.core_only);
-        let mut kept_keys: std::collections::HashSet<(String, String)> =
-            cache.keys().cloned().collect();
+        let mut kept_keys: std::collections::HashSet<NodeKey> = cache.keys().copied().collect();
         for ct in cache.values() {
             kept_keys.insert(key(&ct.label, &ct.configuration));
         }
@@ -2566,8 +2631,7 @@ impl TargetResolver {
             (ct.configuration.is_exec && ct.configuration.short_hash() == "04bf134")
                 || ct.configuration.core_only
         });
-        let mut kept_keys: std::collections::HashSet<(String, String)> =
-            cache.keys().cloned().collect();
+        let mut kept_keys: std::collections::HashSet<NodeKey> = cache.keys().copied().collect();
         for ct in cache.values() {
             kept_keys.insert(key(&ct.label, &ct.configuration));
         }
@@ -2660,7 +2724,7 @@ impl TargetResolver {
                 // referencing rule (`... and referenced by '//x:y'`).
                 let st = self.stack.lock().unwrap().clone();
                 if e.starts_with("no such package") && st.len() >= 2 {
-                    let parent = st[st.len() - 2].0.clone();
+                    let parent = st[st.len() - 2].label().canonical_form();
                     let loc = Label::parse_canonical(&parent).ok().and_then(|l| {
                         let p = self.package(l.package_identifier()).ok()?;
                         match p.targets.get(l.name())? {
@@ -2803,7 +2867,7 @@ impl TargetResolver {
                 // `config_setting` configures its `constraint_values` (`NoConfigTransition`
                 // prerequisites): they are dependency edges of the configured target.
                 if let Some(AttrValue::LabelList(cvs)) = r.attr_or_default("constraint_values") {
-                    if let Some(owner) = self.stack.lock().unwrap().last().cloned() {
+                    if let Some(owner) = self.stack.lock().unwrap().last().copied() {
                         let mut e = self.edges.lock().unwrap();
                         let v = e.entry(owner).or_default();
                         for l in cvs {
@@ -3370,7 +3434,7 @@ impl TargetResolver {
         };
         // Keyed by the configured target under analysis (the top of the stack), so nested
         // analyses of the same label in another configuration keep their own warnings.
-        let Some(owner) = self.stack.lock().unwrap().last().cloned() else {
+        let Some(owner) = self.stack.lock().unwrap().last().copied() else {
             return;
         };
         let mut edge_warnings = self.edge_warnings.lock().unwrap();
@@ -3514,21 +3578,20 @@ impl DepResolver for TargetResolver {
         // A rule transition records a target's edges under its pre-transition lookup key, while
         // the edges to it carry the transitioned configuration: index lookup keys by the
         // configured target they produced.
-        let mut lookup_keys: HashMap<(String, String), Vec<(String, String)>> = HashMap::new();
+        let mut lookup_keys: HashMap<NodeKey, Vec<NodeKey>> = HashMap::new();
         for (k, ct) in zel_util::phase_timing::locked(&self.cache, "lock:cache").iter() {
             lookup_keys
                 .entry(key(&ct.label, &ct.configuration))
                 .or_default()
-                .push(k.clone());
+                .push(*k);
         }
         let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-        let mut visited: std::collections::HashSet<(String, String)> =
-            std::collections::HashSet::new();
+        let mut visited: std::collections::HashSet<NodeKey> = std::collections::HashSet::new();
         seen.insert(label.canonical_form());
         let mut work = vec![(label.clone(), cfg.clone(), false)];
         while let Some((l, c, inherited)) = work.pop() {
             let k = key(&l, &c);
-            if !visited.insert(k.clone()) {
+            if !visited.insert(k) {
                 continue;
             }
             let mut keys = lookup_keys.get(&k).cloned().unwrap_or_default();
@@ -3591,14 +3654,14 @@ impl DepResolver for TargetResolver {
         // key at the top of the analysis stack. Incoming rule-level transitions change the
         // configuration after that key was recorded, so `cfg` may not match it; an entry under
         // `cfg` could then belong to another (possibly unfinished) analysis of the same label.
-        let top = self.stack.lock().unwrap().last().cloned();
+        let top = self.stack.lock().unwrap().last().copied();
         let top_cfg = self.stack_cfg.lock().unwrap().last().cloned();
         // Only a transitioned configuration (differing from the one the stack entry was pushed
         // with) needs the stack lookup; otherwise `cfg` is the recorded key.
         let transitioned = top_cfg
             .as_ref()
             .is_some_and(|c| key(label, c) != key(label, cfg));
-        let mut deps = match top.filter(|(l, _)| transitioned && *l == label.canonical_form()) {
+        let mut deps = match top.filter(|k| transitioned && k.label() == *label) {
             Some(top) => self
                 .edges
                 .lock()
@@ -3845,7 +3908,7 @@ impl DepResolver for TargetResolver {
     ) -> Result<(), String> {
         let (stack_owner, stack_depth) = {
             let st = self.stack.lock().unwrap();
-            (st.last().cloned(), st.len())
+            (st.last().copied(), st.len())
         };
         // `RuleContext.Builder.forAspect()`: edges requested by an aspect never warn about
         // deprecation (the base target already did).
@@ -3853,7 +3916,7 @@ impl DepResolver for TargetResolver {
         if let Some(owner) = stack_owner {
             {
                 let mut e = self.edges.lock().unwrap();
-                let v = e.entry(owner.clone()).or_default();
+                let v = e.entry(owner).or_default();
                 v.push_unique(
                     &dep.label,
                     (dep.label.clone(), dep.configuration.clone()),
@@ -3867,7 +3930,7 @@ impl DepResolver for TargetResolver {
             for_aspect = in_aspect;
             if !in_aspect && !attr.starts_with('[') && !attr.starts_with('$') {
                 let mut pe = self.prerequisite_edges.lock().unwrap();
-                let v = pe.entry(owner.clone()).or_default();
+                let v = pe.entry(owner).or_default();
                 v.push_unique(
                     &dep.label,
                     (dep.label.clone(), dep.configuration.clone()),

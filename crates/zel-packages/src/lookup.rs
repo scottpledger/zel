@@ -416,6 +416,10 @@ pub struct PackageLookupConfig {
     pub deleted_packages: BTreeSet<PackageIdentifier>,
     /// Ordered roots of main-repository packages; empty uses the repository root.
     pub package_roots: Vec<PathFragment>,
+    /// The main repository's execroot (`<output_base>/execroot/<workspace>`), used to recognize
+    /// convenience symlinks (`ProcessPackageDirectory.isConvenienceSymlink`). `None` disables
+    /// the recognition.
+    pub execroot: Option<PathFragment>,
     /// Memo of "is this directory a package" for the subpackage-crossing check, which probes the
     /// same ancestor directories for every label under them. Bazel answers these from
     /// Skyframe's per-build `PackageLookupValue` cache; this config lives for one command's
@@ -431,7 +435,10 @@ pub struct PackageLookupConfig {
 pub struct SubpackageMemo {
     roots: Vec<PathFragment>,
     deleted: BTreeSet<PackageIdentifier>,
-    entries: std::collections::HashMap<PackageIdentifier, (bool, Option<zel_vfs::Observations>)>,
+    entries: std::collections::HashMap<
+        PackageIdentifier,
+        (PackageLookup, Option<zel_vfs::Observations>),
+    >,
 }
 
 impl PackageLookupConfig {
@@ -647,9 +654,12 @@ impl PackageLookupConfig {
         Some(message)
     }
 
-    /// Whether `id` is a package, for the subpackage-crossing check; memoized per loader config.
-    /// Only stable answers (`Found`, `NoBuildFile`) are remembered, never errors.
-    fn probe_directory_is_package(&self, id: &PackageIdentifier) -> bool {
+    /// [`lookup`](Self::lookup) memoized per loader config, for callers that look the same package
+    /// up many times (every `.bzl` load checks its package, subpackage probes, ...). Only stable
+    /// answers (`Found`, `NoBuildFile`) are remembered, never errors. A hit replays the reads the
+    /// real lookup made into a dependency-recording file system, so the package being loaded still
+    /// depends on those `BUILD` files.
+    pub fn lookup_memoized(&self, id: &PackageIdentifier) -> PackageLookup {
         {
             let mut memo = self.subpackage_memo.lock().unwrap();
             if memo.roots != self.package_roots || memo.deleted != self.deleted_packages {
@@ -657,18 +667,17 @@ impl PackageLookupConfig {
                 memo.deleted = self.deleted_packages.clone();
                 memo.entries.clear();
             }
-            if let Some((is_package, observed)) = memo.entries.get(id) {
+            if let Some((result, observed)) = memo.entries.get(id) {
                 if let Some(observed) = observed {
                     self.fs.replay_observations(observed);
                 }
-                return *is_package;
+                return result.clone();
             }
         }
         // Computed outside the lock: lookup does file system work.
         self.fs.begin_observation_capture();
         let result = self.lookup(id);
         let observed = self.fs.end_observation_capture();
-        let is_package = matches!(result, PackageLookup::Found { .. });
         let stable = matches!(
             result,
             PackageLookup::Found { .. } | PackageLookup::NoBuildFile
@@ -678,10 +687,21 @@ impl PackageLookupConfig {
         if stable && (observed.is_some() || !self.fs.records_dependencies()) {
             let mut memo = self.subpackage_memo.lock().unwrap();
             if memo.roots == self.package_roots && memo.deleted == self.deleted_packages {
-                memo.entries.insert(id.clone(), (is_package, observed));
+                memo.entries.insert(id.clone(), (result.clone(), observed));
             }
         }
-        is_package
+        result
+    }
+
+    /// Forgets every memoized lookup. Called when a long-lived loader starts a new validation
+    /// epoch or drops its `.bzl` caches, since `BUILD` files may have changed in between.
+    pub fn clear_lookup_memo(&self) {
+        self.subpackage_memo.lock().unwrap().entries.clear();
+    }
+
+    /// Whether `id` is a package, for the subpackage-crossing check.
+    fn probe_directory_is_package(&self, id: &PackageIdentifier) -> bool {
+        matches!(self.lookup_memoized(id), PackageLookup::Found { .. })
     }
 
     /// For a label `l`, finds the deepest enclosing sub-package that makes the label cross a
@@ -799,6 +819,7 @@ mod tests {
             }),
             deleted_packages: BTreeSet::new(),
             package_roots: Vec::new(),
+            execroot: None,
             subpackage_memo: Default::default(),
         };
 
@@ -886,6 +907,7 @@ mod tests {
             resolver: Arc::new(TwoRepoResolver),
             deleted_packages: BTreeSet::new(),
             package_roots: Vec::new(),
+            execroot: None,
             subpackage_memo: Default::default(),
         };
         let label = Label::parse_canonical("@@//a:sub/f.txt").unwrap();
@@ -901,6 +923,59 @@ mod tests {
     }
 
     #[test]
+    fn memoized_lookup_matches_lookup_and_follows_deleted_packages() {
+        let fs = Arc::new(InMemoryFileSystem::default());
+        touch(&fs, "/ws/a/BUILD");
+        let mut cfg = PackageLookupConfig {
+            fs,
+            resolver: Arc::new(TwoRepoResolver),
+            deleted_packages: BTreeSet::new(),
+            package_roots: Vec::new(),
+            execroot: None,
+            subpackage_memo: Default::default(),
+        };
+        let a =
+            PackageIdentifier::create(RepositoryName::main(), PathFragment::create("a")).unwrap();
+        let b =
+            PackageIdentifier::create(RepositoryName::main(), PathFragment::create("b")).unwrap();
+        for id in [&a, &b] {
+            // Twice: the second answer comes from the memo.
+            assert_eq!(cfg.lookup_memoized(id), cfg.lookup(id));
+            assert_eq!(cfg.lookup_memoized(id), cfg.lookup(id));
+        }
+        assert!(matches!(
+            cfg.lookup_memoized(&a),
+            PackageLookup::Found { .. }
+        ));
+        assert_eq!(cfg.lookup_memoized(&b), PackageLookup::NoBuildFile);
+        cfg.deleted_packages.insert(a.clone());
+        assert!(matches!(cfg.lookup_memoized(&a), PackageLookup::Deleted(_)));
+    }
+
+    #[test]
+    fn cleared_lookup_memo_sees_new_build_files() {
+        let fs = Arc::new(InMemoryFileSystem::default());
+        let cfg = PackageLookupConfig {
+            fs: fs.clone(),
+            resolver: Arc::new(TwoRepoResolver),
+            deleted_packages: BTreeSet::new(),
+            package_roots: Vec::new(),
+            execroot: None,
+            subpackage_memo: Default::default(),
+        };
+        let b =
+            PackageIdentifier::create(RepositoryName::main(), PathFragment::create("b")).unwrap();
+        assert_eq!(cfg.lookup_memoized(&b), PackageLookup::NoBuildFile);
+        touch(&fs, "/ws/b/BUILD");
+        assert_eq!(cfg.lookup_memoized(&b), PackageLookup::NoBuildFile);
+        cfg.clear_lookup_memo();
+        assert!(matches!(
+            cfg.lookup_memoized(&b),
+            PackageLookup::Found { .. }
+        ));
+    }
+
+    #[test]
     fn subpackage_error_keeps_repo_prefix_and_deleted_packages_hint() {
         let fs = Arc::new(InMemoryFileSystem::default());
         touch(&fs, "/ext/a/BUILD");
@@ -912,6 +987,7 @@ mod tests {
             resolver: Arc::new(TwoRepoResolver),
             deleted_packages: BTreeSet::new(),
             package_roots: Vec::new(),
+            execroot: None,
             subpackage_memo: Default::default(),
         };
         let repo = RepositoryName::create_unvalidated("ext+");
