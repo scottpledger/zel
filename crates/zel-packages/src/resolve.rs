@@ -1364,11 +1364,19 @@ impl PatternResolver {
             Self::closure_edges(r, &mut seen, &mut frontier);
         }
         while !frontier.is_empty() {
+            // After an interruption nothing more is loaded here, so no interrupted load is
+            // remembered for a package that the walk would have loaded normally.
+            if zel_util::cancel::global_cancel_requested() {
+                return;
+            }
             let ids: Vec<PackageIdentifier> = frontier
                 .iter()
                 .map(|l| l.package_identifier().clone())
                 .collect();
             self.prefetch(&ids);
+            if zel_util::cancel::global_cancel_requested() {
+                return;
+            }
             let mut next: Vec<Label> = Vec::new();
             for label in &frontier {
                 // Errors are reported by the walk that follows, in its order.

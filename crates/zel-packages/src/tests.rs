@@ -4173,7 +4173,10 @@ fn transitive_closure_walk_is_unchanged_by_batched_loading() {
     // The closure is loaded level by level before the depth-first walk: the walk's order and
     // errors stay as they were, and packages outside the closure are never loaded.
     let ws = Ws::new(&[
-        ("BUILD", "filegroup(name = 'root', srcs = ['//a:a', '//b:b'])"),
+        (
+            "BUILD",
+            "filegroup(name = 'root', srcs = ['//a:a', '//b:b'])",
+        ),
         ("a/BUILD", "filegroup(name = 'a', srcs = ['//c:c'])"),
         (
             "b/BUILD",
