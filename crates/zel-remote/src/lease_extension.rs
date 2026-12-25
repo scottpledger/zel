@@ -105,7 +105,7 @@ fn extend_leases(outputs: &RemoteOutputs, client: &ReapiClient, ttl: Duration) -
     // Every known output gets extended, so the earliest possible expiry is now + ttl.
     let earliest_expiration = Instant::now() + ttl;
     let snapshot: Vec<(String, zel_proto::reapi::Digest)> = outputs
-        .lock()
+        .read()
         .unwrap()
         .iter()
         .map(|(path, o)| (path.clone(), o.digest.clone()))
@@ -121,7 +121,7 @@ fn extend_leases(outputs: &RemoteOutputs, client: &ReapiClient, ttl: Duration) -
     // A failed call is not fatal: the next round tries again.
     let missing = client.find_missing_blobs(&digests, &meta).ok()?;
     let missing: HashSet<String> = missing.into_iter().map(|d| d.hash).collect();
-    let mut outputs = outputs.lock().unwrap();
+    let mut outputs = outputs.write().unwrap();
     for (path, digest) in snapshot {
         // Only extend outputs that are still alive remotely and were not replaced meanwhile.
         if missing.contains(&digest.hash) {
@@ -144,6 +144,7 @@ mod tests {
     use crate::grpc::Channel;
     use crate::reapi_client::{ReapiClient, ReapiConfig};
     use std::collections::BTreeMap;
+    use std::sync::RwLock;
 
     #[test]
     fn extends_only_outputs_that_are_still_alive_remotely() {
@@ -162,12 +163,12 @@ mod tests {
             executable: false,
             expires_at: soon,
         };
-        let outputs: RemoteOutputs = Arc::new(Mutex::new(BTreeMap::from([
+        let outputs: RemoteOutputs = Arc::new(RwLock::new(BTreeMap::from([
             ("out/alive".to_string(), entry(alive)),
             ("out/evicted".to_string(), entry(evicted)),
         ])));
         let earliest = extend_leases(&outputs, &client, Duration::from_secs(3600)).unwrap();
-        let map = outputs.lock().unwrap();
+        let map = outputs.read().unwrap();
         assert_eq!(map["out/alive"].expires_at, earliest);
         assert!(earliest > soon + Duration::from_secs(3000));
         // Evicted blobs keep their old expiry, so they are not trusted once it passes.

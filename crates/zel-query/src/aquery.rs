@@ -558,7 +558,7 @@ fn test_runner_key(
         _ => Vec::new(),
     };
     if let Some(zel_analysis::build_options::ConfigValue::List(test_args)) =
-        cfg.build_options().get("test_arg")
+        cfg.build_options_arc().get("test_arg")
     {
         args.extend(test_args.iter().cloned());
     } else if let Some(t) = cfg.options.get("test_arg") {

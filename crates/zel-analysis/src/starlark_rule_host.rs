@@ -13,7 +13,7 @@ fn dispatch(
 ) -> HostResult {
     if name == "builtins.py_builtins.are_action_listeners_enabled" {
         return Ok(Value::Bool(matches!(
-            st.cfg.build_options().get("experimental_action_listener"),
+            st.cfg.build_options_arc().get("experimental_action_listener"),
             Some(crate::build_options::ConfigValue::List(list)) if !list.is_empty()
         )));
     }
@@ -241,8 +241,7 @@ fn dispatch(
                     .or_else(|| {
                         match st
                             .cfg
-                            .build_options()
-                            .get("incompatible_objc_alwayslink_by_default")
+                            .build_options_arc().get("incompatible_objc_alwayslink_by_default")
                         {
                             Some(crate::build_options::ConfigValue::Scalar(s)) => {
                                 Some(matches!(s.to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
@@ -286,7 +285,7 @@ fn dispatch(
                             .get("experimental_proto_descriptor_sets_include_source_info")
                             .map(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
                             .or_else(|| {
-                                match st.cfg.build_options().get(
+                                match st.cfg.build_options_arc().get(
                                     "experimental_proto_descriptor_sets_include_source_info",
                                 ) {
                                     Some(crate::build_options::ConfigValue::Scalar(s)) => Some(

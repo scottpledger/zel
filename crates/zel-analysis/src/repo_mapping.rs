@@ -51,7 +51,14 @@ pub fn repo_mapping_entries_with_sources(
     {
         in_paths.insert(a.owner_label.repository().name().to_string());
     }
-    for k in runfiles.manifest_entries(workspace_name).keys() {
+    // The empty `<workspace>/.runfile` that `Runfiles` adds when no entry is in the main
+    // repository's directory is not a runfile of the main repository: Bazel adds it to the
+    // runfiles tree after the repo mapping is computed, so it does not make `""` a source.
+    let dummy = format!("{workspace_name}/.runfile");
+    for (k, v) in &runfiles.manifest_entries(workspace_name) {
+        if *k == dummy && v.is_empty() {
+            continue;
+        }
         let seg = k.split('/').next().unwrap_or("");
         in_paths.insert(if seg == workspace_name {
             String::new()
@@ -130,4 +137,49 @@ pub fn repo_mapping_text(entries: &[(String, String, String)]) -> String {
         let _ = writeln!(s, "{a},{b},{c}");
     }
     s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Artifact;
+    use zel_cmdline::Label;
+    use zel_vfs::PathFragment;
+
+    #[test]
+    fn dummy_workspace_runfile_does_not_add_the_main_repo_to_the_mapping() {
+        // A tool of `@@ext+` whose runfiles hold only `ext+` files: `Runfiles` also emits the
+        // empty `_main/.runfile`, which must not add `,<main apparent name>,_main` lines.
+        let art = Artifact::source(
+            PathFragment::create("p/x"),
+            Label::parse_canonical("@@ext+//p:x").unwrap(),
+        );
+        let runfiles = Runfiles {
+            artifacts: vec![art],
+            ..Default::default()
+        };
+        assert_eq!(
+            runfiles
+                .manifest_entries("_main")
+                .get("_main/.runfile")
+                .map(String::as_str),
+            Some("")
+        );
+        let mapping_of = |repo: &str| -> Vec<(String, String)> {
+            match repo {
+                "" => vec![
+                    ("openroad".into(), String::new()),
+                    ("ext".into(), "ext+".into()),
+                ],
+                "ext+" => vec![("ext".into(), "ext+".into())],
+                _ => Vec::new(),
+            }
+        };
+        let entries = repo_mapping_entries(&mapping_of, "_main", &runfiles, "ext+", false);
+        assert_eq!(
+            repo_mapping_text(&entries),
+            "ext+,ext,ext+\n",
+            "the main repository is not a source or a target"
+        );
+    }
 }

@@ -128,7 +128,7 @@ pub fn setting_value(cfg: &BuildConfigurationKey, key: &str) -> Value {
                             ));
                         }
                     }
-                    return match cfg.build_options().get(other) {
+                    return match cfg.build_options_arc().get(other) {
                         Some(crate::build_options::ConfigValue::List(l)) => to_list_value(
                             l.iter()
                                 .map(|e| crate::starlark_rule::reverse_per_label_for_starlark(e))
@@ -153,7 +153,7 @@ pub fn setting_value(cfg: &BuildConfigurationKey, key: &str) -> Value {
                     };
                     to_list_value(items)
                 } else {
-                    match cfg.build_options().get(other) {
+                    match cfg.build_options_arc().get(other) {
                         Some(crate::build_options::ConfigValue::List(l)) => {
                             to_list_value(l.clone())
                         }
@@ -172,7 +172,7 @@ pub fn setting_value(cfg: &BuildConfigurationKey, key: &str) -> Value {
                     Value::String(String::new())
                 }
                 Some(v) => Value::String(v.clone()),
-                None => match cfg.build_options().get(other) {
+                None => match cfg.build_options_arc().get(other) {
                     Some(crate::build_options::ConfigValue::Scalar(s)) => Value::String(s.clone()),
                     _ => Value::String(String::new()),
                 },

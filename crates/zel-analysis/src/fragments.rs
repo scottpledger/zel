@@ -1526,7 +1526,7 @@ pub fn late_bound_label(fragment: &str, name: &str, cfg: &BuildConfigurationKey)
     };
     match (fragment, name) {
         ("java", "launcher") => opt("java_launcher").or_else(|| {
-            cfg.build_options()
+            cfg.build_options_arc()
                 .get("java_launcher")
                 .map(super::build_options::ConfigValue::display)
                 .filter(|v| !v.is_empty() && v != "null")
