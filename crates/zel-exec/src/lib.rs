@@ -2597,6 +2597,8 @@ fn hybrid_path_digest(
         }
     }
 
+    // `ZEL_ANALYSIS_TIMING`: how often an input takes the full path (remote outputs pending).
+    let _slow_span = zel_util::phase_timing::span("ac.hybrid_slow_path");
     let (canon_rel, canon_abs) = match canonicalize_in_execroot(fs, execroot, &abs_path) {
         Some((cr, true)) => {
             let ca = execroot.get_relative_str(&cr);
@@ -3869,6 +3871,8 @@ fn execute_action_inner(
                     .collect();
                 restored_remote = r.restore_remote_outputs(&absent);
                 if restored_remote > 0 {
+                    // `ZEL_ANALYSIS_TIMING`: actions whose remote outputs were restored.
+                    drop(zel_util::phase_timing::span("ac.restored_remote_outputs"));
                     // Restored outputs are visible through remote metadata only.
                     if let Some(store) = opts.output_metadata.as_deref() {
                         store.invalidate_all();
@@ -6543,6 +6547,17 @@ mod tests {
             reads,
             "unchanged files are not read again"
         );
+        // Builds that change nothing keep finding the digests of the earlier ones, however many
+        // of them there are: what a build uses is carried over to the next.
+        for build in 2..=6 {
+            begin_computed_digest_cache_build();
+            assert_eq!(digest(), first, "build {build}");
+            assert_eq!(
+                fs.reads.load(Ordering::SeqCst),
+                reads,
+                "build {build} read files again"
+            );
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 
