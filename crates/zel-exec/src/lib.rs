@@ -3450,6 +3450,7 @@ fn execute_action_inner(
     let input_digest_with = |p: &str, check_ttl: bool| -> Option<String> {
         let _timing = zel_util::phase_timing::span("ac.input_digest");
         let lookup_hybrid = || {
+            let _generated = zel_util::phase_timing::span("ac.input_generated");
             hybrid_path_digest(
                 digest,
                 fs,
@@ -3472,6 +3473,7 @@ fn execute_action_inner(
                 .ok()
                 .map(|t| digest.hex_unresolved_symlink(&t))
         } else if let Some(fc) = &opts.file_cache {
+            let _source = zel_util::phase_timing::span("ac.input_source");
             if let Some(src_art) = source_by_exec.get(p) {
                 match fc.get_artifact_metadata(src_art) {
                     Ok(m) => Some(zel_util::to_hex(&m.digest)),
@@ -3532,6 +3534,7 @@ fn execute_action_inner(
             all.push((p.clone(), input_digest_with(p, check_ttl)));
         }
         all.extend(tool_rf_entries.iter().cloned());
+        let _combine = zel_util::phase_timing::span("ac.md_combine");
         all.sort();
         all.dedup();
         action_cache.compute_md_digest(&all)
