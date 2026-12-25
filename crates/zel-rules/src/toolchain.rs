@@ -48,6 +48,27 @@ fn lab(s: &str) -> Label {
 
 /// The auto-detected host platform (`@platforms//host`): the host OS and CPU constraints.
 pub fn host_platform(platforms_repo: &str) -> Arc<ConfiguredTarget> {
+    // A pure function of the repository name (and the host): built once instead of on every
+    // target-cpu and toolchain lookup, each of which kept its own copy of the providers alive.
+    static MEMO: std::sync::LazyLock<
+        std::sync::Mutex<std::collections::HashMap<String, Arc<ConfiguredTarget>>>,
+    > = std::sync::LazyLock::new(Default::default);
+    if let Some(hit) = MEMO
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(platforms_repo)
+    {
+        return Arc::clone(hit);
+    }
+    let built = build_host_platform(platforms_repo);
+    MEMO.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .entry(platforms_repo.to_string())
+        .or_insert(built)
+        .clone()
+}
+
+fn build_host_platform(platforms_repo: &str) -> Arc<ConfiguredTarget> {
     let r = platforms_repo.trim_start_matches('@');
     let r = if r.is_empty() { "platforms" } else { r };
     let label = lab(&format!("@{r}//host:host"));
