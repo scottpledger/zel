@@ -740,6 +740,8 @@ impl Rt {
             canonical,
         };
         self.fetch_repo_inner_detailed(canonical, &dir)?;
+        // A pinned vendored repository has no marker: it deliberately ignores input staleness.
+        let has_marker = self.marker_path(canonical).is_file();
         let recorded_inputs = std::fs::read_to_string(self.marker_path(canonical))
             .ok()
             .map(|text| {
@@ -753,7 +755,10 @@ impl Rt {
         // A repository reused from a marker, the contents cache or a vendor directory never ran
         // its rule, so its declared `environ` may be missing from the recorded inputs.
         let mut recorded_inputs = recorded_inputs;
-        if let Ok(Some(spec)) = self.repo_spec_for(canonical) {
+        if let Some(spec) = has_marker
+            .then(|| self.repo_spec_for(canonical).ok().flatten())
+            .flatten()
+        {
             let env_now = self.client_env();
             let mut declared = self.rule_environ(&spec).unwrap_or_default();
             declared.sort();
