@@ -37,7 +37,12 @@ ureq = { workspace = true }
 # arenas. macOS (no measurable difference over the system allocator) and Windows keep theirs.
 [target.'cfg(target_os = "linux")'.dependencies]
 tikv-jemallocator = "0.6"
-tikv-jemalloc-ctl = { version = "0.6", optional = true, features = ["use_std"] }
+tikv-jemalloc-ctl = { version = "0.6", optional = true, features = ["use_std", "stats"] }
+
+# macOS only links jemalloc in `heap-profile` builds, so a profile can be taken there too.
+[target.'cfg(target_os = "macos")'.dependencies]
+tikv-jemallocator = { version = "0.6", optional = true }
+tikv-jemalloc-ctl = { version = "0.6", optional = true, features = ["use_std", "stats"] }
 
 [target.'cfg(unix)'.dependencies]
 pprof = { version = "0.15", optional = true, default-features = false }

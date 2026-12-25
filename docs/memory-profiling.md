@@ -15,6 +15,7 @@ before building the next one: the second peak must stay near the first.
 ```sh
 cargo build --release --bin zel --features zel-client/heap-profile   # use CARGO_PROFILE_RELEASE_DEBUG=line-tables-only for symbols
 export MALLOC_CONF=prof:true,prof_active:true,lg_prof_sample:18,prof_prefix:/tmp/hd/jeprof
+# macOS: also export _RJEM_MALLOC_CONF with the same value (see below)
 export ZEL_HEAP_DUMP_DIR=/tmp/hd
 # start a build, then at the moment of interest:
 echo analyzed > /tmp/hd/request        # writes /tmp/hd/heap.N.analyzed.heap
@@ -24,6 +25,14 @@ jeprof --base=A.heap B.heap ...                                       # growth b
 
 The profile attributes *live* bytes to allocation call sites, so it shows what an analysis
 retains (not only what it allocates).
+
+Each dump also writes `heap.<pid>.<n>.<name>.stats` with jemalloc's accounting at that moment:
+`allocated` (what the program holds), `active` (rounded up to pages), `resident` (what the
+allocator keeps mapped and touched), `mapped` and `retained`. A `resident` far above `allocated`
+means the server's RSS is allocator overhead (fragmentation, dirty pages waiting to decay), not live
+data, and the heap profile cannot explain it. On macOS the same feature builds jemalloc in for the
+profiled binary only (normal macOS builds keep the system allocator). There jemalloc keeps its
+`_rjem_` symbol prefix, so it reads `_RJEM_MALLOC_CONF` instead of `MALLOC_CONF`: export both.
 
 ## Regression check
 
