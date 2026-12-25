@@ -1762,6 +1762,34 @@ filegroup(name = "fg", srcs = select({":is_red": ["r.txt"], ":is_blue": ["b.txt"
 }
 
 #[test]
+fn scoped_configuration_is_the_same_for_repeated_and_other_targets() {
+    // The scoped configuration is looked up for every dependency, so it is memoized per
+    // configuration; the memoized answer must equal the computed one, for any target.
+    let ws = Ws::new(&[
+        (
+            "defs.bzl",
+            "def _flag(ctx):\n    return []\nstring_flag = rule(implementation = _flag, build_setting = config.string(flag = True), attrs = {\"scope\": attr.string()})\n",
+        ),
+        (
+            "BUILD",
+            "load(\":defs.bzl\", \"string_flag\")\nstring_flag(name = \"color\", build_setting_default = \"red\", scope = \"universal\")\nfilegroup(name = \"a\")\nfilegroup(name = \"b\")\n",
+        ),
+    ]);
+    let mut cfg = BuildConfigurationKey::target("k8", "fastbuild");
+    cfg.flag_values.insert("//:color".into(), "blue".into());
+    let (r, _) = ws.resolver_with(cfg.clone(), AnalysisConfig::new());
+    let a = Label::parse_canonical("//:a").unwrap();
+    let b = Label::parse_canonical("//:b").unwrap();
+    let first = r.scope_configuration(&a, &cfg).unwrap();
+    assert_eq!(
+        first.flag_scopes.get("//:color").map(String::as_str),
+        Some("UNIVERSAL")
+    );
+    assert_eq!(r.scope_configuration(&a, &cfg).unwrap(), first);
+    assert_eq!(r.scope_configuration(&b, &cfg).unwrap(), first);
+}
+
+#[test]
 fn starlark_executable_symlink_action() {
     // `ctx.actions.symlink(is_executable = True)` is a `SymlinkAction.toExecutable`: mnemonic
     // `ExecutableSymlink`, progress message with the root-relative output path.
