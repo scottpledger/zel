@@ -189,7 +189,52 @@ pub struct HeaderInfoData {
     pub deps: Vec<Arc<HeaderInfoData>>,
     pub transitive_headers: Vec<Value>,
     /// `transitive_headers` as a set, built the first time a dependent asks for it.
-    transitive_set: std::sync::OnceLock<std::collections::HashSet<Value>>,
+    transitive_set: std::sync::OnceLock<ValueSet>,
+}
+
+/// Whether `Value`'s `Hash` agrees with its `==` for `v`, so that a hash set finds every equal
+/// value. Labels (equality ignores parts of the canonical form) and dicts (equality ignores the
+/// entry order) do not, so those are compared by scanning.
+fn hashes_like_eq(v: &Value) -> bool {
+    match v {
+        Value::None | Value::Bool(_) | Value::Int(_) | Value::String(_) | Value::Host(..) => true,
+        Value::Tuple(items) => items.iter().all(hashes_like_eq),
+        Value::Struct(s) => s.fields.values().all(hashes_like_eq),
+        _ => false,
+    }
+}
+
+/// The values seen so far: hashed where `Hash` agrees with `==`, scanned otherwise.
+// Header values are frozen artifacts, so their hash does not change while they are in a set.
+#[allow(clippy::mutable_key_type)]
+#[derive(Debug, Default, Clone)]
+struct ValueSet {
+    hashed: std::collections::HashSet<Value>,
+    other: Vec<Value>,
+}
+
+#[allow(clippy::mutable_key_type)]
+impl ValueSet {
+    fn contains(&self, v: &Value) -> bool {
+        if hashes_like_eq(v) {
+            self.hashed.contains(v)
+        } else {
+            self.other.contains(v)
+        }
+    }
+
+    /// Adds `v`; false if an equal value was already there.
+    fn insert(&mut self, v: &Value) -> bool {
+        if self.contains(v) {
+            return false;
+        }
+        if hashes_like_eq(v) {
+            self.hashed.insert(v.clone());
+        } else {
+            self.other.push(v.clone());
+        }
+        true
+    }
 }
 
 impl HeaderInfoData {
@@ -197,7 +242,7 @@ impl HeaderInfoData {
     #[allow(clippy::mutable_key_type)]
     fn direct_modular_headers(&self) -> Vec<Value> {
         let mut out = Vec::new();
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = ValueSet::default();
         for v in self
             .modular_public_headers
             .iter()
@@ -215,7 +260,13 @@ impl HeaderInfoData {
     #[allow(clippy::mutable_key_type)]
     fn has_transitive_header(&self, v: &Value) -> bool {
         self.transitive_set
-            .get_or_init(|| self.transitive_headers.iter().cloned().collect())
+            .get_or_init(|| {
+                let mut set = ValueSet::default();
+                for h in &self.transitive_headers {
+                    set.insert(h);
+                }
+                set
+            })
             .contains(v)
     }
 }
@@ -252,9 +303,9 @@ fn is_inc_header(v: &Value) -> bool {
 #[allow(clippy::mutable_key_type)]
 fn dedupe_preserving_order(items: impl IntoIterator<Item = Value>) -> Vec<Value> {
     let mut out = Vec::new();
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = ValueSet::default();
     for v in items {
-        if seen.insert(v.clone()) {
+        if seen.insert(&v) {
             out.push(v);
         }
     }
@@ -275,9 +326,9 @@ fn compute_transitive_headers(
         .max_by_key(|d| d.transitive_headers.len())
         .expect("non-empty deps");
     let mut out: Vec<Value> = Vec::new();
-    let mut in_out: std::collections::HashSet<Value> = std::collections::HashSet::new();
+    let mut in_out = ValueSet::default();
     for h in direct_modular {
-        if !largest_dep.has_transitive_header(h) && in_out.insert(h.clone()) {
+        if !largest_dep.has_transitive_header(h) && in_out.insert(h) {
             out.push(h.clone());
         }
     }
@@ -289,14 +340,14 @@ fn compute_transitive_headers(
         node: &HeaderInfoData,
         visited: &mut std::collections::HashSet<u64>,
         largest: &HeaderInfoData,
-        in_out: &mut std::collections::HashSet<Value>,
+        in_out: &mut ValueSet,
         out: &mut Vec<Value>,
     ) {
         if !visited.insert(node.id) {
             return;
         }
         for h in node.direct_modular_headers() {
-            if !largest.has_transitive_header(&h) && in_out.insert(h.clone()) {
+            if !largest.has_transitive_header(&h) && in_out.insert(&h) {
                 out.push(h);
             }
         }
@@ -746,6 +797,26 @@ mod tests {
         let direct = data.direct_modular_headers();
         data.transitive_headers = compute_transitive_headers(&direct, &data.deps);
         Arc::new(data)
+    }
+
+    #[test]
+    fn dedupe_matches_equality_for_values_whose_hash_does_not() {
+        let d1 = Value::Dict(Arc::new(Mutex::new(
+            StarlarkDict::from_entries(vec![
+                (Value::String("a".into()), Value::Int(1.into())),
+                (Value::String("b".into()), Value::Int(2.into())),
+            ])
+            .unwrap(),
+        )));
+        let d2 = Value::Dict(Arc::new(Mutex::new(
+            StarlarkDict::from_entries(vec![
+                (Value::String("b".into()), Value::Int(2.into())),
+                (Value::String("a".into()), Value::Int(1.into())),
+            ])
+            .unwrap(),
+        )));
+        assert_eq!(d1, d2);
+        assert_eq!(dedupe_preserving_order(vec![d1, d2]).len(), 1);
     }
 
     #[test]
