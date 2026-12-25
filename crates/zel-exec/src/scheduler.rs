@@ -87,7 +87,7 @@ struct State<A> {
     actions: Vec<A>,
     seen: HashSet<String>,
     producer: HashMap<String, usize>,
-    tree_producers: Vec<(String, usize)>,
+    tree_producers: HashMap<String, usize>,
     deps_ordered: Vec<Vec<usize>>,
     deps: Vec<HashSet<usize>>,
     dependents: Vec<Vec<usize>>,
@@ -115,7 +115,7 @@ impl<A: Borrow<ActionAnalysisMetadata> + Clone> State<A> {
             actions: Vec::new(),
             seen: HashSet::new(),
             producer: HashMap::new(),
-            tree_producers: Vec::new(),
+            tree_producers: HashMap::new(),
             deps_ordered: Vec::new(),
             deps: Vec::new(),
             dependents: Vec::new(),
@@ -137,11 +137,18 @@ impl<A: Borrow<ActionAnalysisMetadata> + Clone> State<A> {
 
     fn find_producer(&self, path: &str) -> Option<usize> {
         self.producer.get(path).copied().or_else(|| {
-            self.tree_producers
-                .iter()
-                .filter(|(root, _)| path.starts_with(&format!("{root}/")))
-                .max_by_key(|(root, _)| root.len())
-                .map(|(_, index)| *index)
+            if self.tree_producers.is_empty() {
+                return None;
+            }
+            // The longest tree root that is a strict ancestor of `path` wins.
+            let mut end = path.len();
+            while let Some(slash) = path[..end].rfind('/') {
+                end = slash;
+                if let Some(index) = self.tree_producers.get(&path[..end]) {
+                    return Some(*index);
+                }
+            }
+            None
         })
     }
 
@@ -166,7 +173,7 @@ impl<A: Borrow<ActionAnalysisMetadata> + Clone> State<A> {
             for o in a.borrow().outputs() {
                 let path = o.exec_path.path_string().to_string();
                 if o.is_tree_artifact {
-                    self.tree_producers.push((path.clone(), i));
+                    self.tree_producers.insert(path.clone(), i);
                 }
                 self.producer.insert(path, i);
             }
