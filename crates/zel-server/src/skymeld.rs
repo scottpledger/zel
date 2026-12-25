@@ -203,8 +203,7 @@ pub(crate) const MAX_OVERLAPPED_ROOTS: usize = 256;
 
 /// Whether this build may overlap execution with analysis. Skymeld itself must be effective, and
 /// the build must not use a feature that needs the whole analysis result before any action runs:
-/// extra actions, workspace status commands,
-/// `--check_up_to_date`, `--subcommands`, or several package
+/// extra actions, `--check_up_to_date`, `--subcommands`, or several package
 /// roots, or more than [`MAX_OVERLAPPED_ROOTS`] top-level targets. Everything else keeps the
 /// sequential path.
 pub(crate) fn can_overlap(
@@ -242,7 +241,6 @@ pub(crate) fn can_overlap(
     !(parsed.subcommands
         || any_list("experimental_action_listener")
         || any_list("target_environment")
-        || set("workspace_status_command")
         || set("experimental_remote_analysis_cache_mode")
         || set("experimental_remote_analysis_cache")
         || label_run_under
@@ -736,6 +734,13 @@ mod tests {
             true
         ));
         assert!(overlap("build", &["--disk_cache=/tmp/dc", "//a:b"], true));
+        // The status files are written before the first action is submitted; a failing command
+        // falls back to the sequential path, which reports it before any analysis error.
+        assert!(overlap(
+            "build",
+            &["--workspace_status_command=tools/status.sh", "//a:b"],
+            true
+        ));
     }
 
     fn base() -> SkymeldInputs {
