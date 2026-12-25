@@ -299,6 +299,12 @@ impl ArtifactMetadataStore {
         Ok(l)
     }
 
+    /// Whether a digest is recorded for `rel`, i.e. the artifact was digested (so it existed) in
+    /// this build and nothing that could have removed or replaced it has run since.
+    pub fn contains(&self, rel: &str) -> bool {
+        self.digests.lock().is_ok_and(|m| m.1.contains_key(rel))
+    }
+
     /// Number of lookups answered from the store.
     pub fn hits(&self) -> u64 {
         self.hits.load(Ordering::Relaxed)
