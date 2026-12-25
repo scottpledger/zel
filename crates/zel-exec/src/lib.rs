@@ -2192,6 +2192,7 @@ fn walk_hybrid_dir(
     remote: Option<&zel_remote::spawn_runner::RemoteSpawnRunner>,
     check_ttl: bool,
     expired: &mut bool,
+    remote_used: &mut bool,
     out: &mut Vec<u8>,
     depth: usize,
 ) {
@@ -2202,6 +2203,9 @@ fn walk_hybrid_dir(
         .readdir(dir_abs)
         .unwrap_or_default()
         .into_iter()
+        // A remote download in progress writes `.zel-dl-*.tmp` next to its destination; those
+        // are not part of the directory.
+        .filter(|e| !(e.name.starts_with(".zel-dl-") && e.name.ends_with(".tmp")))
         .map(|e| (e.name.clone(), e))
         .collect();
     let mut names: std::collections::BTreeSet<String> = local_entries.keys().cloned().collect();
@@ -2223,6 +2227,7 @@ fn walk_hybrid_dir(
                         .then(|| canonicalize_in_execroot(fs, execroot, &p))
                         .flatten()
                         .filter(|(_, traversed)| *traversed);
+                    *remote_used |= remote.is_some() && resolved_link.is_some();
                     let next_dir_abs;
                     let linked_tree;
                     let (sub_abs, sub_rnode) = if let Some((target_rel, _)) = resolved_link {
@@ -2246,6 +2251,7 @@ fn walk_hybrid_dir(
                         remote,
                         check_ttl,
                         expired,
+                        remote_used,
                         out,
                         depth + 1,
                     );
@@ -2256,6 +2262,9 @@ fn walk_hybrid_dir(
                     }
                 }
                 Err(_) => {
+                    // A path that does not resolve locally may be found in remote metadata now
+                    // or after outputs are restored.
+                    *remote_used |= remote.is_some();
                     if let (Some(r), Some((target_rel, true))) =
                         (remote, canonicalize_in_execroot(fs, execroot, &p))
                     {
@@ -2280,6 +2289,7 @@ fn walk_hybrid_dir(
                                     remote,
                                     check_ttl,
                                     expired,
+                                    remote_used,
                                     out,
                                     depth + 1,
                                 );
@@ -2289,6 +2299,7 @@ fn walk_hybrid_dir(
                 }
             }
         } else if let Some(sub_rdir) = child_rdir {
+            *remote_used = true;
             walk_hybrid_dir(
                 digest,
                 fs,
@@ -2299,10 +2310,12 @@ fn walk_hybrid_dir(
                 remote,
                 check_ttl,
                 expired,
+                remote_used,
                 out,
                 depth + 1,
             );
         } else if let Some((hash, valid)) = child_rfile {
+            *remote_used = true;
             if check_ttl && !*valid {
                 *expired = true;
                 return;
@@ -2341,10 +2354,13 @@ fn exists_in_action_fs(
 }
 
 /// The digest of directory `canon_abs` as seen through local files and remote metadata
-/// (`walk_hybrid_dir`), memoized per build when a store is given. Without the memo every action
-/// that has the directory as an input reads and hashes all of its files again. Digests that
-/// depend on an expired remote entry are not recorded. The entry has no dependency paths, so any
-/// action that runs drops it, like every other entry whose inputs are not known.
+/// (`walk_hybrid_dir`). When it turns out to depend on local files only (no remote entry under
+/// the directory, no symlink or missing path that remote metadata could resolve), it is memoized
+/// per build when a store is given: without that every action that has the directory as an input
+/// reads and hashes all of its files again. Such a digest has no expiry and cannot change when
+/// remote outputs are restored, so the TTL check does not matter for it. The entry has no
+/// dependency paths, so any action that runs drops it, like every other entry whose inputs are
+/// not known.
 #[allow(clippy::too_many_arguments)]
 fn hybrid_tree_digest(
     digest: DigestFunction,
@@ -2359,6 +2375,7 @@ fn hybrid_tree_digest(
 ) -> Option<String> {
     let walk = || {
         let mut expired = false;
+        let mut remote_used = !rtree.is_empty();
         let mut buf = Vec::new();
         walk_hybrid_dir(
             digest,
@@ -2370,18 +2387,29 @@ fn hybrid_tree_digest(
             Some(remote),
             check_ttl,
             &mut expired,
+            &mut remote_used,
             &mut buf,
             0,
         );
-        (!expired).then(|| digest.hex(&buf))
+        ((!expired).then(|| digest.hex(&buf)), !remote_used)
     };
-    match store {
-        // A key of its own: this digest is not the format `path_digest` produces.
-        Some(st) => {
-            st.get_or_compute_with_deps(&format!("hybrid-tree:{rel}"), || walk().map(|d| (d, None)))
-        }
-        None => walk(),
-    }
+    let Some(st) = store else {
+        return walk().0;
+    };
+    // Digests that involve remote metadata are returned but not recorded.
+    let mut unrecorded = None;
+    let recorded = st.get_or_compute_with_deps(
+        // The NUL keeps the key apart from any artifact path.
+        &format!("\0hybrid-tree\0{rel}"),
+        || match walk() {
+            (Some(d), true) => Some((d, None)),
+            (d, _) => {
+                unrecorded = d;
+                None
+            }
+        },
+    );
+    recorded.or(unrecorded)
 }
 
 /// Computes the digest of an exec-root-relative artifact path over the union of `fs` (local disk)
@@ -3705,6 +3733,12 @@ fn execute_action_inner(
                     .map(|(p, o)| (p.clone(), o.clone()))
                     .collect();
                 restored_remote = r.restore_remote_outputs(&absent);
+                if restored_remote > 0 {
+                    // Restored outputs are visible through remote metadata only.
+                    if let Some(store) = opts.output_metadata.as_deref() {
+                        store.invalidate_all();
+                    }
+                }
             }
         }
         let current: Vec<(String, Option<String>)> = outputs
@@ -6228,6 +6262,32 @@ mod tests {
             reads,
             "a directory already digested in this build is not read again"
         );
+        // A download in progress next to the files is not part of the directory.
+        std::fs::write(root.join("dir/.zel-dl-b.h-1-0.tmp"), "partial").unwrap();
+        assert_eq!(digest(None), first);
+        std::fs::remove_file(root.join("dir/.zel-dl-b.h-1-0.tmp")).unwrap();
+        // A directory with a path that does not resolve locally may be resolved by remote
+        // metadata later, so its digest is computed each time and not recorded.
+        #[cfg(unix)]
+        {
+            std::fs::create_dir_all(root.join("dang")).unwrap();
+            std::os::unix::fs::symlink(root.join("nowhere"), root.join("dang/l")).unwrap();
+            let dangling = |store: &artifact_metadata::ArtifactMetadataStore| {
+                super::hybrid_path_digest(
+                    DigestFunction::Sha256,
+                    &fs,
+                    &execroot,
+                    "dang",
+                    Some(&remote),
+                    true,
+                    Some(store),
+                )
+            };
+            let before = store.computes();
+            assert!(dangling(&store).is_some());
+            assert!(dangling(&store).is_some());
+            assert_eq!(store.computes() - before, 2, "not memoized");
+        }
         // The same value without a store, and a change followed by an invalidation is seen.
         assert_eq!(digest(None), first);
         std::fs::write(root.join("dir/b.h"), "changed").unwrap();
