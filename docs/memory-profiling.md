@@ -31,7 +31,8 @@ Each dump also writes `heap.<pid>.<n>.<name>.stats` with jemalloc's accounting a
 allocator keeps mapped and touched), `mapped` and `retained`. A `resident` far above `allocated`
 means the server's RSS is allocator overhead (fragmentation, dirty pages waiting to decay), not live
 data, and the heap profile cannot explain it. On macOS the same feature builds jemalloc in for the
-profiled binary only; normal macOS builds keep the system allocator.
+profiled binary only (normal macOS builds keep the system allocator). There jemalloc keeps its
+`_rjem_` symbol prefix, so it reads `_RJEM_MALLOC_CONF` instead of `MALLOC_CONF`: export both.
 
 ## Regression check
 
