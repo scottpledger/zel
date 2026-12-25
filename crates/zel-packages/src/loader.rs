@@ -3260,12 +3260,21 @@ impl PackageLoader {
             // `BzlLoadFunction.getAndDigestPredeclaredEnvironment`: `.bzl` files loaded for BUILD
             // files also fold in `StarlarkBuiltinsValue.transitiveDigest` (no autoloads). Zel's
             // bundled `@_builtins` tree follows Bazel HEAD, so its own digest cannot equal the one
-            // of the Bazel release zel emulates; use that release's value instead, which keeps
+            // of the Bazel release zel emulates; for the bundled tree use that release's value, which keeps
             // `$rule_implementation_hash` of `query --output=proto` identical to it.
             if !is_scl
                 && label.package_identifier().repository().name() != crate::builtins::BUILTINS_REPO
             {
-                fp.extend_from_slice(&BAZEL_BUILTINS_TRANSITIVE_DIGEST);
+                if self.cfg.semantics.experimental_builtins_bzl_path == "%bundled%" {
+                    fp.extend_from_slice(&BAZEL_BUILTINS_TRANSITIVE_DIGEST);
+                } else if let Ok(exports_label) =
+                    Label::parse_canonical("@@_builtins//:exports.bzl")
+                {
+                    // A configured `--experimental_builtins_bzl_path` tree has its own digest.
+                    if let Ok(m) = self.load_bzl(&exports_label, &[]) {
+                        fp.extend_from_slice(&m.digest);
+                    }
+                }
             }
             zel_util::sha256::digest(&fp)
         };
