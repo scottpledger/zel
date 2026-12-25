@@ -1315,7 +1315,7 @@ mod tests {
         tool.node_properties = Some(NodeProperties {
             properties: vec![NodeProperty {
                 name: "bazel_tool_input".into(),
-                value: "".into(),
+                value: String::new(),
             }],
             ..Default::default()
         });
