@@ -249,10 +249,13 @@ struct BzlModule {
     /// Warning events of this module and its transitive loads (e.g. invalid UTF-8), replayed to
     /// every importer, also when the module is served from the cache.
     warnings: Vec<PackageEvent>,
-    /// `print()` output of this module and its transitive loads. Bazel evaluates a `.bzl` file
-    /// once, so the output is reported by the first importer only (it then lives on in that
-    /// package's own events).
+    /// `print()` output of this module itself. Bazel evaluates a `.bzl` file once, so the output
+    /// of a module and of the modules it loads is reported by the first importer only, loads
+    /// first (see `emit_debug_events`). It is not part of the module's evaluation, so it does not
+    /// depend on which thread evaluated which module first.
     debug_events: Vec<PackageEvent>,
+    /// The modules this one loads, in `load()` order.
+    debug_children: Vec<Arc<BzlModule>>,
     debug_emitted: std::sync::atomic::AtomicBool,
     /// Canonical labels of every module this module loads, directly or transitively.
     transitive_loads: Arc<std::collections::BTreeSet<String>>,
@@ -273,6 +276,46 @@ struct BzlError {
 }
 
 type BzlResult = Result<Arc<BzlModule>, BzlError>;
+
+/// Which thread evaluates which module, and which module each blocked thread waits for.
+#[derive(Default)]
+struct BzlInflight {
+    owner: HashMap<String, std::thread::ThreadId>,
+    waiting: HashMap<std::thread::ThreadId, String>,
+}
+
+enum BzlClaimOutcome<'a> {
+    /// This thread evaluates the module.
+    Claimed(BzlClaim<'a>),
+    /// Waiting would deadlock; evaluate it here without a claim.
+    Duplicate,
+    /// Another thread evaluated it meanwhile; look the result up again.
+    Waited,
+}
+
+/// Releases a claim on a module's evaluation and wakes the threads waiting for it.
+struct BzlClaim<'a> {
+    caches: &'a LoaderCaches,
+    key: String,
+}
+
+impl Drop for BzlClaim<'_> {
+    fn drop(&mut self) {
+        let mut st = self
+            .caches
+            .bzl_inflight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        st.owner.remove(&self.key);
+        drop(st);
+        self.caches.bzl_inflight_cv.notify_all();
+    }
+}
+
+/// Most threads that evaluate the `load()` targets of one file at the same time.
+const BZL_PREFETCH_THREADS: usize = 8;
+/// Stack of those threads; Starlark evaluation recurses deeply.
+const BZL_PREFETCH_STACK_BYTES: usize = 16 << 20;
 
 #[derive(Clone)]
 struct RuleDef {
@@ -401,6 +444,10 @@ pub struct LoaderCaches {
     /// see [`PackageLoader::begin_validation_epoch`].
     bzl_epoch: std::sync::atomic::AtomicU64,
     bzl_validated: Mutex<HashMap<String, u64>>,
+    /// Modules being evaluated right now, so concurrent loads of one file wait for the thread
+    /// that evaluates it instead of evaluating it again.
+    bzl_inflight: Mutex<BzlInflight>,
+    bzl_inflight_cv: std::sync::Condvar,
     /// `exported_toplevels` of `@_builtins//:exports.bzl` (computed on first use).
     builtin_toplevels: Mutex<BuiltinToplevels>,
     /// Lazily loaded autoloaded symbol values from external ruleset repositories.
@@ -1379,6 +1426,8 @@ impl PackageLoader {
             Arc::new(Mutex::new(Vec::new())),
             None,
             Arc::clone(&loaded_modules),
+            Default::default(),
+            true,
         );
         // Autoloaded modules are transitive loads of every package that uses them
         // (`AutoloadSymbols.getLoadKeys` are loaded alongside the BUILD file's own `load()`s).
@@ -1908,6 +1957,8 @@ impl PackageLoader {
         child_digests: Arc<Mutex<Vec<([u8; 32], Vec<(PathFragment, [u8; 32])>)>>>,
         bzl_vis_failed: Option<Arc<Mutex<bool>>>,
         loaded_modules: Arc<Mutex<std::collections::BTreeSet<String>>>,
+        children: Arc<Mutex<Vec<Arc<BzlModule>>>>,
+        report_debug_now: bool,
     ) {
         let this = Arc::clone(self);
         ctx.load_hook = Some(Arc::new(move |module_label: &str| {
@@ -1935,11 +1986,11 @@ impl PackageLoader {
                         }
                     }
                     sink.lock().unwrap().extend(m.warnings.iter().cloned());
-                    if !m
-                        .debug_emitted
-                        .swap(true, std::sync::atomic::Ordering::SeqCst)
-                    {
-                        sink.lock().unwrap().extend(m.debug_events.iter().cloned());
+                    children.lock().unwrap().push(Arc::clone(&m));
+                    if report_debug_now {
+                        // A BUILD file's loads report their output now; a module's own loads
+                        // report it with the module (`emit_debug_events`).
+                        emit_debug_events(&m, &mut sink.lock().unwrap());
                     }
                     {
                         let mut loaded = loaded_modules.lock().unwrap();
@@ -1974,6 +2025,7 @@ impl PackageLoader {
         repo: RepositoryName,
         owner_pkg: PackageIdentifier,
         load_locs: Arc<Mutex<BTreeMap<String, (usize, usize)>>>,
+        chain: Vec<String>,
     ) {
         let this = Arc::clone(self);
         let file = ctx.file_name.clone();
@@ -1987,11 +2039,15 @@ impl PackageLoader {
             let mapping = this.cfg.lookup.resolver.mapping(&repo);
             let mut events = Vec::new();
             let mut canonical = Vec::new();
+            let mut parsed_labels = Vec::new();
             for (raw, (line, col)) in loads {
                 let parsed = parse_load_label(raw, &owner_pkg, &mapping)
                     .and_then(|l| this.check_bzl_extension(&l).map(|()| l));
                 match parsed {
-                    Ok(l) => canonical.push(l.canonical_form()),
+                    Ok(l) => {
+                        canonical.push(l.canonical_form());
+                        parsed_labels.push(l);
+                    }
                     Err(e) => {
                         let e = e.strip_prefix("in load statement: ").unwrap_or(&e);
                         events.push(format!("{file}:{line}:{col}: in load statement: {e}"));
@@ -2007,6 +2063,7 @@ impl PackageLoader {
                     ),
                 });
             }
+            this.prefetch_bzls(&parsed_labels, &chain);
             Ok(canonical)
         }));
     }
@@ -2046,6 +2103,8 @@ impl PackageLoader {
                 });
             }
             let build_chain = [build_file_chain_entry(&owner_pkg)];
+            let all: Vec<Label> = labels.iter().map(|(l, _, _)| l.clone()).collect();
+            this.prefetch_bzls(&all, &build_chain);
             let mut canonical = Vec::new();
             let mut has_visibility_violation = false;
             for (label, line, col) in labels {
@@ -2230,6 +2289,15 @@ impl PackageLoader {
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
         }
+        // Evaluate each file once: when another thread is evaluating it, wait for its result and
+        // use that. A wait that would close a cycle of waiting threads (the files load each other
+        // through different threads) is not taken; this thread then evaluates the file itself,
+        // along its own load chain, so that the cycle is reported as in a sequential load.
+        let _claim = match self.claim_bzl(&key) {
+            BzlClaimOutcome::Claimed(c) => Some(c),
+            BzlClaimOutcome::Duplicate => None,
+            BzlClaimOutcome::Waited => return self.load_bzl(label, chain),
+        };
         let result = self.load_bzl_uncached(label, chain);
         // A load-cycle report names the BUILD file and the load path that led into the cycle, so
         // it is specific to this request and must not be replayed for another package.
@@ -2252,6 +2320,89 @@ impl PackageLoader {
         // Closure results of other modules may name the module that was just replaced.
         self.caches.closure_memo.lock().unwrap().clear();
         result
+    }
+
+    fn claim_bzl(&self, key: &str) -> BzlClaimOutcome<'_> {
+        let me = std::thread::current().id();
+        let caches = &*self.caches;
+        let mut st = caches
+            .bzl_inflight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(&first) = st.owner.get(key) else {
+            st.owner.insert(key.to_string(), me);
+            return BzlClaimOutcome::Claimed(BzlClaim {
+                caches,
+                key: key.to_string(),
+            });
+        };
+        // Follow the chain of threads blocked on each other's modules.
+        let mut t = first;
+        loop {
+            if t == me {
+                return BzlClaimOutcome::Duplicate;
+            }
+            match st.waiting.get(&t).and_then(|k| st.owner.get(k)) {
+                Some(&next) => t = next,
+                None => break,
+            }
+        }
+        st.waiting.insert(me, key.to_string());
+        while st.owner.contains_key(key) {
+            st = caches
+                .bzl_inflight_cv
+                .wait(st)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        st.waiting.remove(&me);
+        BzlClaimOutcome::Waited
+    }
+
+    /// Evaluates the modules a file loads at the same time, like Bazel's `BzlLoadFunction`, which
+    /// requests all loads of a file in one batch. Results go to the module cache and are
+    /// consumed afterwards by the sequential `load()` calls in source order, so events, errors
+    /// and the order of output do not depend on which thread finishes first. Load cycles are
+    /// never cached, so the sequential pass reports them along its own chain.
+    fn prefetch_bzls(self: &Arc<Self>, labels: &[Label], chain: &[String]) {
+        if self.cfg.bzl_override.is_some() {
+            return;
+        }
+        let epoch = self
+            .caches
+            .bzl_epoch
+            .load(std::sync::atomic::Ordering::SeqCst);
+        let mut seen = std::collections::HashSet::new();
+        let todo: Vec<&Label> = labels
+            .iter()
+            .filter(|l| l.package_identifier().repository().name() != "_builtins")
+            .filter(|l| seen.insert(l.canonical_form()))
+            .filter(|l| {
+                let key = l.canonical_form();
+                !(self.caches.bzl_cache.lock().unwrap().contains_key(&key)
+                    && self.caches.bzl_validated.lock().unwrap().get(&key) == Some(&epoch))
+            })
+            .collect();
+        if todo.len() < 2 {
+            return;
+        }
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let work = || loop {
+            let i = next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let Some(l) = todo.get(i) else { break };
+            let _ = self.load_bzl(l, chain);
+        };
+        let threads = todo.len().min(BZL_PREFETCH_THREADS);
+        std::thread::scope(|s| {
+            for _ in 1..threads {
+                let spawned = std::thread::Builder::new()
+                    .stack_size(BZL_PREFETCH_STACK_BYTES)
+                    .spawn_scoped(s, work);
+                if spawned.is_err() {
+                    break;
+                }
+            }
+            work();
+        });
     }
 
     /// A cached module is only reusable while its package (and those of its transitive loads)
@@ -2340,6 +2491,7 @@ impl PackageLoader {
                             observed_files: Vec::new(),
                             warnings: Vec::new(),
                             debug_events: Vec::new(),
+                            debug_children: Vec::new(),
                             debug_emitted: Default::default(),
                             transitive_loads: Default::default(),
                             _module_env: None,
@@ -3126,6 +3278,7 @@ impl PackageLoader {
         let bzl_vis_failed = (!is_builtins && !is_prelude).then(|| Arc::new(Mutex::new(false)));
         let load_locs: Arc<Mutex<BTreeMap<String, (usize, usize)>>> =
             Arc::new(Mutex::new(BTreeMap::new()));
+        let children: Arc<Mutex<Vec<Arc<BzlModule>>>> = Default::default();
         if !is_builtins && !is_prelude {
             self.install_bzl_preload_hook(
                 &mut ctx,
@@ -3133,6 +3286,7 @@ impl PackageLoader {
                 label.package_identifier().repository().clone(),
                 label.package_identifier().clone(),
                 Arc::clone(&load_locs),
+                chain2.clone(),
             );
         }
         let bzl_file_name = ctx.file_name.clone();
@@ -3148,6 +3302,8 @@ impl PackageLoader {
             Arc::clone(&child_digests),
             bzl_vis_failed,
             Arc::clone(&loaded_modules),
+            Arc::clone(&children),
+            false,
         );
         let res = ctx.eval_bytes_checked(&bytes, None);
         bzl_init.lock().unwrap().initializing = false;
@@ -3161,15 +3317,24 @@ impl PackageLoader {
         if let Some(ev) = utf8_warning {
             events.insert(0, ev);
         }
+        let children: Vec<Arc<BzlModule>> = std::mem::take(&mut *children.lock().unwrap());
+        let mut own_prints: Vec<PackageEvent> = Vec::new();
         if let Some(prints) = ctx.captured_prints.take() {
             for (loc, msg) in prints {
-                events.push(PackageEvent {
+                own_prints.push(PackageEvent {
                     kind: EventKind::Debug,
                     location: Some(fmt_loc(&loc)),
                     message: msg,
                 });
             }
         }
+        // A failed module reports the output of the modules it loaded before failing, whichever
+        // importer reported them first.
+        {
+            let mut seen = std::collections::HashSet::new();
+            collect_debug_events(&children, &mut seen, &mut events);
+        }
+        events.extend(own_prints.iter().cloned());
         let mut observed_files: Vec<(PathFragment, [u8; 32])> = Vec::new();
         if !is_builtins {
             observed_files.push((path.clone(), own_hash));
@@ -3298,11 +3463,8 @@ impl PackageLoader {
                     .filter(|e| e.kind == EventKind::Warning)
                     .cloned()
                     .collect(),
-                debug_events: events
-                    .iter()
-                    .filter(|e| e.kind == EventKind::Debug)
-                    .cloned()
-                    .collect(),
+                debug_events: own_prints,
+                debug_children: children,
                 debug_emitted: Default::default(),
                 transitive_loads,
                 _module_env: Some(module_env),
@@ -3944,6 +4106,36 @@ fn build_file_chain_entry(id: &PackageIdentifier) -> String {
 }
 
 const BZL_LOAD_CYCLE_HEADER: &str = "cycle detected in extension files: ";
+
+/// Reports the `print()` output of `m` and of the modules it loads, loads first, unless an
+/// earlier importer reported it already. Doing this when a module is consumed, not while it is
+/// evaluated, keeps the output in source order however the evaluations were scheduled.
+fn emit_debug_events(m: &Arc<BzlModule>, out: &mut Vec<PackageEvent>) {
+    if m.debug_emitted
+        .swap(true, std::sync::atomic::Ordering::SeqCst)
+    {
+        return;
+    }
+    for c in &m.debug_children {
+        emit_debug_events(c, out);
+    }
+    out.extend(m.debug_events.iter().cloned());
+}
+
+/// The output of `modules` and of what they load, each module once, loads first, without
+/// marking anything as reported (for the events of a module that failed).
+fn collect_debug_events(
+    modules: &[Arc<BzlModule>],
+    seen: &mut std::collections::HashSet<*const BzlModule>,
+    out: &mut Vec<PackageEvent>,
+) {
+    for m in modules {
+        if seen.insert(Arc::as_ptr(m)) {
+            collect_debug_events(&m.debug_children, seen, out);
+            out.extend(m.debug_events.iter().cloned());
+        }
+    }
+}
 
 /// `BzlLoadCycleReporter`: the "cycle detected in extension files" message, listing the load
 /// path that led into the cycle followed by `AbstractLabelCycleReporter.printCycle`.

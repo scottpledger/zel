@@ -4167,3 +4167,56 @@ fn dependency_labels_dedups_in_first_seen_order_and_scales() {
     assert_eq!(labels.len(), 60002);
     assert_eq!(&labels[..3], ["//:a.txt", "//:z.txt", "//:f0.txt"]);
 }
+
+/// A BUILD file's `load()` targets are evaluated together; what is reported must not depend on
+/// which thread finishes first.
+#[test]
+fn parallel_bzl_loads_report_like_sequential_ones() {
+    for _ in 0..30 {
+        // Two files that load each other, requested from one BUILD file by two threads.
+        let ws = Ws::new(&[
+            ("BUILD", "load(':a.bzl', 'x')\nload(':b.bzl', 'y')"),
+            ("a.bzl", "load(':b.bzl', 'y')\nx = 1\n"),
+            ("b.bzl", "load(':a.bzl', 'x')\ny = 1\n"),
+        ]);
+        let e = load_errors(&ws, "").join("\n");
+        assert!(
+            e.contains(
+                "cycle detected in extension files: \n    /BUILD\n.-> //:a.bzl\n|   //:b.bzl\n`-- //:a.bzl"
+            ),
+            "{e}"
+        );
+        // Several failing loads: the first in source order is the one reported.
+        let ws = Ws::new(&[
+            (
+                "BUILD",
+                "load(':ok.bzl', 'v')\nload(':bad1.bzl', 'x')\nload(':bad2.bzl', 'y')",
+            ),
+            ("ok.bzl", "v = 1\n"),
+            ("bad1.bzl", "x = undefined_one\n"),
+            ("bad2.bzl", "y = undefined_two\n"),
+        ]);
+        let e = load_errors(&ws, "").join("\n");
+        assert!(e.contains("undefined_one"), "{e}");
+        assert!(!e.contains("undefined_two"), "{e}");
+        // Output of shared and independent modules appears once, in source order.
+        let ws = Ws::new(&[
+            (
+                "BUILD",
+                "load(':a.bzl', 'x')\nload(':b.bzl', 'y')\nload(':c.bzl', 'z')\nfilegroup(name = 'g')",
+            ),
+            ("a.bzl", "load(':common.bzl', 'c')\nprint('from a')\nx = c\n"),
+            ("b.bzl", "load(':common.bzl', 'c')\nprint('from b')\ny = c\n"),
+            ("c.bzl", "print('from c')\nz = 1\n"),
+            ("common.bzl", "print('common')\nc = 1\n"),
+        ]);
+        let p = ws.load("");
+        let debug: Vec<String> = p
+            .events
+            .iter()
+            .filter(|ev| ev.kind == EventKind::Debug)
+            .map(|ev| ev.message.clone())
+            .collect();
+        assert_eq!(debug, ["common", "from a", "from b", "from c"], "{debug:?}");
+    }
+}
