@@ -2095,7 +2095,7 @@ impl Downloader {
             self.scaled(self.timeout),
             None,
             UreqTlsOptions {
-                cache: None,
+                cache: Some(&DOWNLOAD_TLS_CACHE),
                 #[cfg(test)]
                 extra_root_certs: self.extra_root_certs.as_deref(),
             },
@@ -2415,6 +2415,13 @@ impl TlsCache {
     }
 }
 
+/// The TLS configuration and HTTP agents of repository downloads, shared by every download so
+/// that keep-alive connections are reused (the JDK's `HttpURLConnection` keeps its connections in
+/// one pool for the whole server in Bazel). Building a fresh agent per request meant a new
+/// connection, a new TLS handshake and a reload of the trust roots for each download.
+static DOWNLOAD_TLS_CACHE: std::sync::LazyLock<TlsCache> =
+    std::sync::LazyLock::new(TlsCache::default);
+
 struct UreqTlsOptions<'a> {
     cache: Option<&'a TlsCache>,
     #[cfg(test)]
@@ -2485,6 +2492,9 @@ fn native_ureq_single_hop(
         .proxy(resolved_proxy)
         .accept_encoding(ureq::config::AutoHeaderValue::None)
         .user_agent(user_agent)
+        // ureq keeps 3 idle connections per host by default; downloads run up to 8 at a time.
+        .max_idle_connections(64)
+        .max_idle_connections_per_host(32)
         .tls_config(tls_config);
     if !connect_timeout.is_zero() {
         cfg = cfg.timeout_connect(Some(connect_timeout));
