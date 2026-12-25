@@ -1646,6 +1646,10 @@ pub(crate) fn prepare_execution(
         }
     }
     if explain_failed || !opt_bool(parsed, "build", true) {
+        // Nothing ran, so what the previous build left behind is still what is known.
+        if let Some(remote) = runtime.as_ref().and_then(|rt| rt.remote.as_ref()) {
+            remote.carry_outputs(Path::new(execroot.path_string()), true);
+        }
         return Err(Box::new(BuildOutcome {
             success: true,
             total_actions: 0,

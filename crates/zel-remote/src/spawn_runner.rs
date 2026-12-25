@@ -1035,7 +1035,13 @@ impl RemoteSpawnRunner {
     /// every remote option (cache endpoint, instance, TTL, ...). Metadata is only carried to a
     /// build with the same scope.
     fn carry_scope(&self, execroot: &Path) -> String {
-        format!("{}\0{:?}", execroot.display(), self.opts)
+        // Per-command state (request id, shared log sink, circuit breaker) is not part of what
+        // the metadata depends on.
+        let mut opts = self.opts.clone();
+        opts.build_request_id = None;
+        opts.circuit_breaker = None;
+        opts.grpc_log_sink = Default::default();
+        format!("{}\0{:?}", execroot.display(), opts)
     }
 
     /// Start of a build: re-adopts the remote-only outputs the previous build of this server left

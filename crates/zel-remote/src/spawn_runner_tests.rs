@@ -1695,6 +1695,23 @@ fn remote_only_outputs_carry_to_the_next_build() {
 }
 
 #[test]
+fn per_command_options_do_not_change_the_carry_scope() {
+    let _g = CARRY_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    clear_carried_remote_outputs();
+    let server = FakeReapiServer::new();
+    let ws = tmp("carry-per-command");
+    let mut first = carry_runner(&server, &[]);
+    first.opts.build_request_id = Some("request-1".to_string());
+    assert_eq!(first.restore_remote_outputs(&persisted(3_600_000)), 1);
+    first.carry_outputs(&ws, true);
+    let mut second = carry_runner(&server, &[]);
+    second.opts.build_request_id = Some("request-2".to_string());
+    assert_eq!(second.adopt_carried_outputs(&ws), 1);
+}
+
+#[test]
 fn carried_outputs_are_dropped_when_unsure() {
     let _g = CARRY_LOCK
         .lock()
