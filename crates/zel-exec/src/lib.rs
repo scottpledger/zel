@@ -2588,7 +2588,7 @@ fn hybrid_tree_digest(
                     std::sync::Mutex<std::collections::HashMap<String, u32>>,
                 > = std::sync::LazyLock::new(Default::default);
                 let nth = {
-                    let mut w = WALKS.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut w = WALKS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                     let build = BUILD_SERIAL.load(std::sync::atomic::Ordering::Relaxed);
                     let n = w.entry(format!("{build}\0{rel}")).or_insert(0);
                     *n += 1;
