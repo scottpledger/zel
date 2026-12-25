@@ -1542,6 +1542,9 @@ pub struct PackageLoadContext {
     /// (`SkyframeExecutor.numPackagesSuccessfullyLoaded`, which Bazel reports as "N packages
     /// loaded").
     pub successful_loads: std::sync::atomic::AtomicUsize,
+    /// Package ids the loader ran for, in order (diagnostics for tests that assert exact load
+    /// counts).
+    pub load_log: std::sync::Mutex<Vec<String>>,
 }
 
 impl PackageLoadContext {
@@ -1599,6 +1602,7 @@ impl SkyFunction for PackageLoadFunction {
         let ctx = &self.ctx;
         let out = load_with_recording(&self.pending, key, env, || {
             ctx.loads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            ctx.load_log.lock().unwrap().push(format!("{pkg_id:?}"));
             let value = PackageLoadValue(loader.load_package_uncached(pkg_id));
             // `PackageFunction` only counts packages without errors (`containsErrors`).
             if value.0.as_ref().is_ok_and(|pkg| !pkg.contains_errors) {

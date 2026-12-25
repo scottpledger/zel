@@ -2013,7 +2013,12 @@ mod tests {
             ],
         );
         assert_eq!(o.code, 0, "{}", o.stderr);
-        assert_eq!(rt.skyframe.package_loads(), loads_1);
+        assert_eq!(
+            rt.skyframe.package_loads(),
+            loads_1,
+            "load log: {:#?}",
+            rt.skyframe.package_load_log()
+        );
 
         // 3. Edit a/BUILD while --watchfs is active -> only //a reloads.
         edit(
