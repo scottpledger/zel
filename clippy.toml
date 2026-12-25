@@ -1,0 +1,3 @@
+# `SharedMap` and `Shared` keep the hash of their contents in an atomic that is reset whenever the
+# contents can change (`DerefMut`), so they are safe to use inside hash-map keys.
+ignore-interior-mutability = ["zel_util::shared_map::SharedMap", "zel_util::shared_map::Shared"]

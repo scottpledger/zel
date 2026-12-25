@@ -258,7 +258,7 @@ impl MappingFlags {
     }
 
     fn matches(&self, cfg: &BuildConfigurationKey) -> bool {
-        let options = cfg.build_options();
+        let options = cfg.build_options_arc();
         self.native.iter().all(|(name, expected)| {
             options
                 .get(name)
@@ -283,7 +283,7 @@ impl MappingFlags {
             let Some((fragment, option)) = zel_analysis::build_options::find_option(name) else {
                 return Err(format!("Unknown configuration option --{name}"));
             };
-            if !cfg.build_options().fragments.contains_key(fragment) {
+            if !cfg.build_options_arc().fragments.contains_key(fragment) {
                 continue;
             }
             let value = if zel_analysis::build_options::is_list_option(option) {

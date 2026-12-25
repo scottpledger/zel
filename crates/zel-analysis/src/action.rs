@@ -463,7 +463,7 @@ pub fn apply_modify_execution_info_to_map(
     mnemonic: &str,
     reqs: &mut BTreeMap<String, String>,
 ) {
-    let bo = cfg.build_options();
+    let bo = cfg.build_options_arc();
     let entries: Vec<String> = match bo.get("modify_execution_info") {
         Some(crate::build_options::ConfigValue::List(vs)) => vs.clone(),
         Some(crate::build_options::ConfigValue::Scalar(s)) if !s.is_empty() => vec![s.clone()],

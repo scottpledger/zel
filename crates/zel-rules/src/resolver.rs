@@ -654,7 +654,8 @@ pub struct TargetResolver {
     all_deps: Mutex<HashMap<NodeKey, Vec<NodeKey>>>,
     /// Distinct configurations and attribute names seen on recorded edges, so the three edge maps
     /// share one copy of each instead of cloning a configuration per edge.
-    edge_configs: Mutex<Vec<Arc<BuildConfigurationKey>>>,
+    /// Shared copies of the configurations edge records refer to, by content hash.
+    edge_configs: Mutex<HashMap<u64, Vec<Arc<BuildConfigurationKey>>>>,
     edge_attrs: Mutex<HashSet<Arc<str>>>,
     /// Analysis-time rule warnings (`ruleContext.ruleWarning`), in the order they were reported.
     warnings: Mutex<Vec<String>>,
@@ -1160,7 +1161,7 @@ impl TargetResolver {
             aspect_owners: PerThread::default(),
             edges: Mutex::new(HashMap::new()),
             constraint_edges: Mutex::new(HashMap::new()),
-            edge_configs: Mutex::new(Vec::new()),
+            edge_configs: Mutex::new(HashMap::new()),
             edge_attrs: Mutex::new(HashSet::new()),
             prerequisite_edges: Mutex::new(HashMap::new()),
             all_deps: Mutex::new(HashMap::new()),
@@ -2496,22 +2497,29 @@ impl TargetResolver {
 
     /// The shared copy of `cfg` for edge records.
     fn intern_edge_config(&self, cfg: &BuildConfigurationKey) -> Arc<BuildConfigurationKey> {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        cfg.hash(&mut hasher);
+        let h = hasher.finish();
         let mut all = self.edge_configs.lock().unwrap();
-        if let Some(found) = all.iter().find(|c| ***c == *cfg) {
+        let bucket = all.entry(h).or_default();
+        if let Some(found) = bucket.iter().find(|c| ***c == *cfg) {
             return found.clone();
         }
         let shared = Arc::new(cfg.clone());
-        all.push(shared.clone());
+        bucket.push(shared.clone());
         shared
     }
 
     /// Drops interned configurations and attribute names no edge record refers to any more, so a
     /// reused resolver does not keep discarded configurations alive.
     fn prune_edge_configs(&self) {
-        self.edge_configs
-            .lock()
-            .unwrap()
-            .retain(|c| Arc::strong_count(c) > 1);
+        let mut configs = self.edge_configs.lock().unwrap();
+        for bucket in configs.values_mut() {
+            bucket.retain(|c| Arc::strong_count(c) > 1);
+        }
+        configs.retain(|_, bucket| !bucket.is_empty());
+        drop(configs);
         self.edge_attrs
             .lock()
             .unwrap()
