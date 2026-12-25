@@ -182,9 +182,9 @@ fn attr_to_value(
 /// analysis: Bazel requests a target's dependencies together (`ConfiguredTargetFunction`'s
 /// `computeDependencies`), so the workers can analyze them concurrently instead of finding them
 /// one attribute at a time while the rule's attributes are converted. Only attributes that keep
-/// the rule's own configuration are covered (no exec or transition attributes); anything else
-/// is looked up, and queued, when its attribute is converted. Errors are left to that
-/// conversion.
+/// the rule's own configuration are covered (no exec or transition attributes) and `select()`s
+/// are not resolved here; anything else is looked up, and queued, when its attribute is
+/// converted.
 pub fn prefetch_rule_dependencies(rule: &RuleInstance, cfg: &BuildConfigurationKey, resolver: &dyn DepResolver) {
     let Some(rc) = rule.extra.rule_class.as_ref() else { return };
     let mut labels: Vec<Label> = Vec::new();
@@ -210,15 +210,13 @@ pub fn prefetch_rule_dependencies(rule: &RuleInstance, cfg: &BuildConfigurationK
             {
                 continue;
             }
+            // A `select()` is resolved by real lookups of its conditions, which publish analysis
+            // order, warnings, edges and cycle reports; those stay with the attribute's own
+            // conversion.
             let av = match rule.extra.attr_values.get(name) {
-                Some(v) => match crate::select::resolve_select_unset(v, name, rule, cfg, resolver) {
-                    Ok(AttrValue::Unset) => attr.default_value(),
-                    Ok(v) => v,
-                    Err(_) => continue,
-                },
-                None => attr.default_value(),
+                Some(AttrValue::Unset) | None => attr.default_value(),
+                Some(v) => v.clone(),
             };
-            let Ok(av) = crate::select::resolve_default_value(&av, name, rule, cfg, resolver) else { continue };
             match &av {
                 AttrValue::Label(Some(l)) => labels.push(l.clone()),
                 AttrValue::LabelList(ls) => labels.extend(ls.iter().cloned()),
