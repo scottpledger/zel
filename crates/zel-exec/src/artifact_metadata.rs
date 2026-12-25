@@ -95,6 +95,19 @@ enum Claim<'a, T> {
     },
 }
 
+/// The most recent `invalidate_outputs` calls, newest last, by the generation each produced.
+#[derive(Debug, Default)]
+struct InvalidationLog {
+    /// A computation that started in a generation below this one cannot be checked (everything
+    /// was dropped, or the log no longer reaches back that far) and is discarded.
+    floor: u64,
+    entries: std::collections::VecDeque<(u64, Vec<String>)>,
+}
+
+/// How many invalidations are remembered; a computation that began before the oldest of them is
+/// discarded as if everything had changed.
+const INVALIDATION_LOG_CAP: usize = 4096;
+
 /// What a digest computation produced (see [`ArtifactMetadataStore::get_or_compute_outcome`]).
 pub enum DigestOutcome {
     /// A digest to record, with the paths it depends on.
@@ -116,6 +129,9 @@ pub struct ArtifactMetadataStore {
     /// Absolute paths known to be directories that are not symlinks (shared by all lookups of a
     /// build, so resolving the thousands of inputs below one directory stats it once).
     plain_dirs: std::sync::RwLock<std::collections::HashSet<String>>,
+    /// The paths of recent `invalidate_outputs` calls, so that a computation that finished after
+    /// some of them can tell whether any touched what it read. Taken after `digests`.
+    log: Mutex<InvalidationLog>,
     hits: AtomicU64,
     computes: AtomicU64,
 }
@@ -148,6 +164,35 @@ impl ArtifactMetadataStore {
 
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Whether a value computed from `deps` since generation `started` is still good in the
+    /// current generation `now`: nothing was invalidated, or every invalidation since lay
+    /// elsewhere than what the computation read. Unknown dependencies never survive one.
+    /// The caller holds the `digests` lock.
+    fn computed_value_is_current(
+        &self,
+        started: u64,
+        now: u64,
+        deps: Option<&Vec<String>>,
+    ) -> bool {
+        if started == now {
+            return true;
+        }
+        let Some(deps) = deps else { return false };
+        let Ok(log) = self.log.lock() else {
+            return false;
+        };
+        if started < log.floor {
+            return false;
+        }
+        !log.entries
+            .iter()
+            .filter(|(g, _)| *g > started)
+            .any(|(_, outs)| {
+                outs.iter()
+                    .any(|o| deps.iter().any(|d| paths_related(d, o)))
+            })
     }
 
     /// Returns the memoized digest of `rel`, or computes and records it. A `None` result (missing
@@ -225,7 +270,7 @@ impl ArtifactMetadataStore {
             DigestOutcome::Recorded(d, deps) => (d, deps),
         };
         if let Ok(mut m) = self.digests.lock() {
-            if m.0 == generation {
+            if self.computed_value_is_current(generation, m.0, deps.as_ref()) {
                 m.1.insert(
                     rel.to_string(),
                     Entry {
@@ -324,6 +369,10 @@ impl ArtifactMetadataStore {
     pub fn invalidate_all(&self) {
         if let Ok(mut m) = self.digests.lock() {
             m.0 += 1;
+            if let Ok(mut log) = self.log.lock() {
+                log.floor = m.0;
+                log.entries.clear();
+            }
             m.1.clear();
             m.2.clear();
             if let Ok(mut d) = self.plain_dirs.write() {
@@ -340,6 +389,14 @@ impl ArtifactMetadataStore {
     pub fn invalidate_outputs(&self, outputs: &[String]) {
         if let Ok(mut m) = self.digests.lock() {
             m.0 += 1;
+            if let Ok(mut log) = self.log.lock() {
+                log.entries.push_back((m.0, outputs.to_vec()));
+                if log.entries.len() > INVALIDATION_LOG_CAP {
+                    if let Some((g, _)) = log.entries.pop_front() {
+                        log.floor = g;
+                    }
+                }
+            }
             let affected = |deps: &Option<Vec<String>>| match deps {
                 None => true,
                 Some(d) => d
@@ -393,7 +450,7 @@ impl ArtifactMetadataStore {
         let (l, deps) = compute()?;
         let l = Arc::new(l);
         if let Ok(mut m) = self.digests.lock() {
-            if m.0 == generation {
+            if self.computed_value_is_current(generation, m.0, deps.as_ref()) {
                 m.2.insert(
                     dir.to_string(),
                     Entry {
@@ -492,6 +549,42 @@ mod tests {
             s.get_or_compute("a", || Some("new".into())).as_deref(),
             Some("new")
         );
+    }
+
+    #[test]
+    fn in_flight_value_survives_writes_elsewhere_only() {
+        let s = ArtifactMetadataStore::new();
+        let record = |rel: &str, written: &str, deps: Option<Vec<String>>| {
+            s.get_or_compute_with_deps(rel, || {
+                s.invalidate_outputs(&[written.to_string()]);
+                Some(("d".into(), deps))
+            });
+            let mut ran = false;
+            s.get_or_compute_with_deps(rel, || {
+                ran = true;
+                Some(("d".into(), Some(vec![])))
+            });
+            !ran
+        };
+        let deps = || Some(vec!["/er/tree".to_string()]);
+        assert!(
+            record("elsewhere", "/er/out/x.o", deps()),
+            "an unrelated write does not discard what was computed"
+        );
+        assert!(
+            !record("inside", "/er/tree/x.o", deps()),
+            "a write inside what it read does"
+        );
+        assert!(
+            !record("unknown", "/er/out/x.o", None),
+            "unknown dependencies cannot be checked"
+        );
+        // Invalidating everything while it ran always discards.
+        s.get_or_compute_with_deps("all", || {
+            s.invalidate_all();
+            Some(("d".into(), deps()))
+        });
+        assert!(!s.contains("all"));
     }
 
     #[test]
