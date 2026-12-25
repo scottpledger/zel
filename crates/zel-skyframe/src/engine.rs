@@ -547,6 +547,8 @@ pub struct InMemoryMemoizingEvaluator {
     core: Mutex<Core>,
     cv: Condvar,
     eval_lock: Mutex<()>,
+    /// Roots of threads that wait for `eval_lock` in `evaluate_grouped`.
+    group: Mutex<Vec<SkyKey>>,
     version: Mutex<Version>,
     pub options: Mutex<EvaluationOptions>,
 }
@@ -578,6 +580,7 @@ impl InMemoryMemoizingEvaluator {
             }),
             cv: Condvar::new(),
             eval_lock: Mutex::new(()),
+            group: Mutex::new(Vec::new()),
             version: Mutex::new(0),
             options: Mutex::new(EvaluationOptions::default()),
         }
@@ -1099,7 +1102,51 @@ impl InMemoryMemoizingEvaluator {
     }
 
     pub fn evaluate_with(&self, roots: &[SkyKey], opts: &EvaluationOptions) -> EvaluationResult {
+        self.evaluate_inner(roots, opts, false)
+    }
+
+    /// Like [`Self::evaluate_with`], for callers that evaluate independent roots on several
+    /// threads at the same moment (package loads of an analysis on several threads). The
+    /// evaluator runs one evaluation at a time, so the thread that gets `eval_lock` also
+    /// evaluates the roots of every thread waiting for it, as one batch whose independent
+    /// nodes (and repository fetches) run in parallel. The other threads then find their roots
+    /// done. Errors of the roots of other threads do not abort this evaluation.
+    pub fn evaluate_grouped(&self, roots: &[SkyKey], opts: &EvaluationOptions) -> EvaluationResult {
+        self.group.lock().unwrap().extend(roots.iter().cloned());
+        self.evaluate_inner(roots, opts, true)
+    }
+
+    fn evaluate_inner(
+        &self,
+        roots: &[SkyKey],
+        opts: &EvaluationOptions,
+        grouped: bool,
+    ) -> EvaluationResult {
         let _serial = self.eval_lock.lock().unwrap();
+        let mut grouped_roots: Vec<SkyKey> = Vec::new();
+        let mut grouped_opts;
+        let (roots, opts) = if grouped {
+            let waiting: Vec<SkyKey> = self.group.lock().unwrap().drain(..).collect();
+            let own: HashSet<&SkyKey> = roots.iter().collect();
+            let extra: Vec<SkyKey> = {
+                let mut seen = HashSet::new();
+                waiting
+                    .into_iter()
+                    .filter(|k| !own.contains(k) && seen.insert(k.clone()))
+                    .collect()
+            };
+            if extra.is_empty() {
+                (roots, opts)
+            } else {
+                grouped_roots.extend(roots.iter().cloned());
+                grouped_roots.extend(extra);
+                grouped_opts = opts.clone();
+                grouped_opts.keep_going = true;
+                (&grouped_roots[..], &grouped_opts)
+            }
+        } else {
+            (roots, opts)
+        };
         let version = {
             let mut v = self.version.lock().unwrap();
             *v += 1;
