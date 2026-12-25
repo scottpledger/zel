@@ -129,7 +129,7 @@ pub enum DigestOutcome {
 }
 
 /// Memoized digests of generated artifacts keyed by exec-root-relative path.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct ArtifactMetadataStore {
     /// `(generation, digests)`; the generation advances on every `invalidate_all`.
     digests: Mutex<StoreState>,
@@ -143,6 +143,22 @@ pub struct ArtifactMetadataStore {
     log: Mutex<InvalidationLog>,
     hits: AtomicU64,
     computes: AtomicU64,
+}
+
+impl Default for ArtifactMetadataStore {
+    /// A new store starts a new view of the file system: plain directories that threads
+    /// remembered for an earlier store are forgotten.
+    fn default() -> Self {
+        crate::PLAIN_DIRS_EPOCH.fetch_add(1, Ordering::AcqRel);
+        Self {
+            digests: Mutex::default(),
+            flights: Mutex::default(),
+            plain_dirs: std::sync::RwLock::default(),
+            log: Mutex::default(),
+            hits: AtomicU64::new(0),
+            computes: AtomicU64::new(0),
+        }
+    }
 }
 
 impl ArtifactMetadataStore {

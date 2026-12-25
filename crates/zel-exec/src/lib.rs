@@ -2793,8 +2793,8 @@ fn hybrid_path_digest(
 ) -> Option<String> {
     let abs_path = execroot.get_relative_str(rel);
     // The digest of what is on disk at `path`, memoized per build when a store is given.
-    let local_digest = |path: &PathFragment| match store {
-        Some(st) => st.get_or_compute_with_deps(rel, || {
+    let local_digest_at = |key: &str, path: &PathFragment| match store {
+        Some(st) => st.get_or_compute_with_deps(key, || {
             let (d, deps) = with_recorded_deps(|| {
                 // The entry is keyed by `rel` but may be computed from the canonical path, so
                 // it also depends on `rel` itself and on every symlink resolved to get there.
@@ -2806,6 +2806,7 @@ fn hybrid_path_digest(
         }),
         None => path_digest(digest, fs, path),
     };
+    let local_digest = |path: &PathFragment| local_digest_at(rel, path);
     let Some(r) = remote else {
         return local_digest(&abs_path);
     };
@@ -2841,10 +2842,14 @@ fn hybrid_path_digest(
     // looked at again. Entries are dropped by the same invalidations that protect every other
     // memoized digest, so this returns what the full path below would.
     if let Some(st) = store {
-        if let Some(d) = st
-            .recorded(rel)
-            .or_else(|| st.recorded(&format!("\0hybrid-tree\0{rel}")))
-        {
+        if let Some(d) = st.recorded(&format!("\0slow-file\0{rel}")).or_else(|| {
+            // A tree digest that involved no remote metadata. It stands only while remote
+            // outputs are pending: without any, the local path decides (and rejects some
+            // trees the hybrid walk accepts).
+            (r.pending_remote_outputs() > 0)
+                .then(|| st.recorded(&format!("\0hybrid-tree\0{rel}")))
+                .flatten()
+        }) {
             return Some(d);
         }
     }
@@ -2875,7 +2880,10 @@ fn hybrid_path_digest(
                 digest, fs, execroot, rel, &canon_rel, &canon_abs, r, check_ttl, store,
             )
         }
-        Ok(_) => local_digest(&canon_abs),
+        // A file: kept under its own key, which later lookups of this input in a build with
+        // pending remote outputs answer first (a directory recorded under `rel` while nothing
+        // was pending is not reused there).
+        Ok(_) => local_digest_at(&format!("\0slow-file\0{rel}"), &canon_abs),
         Err(_) => {
             if !remote_children.is_empty() {
                 return hybrid_tree_digest(
@@ -6967,6 +6975,58 @@ mod tests {
         let store = artifact_metadata::ArtifactMetadataStore::new();
         store.invalidate_outputs(&[root.join("d").to_str().unwrap().to_string()]);
         assert!(resolve().ends_with("/elsewhere/f"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_directory_digested_while_nothing_was_pending_sees_remote_children_later() {
+        use zel_remote::options::{options_from_args, RemoteOptions};
+        use zel_remote::spawn_runner::{
+            LocalSpawnRunner, PersistedRemoteOutput, RemoteSpawnRunner,
+        };
+        let root = std::env::temp_dir().join(format!("zel-slow-dir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("dir")).unwrap();
+        std::fs::write(root.join("dir/a.h"), "a").unwrap();
+        let root = std::fs::canonicalize(&root).unwrap();
+        let execroot = PathFragment::create(root.to_str().unwrap());
+        let remote = RemoteSpawnRunner::new(
+            RemoteOptions::from_source(&options_from_args(&[])).unwrap(),
+            None,
+            std::sync::Arc::new(LocalSpawnRunner),
+        )
+        .unwrap();
+        let fs = zel_vfs::LocalFileSystem::default();
+        let store = artifact_metadata::ArtifactMetadataStore::new();
+        let digest = || {
+            super::hybrid_path_digest(
+                DigestFunction::Sha256,
+                &fs,
+                &execroot,
+                "dir",
+                Some(&remote),
+                true,
+                Some(&store),
+            )
+        };
+        let local_only = digest();
+        // Remote metadata for a child of the directory arrives (before the store hears of it):
+        // the next digest must include it, not the one recorded for local files only.
+        remote.restore_remote_outputs(&std::collections::BTreeMap::from([(
+            "dir/remote.o".to_string(),
+            PersistedRemoteOutput {
+                hash: "b".repeat(64),
+                size_bytes: 1,
+                executable: false,
+                expires_at_ms: std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_millis() as u64
+                    + 3_600_000,
+            },
+        )]));
+        store.invalidate_outputs(&[root.join("dir/remote.o").to_str().unwrap().to_string()]);
+        assert_ne!(digest(), local_only);
         let _ = std::fs::remove_dir_all(&root);
     }
 
