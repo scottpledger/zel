@@ -235,7 +235,10 @@ impl ArtifactMetadataStore {
         };
         if let Ok(mut m) = self.digests.lock() {
             if m.0 != generation && walk_diag() {
-                eprintln!("[zel-walk] discarded {rel}: invalidated while it was computed");
+                eprintln!(
+                    "[zel-walk] discarded {}: invalidated while it was computed",
+                    rel.trim_start_matches("\0hybrid-tree\0")
+                );
             }
             if m.0 == generation {
                 m.1.insert(
