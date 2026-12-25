@@ -2345,9 +2345,17 @@ fn walk_hybrid_dir(
                         .flatten()
                         .filter(|(_, traversed)| *traversed);
                     if dirent.dirent_type == zel_vfs::DirentType::Symlink {
-                        // A linked directory (possibly outside the execroot) is walked through
-                        // its target, which this entry cannot name: any action may change it.
-                        DIGEST_DEPS.with(|d| *d.borrow_mut() = None);
+                        match &resolved_link {
+                            // A link inside the execroot: the digest depends on the link and on
+                            // its target (the links resolved on the way were recorded already).
+                            Some((target_rel, _)) => {
+                                record_dep(&p);
+                                record_dep(&execroot.get_relative_str(target_rel));
+                            }
+                            // A linked directory outside the execroot is walked through its
+                            // target, which this entry cannot name: any action may change it.
+                            None => DIGEST_DEPS.with(|d| *d.borrow_mut() = None),
+                        }
                     }
                     let next_dir_abs;
                     let linked_tree;
@@ -6629,6 +6637,13 @@ mod tests {
             assert!(d.is_some());
             assert_eq!(inl(&store), d);
             assert_eq!(store.computes() - before, 1, "memoized");
+            // Unrelated writes keep it; a write below the link's target drops it.
+            store.invalidate_outputs(&[root.join("unrelated").to_str().unwrap().to_string()]);
+            assert_eq!(inl(&store), d);
+            assert_eq!(store.computes() - before, 1, "an unrelated write keeps it");
+            std::fs::write(root.join("inl/real/y.h"), "changed").unwrap();
+            store.invalidate_outputs(&[root.join("inl/real/y.h").to_str().unwrap().to_string()]);
+            assert_ne!(inl(&store), d, "a write at the target is seen");
         }
         // A linked directory outside the execroot cannot be named as a dependency, so the entry
         // is dropped by any action, though it is still reused until one runs.
