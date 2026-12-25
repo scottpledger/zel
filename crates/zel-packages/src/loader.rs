@@ -274,6 +274,40 @@ struct BzlError {
 
 type BzlResult = Result<Arc<BzlModule>, BzlError>;
 
+/// Which thread evaluates which module, and which module each blocked thread waits for.
+#[derive(Default)]
+struct BzlInflight {
+    owner: HashMap<String, std::thread::ThreadId>,
+    waiting: HashMap<std::thread::ThreadId, String>,
+}
+
+enum BzlClaimOutcome<'a> {
+    Claimed(BzlClaim<'a>),
+    /// Waiting would deadlock; evaluate it here without a claim.
+    Duplicate,
+    /// Another thread evaluated it meanwhile; look the result up again.
+    Waited,
+}
+
+/// Releases a claim on a module's evaluation and wakes the threads waiting for it.
+struct BzlClaim<'a> {
+    caches: &'a LoaderCaches,
+    key: String,
+}
+
+impl Drop for BzlClaim<'_> {
+    fn drop(&mut self) {
+        let mut st = self
+            .caches
+            .bzl_inflight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        st.owner.remove(&self.key);
+        drop(st);
+        self.caches.bzl_inflight_cv.notify_all();
+    }
+}
+
 #[derive(Clone)]
 struct RuleDef {
     name: Option<String>,
@@ -401,6 +435,10 @@ pub struct LoaderCaches {
     /// see [`PackageLoader::begin_validation_epoch`].
     bzl_epoch: std::sync::atomic::AtomicU64,
     bzl_validated: Mutex<HashMap<String, u64>>,
+    /// Modules being evaluated right now, so concurrent loads of one file wait for the thread
+    /// that evaluates it instead of evaluating it again.
+    bzl_inflight: Mutex<BzlInflight>,
+    bzl_inflight_cv: std::sync::Condvar,
     /// `exported_toplevels` of `@_builtins//:exports.bzl` (computed on first use).
     builtin_toplevels: Mutex<BuiltinToplevels>,
     /// Lazily loaded autoloaded symbol values from external ruleset repositories.
@@ -2232,7 +2270,14 @@ impl PackageLoader {
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
         }
+        let _claim = match self.claim_bzl(&key) {
+            BzlClaimOutcome::Claimed(c) => Some(c),
+            BzlClaimOutcome::Duplicate => None,
+            BzlClaimOutcome::Waited => return self.load_bzl(label, chain),
+        };
+        let _bzl_span = zel_util::phase_timing::span("bzl_eval");
         let result = self.load_bzl_uncached(label, chain);
+        drop(_bzl_span);
         // A load-cycle report names the BUILD file and the load path that led into the cycle, so
         // it is specific to this request and must not be replayed for another package.
         if result
@@ -2254,6 +2299,41 @@ impl PackageLoader {
         // Closure results of other modules may name the module that was just replaced.
         self.caches.closure_memo.lock().unwrap().clear();
         result
+    }
+
+    fn claim_bzl(&self, key: &str) -> BzlClaimOutcome<'_> {
+        let me = std::thread::current().id();
+        let caches = &*self.caches;
+        let mut st = caches
+            .bzl_inflight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(&first) = st.owner.get(key) else {
+            st.owner.insert(key.to_string(), me);
+            return BzlClaimOutcome::Claimed(BzlClaim {
+                caches,
+                key: key.to_string(),
+            });
+        };
+        let mut t = first;
+        loop {
+            if t == me {
+                return BzlClaimOutcome::Duplicate;
+            }
+            match st.waiting.get(&t).and_then(|k| st.owner.get(k)) {
+                Some(&next) => t = next,
+                None => break,
+            }
+        }
+        st.waiting.insert(me, key.to_string());
+        while st.owner.contains_key(key) {
+            st = caches
+                .bzl_inflight_cv
+                .wait(st)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        st.waiting.remove(&me);
+        BzlClaimOutcome::Waited
     }
 
     /// A cached module is only reusable while its package (and those of its transitive loads)
