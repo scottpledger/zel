@@ -2746,18 +2746,27 @@ impl Rt {
         let ext_dir = self.external_dir();
         let mut stale_exts: Vec<ExtensionId> = Vec::new();
         let mut stale_repos: HashSet<String> = HashSet::new();
+        // Why each repository was considered stale (for diagnostics).
+        let mut stale_reasons: HashMap<String, String> = HashMap::new();
 
         for (id, inputs, generated) in &ext_entries {
-            if crate::lockfile::recorded_inputs_outdated_with_lookup(
+            if let Some(why) = crate::lockfile::recorded_inputs_outdated_with_lookup(
                 inputs,
                 &env_now,
                 &self.opts.workspace_root,
                 &ext_dir,
                 Some(&lookup),
-            )
-            .is_some()
-            {
+            ) {
                 stale_exts.push(id.clone());
+                for g in generated {
+                    stale_reasons.insert(
+                        g.clone(),
+                        format!(
+                            "extension {} is stale: {why}",
+                            crate::lockfile::extension_key(id)
+                        ),
+                    );
+                }
                 stale_repos.extend(generated.iter().cloned());
             }
         }
@@ -2766,16 +2775,19 @@ impl Rt {
             if stale_repos.contains(canonical) {
                 continue;
             }
-            if !self.repo_dir(canonical).exists()
-                || crate::lockfile::recorded_inputs_outdated_with_lookup(
+            let why = if self.repo_dir(canonical).exists() {
+                crate::lockfile::recorded_inputs_outdated_with_lookup(
                     inputs,
                     &env_now,
                     &self.opts.workspace_root,
                     &ext_dir,
                     Some(&lookup),
                 )
-                .is_some()
-            {
+            } else {
+                Some("repository directory no longer exists".to_string())
+            };
+            if let Some(why) = why {
+                stale_reasons.insert(canonical.clone(), why);
                 stale_repos.insert(canonical.clone());
             }
         }
@@ -2789,8 +2801,12 @@ impl Rt {
         for canonical in &stale_repos {
             let dir = self.repo_dir(canonical);
             if bzl_stamps.iter().any(|(p, _)| p.starts_with(&dir)) {
+                let why = stale_reasons
+                    .get(canonical)
+                    .map(|w| format!(" ({w})"))
+                    .unwrap_or_default();
                 return RevalidateOutcome::MustReopen(format!(
-                    "repository @@{canonical} is stale and supplied a loaded .bzl file"
+                    "repository @@{canonical} is stale{why} and supplied a loaded .bzl file"
                 ));
             }
         }
