@@ -2806,7 +2806,7 @@ impl ServerRuntime {
             writeln_bytes(stderr, "ERROR: Build did NOT complete successfully");
             return ExitCode::BUILD_FAILURE;
         }
-        let (order, _errors) = resolver.load_transitive_closure(&resolved_targets);
+        let order = resolved_targets.clone();
         Self::report_events(stderr, &resolver.drain_new_events());
         if self.repo_resolver.has_errors() && !parsed.keep_going {
             for m in self.repo_resolver.take_messages() {
