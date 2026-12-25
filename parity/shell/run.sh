@@ -151,6 +151,19 @@ source "${SRC}/bazel_tools/tools/bash/runfiles/runfiles.bash"
 EOS
 chmod +x "${SRC}/io_bazel/src/bazel" "${SRC}/io_bazel/src/test/shell/bin/bazel"
 
+# testenv.sh `copy_examples` resolves io_bazel/examples/cpp/BUILD and copies its grandparent. When
+# the runfile is missing it expands to `cp -RL / .`, which copies the whole filesystem. Provide an
+# empty examples tree so those tests fail quickly instead.
+mkdir -p "${SRC}/io_bazel/examples/cpp" && : > "${SRC}/io_bazel/examples/cpp/BUILD"
+
+# A test that hangs (rc=124 after PARITY_TEST_TIMEOUT seconds) counts as failed, so it can be an xfail
+# instead of stalling the whole run. Skipped where `timeout` is missing (stock macOS).
+TIMEOUT_CMD=(); SHUTDOWN_TIMEOUT_CMD=()
+if command -v timeout >/dev/null; then
+  TIMEOUT_CMD=(timeout -k 10 "${PARITY_TEST_TIMEOUT:-900}")
+  SHUTDOWN_TIMEOUT_CMD=(timeout -k 5 120)
+fi
+
 pass=0; xfail=0; failed=0
 SHARD_MAP="$(shard_map)"
 # The table is read on fd 3 and every child gets /dev/null as stdin: a test (or zel) that reads
@@ -170,7 +183,7 @@ while IFS=$'\t' read -r expect path func <&3; do
     RUNFILES_DIR="${SRC}" TEST_SRCDIR="${SRC}" TEST_TMPDIR="${tdir}/tmp" \
     TEST_UNDECLARED_OUTPUTS_DIR="${tdir}/undeclared" TEST_WORKSPACE=_main \
     TESTBRIDGE_TEST_ONLY="${func}" PRODUCT_NAME=bazel BASH_ENV="${SRC}/preload.bash" \
-    bash "${SRC}/io_bazel/${path}" </dev/null 2>&1)"
+    ${TIMEOUT_CMD[@]+"${TIMEOUT_CMD[@]}"} bash "${SRC}/io_bazel/${path}" </dev/null 2>&1)"
   rc=$?
   if [[ "${expect}" == xfail ]]; then
     if [[ ${rc} -ne 0 ]]; then echo "XFAIL: ${id}"; xfail=$((xfail + 1))
@@ -185,7 +198,7 @@ while IFS=$'\t' read -r expect path func <&3; do
   fi
   # Stop the server the test started (workspace and startup flags come from the test's bazelrc).
   if [[ -d "${tdir}/tmp/workspace" ]]; then
-    (cd "${tdir}/tmp/workspace" && TEST_TMPDIR="${tdir}/tmp" "${ZEL}" --nohome_rc --nosystem_rc \
+    (cd "${tdir}/tmp/workspace" && TEST_TMPDIR="${tdir}/tmp" ${SHUTDOWN_TIMEOUT_CMD[@]+"${SHUTDOWN_TIMEOUT_CMD[@]}"} "${ZEL}" --nohome_rc --nosystem_rc \
       --bazelrc="${tdir}/tmp/bazelrc" shutdown </dev/null >/dev/null 2>&1) || true
   fi
 done 3< "${HERE}/cases.tsv"
