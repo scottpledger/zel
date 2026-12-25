@@ -639,7 +639,10 @@ struct SpeculativeAnalysis {
     max_depth: usize,
     jobs: Mutex<Option<std::sync::mpsc::Sender<AnalysisJob>>>,
     seen: Mutex<HashSet<NodeKey>>,
-    inflight: Mutex<HashSet<NodeKey>>,
+    inflight: Mutex<HashMap<NodeKey, String>>,
+    /// Diagnostics (`ZEL_WAIT_LOG`): the key each thread is waiting for, and queued jobs.
+    waiting_on: Mutex<HashMap<String, NodeKey>>,
+    queued: std::sync::atomic::AtomicUsize,
     done: std::sync::Condvar,
     /// Threads blocked in `wait_for_inflight`; completions only wake when there are some.
     waiters: std::sync::atomic::AtomicUsize,
@@ -660,7 +663,9 @@ impl SpeculativeAnalysis {
             max_depth,
             jobs: Mutex::new(None),
             seen: Mutex::new(HashSet::new()),
-            inflight: Mutex::new(HashSet::new()),
+            inflight: Mutex::new(HashMap::new()),
+            waiting_on: Mutex::new(HashMap::new()),
+            queued: std::sync::atomic::AtomicUsize::new(0),
             done: std::sync::Condvar::new(),
             waiters: std::sync::atomic::AtomicUsize::new(0),
         }
@@ -1191,6 +1196,9 @@ impl TargetResolver {
                         loop {
                             let job = rx.lock().unwrap().recv();
                             let Ok((label, cfg)) = job else { break };
+                            if let Some(r) = me.upgrade() {
+                                r.spec.queued.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                            }
                             if let Some(resolver) = me.upgrade() {
                                 let _ = resolver.analyze(&label, &cfg);
                             }
@@ -1204,6 +1212,7 @@ impl TargetResolver {
         for dep in deps {
             let k = key(&dep, cfg);
             if seen.insert(k.clone()) && !self.cache.lock().unwrap().contains_key(&k) {
+                self.spec.queued.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let _ = tx.send((dep, cfg.clone()));
             }
         }
@@ -1213,14 +1222,30 @@ impl TargetResolver {
     /// analyzed twice at once. A timeout just falls back to analyzing it here.
     fn wait_for_inflight(&self, k: &NodeKey) {
         let mut inflight = self.spec.inflight.lock().unwrap();
-        if !inflight.contains(k) {
+        let Some(holder) = inflight.get(k).cloned() else {
             return;
+        };
+        let log = std::env::var_os("ZEL_WAIT_LOG").is_some();
+        let me = format!("{:?}", std::thread::current().id());
+        let start = std::time::Instant::now();
+        let holder_phase = if log {
+            zel_util::phase_timing::current_phases(&holder)
+        } else {
+            String::new()
+        };
+        let holder_waits = if log {
+            self.spec.waiting_on.lock().unwrap().contains_key(&holder)
+        } else {
+            false
+        };
+        if log {
+            self.spec.waiting_on.lock().unwrap().insert(me.clone(), *k);
         }
         self.spec
             .waiters
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let mut waited = 0;
-        while inflight.contains(k) && waited < 500 {
+        while inflight.contains_key(k) && waited < 500 {
             let (g, _) = self
                 .spec
                 .done
@@ -1232,6 +1257,25 @@ impl TargetResolver {
         self.spec
             .waiters
             .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        if log {
+            self.spec.waiting_on.lock().unwrap().remove(&me);
+            let ms = start.elapsed().as_secs_f64() * 1000.0;
+            if ms >= 5.0 {
+                use std::io::Write as _;
+                let name = std::thread::current().name().unwrap_or("main").to_string();
+                let line = format!(
+                    "WAIT\t{ms:.1}\t{name}\t{}\tholder_phase={holder_phase}\tholder_waits={holder_waits}\tqueued={}\ttimed_out={}\n",
+                    k.strings().0,
+                    self.spec.queued.load(std::sync::atomic::Ordering::Relaxed),
+                    waited >= 500
+                );
+                if let Some(p) = std::env::var_os("ZEL_WAIT_LOG") {
+                    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(p) {
+                        let _ = f.write_all(line.as_bytes());
+                    }
+                }
+            }
+        }
     }
 
     pub fn package(&self, id: &PackageIdentifier) -> Result<Arc<Package>, String> {
@@ -2014,7 +2058,11 @@ impl TargetResolver {
         }
         prologue.take();
         if self.spec.threads > 0 {
-            self.spec.inflight.lock().unwrap().insert(k.clone());
+            self.spec
+                .inflight
+                .lock()
+                .unwrap()
+                .insert(k, format!("{:?}", std::thread::current().id()));
         }
         let trace_t0 = TRACE_ENABLED.then(|| (std::time::Instant::now(), CHILD_NS.replace(0)));
         let r = {

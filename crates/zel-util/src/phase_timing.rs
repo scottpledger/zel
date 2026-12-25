@@ -64,6 +64,26 @@ thread_local! {
     static OPEN: RefCell<Vec<Duration>> = const { RefCell::new(Vec::new()) };
 }
 
+static PHASES: Mutex<BTreeMap<String, Vec<&'static str>>> = Mutex::new(BTreeMap::new());
+
+fn wait_log_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("ZEL_WAIT_LOG").is_some())
+}
+
+/// The innermost open spans of `thread` (diagnostics for `ZEL_WAIT_LOG`).
+pub fn current_phases(thread: &str) -> String {
+    let p = PHASES.lock().unwrap();
+    match p.get(thread) {
+        Some(v) => v.iter().rev().take(3).copied().collect::<Vec<_>>().join("<"),
+        None => String::new(),
+    }
+}
+
+fn thread_key() -> String {
+    format!("{:?}", std::thread::current().id())
+}
+
 /// Guard returned by [`span`]; records on drop.
 pub struct Span {
     name: &'static str,
@@ -76,6 +96,9 @@ pub fn span(name: &'static str) -> Span {
         return Span { name, start: None };
     }
     OPEN.with(|o| o.borrow_mut().push(Duration::ZERO));
+    if wait_log_on() {
+        PHASES.lock().unwrap().entry(thread_key()).or_default().push(name);
+    }
     Span {
         name,
         start: Some(Instant::now()),
@@ -86,6 +109,11 @@ impl Drop for Span {
     fn drop(&mut self) {
         let Some(start) = self.start else { return };
         let inclusive = start.elapsed();
+        if wait_log_on() {
+            if let Some(v) = PHASES.lock().unwrap().get_mut(&thread_key()) {
+                v.pop();
+            }
+        }
         let children = OPEN.with(|o| {
             let mut o = o.borrow_mut();
             let children = o.pop().unwrap_or_default();
