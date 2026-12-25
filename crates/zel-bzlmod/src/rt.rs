@@ -334,14 +334,14 @@ impl FileStamp {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum RevalidateOutcome {
     /// All cached `.bzl` files, extension results, and fetched repositories remain valid.
     Unchanged,
     /// One or more cached extensions or repos were evicted; the session itself can remain open.
-    PartialInvalidation,
+    PartialInvalidation(String),
     /// A `.bzl` file (or repo supplying a `.bzl` file) changed; reopen the session from scratch.
-    MustReopen,
+    MustReopen(String),
 }
 
 /// A module loaded by `repository_ctx.load_wasm` (`StarlarkWasmModule`).
@@ -355,6 +355,10 @@ pub struct WasmModuleEntry {
 
 pub struct Rt {
     pub opts: ExternalOptions,
+    /// The repository environment of the running command. The session outlives commands, so
+    /// this is refreshed whenever a cached session is reused (see [`Rt::set_client_env`]);
+    /// `opts.client_env` only holds the value at open time.
+    client_env: Mutex<Arc<BTreeMap<String, String>>>,
     pub lock: Mutex<LockState>,
     pub resolution: Arc<Resolution>,
     pub(crate) state: Mutex<RtState>,
@@ -700,6 +704,7 @@ impl Rt {
             opts.experimental_scale_timeouts = 1.0;
         }
         Arc::new_cyclic(|me| Rt {
+            client_env: Mutex::new(Arc::new(opts.client_env.clone())),
             opts,
             lock: Mutex::new(LockState::default()),
             resolution,
@@ -712,6 +717,18 @@ impl Rt {
             progress: Mutex::new(vec![]),
             install_base: crate::session::install_base(),
         })
+    }
+
+    /// The repository environment of the current command.
+    pub fn client_env(&self) -> Arc<BTreeMap<String, String>> {
+        Arc::clone(&self.client_env.lock().unwrap())
+    }
+
+    /// Installs the repository environment of a later command that reuses this session. Only the
+    /// variables a repository rule or module extension actually read (recorded as `ENV:` inputs,
+    /// see `revalidate_for_command`) cause anything to re-run, as in Bazel.
+    pub fn set_client_env(&self, env: BTreeMap<String, String>) {
+        *self.client_env.lock().unwrap() = Arc::new(env);
     }
 
     pub fn external_dir(&self) -> PathBuf {
@@ -2717,10 +2734,14 @@ impl Rt {
 
         for (path, stamp) in &bzl_stamps {
             if !stamp.matches(path) {
-                return RevalidateOutcome::MustReopen;
+                return RevalidateOutcome::MustReopen(format!(
+                    "loaded .bzl file changed or was touched: {}",
+                    path.display()
+                ));
             }
         }
 
+        let env_now = self.client_env();
         let lookup = |src: &str| self.try_repo_mapping_of(src);
         let ext_dir = self.external_dir();
         let mut stale_exts: Vec<ExtensionId> = Vec::new();
@@ -2729,7 +2750,7 @@ impl Rt {
         for (id, inputs, generated) in &ext_entries {
             if crate::lockfile::recorded_inputs_outdated_with_lookup(
                 inputs,
-                &self.opts.client_env,
+                &env_now,
                 &self.opts.workspace_root,
                 &ext_dir,
                 Some(&lookup),
@@ -2748,7 +2769,7 @@ impl Rt {
             if !self.repo_dir(canonical).exists()
                 || crate::lockfile::recorded_inputs_outdated_with_lookup(
                     inputs,
-                    &self.opts.client_env,
+                    &env_now,
                     &self.opts.workspace_root,
                     &ext_dir,
                     Some(&lookup),
@@ -2768,7 +2789,9 @@ impl Rt {
         for canonical in &stale_repos {
             let dir = self.repo_dir(canonical);
             if bzl_stamps.iter().any(|(p, _)| p.starts_with(&dir)) {
-                return RevalidateOutcome::MustReopen;
+                return RevalidateOutcome::MustReopen(format!(
+                    "repository @@{canonical} is stale and supplied a loaded .bzl file"
+                ));
             }
         }
 
@@ -2795,7 +2818,20 @@ impl Rt {
             l.used.retain(|u| !stale_keys.contains(&u.key));
             l.dirty = true;
         }
-        RevalidateOutcome::PartialInvalidation
+        let mut names: Vec<String> = stale_repos.iter().map(|r| format!("@@{r}")).collect();
+        names.extend(
+            stale_exts
+                .iter()
+                .map(|e| format!("extension {}", crate::lockfile::extension_key(e))),
+        );
+        names.sort();
+        names.truncate(5);
+        RevalidateOutcome::PartialInvalidation(format!(
+            "{} module extension(s) and {} repositories are stale (e.g. {})",
+            stale_exts.len(),
+            stale_repos.len(),
+            names.join(", ")
+        ))
     }
 
     /// Computes the lockfiles (workspace, hidden) to write after the session, per

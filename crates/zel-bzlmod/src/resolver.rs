@@ -422,6 +422,9 @@ pub struct CommandResolver {
     /// workspaces know Bzlmod state did not change.
     last_no_module_cfg: Arc<Mutex<Option<crate::session::BzlmodConfig>>>,
     invalidated_this_command: Arc<AtomicBool>,
+    /// Why the last [`install_for_command`](Self::install_for_command) could not reuse the
+    /// cached Bzlmod session (empty when it did).
+    invalidation_reason: Arc<Mutex<String>>,
 }
 
 impl CommandResolver {
@@ -440,12 +443,23 @@ impl CommandResolver {
         *self.cached.lock().unwrap() = None;
         *self.last_no_module_cfg.lock().unwrap() = None;
         self.invalidated_this_command.store(true, Ordering::SeqCst);
+        self.set_reason("cached Bzlmod session was discarded explicitly (clean/mod/fetch/vendor or --nokeep_state_after_build)");
     }
 
     /// Whether the current command reopened the Bzlmod session or evicted any cached
     /// repository / module extension result.
     pub fn was_invalidated_this_command(&self) -> bool {
         self.invalidated_this_command.load(Ordering::SeqCst)
+    }
+
+    /// The condition that made the current command drop the cached Bzlmod session or evict
+    /// cached repositories (empty if nothing was invalidated).
+    pub fn invalidation_reason(&self) -> String {
+        self.invalidation_reason.lock().unwrap().clone()
+    }
+
+    fn set_reason(&self, why: impl Into<String>) {
+        *self.invalidation_reason.lock().unwrap() = why.into();
     }
 
     /// Installs a [`LazyBzlmodResolver`] as the external repository resolver for `command`
@@ -501,38 +515,51 @@ impl CommandResolver {
                 .as_ref()
                 .and_then(crate::session::BzlmodConfig::idle_gc_config),
         );
+        self.set_reason("");
         let installed = parsed_cfg.map(|cfg| {
             let has_module_file = cfg.workspace.join("MODULE.bazel").exists();
             let cacheable = !cfg.force && cfg.lockfile_mode != LockfileMode::Refresh;
             let mut cached_guard = self.cached.lock().unwrap();
-            if cacheable {
-                if let Some(entry) = cached_guard.as_ref() {
-                    if entry.session.matches_config(&cfg)
-                        && entry.watched_files.iter().all(|(p, s)| s.matches(p))
-                    {
-                        match entry.session.rt.revalidate_for_command() {
-                            RevalidateOutcome::Unchanged => {
-                                *self.last_no_module_cfg.lock().unwrap() =
-                                    (!has_module_file).then(|| cfg.clone());
-                                self.invalidated_this_command.store(false, Ordering::SeqCst);
-                                return Arc::new(LazyBzlmodResolver::from_cached(
-                                    cfg,
-                                    Arc::clone(&entry.session),
-                                ));
-                            }
-                            RevalidateOutcome::PartialInvalidation => {
-                                *self.last_no_module_cfg.lock().unwrap() =
-                                    (!has_module_file).then(|| cfg.clone());
-                                self.invalidated_this_command.store(true, Ordering::SeqCst);
-                                return Arc::new(LazyBzlmodResolver::from_cached(
-                                    cfg,
-                                    Arc::clone(&entry.session),
-                                ));
-                            }
-                            RevalidateOutcome::MustReopen => {}
+            let why: String;
+            if !cacheable {
+                why =
+                    "--force or --lockfile_mode=refresh disables reusing the Bzlmod session".into();
+            } else if let Some(entry) = cached_guard.as_ref() {
+                if let Some(diff) = entry.session.cfg.reuse_mismatch(&cfg) {
+                    why = format!("Bzlmod options changed since the previous command: {diff}");
+                } else if let Some((p, _)) = entry.watched_files.iter().find(|(p, s)| !s.matches(p))
+                {
+                    why = format!("watched file changed: {}", p.display());
+                } else {
+                    // The command's environment replaces the session's: only the variables that
+                    // repository rules / extensions recorded as inputs can make them stale.
+                    entry.session.rt.set_client_env(cfg.client_env.clone());
+                    match entry.session.rt.revalidate_for_command() {
+                        RevalidateOutcome::Unchanged => {
+                            *self.last_no_module_cfg.lock().unwrap() =
+                                (!has_module_file).then(|| cfg.clone());
+                            self.invalidated_this_command.store(false, Ordering::SeqCst);
+                            return Arc::new(LazyBzlmodResolver::from_cached(
+                                cfg,
+                                Arc::clone(&entry.session),
+                            ));
                         }
+                        RevalidateOutcome::PartialInvalidation(r) => {
+                            *self.last_no_module_cfg.lock().unwrap() =
+                                (!has_module_file).then(|| cfg.clone());
+                            self.invalidated_this_command.store(true, Ordering::SeqCst);
+                            self.set_reason(r);
+                            return Arc::new(LazyBzlmodResolver::from_cached(
+                                cfg,
+                                Arc::clone(&entry.session),
+                            ));
+                        }
+                        RevalidateOutcome::MustReopen(r) => why = r,
                     }
                 }
+            } else {
+                why = "no cached Bzlmod session (first command of this server or it was discarded)"
+                    .into();
             }
             let had_cached = cached_guard.take().is_some();
             if !has_module_file {
@@ -541,13 +568,31 @@ impl CommandResolver {
                     && prev
                         .as_ref()
                         .is_some_and(|prev_cfg| prev_cfg.matches_for_reuse(&cfg));
+                let plain_reason = if unchanged {
+                    String::new()
+                } else if had_cached {
+                    "a Bzlmod session was cached for this workspace before MODULE.bazel disappeared"
+                        .to_string()
+                } else {
+                    match prev.as_ref() {
+                        None => "first command in a workspace without MODULE.bazel".to_string(),
+                        Some(prev_cfg) => format!(
+                            "Bzlmod options changed since the previous command: {}",
+                            prev_cfg.reuse_mismatch(&cfg).unwrap_or_default()
+                        ),
+                    }
+                };
                 *prev = Some(cfg.clone());
                 self.invalidated_this_command
                     .store(!unchanged, Ordering::SeqCst);
+                if !unchanged {
+                    self.set_reason(format!("workspace without MODULE.bazel: {plain_reason}"));
+                }
                 return Arc::new(LazyBzlmodResolver::new(cfg));
             }
             *self.last_no_module_cfg.lock().unwrap() = None;
             self.invalidated_this_command.store(true, Ordering::SeqCst);
+            self.set_reason(why);
             Arc::new(LazyBzlmodResolver::new(cfg))
         });
         match installed {

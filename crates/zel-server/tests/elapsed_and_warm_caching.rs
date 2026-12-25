@@ -2422,3 +2422,73 @@ emit = rule(implementation = _emit_impl, attrs = {"src": attr.label(allow_single
         "the bazel-* symlinks created by the cold build must not drop the analysis"
     );
 }
+
+/// #825: like Bazel, the client environment as a whole never drops the analysis; only a variable a
+/// repository rule actually read (`getenv`) makes it run again.
+#[test]
+fn unrelated_environment_change_keeps_analysis_and_read_variable_refetches() {
+    let w = Ws::new("env-tracking");
+    let fetch_log = w.root.join("fetch_count.log");
+    w.write(
+        "MODULE.bazel",
+        r#"
+module(name = "w")
+ext = use_extension("//:ext.bzl", "ext")
+use_repo(ext, "envrepo")
+"#,
+    );
+    w.write(
+        "ext.bzl",
+        &format!(
+            r#"
+def _repo_impl(rctx):
+    {append_fetch}
+    v = rctx.getenv("ZEL_ENV_TRACKED_VAR", "unset")
+    rctx.file("BUILD.bazel", 'exports_files(["val.txt"])\n')
+    rctx.file("val.txt", v + "\n")
+
+_env_repo = repository_rule(implementation = _repo_impl)
+
+def _ext_impl(mctx):
+    _env_repo(name = "envrepo")
+
+ext = module_extension(implementation = _ext_impl)
+"#,
+            append_fetch = starlark_append_line_exec("rctx", &fetch_log, "fetch"),
+        ),
+    );
+    w.write(
+        "BUILD",
+        "package_group(name = \"pg\", packages = [\"//...\"])\nfilegroup(name = \"g\", srcs = [\"@envrepo//:val.txt\"])\n",
+    );
+    let line_count = || -> usize {
+        std::fs::read_to_string(&fetch_log)
+            .map(|s| s.lines().count())
+            .unwrap_or(0)
+    };
+    let run = |tracked: &str, other: &str| {
+        let a = format!("--client_env=ZEL_ENV_TRACKED_VAR={tracked}");
+        let b = format!("--client_env=UNRELATED_ENV_VAR={other}");
+        let (code, _, err) = w.run(&["build", "--nobuild", "--lockfile_mode=off", &a, &b, "//:g"]);
+        assert_eq!(code, 0, "{err}");
+    };
+
+    run("1", "x");
+    assert_eq!(line_count(), 1);
+    let r1 = w.rt.last_resolver.lock().unwrap().clone().unwrap();
+
+    run("1", "y");
+    assert_eq!(line_count(), 1, "unrelated variable must not refetch");
+    let r2 = w.rt.last_resolver.lock().unwrap().clone().unwrap();
+    assert!(
+        Arc::ptr_eq(&r1, &r2),
+        "unrelated variable must not drop the analysis"
+    );
+
+    run("2", "y");
+    assert_eq!(
+        line_count(),
+        2,
+        "the variable the repository read must refetch"
+    );
+}

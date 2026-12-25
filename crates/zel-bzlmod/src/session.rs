@@ -17,7 +17,13 @@ use zel_options::parser::ParsedCommandOptions;
 pub struct BzlmodConfig {
     pub workspace: PathBuf,
     pub output_base: PathBuf,
+    /// The repository environment of the command that opened the session. Not compared for
+    /// reuse: like Bazel, only the variables a repository rule or extension read matter
+    /// (they are tracked as recorded inputs), see `repo_env_spec` for the options.
     pub client_env: BTreeMap<String, String>,
+    /// The environment-shaping options (`--experimental_strict_repo_env`, `--repo_env`, and
+    /// `--action_env` entries copied into it): compared as options, not as environment values.
+    pub repo_env_spec: Vec<String>,
     pub registries: Vec<String>,
     pub check_direct_dependencies: CheckMode,
     pub bazel_compatibility_mode: CheckMode,
@@ -455,6 +461,9 @@ impl BzlmodConfig {
             );
         }
         repo_env_raw.extend(raw(parsed, "repo_env"));
+        let repo_env_spec: Vec<String> = std::iter::once(format!("strict={strict_repo_env}"))
+            .chain(repo_env_raw.iter().cloned())
+            .collect();
         let repo_env_vars = zel_util::action_env::parse_env_vars(repo_env_raw);
         let (env, _nonstrict) = zel_util::action_env::repository_environments(
             &client_env,
@@ -558,6 +567,7 @@ impl BzlmodConfig {
             workspace: workspace.to_path_buf(),
             output_base: output_base.to_path_buf(),
             client_env: env,
+            repo_env_spec,
             registries,
             check_direct_dependencies: check("check_direct_dependencies", "warning")?,
             bazel_compatibility_mode: check("check_bazel_compatibility", "error")?,
@@ -687,6 +697,150 @@ impl BzlmodConfig {
         })
     }
 
+    /// Names what differs between two configurations that [`matches_for_reuse`](Self::matches_for_reuse)
+    /// rejects (for the analysis-reuse explanation); `None` when they match.
+    pub fn reuse_mismatch(&self, other: &Self) -> Option<String> {
+        if self.matches_for_reuse(other) {
+            return None;
+        }
+        let mut diff: Vec<String> = Vec::new();
+        if self.workspace != other.workspace {
+            diff.push("workspace".to_string());
+        }
+        if self.output_base != other.output_base {
+            diff.push("output_base".to_string());
+        }
+        if self.repo_env_spec != other.repo_env_spec {
+            diff.push("repo_env options (--repo_env / --experimental_strict_repo_env)".to_string());
+        }
+        if self.registries != other.registries {
+            diff.push("registries".to_string());
+        }
+        if self.check_direct_dependencies != other.check_direct_dependencies {
+            diff.push("check_direct_dependencies".to_string());
+        }
+        if self.bazel_compatibility_mode != other.bazel_compatibility_mode {
+            diff.push("bazel_compatibility_mode".to_string());
+        }
+        if self.lockfile_mode != other.lockfile_mode {
+            diff.push("lockfile_mode".to_string());
+        }
+        if self.override_repository != other.override_repository {
+            diff.push("override_repository".to_string());
+        }
+        if self.distdirs != other.distdirs {
+            diff.push("distdirs".to_string());
+        }
+        if self.repository_cache != other.repository_cache {
+            diff.push("repository_cache".to_string());
+        }
+        if self.repo_contents_cache != other.repo_contents_cache {
+            diff.push("repo_contents_cache".to_string());
+        }
+        if self.disable_download != other.disable_download {
+            diff.push("disable_download".to_string());
+        }
+        if self.vendor_dir != other.vendor_dir {
+            diff.push("vendor_dir".to_string());
+        }
+        if self.ignore_dev_dependency != other.ignore_dev_dependency {
+            diff.push("ignore_dev_dependency".to_string());
+        }
+        if self.isolated_extension_usages != other.isolated_extension_usages {
+            diff.push("isolated_extension_usages".to_string());
+        }
+        if self.single_package_toolchain_binding != other.single_package_toolchain_binding {
+            diff.push("single_package_toolchain_binding".to_string());
+        }
+        if self.allow_yanked != other.allow_yanked {
+            diff.push("allow_yanked".to_string());
+        }
+        if self.override_modules != other.override_modules {
+            diff.push("override_modules".to_string());
+        }
+        if self.inject_modules != other.inject_modules {
+            diff.push("inject_modules".to_string());
+        }
+        if self.inject_repositories != other.inject_repositories {
+            diff.push("inject_repositories".to_string());
+        }
+        if self.module_mirrors != other.module_mirrors {
+            diff.push("module_mirrors".to_string());
+        }
+        if self.downloader_rewriter != other.downloader_rewriter {
+            diff.push("downloader_rewriter".to_string());
+        }
+        if self.semantics_fingerprint != other.semantics_fingerprint {
+            diff.push("semantics_fingerprint".to_string());
+        }
+        if self.main_mapping_errors != other.main_mapping_errors {
+            diff.push("main_mapping_errors".to_string());
+        }
+        if self.download_retries != other.download_retries {
+            diff.push("download_retries".to_string());
+        }
+        if self.experimental_scale_timeouts != other.experimental_scale_timeouts {
+            diff.push("experimental_scale_timeouts".to_string());
+        }
+        if self.download_tuning != other.download_tuning {
+            diff.push("download_tuning".to_string());
+        }
+        if self.force != other.force {
+            diff.push("force".to_string());
+        }
+        if self.nofetch != other.nofetch {
+            diff.push("nofetch".to_string());
+        }
+        if self.bazel_version != other.bazel_version {
+            diff.push("bazel_version".to_string());
+        }
+        if self.experimental_repository_ctx_execute_wasm
+            != other.experimental_repository_ctx_execute_wasm
+        {
+            diff.push("experimental_repository_ctx_execute_wasm".to_string());
+        }
+        if self.experimental_sibling_repository_layout
+            != other.experimental_sibling_repository_layout
+        {
+            diff.push("experimental_sibling_repository_layout".to_string());
+        }
+        if self.experimental_repo_remote_exec != other.experimental_repo_remote_exec {
+            diff.push("experimental_repo_remote_exec".to_string());
+        }
+        if self.incompatible_enable_deprecated_label_apis
+            != other.incompatible_enable_deprecated_label_apis
+        {
+            diff.push("incompatible_enable_deprecated_label_apis".to_string());
+        }
+        if self.incompatible_stop_exporting_language_modules
+            != other.incompatible_stop_exporting_language_modules
+        {
+            diff.push("incompatible_stop_exporting_language_modules".to_string());
+        }
+        if self.incompatible_enable_proto_toolchain_resolution
+            != other.incompatible_enable_proto_toolchain_resolution
+        {
+            diff.push("incompatible_enable_proto_toolchain_resolution".to_string());
+        }
+        if self.incompatible_no_implicit_watch_label != other.incompatible_no_implicit_watch_label {
+            diff.push("incompatible_no_implicit_watch_label".to_string());
+        }
+        if self.incompatible_use_cc_configure_from_rules_cc
+            != other.incompatible_use_cc_configure_from_rules_cc
+        {
+            diff.push("incompatible_use_cc_configure_from_rules_cc".to_string());
+        }
+        if self.incompatible_require_repo_extension_metadata
+            != other.incompatible_require_repo_extension_metadata
+        {
+            diff.push("incompatible_require_repo_extension_metadata".to_string());
+        }
+        if self.credential_helpers != other.credential_helpers {
+            diff.push("credential_helpers".to_string());
+        }
+        Some(diff.join(", "))
+    }
+
     /// Whether another command's `BzlmodConfig` has identical Bzlmod-affecting settings,
     /// allowing a cached [`Session`] to be reused across commands when watched inputs are
     /// unchanged.
@@ -697,7 +851,8 @@ impl BzlmodConfig {
         let Self {
             workspace,
             output_base,
-            client_env,
+            client_env: _,
+            repo_env_spec,
             registries,
             check_direct_dependencies,
             bazel_compatibility_mode,
@@ -739,7 +894,8 @@ impl BzlmodConfig {
         let Self {
             workspace: o_workspace,
             output_base: o_output_base,
-            client_env: o_client_env,
+            client_env: _,
+            repo_env_spec: o_repo_env_spec,
             registries: o_registries,
             check_direct_dependencies: o_check_direct_dependencies,
             bazel_compatibility_mode: o_bazel_compatibility_mode,
@@ -784,7 +940,7 @@ impl BzlmodConfig {
         } = other;
         workspace == o_workspace
             && output_base == o_output_base
-            && client_env == o_client_env
+            && repo_env_spec == o_repo_env_spec
             && registries == o_registries
             && check_direct_dependencies == o_check_direct_dependencies
             && bazel_compatibility_mode == o_bazel_compatibility_mode
@@ -2683,8 +2839,13 @@ mod repo_env_tests {
         c.registries.push("file:///tmp/reg".to_string());
         assert!(!base.matches_for_reuse(&c));
 
+        // The environment's values are not compared (rules that read a variable record it);
+        // the options that shape the environment are.
         let mut c = base.clone();
         c.client_env.insert("FOO".to_string(), "1".to_string());
+        assert!(base.matches_for_reuse(&c));
+        let mut c = base.clone();
+        c.repo_env_spec.push("FOO=1".to_string());
         assert!(!base.matches_for_reuse(&c));
 
         let mut c = base.clone();

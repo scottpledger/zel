@@ -37,6 +37,7 @@ fn fetch_all_repos_from_vendored_registry() {
         workspace: ws,
         output_base: ob,
         client_env: std::env::vars().collect::<BTreeMap<_, _>>(),
+        repo_env_spec: vec![],
         registries: vec![zel_bzlmod::file_url_for_path(&reg)],
         check_direct_dependencies: zel_bzlmod::resolve::CheckMode::Off,
         bazel_compatibility_mode: zel_bzlmod::resolve::CheckMode::Off,

@@ -1270,7 +1270,10 @@ impl ServerRuntime {
                 zel_exec::invalidate_computed_digests_under_prefix(
                     self.dirs.output_base.path_string(),
                 );
-                self.invalidate_analysis_cache("repository invalidated this command");
+                self.invalidate_analysis_cache(format!(
+                    "repository invalidated this command: {}",
+                    self.repo_resolver.invalidation_reason()
+                ));
             }
         } else {
             *self
