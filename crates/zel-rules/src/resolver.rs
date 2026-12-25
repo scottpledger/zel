@@ -1641,10 +1641,12 @@ impl TargetResolver {
         let mut prologue = Some(zel_util::phase_timing::span("analyze_lookup"));
         // The target is only inspected here, so borrow it from the package instead of cloning
         // the `RuleInstance` on every call (this runs for cache hits too).
+        let s_pkg = zel_util::phase_timing::span("al:package");
         let loaded_package = self.package(label.package_identifier()).ok();
         let loaded_target = loaded_package
             .as_ref()
             .and_then(|p| p.targets.get(label.name()));
+        drop(s_pkg);
         let is_noconfig = loaded_target.as_ref().is_some_and(|t| match t {
             Target::Rule(r) => {
                 if matches!(
@@ -1681,13 +1683,17 @@ impl TargetResolver {
             adj_cfg = cfg.to_core_only();
             &adj_cfg
         } else {
+            let s_map = zel_util::phase_timing::span("al:map_platform");
             mapped_cfg = if cfg.platform_mapping_applied {
                 cfg.clone()
             } else {
                 self.map_platform_configuration(cfg)?
             };
+            drop(s_map);
             let cfg = &mapped_cfg;
+            let s_scoped = zel_util::phase_timing::span("al:scoped");
             let scoped = self.scoped_configuration(label, cfg)?;
+            drop(s_scoped);
             adj_cfg = scoped;
             let cfg = &adj_cfg;
             if !cfg.is_exec && !cfg.core_only {
@@ -1724,7 +1730,10 @@ impl TargetResolver {
                 cfg
             }
         };
+        let s_key = zel_util::phase_timing::span("al:key");
         let k = key(label, cfg);
+        drop(s_key);
+        let s_owner = zel_util::phase_timing::span("al:owner_deps");
         let owner = {
             let st = self.stack.lock().unwrap();
             let ao = self.aspect_owners.lock().unwrap();
@@ -1741,6 +1750,7 @@ impl TargetResolver {
                 self.bump_reach_epoch();
             }
         }
+        drop(s_owner);
         if let Some(c) = zel_util::phase_timing::locked(&self.cache, "lock:cache").get(&k) {
             return Ok(c.clone());
         }
