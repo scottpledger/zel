@@ -4404,3 +4404,71 @@ bin_like = rule(implementation = _bin_impl, executable = True)
     );
     assert!(w.ws.join("bazel-bin/b.data").exists(), "{}", res.err);
 }
+
+/// Editing a `.bzl` file keeps the analysis of everything that did not load it, and everything
+/// that did is re-analyzed: the rule implementation, a helper it loads, and a macro.
+#[test]
+fn bzl_edit_reanalyzes_what_depends_on_the_file() {
+    let w = make_ws("bzl-edit-incremental");
+    let helper = |text: &str, cmd: &str| {
+        format!(
+            "def text():\n    return \"{text}\"\n\ndef mk(name):\n    native.genrule(name = name, outs = [name + \".txt\"], cmd = \"echo {cmd} > $@\")\n"
+        )
+    };
+    w.write("helper.bzl", &helper("one", "m1"));
+    w.write(
+        "defs.bzl",
+        r#"load(":helper.bzl", "text")
+def _put(ctx):
+    out = ctx.actions.declare_file(ctx.label.name + ".txt")
+    ctx.actions.write(out, text())
+    return [DefaultInfo(files = depset([out]))]
+put = rule(implementation = _put)
+"#,
+    );
+    w.write(
+        "BUILD",
+        "load(':defs.bzl', 'put')\nload(':helper.bzl', 'mk')\nput(name = 'p')\nmk('m')\n",
+    );
+    w.write(
+        "other/BUILD",
+        "genrule(name = 'g', outs = ['g.txt'], cmd = 'echo g > $@')\n",
+    );
+    let read = |rel: &str| {
+        std::fs::read_to_string(w.ws.join(rel))
+            .unwrap_or_default()
+            .trim()
+            .to_string()
+    };
+    let res = w.run(&["build", "//:p", "//:m", "//other:g"]);
+    assert_eq!(res.code, 0, "{}", res.err);
+    assert_eq!(read("bazel-bin/p.txt"), "one");
+    assert_eq!(read("bazel-bin/m.txt"), "m1");
+    // A helper loaded by the rule's definition file.
+    w.write("helper.bzl", &helper("threeeee", "m1"));
+    let res = w.run(&["build", "//:p", "//:m", "//other:g"]);
+    assert_eq!(res.code, 0, "{}", res.err);
+    assert_eq!(read("bazel-bin/p.txt"), "threeeee", "{}", res.err);
+    assert_eq!(read("bazel-bin/m.txt"), "m1");
+    // The macro body.
+    w.write("helper.bzl", &helper("threeeee", "m2"));
+    let res = w.run(&["build", "//:p", "//:m", "//other:g"]);
+    assert_eq!(res.code, 0, "{}", res.err);
+    assert_eq!(read("bazel-bin/p.txt"), "threeeee");
+    assert_eq!(read("bazel-bin/m.txt"), "m2", "{}", res.err);
+    // The rule's own implementation.
+    w.write(
+        "defs.bzl",
+        r#"load(":helper.bzl", "text")
+def _put(ctx):
+    out = ctx.actions.declare_file(ctx.label.name + ".txt")
+    ctx.actions.write(out, text() + "!")
+    return [DefaultInfo(files = depset([out]))]
+put = rule(implementation = _put)
+"#,
+    );
+    let res = w.run(&["build", "//:p", "//:m", "//other:g"]);
+    assert_eq!(res.code, 0, "{}", res.err);
+    assert_eq!(read("bazel-bin/p.txt"), "threeeee!", "{}", res.err);
+    assert_eq!(read("bazel-bin/g.txt".replace("g.txt", "other/g.txt").as_str()), "g");
+}

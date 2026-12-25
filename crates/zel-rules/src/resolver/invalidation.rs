@@ -95,17 +95,51 @@ impl TargetResolver {
         &self,
         candidates: &HashSet<PackageIdentifier>,
     ) -> Option<PackageInvalidation> {
+        self.invalidate_packages_forced(candidates, &HashSet::new())
+    }
+
+    /// [`invalidate_packages`](Self::invalidate_packages) where the packages in `forced` (an
+    /// edited `.bzl` file was loaded while evaluating them) are forgotten even when their
+    /// evaluated contents compare equal: a rule implementation or helper function is not part of
+    /// the comparison.
+    pub fn invalidate_packages_forced(
+        &self,
+        candidates: &HashSet<PackageIdentifier>,
+        forced: &HashSet<PackageIdentifier>,
+    ) -> Option<PackageInvalidation> {
         if self.has_cli_aspects() {
             return None;
         }
         self.quiesce_workers();
-        let consumed_implicitly = |pkg: &zel_packages::Package| {
-            pkg.targets.values().any(|t| match t {
-                Target::Rule(r) => IMPLICIT_CONSUMED_RULE_CLASSES.contains(&r.rule_class.as_str()),
-                Target::PackageGroup { .. } | Target::EnvironmentGroup { .. } => true,
-                Target::InputFile { .. } | Target::OutputFile { .. } => false,
-            })
+        let target_consumed_implicitly = |t: &Target| match t {
+            Target::Rule(r) => IMPLICIT_CONSUMED_RULE_CLASSES.contains(&r.rule_class.as_str()),
+            Target::PackageGroup { .. } | Target::EnvironmentGroup { .. } => true,
+            Target::InputFile { .. } | Target::OutputFile { .. } => false,
         };
+        let consumed_implicitly =
+            |pkg: &zel_packages::Package| pkg.targets.values().any(target_consumed_implicitly);
+        // A package that defines something consumed implicitly may still be invalidated when
+        // every implicitly consumed target in it is identical before and after (an edited `.bzl`
+        // reloads the rule definitions of unrelated targets in the same package) and nothing but
+        // targets changed.
+        let implicit_targets_unchanged =
+            |old: &zel_packages::Package, new: &zel_packages::Package| {
+                let mut rest = new.clone();
+                rest.targets.clone_from(&old.targets);
+                rest.events.clone_from(&old.events);
+                if *old != rest {
+                    return false;
+                }
+                old.targets
+                    .iter()
+                    .filter(|(_, t)| target_consumed_implicitly(t))
+                    .all(|(k, t)| new.targets.get(k) == Some(t))
+                    && new
+                        .targets
+                        .iter()
+                        .filter(|(_, t)| target_consumed_implicitly(t))
+                        .all(|(k, t)| old.targets.get(k) == Some(t))
+            };
         // 1. Reload every candidate and keep only the packages whose evaluated contents really
         //    differ (Skyframe's change pruning, at package granularity: a changed directory
         //    listing or a comment-only edit leaves the package value, and so everything
@@ -115,6 +149,11 @@ impl TargetResolver {
         //    load failure is only tolerated for packages this resolver never analyzed.
         let mut pkgs: HashSet<PackageIdentifier> = HashSet::new();
         let mut unchanged = 0usize;
+        if !forced.is_empty() {
+            // Modules validated earlier in the previous command are trusted until the next epoch;
+            // the edited file must be looked at again.
+            self.loader.begin_validation_epoch();
+        }
         for id in candidates {
             let old = self.packages.lock().unwrap().get(id).cloned();
             let new = self.loader.load_package(id);
@@ -126,13 +165,19 @@ impl TargetResolver {
                 **old == new
             };
             match (&old, &new) {
-                (Some(old), Ok(new)) if same(old, new) => {
+                (Some(old), Ok(new)) if !forced.contains(id) && same(old, new) => {
                     unchanged += 1;
                     continue;
                 }
-                (Some(old), _) if consumed_implicitly(old) => return None,
+                (Some(old), Ok(new))
+                    if (consumed_implicitly(old) || consumed_implicitly(new))
+                        && !implicit_targets_unchanged(old, new) =>
+                {
+                    return None
+                }
+                (Some(old), Err(_)) if consumed_implicitly(old) => return None,
                 (Some(_), Err(_)) => return None,
-                (_, Ok(new)) if consumed_implicitly(new) => return None,
+                (None, Ok(new)) if consumed_implicitly(new) => return None,
                 _ => {}
             }
             if old.is_none() {
