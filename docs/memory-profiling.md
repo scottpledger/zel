@@ -15,6 +15,7 @@ before building the next one: the second peak must stay near the first.
 ```sh
 cargo build --release --bin zel --features zel-client/heap-profile   # use CARGO_PROFILE_RELEASE_DEBUG=line-tables-only for symbols
 export MALLOC_CONF=prof:true,prof_active:true,lg_prof_sample:18,prof_prefix:/tmp/hd/jeprof
+# macOS: also export _RJEM_MALLOC_CONF with the same value (see below)
 export ZEL_HEAP_DUMP_DIR=/tmp/hd
 # start a build, then at the moment of interest:
 echo analyzed > /tmp/hd/request        # writes /tmp/hd/heap.N.analyzed.heap
