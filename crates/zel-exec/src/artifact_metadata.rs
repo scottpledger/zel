@@ -95,6 +95,15 @@ enum Claim<'a, T> {
     },
 }
 
+/// `ZEL_WALK_DIAG=1`: log directory walks and the invalidations that drop recorded digests, to
+/// find out why a tree is walked more than once in a build.
+pub fn walk_diag() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        std::env::var_os("ZEL_WALK_DIAG").is_some_and(|v| v != "0" && !v.is_empty())
+    });
+    *ON
+}
+
 /// The most recent `invalidate_outputs` calls, newest last, by the generation each produced.
 #[derive(Debug, Default)]
 struct InvalidationLog {
@@ -270,7 +279,14 @@ impl ArtifactMetadataStore {
             DigestOutcome::Recorded(d, deps) => (d, deps),
         };
         if let Ok(mut m) = self.digests.lock() {
-            if self.computed_value_is_current(generation, m.0, deps.as_ref()) {
+            let current = self.computed_value_is_current(generation, m.0, deps.as_ref());
+            if !current && walk_diag() {
+                eprintln!(
+                    "[zel-walk] discarded {}: invalidated while it was computed",
+                    rel.trim_start_matches("\0hybrid-tree\0")
+                );
+            }
+            if current {
                 m.1.insert(
                     rel.to_string(),
                     Entry {
@@ -368,6 +384,16 @@ impl ArtifactMetadataStore {
     /// invalidation would be unsound. A digest computed concurrently is discarded.
     pub fn invalidate_all(&self) {
         if let Ok(mut m) = self.digests.lock() {
+            if walk_diag() {
+                let trees =
+                    m.1.keys()
+                        .filter(|k| k.starts_with("\0hybrid-tree"))
+                        .count();
+                eprintln!(
+                    "[zel-walk] invalidate_all dropped {} entries ({trees} hybrid trees)",
+                    m.1.len()
+                );
+            }
             m.0 += 1;
             if let Ok(mut log) = self.log.lock() {
                 log.floor = m.0;
@@ -403,6 +429,25 @@ impl ArtifactMetadataStore {
                     .iter()
                     .any(|p| outputs.iter().any(|o| paths_related(p, o))),
             };
+            if walk_diag() {
+                let (mut trees, mut trees_unknown, mut total) = (0, 0, 0);
+                for (k, e) in &m.1 {
+                    if affected(&e.deps) {
+                        total += 1;
+                        if k.starts_with("\0hybrid-tree") {
+                            trees += 1;
+                            trees_unknown += usize::from(e.deps.is_none());
+                        }
+                    }
+                }
+                if trees > 0 {
+                    eprintln!(
+                        "[zel-walk] invalidate_outputs {:?} (+{} more) dropped {total} entries, {trees} hybrid trees ({trees_unknown} with unknown deps)",
+                        outputs.first(),
+                        outputs.len().saturating_sub(1)
+                    );
+                }
+            }
             m.1.retain(|_, e| !affected(&e.deps));
             m.2.retain(|_, e| !affected(&e.deps));
             // A directory at, above or below a rewritten path may now be something else.
