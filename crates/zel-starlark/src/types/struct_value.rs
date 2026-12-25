@@ -22,7 +22,7 @@ const BUILTIN_PREFIX: &str = "builtin:";
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct StructValue {
-    pub fields: BTreeMap<String, Value>,
+    pub fields: zel_util::compact_map::CompactMap<Value>,
     pub is_attr: bool,
     pub is_native: bool,
     /// Java class name Bazel would print for this value (`<unknown object CLASS>`) when it is an
@@ -31,7 +31,9 @@ pub struct StructValue {
 }
 
 impl StructValue {
-    pub fn new(fields: BTreeMap<String, Value>) -> Self {
+    /// A plain struct over fields that are already a [`CompactMap`](zel_util::compact_map::CompactMap),
+    /// e.g. a copy of another struct's fields with some replaced.
+    pub fn from_compact(fields: zel_util::compact_map::CompactMap<Value>) -> Self {
         Self {
             fields,
             is_attr: false,
@@ -40,9 +42,26 @@ impl StructValue {
         }
     }
 
+    /// Like [`StructValue::new_attr`] over fields that are already a compact map.
+    pub fn from_compact_attr(fields: zel_util::compact_map::CompactMap<Value>) -> Self {
+        Self {
+            is_attr: true,
+            ..Self::from_compact(fields)
+        }
+    }
+
+    pub fn new(fields: BTreeMap<String, Value>) -> Self {
+        Self {
+            fields: fields.into(),
+            is_attr: false,
+            is_native: false,
+            opaque_class: None,
+        }
+    }
+
     pub fn new_native(fields: BTreeMap<String, Value>) -> Self {
         Self {
-            fields,
+            fields: fields.into(),
             is_attr: false,
             is_native: true,
             opaque_class: None,
@@ -52,7 +71,7 @@ impl StructValue {
     /// The `attr` of a `repository_ctx`: an opaque `RepoDefinition` for Bazel.
     pub fn new_attr(fields: BTreeMap<String, Value>) -> Self {
         Self {
-            fields,
+            fields: fields.into(),
             is_attr: true,
             is_native: false,
             opaque_class: Some(
@@ -64,7 +83,7 @@ impl StructValue {
     /// A struct-like value that Bazel represents as an opaque object of the given Java class.
     pub fn new_opaque(fields: BTreeMap<String, Value>, class: &str) -> Self {
         Self {
-            fields,
+            fields: fields.into(),
             is_attr: false,
             is_native: false,
             opaque_class: Some(class.to_string()),
@@ -75,7 +94,7 @@ impl StructValue {
     /// `type_name`, is unhashable, does not support `+`, and hides `_`-prefixed internal fields.
     pub fn new_builtin(fields: BTreeMap<String, Value>, type_name: &str) -> Self {
         Self {
-            fields,
+            fields: fields.into(),
             is_attr: false,
             is_native: false,
             opaque_class: Some(format!("{BUILTIN_PREFIX}{type_name}")),
@@ -84,7 +103,7 @@ impl StructValue {
 
     /// Fields Starlark can see: all of them, except the internal `_`-prefixed ones of a builtin
     /// object (see [`StructValue::new_builtin`]).
-    pub fn visible_fields(&self) -> impl Iterator<Item = (&String, &Value)> {
+    pub fn visible_fields(&self) -> impl Iterator<Item = (&zel_util::field_key::FieldKey, &Value)> {
         let hide = self.builtin_type().is_some();
         self.fields
             .iter()
