@@ -312,6 +312,26 @@ impl Drop for BzlClaim<'_> {
     }
 }
 
+thread_local! {
+    /// Whether this thread evaluates modules ahead of their importers (`prefetch_bzls`); what it
+    /// finds is only a head start, and the importer's own pass reports it.
+    static SPECULATIVE_BZL_LOAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+struct SpeculativeGuard(bool);
+
+impl SpeculativeGuard {
+    fn enter() -> Self {
+        Self(SPECULATIVE_BZL_LOAD.with(|c| c.replace(true)))
+    }
+}
+
+impl Drop for SpeculativeGuard {
+    fn drop(&mut self) {
+        SPECULATIVE_BZL_LOAD.with(|c| c.set(self.0));
+    }
+}
+
 /// Most threads that evaluate the `load()` targets of one file at the same time.
 const BZL_PREFETCH_THREADS: usize = 8;
 /// Stack of those threads; Starlark evaluation recurses deeply.
@@ -2322,6 +2342,34 @@ impl PackageLoader {
         result
     }
 
+    /// Whether the builtin top-levels and the autoloaded symbols are loaded (or not in use).
+    /// While one thread loads them, only that thread may evaluate modules: they are loaded in
+    /// the middle of an evaluation, and an evaluation on another thread would either run without
+    /// them or wait for a thread that is waiting for it. So no evaluation is started on other
+    /// threads before they are settled.
+    fn predeclared_names_settled(&self) -> bool {
+        if !self.cfg.semantics.experimental_builtins_bzl_path.is_empty()
+            && self.builtins_materialize_error.is_none()
+            && !matches!(
+                &*self.caches.builtin_toplevels.lock().unwrap(),
+                BuiltinToplevels::Ready(_) | BuiltinToplevels::Failed(_)
+            )
+        {
+            return false;
+        }
+        match &self.autoload_symbols {
+            Ok(a) if a.is_enabled() => matches!(
+                &*self
+                    .caches
+                    .autoload_values
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+                AutoloadValues::Ready(_) | AutoloadValues::Failed(_)
+            ),
+            _ => true,
+        }
+    }
+
     fn claim_bzl(&self, key: &str) -> BzlClaimOutcome<'_> {
         let me = std::thread::current().id();
         let caches = &*self.caches;
@@ -2364,7 +2412,7 @@ impl PackageLoader {
     /// and the order of output do not depend on which thread finishes first. Load cycles are
     /// never cached, so the sequential pass reports them along its own chain.
     fn prefetch_bzls(self: &Arc<Self>, labels: &[Label], chain: &[String]) {
-        if self.cfg.bzl_override.is_some() {
+        if self.cfg.bzl_override.is_some() || !self.predeclared_names_settled() {
             return;
         }
         let epoch = self
@@ -2386,15 +2434,18 @@ impl PackageLoader {
             return;
         }
         let next = std::sync::atomic::AtomicUsize::new(0);
-        let work = || loop {
-            let i = next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            let Some(l) = todo.get(i) else { break };
-            if self.load_bzl(l, chain).is_err() {
-                // What a failed load reports is decided by the sequential pass, which
-                // evaluates it again and reports it in source order.
-                let key = l.canonical_form();
-                self.caches.bzl_cache.lock().unwrap().remove(&key);
-                self.caches.bzl_validated.lock().unwrap().remove(&key);
+        let work = || {
+            let _speculative = SpeculativeGuard::enter();
+            loop {
+                let i = next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let Some(l) = todo.get(i) else { break };
+                if self.load_bzl(l, chain).is_err() {
+                    // What a failed load reports is decided by the sequential pass, which
+                    // evaluates it again and reports it in source order.
+                    let key = l.canonical_form();
+                    self.caches.bzl_cache.lock().unwrap().remove(&key);
+                    self.caches.bzl_validated.lock().unwrap().remove(&key);
+                }
             }
         };
         let threads = todo.len().min(BZL_PREFETCH_THREADS);
@@ -3334,13 +3385,21 @@ impl PackageLoader {
                 });
             }
         }
-        // A failed module reports the output of the modules it loaded before failing, whichever
-        // importer reported them first.
-        {
-            let mut seen = std::collections::HashSet::new();
-            collect_debug_events(&children, &mut seen, &mut events);
-        }
-        events.extend(own_prints.iter().cloned());
+        // A failed module reports the output of the modules it loaded before failing, once
+        // (`speculative` evaluations are discarded, so they do not claim any output).
+        let speculative = SPECULATIVE_BZL_LOAD.with(std::cell::Cell::get);
+        let with_failure_output = |mut ev: Vec<PackageEvent>| -> Vec<PackageEvent> {
+            if speculative {
+                let mut seen = std::collections::HashSet::new();
+                collect_debug_events(&children, &mut seen, &mut ev);
+            } else {
+                for c in &children {
+                    emit_debug_events(c, &mut ev);
+                }
+            }
+            ev.extend(own_prints.iter().cloned());
+            ev
+        };
         let mut observed_files: Vec<(PathFragment, [u8; 32])> = Vec::new();
         if !is_builtins {
             observed_files.push((path.clone(), own_hash));
@@ -3353,6 +3412,7 @@ impl PackageLoader {
             }
         }
         if let Err(errs) = res {
+            events = with_failure_output(events);
             let fo = fatal_override.lock().unwrap().take();
             for line in errs {
                 if fo.is_some() {
@@ -3390,6 +3450,7 @@ impl PackageLoader {
             });
         }
         if let Some(message) = post_assign_err.lock().unwrap().take() {
+            events = with_failure_output(events);
             events.push(PackageEvent::error(None, message.clone()));
             return Err(BzlError {
                 events,
@@ -3437,7 +3498,7 @@ impl PackageLoader {
                 Ok(None) => {}
                 Err(message) => {
                     return Err(BzlError {
-                        events,
+                        events: with_failure_output(events),
                         message,
                         observed_files: observed_files
                             .into_iter()
