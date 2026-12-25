@@ -443,11 +443,12 @@ impl TargetResolver {
 
     // ---- workers ----
 
-    fn spawn_worker(&self) {
+    /// Starts a worker thread; false when the system refuses one (the count is not kept).
+    fn spawn_worker(&self) -> bool {
         let pool = self.par.pool.clone();
         let i = pool.nthreads.fetch_add(1, SeqCst);
         let me = self.me.clone();
-        let _ = std::thread::Builder::new()
+        let spawned = std::thread::Builder::new()
             .name(format!("zel-analysis-{i}"))
             .stack_size(256 << 20)
             .spawn(move || {
@@ -489,6 +490,13 @@ impl TargetResolver {
                 }
                 pool.nthreads.fetch_sub(1, SeqCst);
             });
+        if spawned.is_err() {
+            // A refused thread (limits, address space) must not count: replacements stop
+            // while workers block otherwise.
+            self.par.pool.nthreads.fetch_sub(1, SeqCst);
+            return false;
+        }
+        true
     }
 
     /// A worker about to block gives up its running slot; a spare thread takes over when work
@@ -512,7 +520,9 @@ impl TargetResolver {
             return;
         }
         while pool.nthreads.load(SeqCst) < self.par.workers() {
-            self.spawn_worker();
+            if !self.spawn_worker() {
+                break;
+            }
         }
         let mut seen = self.par.seen.lock().unwrap();
         let mut q = pool.queue.lock().unwrap();
