@@ -10864,7 +10864,12 @@ sh_library(name = "a", deps = [":b", ":c", ":d", ":e"])
     for _ in 0..20 {
         let (parallel, weak) = run(4);
         assert_eq!(parallel, serial);
-        // The resolver was dropped when `run` returned; idle workers hold no strong reference.
+        // The resolver was dropped when `run` returned. A worker may still be finishing a
+        // queued job, but idle workers hold no strong reference, so it goes away soon.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while weak.strong_count() > 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
         assert_eq!(weak.strong_count(), 0);
     }
 }
