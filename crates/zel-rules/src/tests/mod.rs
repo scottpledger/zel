@@ -10584,6 +10584,34 @@ fn reachable_targets_cache_is_dropped_by_package_invalidation() {
 }
 
 #[test]
+fn scoped_configuration_follows_a_changed_build_setting_scope() {
+    let defs = "def _flag(ctx):\n    return []\nstring_flag = rule(implementation = _flag, build_setting = config.string(flag = True), attrs = {\"scope\": attr.string()})\n";
+    let build = |scope: &str| {
+        format!(
+            "load(\":defs.bzl\", \"string_flag\")\nstring_flag(name = \"color\", build_setting_default = \"red\", scope = \"{scope}\")\nfilegroup(name = \"a\")\n"
+        )
+    };
+    let ws = Ws::new(&[("defs.bzl", defs), ("BUILD", &build("universal"))]);
+    let mut cfg = BuildConfigurationKey::target("k8", "fastbuild");
+    cfg.flag_values.insert("//:color".into(), "blue".into());
+    let (r, _) = ws.resolver_with(cfg.clone(), AnalysisConfig::new());
+    let a = Label::parse_canonical("//:a").unwrap();
+    let scope_of = |r: &TargetResolver| {
+        r.scope_configuration(&a, &cfg)
+            .unwrap()
+            .flag_scopes
+            .get("//:color")
+            .cloned()
+    };
+    assert_eq!(scope_of(&r).as_deref(), Some("UNIVERSAL"));
+    ws.write("BUILD", &build("target"));
+    let pkgs: std::collections::HashSet<_> =
+        [zel_cmdline::PackageIdentifier::create_in_main_repo("").unwrap()].into();
+    assert!(r.invalidate_packages(&pkgs).is_some());
+    assert_eq!(scope_of(&r).as_deref(), Some("TARGET"));
+}
+
+#[test]
 fn graph_memo_is_dropped_when_the_graph_changes() {
     let ws = Ws::new(&[(
         "BUILD",
