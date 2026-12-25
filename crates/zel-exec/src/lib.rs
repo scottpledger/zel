@@ -1821,9 +1821,15 @@ fn record_dep(path: &PathFragment) {
 fn record_os_resolution_deps(path: &str) {
     use std::path::{Component, Path, PathBuf};
     let path = Path::new(path);
-    if !path.is_absolute() {
+    // Nothing to record outside a digest computation, and relative paths have no fixed meaning.
+    if !path.is_absolute() || DIGEST_DEPS.with(|d| d.borrow().is_none()) {
         return;
     }
+    let record = |p: &Path| {
+        if let Some(p) = p.to_str() {
+            record_dep(&PathFragment::create(p));
+        }
+    };
     let split = |p: &Path| -> Vec<PathBuf> {
         p.components()
             .rev()
@@ -1837,17 +1843,18 @@ fn record_os_resolution_deps(path: &str) {
         match Path::new(&part).components().next() {
             Some(Component::Prefix(_) | Component::RootDir) => cur.push(&part),
             Some(Component::ParentDir) => {
+                // The directory being left must stay what it is for the answer to hold.
+                record(&cur);
                 cur.pop();
             }
             Some(Component::Normal(name)) => {
                 cur.push(name);
                 let link = std::fs::read_link(&cur);
-                // Plain existing directories are left out: they cannot change where the path
-                // leads, and recording them would make every write below them a dependency hit.
+                // Plain existing directories on the way are left out: recording every ancestor
+                // would make every write below them a dependency hit. Links, missing entries
+                // and the last component are recorded; so is a directory left by `..` (above).
                 if link.is_ok() || std::fs::symlink_metadata(&cur).is_err() || pending.is_empty() {
-                    if let Some(p) = cur.to_str() {
-                        record_dep(&PathFragment::create(p));
-                    }
+                    record(&cur);
                 }
                 if let Ok(target) = link {
                     links += 1;
@@ -1865,6 +1872,8 @@ fn record_os_resolution_deps(path: &str) {
             _ => {}
         }
     }
+    // Where the walk ends, also when it ends on a `..` or `.` hop.
+    record(&cur);
 }
 
 /// Records where `path` resolves to (all symlinks followed) as a dependency of the digest being
