@@ -57,9 +57,11 @@ fn canonical_cwd() -> String {
 #[global_allocator]
 static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
-/// Heap-profiling builds: dump a jemalloc profile whenever `$ZEL_HEAP_DUMP_DIR/request` exists
-/// (the file is removed once the dump is written), so `jeprof` can attribute live memory to
-/// allocation call sites at a chosen moment of a build. Needs `MALLOC_CONF=prof:true,...`.
+/// Heap-profiling builds: dump a jemalloc profile whenever `$ZEL_HEAP_DUMP_DIR/request` is
+/// (re)written, so `jeprof` can attribute live memory to allocation call sites at a chosen moment
+/// of a build. The client and the server daemon both run this watcher (the environment is
+/// inherited), so each process writes its own `heap.<pid>.<n>.<name>.heap` and leaves the request
+/// file alone: take the largest dump for the daemon. Needs `MALLOC_CONF=prof:true,...`.
 #[cfg(feature = "heap-profile")]
 fn start_heap_dump_watcher() {
     let Some(dir) = std::env::var_os("ZEL_HEAP_DUMP_DIR") else {
@@ -68,26 +70,32 @@ fn start_heap_dump_watcher() {
     let dir = std::path::PathBuf::from(dir);
     std::thread::spawn(move || {
         let mut n = 0u32;
+        let mut seen: Option<std::time::SystemTime> = None;
         loop {
             std::thread::sleep(std::time::Duration::from_millis(500));
             let req = dir.join("request");
-            if req.exists() {
-                let name = std::fs::read_to_string(&req).unwrap_or_default();
-                let name = name.trim();
-                let out = dir.join(format!(
-                    "heap.{n}.{}.heap",
-                    if name.is_empty() { "dump" } else { name }
-                ));
-                n += 1;
-                let mut c = std::ffi::CString::new(out.to_string_lossy().as_bytes())
-                    .unwrap()
-                    .into_bytes_with_nul();
-                let p = c.as_mut_ptr() as *const std::ffi::c_char;
-                // SAFETY: `prof.dump` takes a NUL-terminated C string path.
-                let r = unsafe { tikv_jemalloc_ctl::raw::write(b"prof.dump\0", p) };
-                eprintln!("heap dump {}: {r:?}", out.display());
-                let _ = std::fs::remove_file(&req);
+            let Ok(modified) = std::fs::metadata(&req).and_then(|m| m.modified()) else {
+                continue;
+            };
+            if seen == Some(modified) {
+                continue;
             }
+            seen = Some(modified);
+            let name = std::fs::read_to_string(&req).unwrap_or_default();
+            let name = name.trim();
+            let out = dir.join(format!(
+                "heap.{}.{n}.{}.heap",
+                std::process::id(),
+                if name.is_empty() { "dump" } else { name }
+            ));
+            n += 1;
+            let mut c = std::ffi::CString::new(out.to_string_lossy().as_bytes())
+                .unwrap()
+                .into_bytes_with_nul();
+            let p = c.as_mut_ptr() as *const std::ffi::c_char;
+            // SAFETY: `prof.dump` takes a NUL-terminated C string path.
+            let r = unsafe { tikv_jemalloc_ctl::raw::write(b"prof.dump\0", p) };
+            eprintln!("heap dump {}: {r:?}", out.display());
         }
     });
 }
