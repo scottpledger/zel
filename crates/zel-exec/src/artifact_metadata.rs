@@ -113,11 +113,39 @@ pub struct ArtifactMetadataStore {
     digests: Mutex<StoreState>,
     /// Keys being computed right now, `(is_listing, key)`. Always taken before `digests`.
     flights: Mutex<HashMap<(bool, String), Arc<Flight>>>,
+    /// Absolute paths known to be directories that are not symlinks (shared by all lookups of a
+    /// build, so resolving the thousands of inputs below one directory stats it once).
+    plain_dirs: std::sync::RwLock<std::collections::HashSet<String>>,
     hits: AtomicU64,
     computes: AtomicU64,
 }
 
 impl ArtifactMetadataStore {
+    /// Whether `path` was seen to be a plain directory since the last invalidation touching it.
+    pub fn is_plain_dir(&self, path: &str) -> bool {
+        self.plain_dirs.read().is_ok_and(|d| d.contains(path))
+    }
+
+    /// The current invalidation generation (see [`note_plain_dirs`](Self::note_plain_dirs)).
+    pub fn generation(&self) -> u64 {
+        self.digests.lock().map_or(0, |m| m.0)
+    }
+
+    /// Records plain directories seen at `generation`; dropped if an invalidation happened since.
+    pub fn note_plain_dirs(&self, generation: u64, dirs: Vec<String>) {
+        if dirs.is_empty() {
+            return;
+        }
+        // Lock order: `digests` before `plain_dirs`, as in the invalidations.
+        let Ok(m) = self.digests.lock() else { return };
+        if m.0 != generation {
+            return;
+        }
+        if let Ok(mut d) = self.plain_dirs.write() {
+            d.extend(dirs);
+        }
+    }
+
     pub fn new() -> Self {
         Self::default()
     }
@@ -298,6 +326,9 @@ impl ArtifactMetadataStore {
             m.0 += 1;
             m.1.clear();
             m.2.clear();
+            if let Ok(mut d) = self.plain_dirs.write() {
+                d.clear();
+            }
         }
     }
 
@@ -317,6 +348,10 @@ impl ArtifactMetadataStore {
             };
             m.1.retain(|_, e| !affected(&e.deps));
             m.2.retain(|_, e| !affected(&e.deps));
+            // A directory at, above or below a rewritten path may now be something else.
+            if let Ok(mut d) = self.plain_dirs.write() {
+                d.retain(|p| !outputs.iter().any(|o| paths_related(p, o)));
+            }
         }
     }
 
@@ -514,6 +549,23 @@ mod tests {
         }
         assert_eq!(runs.load(Ordering::SeqCst), 1);
         assert_eq!(s.computes(), 1);
+    }
+
+    #[test]
+    fn plain_directories_are_remembered_until_something_below_or_above_is_rewritten() {
+        let s = ArtifactMetadataStore::new();
+        let g = s.generation();
+        s.note_plain_dirs(g, vec!["/er/a".into(), "/er/a/b".into(), "/er/c".into()]);
+        assert!(s.is_plain_dir("/er/a/b") && s.is_plain_dir("/er/c"));
+        s.invalidate_outputs(&["/er/a/b/out.o".to_string()]);
+        assert!(!s.is_plain_dir("/er/a") && !s.is_plain_dir("/er/a/b"));
+        assert!(s.is_plain_dir("/er/c"), "unrelated directories are kept");
+        // Directories seen before an invalidation are not recorded after it.
+        s.note_plain_dirs(g, vec!["/er/d".into()]);
+        assert!(!s.is_plain_dir("/er/d"));
+        s.note_plain_dirs(s.generation(), vec!["/er/d".into()]);
+        s.invalidate_all();
+        assert!(!s.is_plain_dir("/er/d") && !s.is_plain_dir("/er/c"));
     }
 
     #[test]

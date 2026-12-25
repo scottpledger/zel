@@ -2211,6 +2211,33 @@ fn canonicalize_in_execroot(
     execroot: &PathFragment,
     start: &PathFragment,
 ) -> Option<(String, bool)> {
+    canonicalize_in_execroot_with(fs, execroot, start, None)
+}
+
+/// [`canonicalize_in_execroot`] that remembers the plain directories it walks through in the
+/// per-build `store`, so the many inputs below one directory do not stat each ancestor again.
+fn canonicalize_in_execroot_with(
+    fs: &dyn FileSystem,
+    execroot: &PathFragment,
+    start: &PathFragment,
+    store: Option<&artifact_metadata::ArtifactMetadataStore>,
+) -> Option<(String, bool)> {
+    let generation = store.map(artifact_metadata::ArtifactMetadataStore::generation);
+    let mut seen_plain: Vec<String> = Vec::new();
+    let result = canonicalize_walk(fs, execroot, start, store, &mut seen_plain);
+    if let (Some(st), Some(g)) = (store, generation) {
+        st.note_plain_dirs(g, seen_plain);
+    }
+    result
+}
+
+fn canonicalize_walk(
+    fs: &dyn FileSystem,
+    execroot: &PathFragment,
+    start: &PathFragment,
+    store: Option<&artifact_metadata::ArtifactMetadataStore>,
+    seen_plain: &mut Vec<String>,
+) -> Option<(String, bool)> {
     let er_prefix = format!("{}/", execroot.path_string());
     let mut cur = start.clone();
     let mut hops = 0usize;
@@ -2221,9 +2248,15 @@ fn canonicalize_in_execroot(
         let mut redirected = None;
         for (i, seg) in segs.iter().enumerate() {
             acc = acc.get_relative_str(seg);
+            if i + 1 < segs.len() && store.is_some_and(|s| s.is_plain_dir(acc.path_string())) {
+                continue;
+            }
             let Ok(st) = fs.stat(&acc, false) else {
                 break;
             };
+            if !st.is_symlink && st.is_directory && i + 1 < segs.len() {
+                seen_plain.push(acc.path_string().to_string());
+            }
             if st.is_symlink {
                 hops += 1;
                 if hops > 32 {
@@ -2523,7 +2556,7 @@ fn hybrid_tree_digest(
             // among its files; other actions leave it alone.
             let (result, deps) = with_recorded_deps(|| {
                 record_dep(&abs_path);
-                if canonicalize_in_execroot(fs, execroot, &abs_path).is_none() {
+                if canonicalize_in_execroot_with(fs, execroot, &abs_path, Some(st)).is_none() {
                     // The directory is reached through a path that leaves the execroot.
                     DIGEST_DEPS.with(|d| *d.borrow_mut() = None);
                 }
@@ -2561,7 +2594,7 @@ fn hybrid_path_digest(
                 // The entry is keyed by `rel` but may be computed from the canonical path, so
                 // it also depends on `rel` itself and on every symlink resolved to get there.
                 record_dep(&abs_path);
-                let _ = canonicalize_in_execroot(fs, execroot, &abs_path);
+                let _ = canonicalize_in_execroot_with(fs, execroot, &abs_path, store);
                 path_digest(digest, fs, path)
             });
             d.map(|d| (d, deps))
@@ -2581,10 +2614,11 @@ fn hybrid_path_digest(
             let found = st.get_or_compute_with_deps(rel, || {
                 let (d, deps) = with_recorded_deps(|| {
                     record_dep(&abs_path);
-                    let canon_abs = match canonicalize_in_execroot(fs, execroot, &abs_path) {
-                        Some((cr, true)) => execroot.get_relative_str(&cr),
-                        _ => abs_path.clone(),
-                    };
+                    let canon_abs =
+                        match canonicalize_in_execroot_with(fs, execroot, &abs_path, store) {
+                            Some((cr, true)) => execroot.get_relative_str(&cr),
+                            _ => abs_path.clone(),
+                        };
                     fs.stat(&canon_abs, true)
                         .ok()
                         .and_then(|_| path_digest(digest, fs, &canon_abs))
@@ -2599,7 +2633,8 @@ fn hybrid_path_digest(
 
     // `ZEL_ANALYSIS_TIMING`: how often an input takes the full path (remote outputs pending).
     let _slow_span = zel_util::phase_timing::span("ac.hybrid_slow_path");
-    let (canon_rel, canon_abs) = match canonicalize_in_execroot(fs, execroot, &abs_path) {
+    let (canon_rel, canon_abs) = match canonicalize_in_execroot_with(fs, execroot, &abs_path, store)
+    {
         Some((cr, true)) => {
             let ca = execroot.get_relative_str(&cr);
             (cr, ca)
