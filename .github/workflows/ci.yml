@@ -272,7 +272,7 @@ jobs:
       # deletion) is touched, so a concurrent job on another runner is unaffected.
       - &runner_reset
         name: Reset this runner's state (self-hosted)
-        if: runner.environment == 'self-hosted'
+        if: runner.environment == 'self-hosted' && runner.os != 'Windows'
         shell: bash
         run: |
           # Use the per-user temp root (not /tmp): on macOS /tmp files inherit group `wheel`,
@@ -342,7 +342,7 @@ jobs:
 
       - &runner_cleanup
         name: Clean up daemons and temp state (self-hosted)
-        if: always() && runner.environment == 'self-hosted'
+        if: always() && runner.environment == 'self-hosted' && runner.os != 'Windows'
         shell: bash
         run: |
           # Recompute the private temp dir instead of trusting $TMPDIR, which is the
