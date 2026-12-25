@@ -252,6 +252,49 @@ const CONFIG_OPTIONS: &[&str] = &[
     "minimum_os_version",
 ];
 
+/// Releases the analysis state of a freshly created resolver when the analysis fails.
+///
+/// A resolver that is not stored as `last_resolver` is only referenced by the failed command, but
+/// its configured targets form reference cycles with it (see
+/// [`TargetResolver::release_analysis_state`]), so simply dropping it would keep every analysed
+/// target alive for the life of the server (about 1.7 GB per failed build of a large gVisor
+/// target).
+struct ReleaseOnFailure<'a> {
+    resolver: Option<Arc<TargetResolver>>,
+    server: &'a ServerRuntime,
+    /// An overlapped (Skymeld) executor may still be running actions of already analyzed roots
+    /// (reading the object table) when analysis fails, so the release waits for the next discard.
+    defer: bool,
+}
+
+impl ReleaseOnFailure<'_> {
+    fn disarm(&mut self) {
+        self.resolver = None;
+    }
+}
+
+impl Drop for ReleaseOnFailure<'_> {
+    fn drop(&mut self) {
+        let Some(r) = self.resolver.take() else {
+            return;
+        };
+        if self.defer {
+            self.server
+                .failed_resolvers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(r);
+            return;
+        }
+        // The process-wide object table holds this analysis' configured targets and `Args`
+        // snapshots, which in turn hold the resolver.
+        zel_analysis::objects::clear_all();
+        r.release_analysis_state();
+        drop(r);
+        crate::return_freed_memory_to_os();
+    }
+}
+
 /// Result of analysing the requested targets.
 pub(crate) struct AnalysisOutcome {
     /// The memoizing analyzer (kept alive so callers can look up further configured targets).
@@ -904,13 +947,19 @@ impl ServerRuntime {
         if !zel_util::phase_timing::enabled() {
             return self.analyze_roots_impl(parsed, loader, roots, key, stderr, hook);
         }
-        // `ZEL_ANALYSIS_TIMING`: spans recorded by earlier commands on this server (or before this
-        // call) are dropped, and the table is printed on every exit path, failures included.
-        let _ = zel_util::phase_timing::take();
+        // `ZEL_ANALYSIS_TIMING`: the table is printed on every exit path, failures included. Spans
+        // recorded before this call (bzlmod discovery and repository fetches done while the
+        // requested packages were loaded) are kept so they show up in the table; each command drains
+        // earlier spans when it starts. The wall time shown covers only this call.
         let start = std::time::Instant::now();
+        let cpu_start = zel_util::phase_timing::process_cpu_time();
         let result = self.analyze_roots_impl(parsed, loader, roots, key, stderr, hook);
+        let wall = start.elapsed();
+        let cpu = zel_util::phase_timing::process_cpu_time()
+            .zip(cpu_start)
+            .map(|(end, begin)| end.saturating_sub(begin));
         let stats = zel_util::phase_timing::take();
-        let mut table = zel_util::phase_timing::render(&stats, start.elapsed())
+        let mut table = zel_util::phase_timing::render(&stats, wall, cpu)
             .trim_end()
             .to_string();
         table.push('\n');
@@ -1235,6 +1284,12 @@ impl ServerRuntime {
                 self.discard_last_resolver();
                 TargetResolver::new(loader.clone(), acfg)
             }
+        };
+        // A new resolver is only referenced by this command until it is stored as `last_resolver`.
+        let mut release_on_failure = ReleaseOnFailure {
+            resolver: miss_reason.is_some().then(|| resolver.clone()),
+            server: self,
+            defer: hook.is_some(),
         };
         // Always consumed so a later command never reports another command's partial invalidation.
         let partial = std::mem::take(
@@ -2451,6 +2506,7 @@ impl ServerRuntime {
             writeln_bytes(stderr, "ERROR: Build did NOT complete successfully");
             return Err(ExitCode::BUILD_FAILURE);
         }
+        release_on_failure.disarm();
         Ok(AnalysisOutcome {
             resolver,
             roots: out_roots,

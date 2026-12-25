@@ -476,6 +476,9 @@ pub fn client_user_name() -> String {
             return u;
         }
     }
+    if let Some(u) = zel_server::sys::passwd_user_name() {
+        return u;
+    }
     "bazel".to_string()
 }
 
