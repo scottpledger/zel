@@ -1816,6 +1816,84 @@ fn record_dep(path: &PathFragment) {
     });
 }
 
+/// Records every path the operating system visits while resolving the absolute `path`: each
+/// prefix and every link target met on the way, also below a missing component.
+fn record_os_resolution_deps(path: &str) {
+    use std::path::{Component, Path, PathBuf};
+    let path = Path::new(path);
+    // Nothing to record outside a digest computation, and relative paths have no fixed meaning.
+    if !path.is_absolute() || DIGEST_DEPS.with(|d| d.borrow().is_none()) {
+        return;
+    }
+    let record = |p: &Path| {
+        if let Some(p) = p.to_str() {
+            record_dep(&PathFragment::create(p));
+        }
+    };
+    let split = |p: &Path| -> Vec<PathBuf> {
+        p.components()
+            .rev()
+            .map(|c| PathBuf::from(c.as_os_str()))
+            .collect()
+    };
+    let mut pending = split(path);
+    let mut cur = PathBuf::new();
+    let mut links = 0;
+    while let Some(part) = pending.pop() {
+        match Path::new(&part).components().next() {
+            Some(Component::Prefix(_) | Component::RootDir) => cur.push(&part),
+            Some(Component::ParentDir) => {
+                // A plain directory left by `..` is not recorded. Recording it ties the digest
+                // to every write below it (the execroot, `external/`, the workspace behind the
+                // source links), and a plain directory being replaced under a running build
+                // is not something build actions do; links and missing entries, which can
+                // change the answer, are recorded as they are met.
+                cur.pop();
+            }
+            Some(Component::Normal(name)) => {
+                cur.push(name);
+                let link = std::fs::read_link(&cur);
+                // Plain existing directories on the way are left out: recording every ancestor
+                // would make every write below them a dependency hit. Links, missing entries
+                // and the last component are recorded; so is a directory left by `..` (above).
+                if link.is_ok() || std::fs::symlink_metadata(&cur).is_err() || pending.is_empty() {
+                    record(&cur);
+                }
+                if let Ok(target) = link {
+                    links += 1;
+                    if links > 40 {
+                        DIGEST_DEPS.with(|d| *d.borrow_mut() = None);
+                        return;
+                    }
+                    cur.pop();
+                    if target.is_absolute() {
+                        cur = PathBuf::new();
+                    }
+                    pending.extend(split(&target));
+                }
+            }
+            _ => {}
+        }
+    }
+    // Where the walk ends, also when it ends on a `..` or `.` hop.
+    record(&cur);
+}
+
+/// Records where `path` resolves to (all symlinks followed) as a dependency of the digest being
+/// computed; when it cannot be resolved, the digest depends on everything.
+fn record_resolved_dep(fs: &dyn FileSystem, path: &PathFragment) {
+    match resolve_symlink_path(fs, path) {
+        Ok(real) => {
+            // The resolution collapses `..` lexically; the operating system's resolution can
+            // differ (a link target that goes through another link and then `..`), so the
+            // links it actually walks are dependencies too, existing or not.
+            record_os_resolution_deps(path.path_string());
+            record_dep(&real);
+        }
+        Err(_) => DIGEST_DEPS.with(|d| *d.borrow_mut() = None),
+    }
+}
+
 /// Runs `f` collecting every path it records through [`record_dep`] (nested calls share the
 /// outermost collection).
 fn with_recorded_deps<T>(f: impl FnOnce() -> T) -> (T, Option<Vec<String>>) {
@@ -2353,8 +2431,10 @@ fn walk_hybrid_dir(
                                 record_dep(&execroot.get_relative_str(target_rel));
                             }
                             // A linked directory outside the execroot is walked through its
-                            // target, which this entry cannot name: any action may change it.
-                            None => DIGEST_DEPS.with(|d| *d.borrow_mut() = None),
+                            // target: the digest depends on where the link resolves to, since
+                            // an action writing there does so through a link (the paths an
+                            // action may change include where its outputs resolve to).
+                            None => record_resolved_dep(fs, &p),
                         }
                     }
                     let next_dir_abs;
@@ -2422,7 +2502,12 @@ fn walk_hybrid_dir(
                     let resolved = remote.and_then(|_| canonicalize_in_execroot(fs, execroot, &p));
                     match &resolved {
                         Some((target_rel, _)) => record_dep(&execroot.get_relative_str(target_rel)),
-                        None => DIGEST_DEPS.with(|d| *d.borrow_mut() = None),
+                        // Below a directory outside the execroot (or without a remote runner):
+                        // where the path itself resolves to.
+                        None => {
+                            record_dep(&p);
+                            record_resolved_dep(fs, &p);
+                        }
                     }
                     if let (Some(r), Some((target_rel, true))) = (remote, resolved) {
                         if let Some((hash, valid)) = r.remote_file_entry(&target_rel) {
@@ -2573,8 +2658,9 @@ fn hybrid_tree_digest(
             let (result, deps) = with_recorded_deps(|| {
                 record_dep(&abs_path);
                 if canonicalize_in_execroot_with(fs, execroot, &abs_path, Some(st)).is_none() {
-                    // The directory is reached through a path that leaves the execroot.
-                    DIGEST_DEPS.with(|d| *d.borrow_mut() = None);
+                    // The directory is reached through a path that leaves the execroot: it
+                    // depends on where that resolves to.
+                    record_resolved_dep(fs, &abs_path);
                 }
                 record_dep(canon_abs);
                 walk()
@@ -6645,8 +6731,8 @@ mod tests {
             store.invalidate_outputs(&[root.join("inl/real/y.h").to_str().unwrap().to_string()]);
             assert_ne!(inl(&store), d, "a write at the target is seen");
         }
-        // A linked directory outside the execroot cannot be named as a dependency, so the entry
-        // is dropped by any action, though it is still reused until one runs.
+        // A linked directory outside the execroot: the entry depends on where the link resolves
+        // to, so an action writing elsewhere leaves it alone and one writing there drops it.
         #[cfg(unix)]
         {
             let outside = std::env::temp_dir()
@@ -6669,13 +6755,29 @@ mod tests {
             let before = store.computes();
             assert!(ext(&store).is_some());
             assert!(ext(&store).is_some());
-            assert_eq!(store.computes() - before, 1, "reused until an action runs");
+            assert_eq!(
+                store.computes() - before,
+                1,
+                "reused until something there is written"
+            );
             store.invalidate_outputs(&[execroot
                 .get_relative_str("elsewhere/out.o")
                 .path_string()
                 .to_string()]);
             assert!(ext(&store).is_some());
-            assert_eq!(store.computes() - before, 2, "dropped by any action");
+            assert_eq!(store.computes() - before, 1, "an unrelated write keeps it");
+            let canonical_outside = std::fs::canonicalize(&outside).unwrap();
+            store.invalidate_outputs(&[canonical_outside
+                .join("x.h")
+                .to_str()
+                .unwrap()
+                .to_string()]);
+            assert!(ext(&store).is_some());
+            assert_eq!(
+                store.computes() - before,
+                2,
+                "a write at the target drops it"
+            );
             let _ = std::fs::remove_dir_all(&outside);
         }
         // The same value without a store, and a change followed by an invalidation is seen.
@@ -6694,6 +6796,29 @@ mod tests {
             .path_string()
             .to_string()]);
         assert_ne!(digest(Some(&store)), first);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn os_resolution_deps_cover_skipped_links_and_missing_targets() {
+        let root = std::fs::canonicalize(std::env::temp_dir())
+            .unwrap()
+            .join(format!("zel-os-resolution-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("real/inner")).unwrap();
+        std::fs::create_dir_all(root.join("other")).unwrap();
+        // `via` is a link; `via/../missing` goes through it and then up from its target.
+        std::os::unix::fs::symlink(root.join("real/inner"), root.join("via")).unwrap();
+        let path = root.join("via/../missing");
+        let (_, deps) = with_recorded_deps(|| {
+            record_os_resolution_deps(path.to_str().unwrap());
+        });
+        let deps = deps.expect("deps stay known");
+        let want = |p: std::path::PathBuf| p.to_str().unwrap().to_string();
+        assert!(deps.contains(&want(root.join("via"))), "{deps:?}");
+        // Where the OS looks for the missing entry: below the link's target's parent.
+        assert!(deps.contains(&want(root.join("real/missing"))), "{deps:?}");
         let _ = std::fs::remove_dir_all(&root);
     }
 
