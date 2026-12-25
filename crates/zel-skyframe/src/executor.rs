@@ -57,6 +57,9 @@ pub struct SyncReport {
     /// `changed_keys` is the exact set of changes: no state reset, no loading-option change, no
     /// "everything modified" and no evaluation failure.
     pub changed_keys_complete: bool,
+    /// Every key that transitively depends on one of `changed_keys` (excluding the changed keys
+    /// themselves), when `changed_keys_complete`.
+    pub changed_dependents: Vec<SkyKey>,
 }
 
 pub struct SkyframeExecutor {
@@ -429,6 +432,18 @@ impl SkyframeExecutor {
                         }
                         report.changed_keys = changed.iter().map(|k| (*k).clone()).collect();
                         report.changed_keys_complete = true;
+                        // Everything that read a changed key, transitively.
+                        let mut seen: std::collections::HashSet<SkyKey> =
+                            report.changed_keys.iter().cloned().collect();
+                        let mut stack: Vec<SkyKey> = report.changed_keys.clone();
+                        while let Some(k) = stack.pop() {
+                            for d in self.evaluator.reverse_deps(&k) {
+                                if seen.insert(d.clone()) {
+                                    report.changed_dependents.push(d.clone());
+                                    stack.push(d);
+                                }
+                            }
+                        }
                         !changed.is_empty()
                     }
                 }
