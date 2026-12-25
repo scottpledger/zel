@@ -2454,11 +2454,6 @@ fn native_ureq_single_hop(
     let has_user_agent = headers
         .iter()
         .any(|(k, _)| k.eq_ignore_ascii_case("user-agent"));
-    let user_agent = if has_user_agent {
-        ureq::config::AutoHeaderValue::None
-    } else {
-        ureq::config::AutoHeaderValue::Provided(Arc::new("bazel/9.3.2".to_string()))
-    };
 
     #[cfg(test)]
     let tls_cache = if tls.extra_root_certs.is_some() {
@@ -2491,7 +2486,9 @@ fn native_ureq_single_hop(
         // never consulted (`ProxyHelper` in Bazel only reads `clientEnv`).
         .proxy(resolved_proxy)
         .accept_encoding(ureq::config::AutoHeaderValue::None)
-        .user_agent(user_agent)
+        // The agent is shared between requests, so the default `User-Agent` is added per request
+        // below rather than configured on it.
+        .user_agent(ureq::config::AutoHeaderValue::None)
         // ureq keeps 3 idle connections per host by default; downloads run up to 8 at a time.
         .max_idle_connections(64)
         .max_idle_connections_per_host(32)
@@ -2529,6 +2526,9 @@ fn native_ureq_single_hop(
     };
 
     let mut req = agent.get(&clean_url);
+    if !has_user_agent {
+        req = req.header("User-Agent", "bazel/9.3.2");
+    }
     for (k, v) in headers {
         req = req.header(k.as_str(), v.as_str());
     }
