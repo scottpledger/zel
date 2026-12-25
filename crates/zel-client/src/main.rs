@@ -119,13 +119,17 @@ fn start_cpu_profile_watcher() {
             .build()
             .ok()
     };
-    let Some(mut guard) = start() else {
+    let Some(first) = start() else {
         eprintln!("cpu profile: could not start the sampler");
         return;
     };
+    let mut guard = Some(first);
     std::thread::spawn(move || {
         let mut n = 0u32;
-        let mut seen: Option<std::time::SystemTime> = None;
+        // A request file left by an earlier run is not a request for this process.
+        let mut seen = std::fs::metadata(dir.join("request"))
+            .and_then(|m| m.modified())
+            .ok();
         loop {
             std::thread::sleep(std::time::Duration::from_millis(500));
             let req = dir.join("request");
@@ -139,10 +143,12 @@ fn start_cpu_profile_watcher() {
             let name = std::fs::read_to_string(&req).unwrap_or_default();
             let name = name.trim();
             if name == "reset" {
-                drop(start().map(|g| std::mem::replace(&mut guard, g)));
+                // pprof keeps one global profiler: stop the running one before starting another.
+                drop(guard.take());
+                guard = start();
                 continue;
             }
-            let Ok(report) = guard.report().build() else {
+            let Some(Ok(report)) = guard.as_ref().map(|g| g.report().build()) else {
                 eprintln!("cpu profile: could not build the report");
                 continue;
             };
