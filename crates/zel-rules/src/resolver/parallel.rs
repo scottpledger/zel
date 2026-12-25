@@ -21,7 +21,7 @@
 
 use super::{key, NodeKey, TargetResolver};
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::SeqCst};
 use std::sync::{Condvar, Mutex};
 use zel_analysis::BuildConfigurationKey;
 use zel_cmdline::Label;
@@ -48,6 +48,16 @@ type Job = (Label, BuildConfigurationKey);
 
 /// The job queue and slot counts. Worker threads share it without holding the resolver, so an
 /// idle worker never keeps the analysis state alive.
+/// Condition variables the threads waiting for in-flight keys are spread over.
+const DONE_SHARDS: usize = 64;
+
+fn done_shard(k: &NodeKey) -> usize {
+    use std::hash::{Hash as _, Hasher as _};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    k.hash(&mut h);
+    (h.finish() as usize) % DONE_SHARDS
+}
+
 struct Pool {
     queue: Mutex<VecDeque<Job>>,
     cv: Condvar,
@@ -77,8 +87,13 @@ pub(super) struct ParallelAnalysis {
     inflight: Mutex<HashMap<NodeKey, std::thread::ThreadId>>,
     /// The key each blocked thread waits for (to refuse waits that cannot finish).
     waiting_on: Mutex<HashMap<std::thread::ThreadId, NodeKey>>,
-    done: Condvar,
+    /// Signals that a key left `inflight`, one condition variable per shard of keys so that a
+    /// finished analysis wakes only the threads waiting for keys of its shard, not all of them.
+    done: Vec<Condvar>,
     waiters: AtomicUsize,
+    /// Milliseconds a waiter sleeps before it looks at `inflight` again without a wake-up (a
+    /// lock outside the table may hold the key's analysis up); tests raise it to prove wake-ups.
+    recheck_ms: AtomicU64,
     /// Outputs of the analyses a worker finished, until the analysis thread first looks them up.
     pending: Mutex<HashMap<NodeKey, Vec<OutEntry>>>,
     pending_len: AtomicUsize,
@@ -115,8 +130,9 @@ impl ParallelAnalysis {
             seen: Mutex::new(HashSet::new()),
             inflight: Mutex::new(HashMap::new()),
             waiting_on: Mutex::new(HashMap::new()),
-            done: Condvar::new(),
+            done: (0..DONE_SHARDS).map(|_| Condvar::new()).collect(),
             waiters: AtomicUsize::new(0),
+            recheck_ms: AtomicU64::new(5),
             pending: Mutex::new(HashMap::new()),
             pending_len: AtomicUsize::new(0),
         }
@@ -350,7 +366,7 @@ impl TargetResolver {
         }
         drop(inflight);
         if self.par.waiters.load(SeqCst) > 0 {
-            self.par.done.notify_all();
+            self.par.done[done_shard(k)].notify_all();
         }
     }
 
@@ -402,10 +418,11 @@ impl TargetResolver {
             }
             // A holder blocked on something this table does not know (a lock outside it) would
             // hang the build; give up after a long time and let the caller analyze it itself.
-            inflight = self
-                .par
-                .done
-                .wait_timeout(inflight, std::time::Duration::from_millis(5))
+            inflight = self.par.done[done_shard(k)]
+                .wait_timeout(
+                    inflight,
+                    std::time::Duration::from_millis(self.par.recheck_ms.load(SeqCst)),
+                )
                 .unwrap()
                 .0;
             if started.elapsed() > std::time::Duration::from_secs(600) {
@@ -539,5 +556,119 @@ impl Drop for InflightClaim<'_> {
         if self.held {
             self.resolver.finish_inflight(&self.key);
         }
+    }
+}
+
+#[cfg(test)]
+mod inflight_tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+    use zel_analysis::BuildConfigurationKey;
+    use zel_cmdline::Label;
+    use zel_packages::{LoaderConfig, PackageLoader, SimpleRepoResolver};
+    use zel_vfs::{FileSystem, InMemoryFileSystem, PathFragment};
+
+    fn resolver() -> Arc<TargetResolver> {
+        let fs = Arc::new(InMemoryFileSystem::default());
+        let root = PathFragment::create("/ws");
+        fs.create_directory_and_parents(&root).unwrap();
+        let loader = PackageLoader::new(LoaderConfig::new(
+            fs,
+            Arc::new(SimpleRepoResolver::new(root)),
+        ));
+        let r = TargetResolver::new(loader, crate::AnalysisConfig::new());
+        // A wake-up that never comes must fail the test, not be papered over by the re-check.
+        r.par.recheck_ms.store(60_000, SeqCst);
+        r
+    }
+
+    /// Two keys whose waiters sleep on different condition variables.
+    fn keys_in_different_shards() -> (NodeKey, NodeKey) {
+        let cfg = BuildConfigurationKey::default();
+        let first = NodeKey::new(&Label::parse_canonical("//p:t0").unwrap(), &cfg);
+        for i in 1..1000 {
+            let second = NodeKey::new(&Label::parse_canonical(&format!("//p:t{i}")).unwrap(), &cfg);
+            if done_shard(&first) != done_shard(&second) {
+                return (first, second);
+            }
+        }
+        panic!("no two keys in different shards");
+    }
+
+    #[test]
+    fn a_finished_key_wakes_its_waiter_without_the_recheck() {
+        let r = resolver();
+        let (k1, k2) = keys_in_different_shards();
+        assert!(matches!(r.claim_inflight(&k1), Claim::Mine));
+        // A waiter for another key parks on the other shard and must not be what wakes k1's.
+        let me = std::thread::current().id();
+        r.par.inflight.lock().unwrap().insert(k2, me);
+        let r2 = r.clone();
+        let other = std::thread::spawn(move || {
+            let claim = r2.claim_inflight(&k2);
+            if matches!(claim, Claim::Mine) {
+                r2.finish_inflight(&k2);
+            }
+        });
+        let r1 = r.clone();
+        let started = Instant::now();
+        let waiter = std::thread::spawn(move || {
+            let claim = r1.claim_inflight(&k1);
+            if matches!(claim, Claim::Mine) {
+                r1.finish_inflight(&k1);
+            }
+            claim
+        });
+        // Let both waiters park, then finish only k1.
+        while r.par.waiters.load(SeqCst) < 2 && started.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        r.finish_inflight(&k1);
+        let claim = waiter.join().unwrap();
+        assert!(
+            matches!(claim, Claim::Mine),
+            "the waiter takes the key over"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "woken by the finish, not by the 60 s re-check"
+        );
+        // Release the other waiter too.
+        r.finish_inflight(&k2);
+        other.join().unwrap();
+    }
+
+    #[test]
+    fn a_cycle_between_keys_on_different_condition_variables_is_refused() {
+        let r = resolver();
+        let (k1, k2) = keys_in_different_shards();
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let run = |mine: NodeKey, other: NodeKey| {
+            let r = r.clone();
+            let barrier = barrier.clone();
+            std::thread::spawn(move || {
+                assert!(matches!(r.claim_inflight(&mine), Claim::Mine));
+                barrier.wait();
+                let started = Instant::now();
+                let claim = r.claim_inflight(&other);
+                let refused = matches!(claim, Claim::Refused);
+                // Whoever detected the cycle backs off; the other can then take over.
+                r.finish_inflight(&mine);
+                if matches!(claim, Claim::Mine) {
+                    r.finish_inflight(&other);
+                }
+                (refused, started.elapsed())
+            })
+        };
+        let a = run(k1, k2);
+        let b = run(k2, k1);
+        let (ra, ta) = a.join().unwrap();
+        let (rb, tb) = b.join().unwrap();
+        assert!(ra || rb, "one of the two waits is refused as a cycle");
+        assert!(
+            ta.max(tb) < Duration::from_secs(20),
+            "no thread sleeps out the re-check"
+        );
     }
 }

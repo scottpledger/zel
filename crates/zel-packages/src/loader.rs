@@ -2439,7 +2439,7 @@ impl PackageLoader {
                 );
                 out.insert(
                     "cc_common".to_string(),
-                    Value::Struct(Arc::new(StructValue::new(fields))),
+                    Value::Struct(Arc::new(StructValue::from_compact(fields))),
                 );
             }
         }
@@ -2614,7 +2614,11 @@ impl PackageLoader {
             BTreeMap::new()
         } else {
             match ctx.globals.get("native") {
-                Some(Value::Struct(s)) => s.fields.clone(),
+                Some(Value::Struct(s)) => s
+                    .fields
+                    .iter()
+                    .map(|(k, v)| (k.to_string(), v.clone()))
+                    .collect(),
                 _ => BTreeMap::new(),
             }
         };
@@ -2889,7 +2893,11 @@ impl PackageLoader {
         }
 
         let mut native_fields = match ctx.globals.get("native") {
-            Some(Value::Struct(s)) => s.fields.clone(),
+            Some(Value::Struct(s)) => s
+                .fields
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.clone()))
+                .collect(),
             _ => BTreeMap::new(),
         };
         for (sym, val) in loaded {
@@ -3404,11 +3412,13 @@ impl PackageLoader {
                                             if let Some(Value::String(n)) = f.get(fnm).cloned() {
                                                 if let Ok(l) = crate::attr::convert_label(&n, &cctx)
                                                 {
-                                                    f.insert(fnm.into(), Value::Label(l));
+                                                    f.insert(fnm, Value::Label(l));
                                                 }
                                             }
                                         }
-                                        Value::Struct(Arc::new(zel_starlark::StructValue::new(f)))
+                                        Value::Struct(Arc::new(
+                                            zel_starlark::StructValue::from_compact(f),
+                                        ))
                                     }
                                     o => o.clone(),
                                 }
@@ -3451,7 +3461,9 @@ impl PackageLoader {
                                                 }
                                             }
                                         }
-                                        Value::Struct(Arc::new(zel_starlark::StructValue::new(gf)))
+                                        Value::Struct(Arc::new(
+                                            zel_starlark::StructValue::from_compact(gf),
+                                        ))
                                     } else {
                                         gv
                                     };

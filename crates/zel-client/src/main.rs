@@ -53,7 +53,10 @@ fn canonical_cwd() -> String {
     normalize_canonical_path(&resolved)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(
+    target_os = "linux",
+    all(target_os = "macos", feature = "heap-profile")
+))]
 #[global_allocator]
 static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
@@ -96,8 +99,29 @@ fn start_heap_dump_watcher() {
             // SAFETY: `prof.dump` takes a NUL-terminated C string path.
             let r = unsafe { tikv_jemalloc_ctl::raw::write(b"prof.dump\0", p) };
             eprintln!("heap dump {}: {r:?}", out.display());
+            write_allocator_stats(&out.with_extension("stats"));
         }
     });
+}
+
+/// Writes jemalloc's own accounting next to a heap dump. `allocated` is what the program holds,
+/// `active` rounds that up to pages, `resident` is what the allocator keeps mapped and touched, and
+/// `retained` is address space it keeps for reuse: a `resident` far above `allocated` is allocator
+/// overhead (fragmentation, dirty pages awaiting decay), not live data.
+#[cfg(feature = "heap-profile")]
+fn write_allocator_stats(path: &std::path::Path) {
+    use tikv_jemalloc_ctl::{epoch, stats};
+    let _ = epoch::advance();
+    let line = format!(
+        "allocated={} active={} resident={} mapped={} retained={} metadata={}\n",
+        stats::allocated::read().unwrap_or(0),
+        stats::active::read().unwrap_or(0),
+        stats::resident::read().unwrap_or(0),
+        stats::mapped::read().unwrap_or(0),
+        stats::retained::read().unwrap_or(0),
+        stats::metadata::read().unwrap_or(0),
+    );
+    let _ = std::fs::write(path, line);
 }
 
 /// CPU-profiling builds: sample every thread's stack at 499 Hz (SIGPROF, process CPU time) and

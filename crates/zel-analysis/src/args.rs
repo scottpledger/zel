@@ -197,6 +197,9 @@ pub struct DeferredArgs {
     /// Memoized [`fingerprint`](Self::fingerprint); the fields above never change after
     /// construction, so clones (every build clones the analyzed actions) share the result.
     fingerprint_cache: std::sync::Arc<std::sync::OnceLock<String>>,
+    /// Memoized [`identity`](Self::identity), shared by clones like `fingerprint_cache`. The
+    /// pins it holds keep every address in the identity alive for as long as it is cached.
+    identity_cache: std::sync::Arc<std::sync::OnceLock<(String, Pins)>>,
 }
 
 type ExpandedArgs = (Vec<String>, Vec<(usize, usize)>);
@@ -254,8 +257,12 @@ impl DeferredArgs {
     /// the code of every function. Only good while the returned pins are alive, which keep
     /// those addresses from being reused.
     pub fn identity(&self) -> (String, Pins) {
-        let (mut identity, pins) = self.identity_parts();
-        (identity.hex_digest_and_reset(), pins)
+        self.identity_cache
+            .get_or_init(|| {
+                let (mut identity, pins) = self.identity_parts();
+                (identity.hex_digest_and_reset(), pins)
+            })
+            .clone()
     }
 
     fn identity_parts(&self) -> (zel_util::Fingerprint, Pins) {
@@ -418,6 +425,7 @@ impl ArgsBuilder {
             groups: self.groups.clone(),
             operations: self.deferred.clone(),
             fingerprint_cache: std::sync::Arc::new(std::sync::OnceLock::new()),
+            identity_cache: std::sync::Arc::new(std::sync::OnceLock::new()),
         })
     }
 
@@ -1374,6 +1382,7 @@ mod tests {
             groups: vec![(0, 1)],
             operations: Vec::new(),
             fingerprint_cache: std::sync::Arc::new(std::sync::OnceLock::new()),
+            identity_cache: std::sync::Arc::new(std::sync::OnceLock::new()),
         };
         let first = deferred.fingerprint();
         // `Action::key` (and so action-conflict detection on every warm build) asks for this
@@ -1387,6 +1396,7 @@ mod tests {
             groups: deferred.groups.clone(),
             operations: Vec::new(),
             fingerprint_cache: std::sync::Arc::new(std::sync::OnceLock::new()),
+            identity_cache: std::sync::Arc::new(std::sync::OnceLock::new()),
         };
         assert_ne!(fresh.fingerprint(), first);
     }

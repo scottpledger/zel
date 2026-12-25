@@ -581,6 +581,8 @@ impl ServerRuntime {
             .trim_end_matches('/')
             .to_string();
         let mut pkgs: HashSet<zel_cmdline::PackageIdentifier> = HashSet::new();
+        let mut bzl_changed = false;
+        let mut forced: HashSet<zel_cmdline::PackageIdentifier> = HashSet::new();
         for k in &report.changed_keys {
             match k {
                 zel_skyframe::SkyKey::FileState(rp) => {
@@ -590,6 +592,11 @@ impl ServerRuntime {
                         return false;
                     };
                     let (dir, base) = rel.rsplit_once('/').unwrap_or(("", rel));
+                    if base.ends_with(".bzl") {
+                        // Handled through the packages that load it (below).
+                        bzl_changed = true;
+                        continue;
+                    }
                     if base != "BUILD" && base != "BUILD.bazel" {
                         return false;
                     }
@@ -631,10 +638,42 @@ impl ServerRuntime {
                 _ => return false,
             }
         }
+        if bzl_changed {
+            // An edited `.bzl` file dirties the packages that loaded it, directly or through other
+            // `.bzl` files. Each is forgotten with everything analyzed from it even when it
+            // evaluates to the same contents (a function body is not part of them); the rest of the
+            // analysis state is kept.
+            // Anything else that read the file (a repository rule or module extension, an action
+            // input) needs the whole analysis state dropped.
+            for d in &report.changed_dependents {
+                match d {
+                    zel_skyframe::SkyKey::PackageLoad(id)
+                    | zel_skyframe::SkyKey::Package(id)
+                    | zel_skyframe::SkyKey::PackagePiece(id, _) => {
+                        pkgs.insert(id.clone());
+                        forced.insert(id.clone());
+                    }
+                    zel_skyframe::SkyKey::FileState(_)
+                    | zel_skyframe::SkyKey::File(_)
+                    | zel_skyframe::SkyKey::DirectoryListingState(_)
+                    | zel_skyframe::SkyKey::PackageLookup(_)
+                    | zel_skyframe::SkyKey::ContainingPackageLookup(_)
+                    | zel_skyframe::SkyKey::PackageError(_)
+                    | zel_skyframe::SkyKey::PackageErrorMessage(_) => {}
+                    other => {
+                        self.analysis_invalidation_reasons
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .push(format!("a changed .bzl file is read by {other:?}"));
+                        return false;
+                    }
+                }
+            }
+        }
         let Some(resolver) = self.last_resolver.lock().unwrap().clone() else {
             return false;
         };
-        let Some(inv) = resolver.invalidate_packages(&pkgs) else {
+        let Some(inv) = resolver.invalidate_packages_forced(&pkgs, &forced, bzl_changed) else {
             return false;
         };
         {

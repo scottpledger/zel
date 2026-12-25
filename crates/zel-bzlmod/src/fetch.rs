@@ -1437,7 +1437,9 @@ impl Rt {
                 if !def.user_has_repo_mapping {
                     fields.remove("repo_mapping");
                 }
-                Value::Struct(Arc::new(zel_starlark::StructValue::new_attr(fields)))
+                Value::Struct(Arc::new(zel_starlark::StructValue::from_compact_attr(
+                    fields,
+                )))
             }
             _ => attr_struct,
         };
@@ -2464,7 +2466,7 @@ impl Rt {
                 }
                 let sv = build_attr_struct(self, cdefs, &t.attrs, &owner, "", (&repo, &pkg))?;
                 let Value::Struct(s) = sv else { unreachable!() };
-                let tag_arc = Arc::new(zel_starlark::StructValue::new(s.fields.clone()));
+                let tag_arc = Arc::new(zel_starlark::StructValue::from_compact(s.fields.clone()));
                 let tag_key = Arc::as_ptr(&tag_arc) as usize;
                 self.state.lock().unwrap().tag_meta.insert(
                     tag_key,
@@ -3229,19 +3231,26 @@ impl Rt {
         };
         let mut modified: Vec<(String, Option<Value>)> = vec![];
         for (name, curv) in &cur.fields {
-            if name == "name" || name.starts_with('_') {
+            if name.as_str() == "name" || name.starts_with('_') {
                 continue;
             }
-            let defv = defaults.fields.get(name).cloned().unwrap_or(Value::None);
+            let defv = defaults
+                .fields
+                .get(name.as_str())
+                .cloned()
+                .unwrap_or(Value::None);
             let newv = entries
                 .iter()
-                .find(|(k, _)| k == name)
+                .find(|(k, _)| k.as_str() == name.as_str())
                 .map(|(_, v)| v.clone())
                 .unwrap_or_else(|| defv.clone());
             if &newv == curv {
                 continue;
             }
-            modified.push((name.clone(), if newv == defv { None } else { Some(newv) }));
+            modified.push((
+                name.to_string(),
+                if newv == defv { None } else { Some(newv) },
+            ));
         }
         if modified.is_empty() {
             return;
