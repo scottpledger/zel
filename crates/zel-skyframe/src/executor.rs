@@ -70,6 +70,8 @@ pub struct SkyframeExecutor {
     deleted_packages: Arc<RwLock<std::collections::BTreeSet<PackageIdentifier>>>,
     diff: Arc<RwLock<Arc<dyn DiffAwareness>>>,
     last_loading_options: Mutex<Option<String>>,
+    /// Short descriptions of the most recent `sync_and_detect_changes` calls (diagnostics).
+    sync_log: Mutex<Vec<String>>,
     track_incremental_state: std::sync::atomic::AtomicBool,
     analysis_cache_discarded: std::sync::atomic::AtomicBool,
     package_load_keep_going: std::sync::atomic::AtomicBool,
@@ -188,6 +190,7 @@ impl SkyframeExecutor {
             deleted_packages,
             diff,
             last_loading_options: Mutex::new(None),
+            sync_log: Mutex::new(Vec::new()),
             track_incremental_state: std::sync::atomic::AtomicBool::new(true),
             analysis_cache_discarded: std::sync::atomic::AtomicBool::new(false),
             package_load_keep_going: std::sync::atomic::AtomicBool::new(true),
@@ -303,7 +306,27 @@ impl SkyframeExecutor {
     /// (`FILE_STATE` / `DIRECTORY_LISTING_STATE`) to report whether any observed input or loading
     /// option actually changed value (pruning racy-mtime false positives).
     pub fn sync_and_detect_changes(&self, loading_options: &str) -> (SyncReport, bool) {
-        self.sync_inner(loading_options, true)
+        let (report, changed) = self.sync_inner(loading_options, true);
+        let mut log = self.sync_log.lock().unwrap();
+        if log.len() >= 16 {
+            log.remove(0);
+        }
+        log.push(format!(
+            "diff={} modified={} dirtied={} changed={} causes={:?} changed_keys={:?}",
+            report.diff,
+            report.modified_keys,
+            report.dirtied_nodes,
+            changed,
+            report.change_causes,
+            report.changed_keys.iter().take(8).collect::<Vec<_>>()
+        ));
+        drop(log);
+        (report, changed)
+    }
+
+    /// The most recent `sync_and_detect_changes` outcomes, oldest first (diagnostics).
+    pub fn sync_log(&self) -> Vec<String> {
+        self.sync_log.lock().unwrap().clone()
     }
 
     /// Updates the cached `loading_options` fingerprint without invalidating existing graph nodes

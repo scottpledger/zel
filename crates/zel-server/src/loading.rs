@@ -1977,8 +1977,8 @@ mod tests {
         let loads_1 = rt.skyframe.package_loads();
         assert!(loads_1 >= 2);
 
-        // The cold build materializes repositories (e.g. the host platform) under the output
-        // base. Those files have fresh modification times, and a file modified within the racy
+        // The cold build materializes repositories (e.g. `@bazel_tools`, the host platform).
+        // Those files have fresh modification times, and a file modified within the racy
         // window (`RACY_WINDOW_MS`) of being observed is always reported as changed, which would
         // make the exact "no edits -> no reloads" count below depend on how fast the builds run.
         // Age them like the workspace files above.
@@ -1998,7 +1998,9 @@ mod tests {
                 }
             }
         }
-        age_tree(&ob_dir.join("external"), old);
+        // The embedded `@bazel_tools` repository is extracted under the install base and the
+        // `platforms` repositories under the output base, so age the whole test directory.
+        age_tree(&base, old);
 
         // 2. Warm build with --watchfs and no edits -> zero package reloads.
         let o = run(
@@ -2016,8 +2018,9 @@ mod tests {
         assert_eq!(
             rt.skyframe.package_loads(),
             loads_1,
-            "load log: {:#?}",
-            rt.skyframe.package_load_log()
+            "load log: {:#?}\nsync log: {:#?}",
+            rt.skyframe.package_load_log(),
+            rt.skyframe.sync_log()
         );
 
         // 3. Edit a/BUILD while --watchfs is active -> only //a reloads.
