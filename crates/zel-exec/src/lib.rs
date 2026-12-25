@@ -1820,7 +1820,19 @@ fn record_dep(path: &PathFragment) {
 /// computed; when it cannot be resolved, the digest depends on everything.
 fn record_resolved_dep(fs: &dyn FileSystem, path: &PathFragment) {
     match resolve_symlink_path(fs, path) {
-        Ok(real) => record_dep(&real),
+        Ok(real) => {
+            // The resolution collapses `..` lexically; when `path` is on the local disk the
+            // operating system's answer is a dependency too (they differ when a link target
+            // goes through another link and then `..`).
+            if let Ok(os_real) = std::fs::canonicalize(path.path_string()) {
+                if let Some(os_real) = os_real.to_str() {
+                    if os_real != real.path_string() {
+                        record_dep(&PathFragment::create(os_real));
+                    }
+                }
+            }
+            record_dep(&real);
+        }
         Err(_) => DIGEST_DEPS.with(|d| *d.borrow_mut() = None),
     }
 }
@@ -2433,7 +2445,12 @@ fn walk_hybrid_dir(
                     let resolved = remote.and_then(|_| canonicalize_in_execroot(fs, execroot, &p));
                     match &resolved {
                         Some((target_rel, _)) => record_dep(&execroot.get_relative_str(target_rel)),
-                        None => DIGEST_DEPS.with(|d| *d.borrow_mut() = None),
+                        // Below a directory outside the execroot (or without a remote runner):
+                        // where the path itself resolves to.
+                        None => {
+                            record_dep(&p);
+                            record_resolved_dep(fs, &p);
+                        }
                     }
                     if let (Some(r), Some((target_rel, true))) = (remote, resolved) {
                         if let Some((hash, valid)) = r.remote_file_entry(&target_rel) {
