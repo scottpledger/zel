@@ -25,6 +25,13 @@ jeprof --base=A.heap B.heap ...                                       # growth b
 The profile attributes *live* bytes to allocation call sites, so it shows what an analysis
 retains (not only what it allocates).
 
+Each dump also writes `heap.<pid>.<n>.<name>.stats` with jemalloc's accounting at that moment:
+`allocated` (what the program holds), `active` (rounded up to pages), `resident` (what the
+allocator keeps mapped and touched), `mapped` and `retained`. A `resident` far above `allocated`
+means the server's RSS is allocator overhead (fragmentation, dirty pages waiting to decay), not live
+data, and the heap profile cannot explain it. On macOS the same feature builds jemalloc in for the
+profiled binary only; normal macOS builds keep the system allocator.
+
 ## Regression check
 
 `scripts/check_memory_budget.sh <zel>` analyses a 5,000-target synthetic graph of Starlark-rule
