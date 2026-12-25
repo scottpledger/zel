@@ -87,7 +87,8 @@ fn key_hash(key: &Value) -> Option<u64> {
                     2u8.hash(h);
                     0i64.hash(h);
                 } else if f.is_finite() && f.fract() == 0.0 {
-                    if f.abs() < 9.0e18 {
+                    // Exactly the floats an `i64` can hold: -2^63 up to, not including, 2^63.
+                    if *f >= -9_223_372_036_854_775_808.0 && *f < 9_223_372_036_854_775_808.0 {
                         2u8.hash(h);
                         (*f as i64).hash(h);
                     } else {
@@ -540,6 +541,32 @@ mod index_tests {
         let label = |t: &str| Value::Label(zel_cmdline::Label::parse_canonical(t).unwrap());
         d.insert(label("//a:b"), s("label")).unwrap();
         d.insert(Value::Tuple(vec![int(1), s("x")]), s("tuple"))
+            .unwrap();
+        // Integers near and past the edge of i64 equal the floats of the same value.
+        for (i, f) in [
+            (i64::MIN, -9_223_372_036_854_775_808.0),
+            (9_000_000_000_000_000_000, 9.0e18),
+            (i64::MAX - 1023, 9_223_372_036_854_774_784.0),
+        ] {
+            d.insert(int(i), Value::Bool(true)).unwrap();
+            assert_eq!(
+                d.get(&Value::Float(f)),
+                Some(&Value::Bool(true)),
+                "{i} vs {f}"
+            );
+            assert_eq!(
+                d.insert(Value::Float(f), Value::None).unwrap(),
+                Some(Value::Bool(true))
+            );
+            d.pop(&int(i), None).unwrap();
+        }
+        let two63 = crate::bigint::BigInt::from_u64(1).shl_bits(63);
+        d.insert(Value::Int(two63), Value::Bool(true)).unwrap();
+        assert_eq!(
+            d.get(&Value::Float(9_223_372_036_854_775_808.0)),
+            Some(&Value::Bool(true))
+        );
+        d.pop(&Value::Float(9_223_372_036_854_775_808.0), None)
             .unwrap();
         // 1 == 1.0 and 0 == 0.0 == -0.0, but True is not 1.
         assert_eq!(d.get(&Value::Float(1.0)), Some(&s("int one")));
