@@ -1438,7 +1438,14 @@ impl RemoteSpawnRunner {
         let action_bytes = action.encode_to_vec();
         let action_digest = self.opts.digest_fn.digest(&action_bytes);
         if let Some(dir) = std::env::var_os("ZEL_DUMP_ACTION_KEYS") {
-            Self::dump_action_key(Path::new(&dir), spawn, &command, &action_digest, &tree);
+            Self::dump_action_key(
+                Path::new(&dir),
+                spawn,
+                &command,
+                &action,
+                &action_digest,
+                &tree,
+            );
         }
         Ok(RemoteAction {
             meta: ActionMeta {
@@ -1465,6 +1472,7 @@ impl RemoteSpawnRunner {
         dir: &Path,
         spawn: &Spawn,
         command: &Command,
+        action: &Action,
         action_digest: &Digest,
         tree: &MerkleTree,
     ) {
@@ -1481,6 +1489,15 @@ impl RemoteSpawnRunner {
             tree.root_digest.hash, tree.root_digest.size_bytes
         );
         let _ = writeln!(text, "owner {}", spawn.owner_label);
+        // The rest of what the action digest covers besides the command and the input root.
+        let _ = writeln!(
+            text,
+            "timeout {:?}",
+            action.timeout.as_ref().map(|t| t.seconds)
+        );
+        let _ = writeln!(text, "do_not_cache {}", action.do_not_cache);
+        let salt_hex: String = action.salt.iter().map(|b| format!("{b:02x}")).collect();
+        let _ = writeln!(text, "salt {salt_hex}");
         for a in &command.arguments {
             let _ = writeln!(text, "arg {a}");
         }

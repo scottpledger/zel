@@ -133,6 +133,28 @@ impl MerkleTree {
                 }
             }
         }
+        // Node properties (e.g. `bazel_tool_input` from `--experimental_remote_mark_tool_inputs`)
+        // are part of the input root digest, so they are listed after the node.
+        fn props(p: &Option<NodeProperties>) -> String {
+            let Some(p) = p else {
+                return String::new();
+            };
+            let mut text = String::new();
+            for prop in &p.properties {
+                text.push_str(&format!(" {}={}", prop.name, prop.value));
+            }
+            if let Some(m) = &p.mtime {
+                text.push_str(&format!(" mtime={m:?}"));
+            }
+            if let Some(m) = &p.unix_mode {
+                text.push_str(&format!(" unix_mode={m:?}"));
+            }
+            if text.is_empty() {
+                text
+            } else {
+                format!(" |{text}")
+            }
+        }
         fn walk(
             dir: &Directory,
             prefix: &str,
@@ -153,15 +175,21 @@ impl MerkleTree {
                     .map(|d| (d.hash.as_str(), d.size_bytes))
                     .unwrap_or(("-", 0));
                 out.push(format!(
-                    "F {} {} {} {}",
+                    "F {} {} {} {}{}",
                     join(&f.name),
                     size,
                     hash,
-                    if f.is_executable { "x" } else { "-" }
+                    if f.is_executable { "x" } else { "-" },
+                    props(&f.node_properties)
                 ));
             }
             for l in &dir.symlinks {
-                out.push(format!("S {} -> {}", join(&l.name), l.target));
+                out.push(format!(
+                    "S {} -> {}{}",
+                    join(&l.name),
+                    l.target,
+                    props(&l.node_properties)
+                ));
             }
             for d in &dir.directories {
                 let p = join(&d.name);
@@ -1277,6 +1305,43 @@ mod tests {
         assert!(t.blobs.contains_key(&t.root_digest));
         // Empty blob (size 0) is omitted from MerkleTree.blobs!
         assert!(!t.blobs.contains_key(&DigestFn::Sha256.digest(b"")));
+    }
+
+    #[test]
+    fn describe_lists_files_symlinks_dirs_and_node_properties() {
+        let c = MerkleTreeComputer::new(DigestFn::Sha256);
+        let mut tool = MerkleInput::bytes("bin/tool", b"t".to_vec(), true);
+        tool.node_properties = Some(NodeProperties {
+            properties: vec![NodeProperty {
+                name: "bazel_tool_input".into(),
+                value: "".into(),
+            }],
+            ..Default::default()
+        });
+        let t = c
+            .build(&[
+                tool,
+                MerkleInput::bytes("a.txt", b"a".to_vec(), false),
+                MerkleInput::symlink("lnk", "a.txt"),
+            ])
+            .unwrap();
+        let text = t.describe();
+        let lines: Vec<_> = text.lines().collect();
+        assert_eq!(lines.len(), 4, "{text}");
+        assert!(lines.contains(&"D bin"), "{text}");
+        assert!(lines.contains(&"S lnk -> a.txt"), "{text}");
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.starts_with("F a.txt 1 ") && l.ends_with(" -")),
+            "{text}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.starts_with("F bin/tool 1 ") && l.ends_with(" x | bazel_tool_input=")),
+            "{text}"
+        );
     }
 
     #[test]
