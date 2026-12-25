@@ -1,0 +1,22 @@
+# TEMPORARY debug workflow (deleted with its branch).
+name: win-vm-debug
+on:
+  pull_request:
+    paths:
+      - .github/workflows/win-vm-debug.yml
+jobs:
+  debug:
+    runs-on: [self-hosted, Windows, zel-windows-vm]
+    timeout-minutes: 15
+    steps:
+      - shell: pwsh
+        run: |
+          "BAZEL_SH=$env:BAZEL_SH"
+          "tr in msys: $(Test-Path C:\msys64\usr\bin\tr.exe); grep: $(Test-Path C:\msys64\usr\bin\grep.exe); git tr: $(Test-Path 'C:\Program Files\Git\usr\bin\tr.exe')"
+          "machine PATH:"; [Environment]::GetEnvironmentVariable('Path','Machine') -split ';'
+          "process PATH has msys: $($env:PATH -like '*msys64*')"
+          "--- a non-login msys bash running tr, with PATH as Bazel strict env gives it"
+          & 'C:\msys64\usr\bin\bash.exe' -c 'echo PATH=$PATH; type tr grep'
+          "--- with Windows-style PATH incl. git usr\bin"
+          $env:PATH = 'C:\Windows\system32;C:\Program Files\Git\usr\bin'
+          & 'C:\msys64\usr\bin\bash.exe' -c 'echo PATH=$PATH; type tr grep'
