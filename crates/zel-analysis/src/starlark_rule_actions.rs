@@ -1957,7 +1957,6 @@ enum FingerprintNodeKind {
     List,
     Dict,
     Set,
-    Depset,
     Struct,
     UserFunction,
     ClosureScope,
@@ -1968,6 +1967,10 @@ enum FingerprintNodeKind {
 struct StarlarkFingerprintState {
     active: Vec<(FingerprintNodeKind, usize)>,
     memo: std::collections::HashMap<(FingerprintNodeKind, usize), String>,
+    /// Fingerprint user functions by identity instead of by code (see
+    /// [`fingerprint_args_identity`]); the functions seen are kept alive in `pins`.
+    functions_by_identity: bool,
+    pins: Vec<Arc<dyn std::any::Any + Send + Sync>>,
 }
 
 fn merge_min_anc(a: Option<usize>, b: Option<usize>) -> Option<usize> {
@@ -2020,6 +2023,299 @@ impl StarlarkFingerprintState {
     }
 }
 
+/// Digests of depset nodes, shared by every action of the process (Bazel's
+/// `NestedSetFingerprintCache`): a node's digest covers its order, the fingerprints of its direct
+/// elements and the digests of its children, so a depset shared by many actions is walked once
+/// instead of being flattened for each of them. A node never changes after it was built and
+/// depset ids are unique per process (deserialized nodes get content-addressed ids), so the
+/// cache needs no invalidation; it is emptied when it grows past [`DEPSET_DIGESTS_MAX`].
+static DEPSET_DIGESTS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<DepsetDigestKey, Arc<str>>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+const DEPSET_DIGESTS_MAX: usize = 2_000_000;
+
+type DepsetDigestKey = (u64, &'static str, &'static str);
+
+fn depset_digest_key(d: &zel_starlark::Depset) -> DepsetDigestKey {
+    (d.id, d.order.as_str(), d.node_order().as_str())
+}
+
+// Depsets and shared functions/modules whose digest is being computed on this thread.
+//
+// Digests are cached for the whole process, so a cached digest must depend only on the node it
+// belongs to. Depset digests are cached at any depth (depsets nest through their elements, and
+// walking them again for every outer depset is exponential) unless they were cut short at a
+// depset further up the stack. Function and module digests cover cyclic structures (a module
+// and its functions reach each other), so only a walk that starts with an empty stack reads or
+// fills those caches; everything it reaches is walked inline, with the ordinary cycle handling
+// of [`StarlarkFingerprintState`].
+thread_local! {
+    static DIGEST_STACK: std::cell::RefCell<Vec<DepsetDigestKey>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// Depset back edges cut on this thread; digests computed while it changed depend on where
+    /// the walk started.
+    static DEPSET_CYCLE_CUTS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+fn digest_stack_is_empty() -> bool {
+    DIGEST_STACK.with(|s| s.borrow().is_empty())
+}
+
+/// Marks a top-level shared function or module as being digested, so that walks nested in it
+/// are not top-level. Pops on drop, including when unwinding.
+struct DigestFrame {
+    index: usize,
+}
+
+impl DigestFrame {
+    fn enter(key: DepsetDigestKey) -> Self {
+        DIGEST_STACK.with(|s| {
+            let mut s = s.borrow_mut();
+            s.push(key);
+            Self { index: s.len() - 1 }
+        })
+    }
+}
+
+impl Drop for DigestFrame {
+    fn drop(&mut self) {
+        DIGEST_STACK.with(|s| s.borrow_mut().truncate(self.index));
+    }
+}
+
+/// The key under which a shared function or module is on the stack: no depset has id 0 with
+/// these order names.
+fn shared_stack_key(ptr: usize) -> DepsetDigestKey {
+    (ptr as u64, "shared", "shared")
+}
+
+fn depset_digest(root: &Arc<zel_starlark::Depset>) -> Arc<str> {
+    let top_level = digest_stack_is_empty();
+    let cached = |key: &DepsetDigestKey| {
+        DEPSET_DIGESTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(key)
+            .cloned()
+    };
+    let root_key = depset_digest_key(root);
+    // A depset reached again from its own elements (through a function's closure or globals) is
+    // digested as a cycle instead of recursing forever.
+    let on_stack = DIGEST_STACK.with(|s| {
+        let s = s.borrow();
+        s.iter().position(|k| *k == root_key).map(|pos| s.len() - pos)
+    });
+    if let Some(distance) = on_stack {
+        // Say which ancestor the edge closes on, as the per-walk cycle markers do.
+        DEPSET_CYCLE_CUTS.with(|c| c.set(c.get() + 1));
+        return Arc::from(format!("Cycle{distance}"));
+    }
+    // Only after the check above, so that another thread publishing a depset this walk has in
+    // progress cannot replace a cut with its digest.
+    if let Some(digest) = cached(&root_key) {
+        return digest;
+    }
+    let cuts_before = DEPSET_CYCLE_CUTS.with(std::cell::Cell::get);
+    let _frame = DigestFrame::enter(root_key);
+    // Post-order over the DAG without recursion: depset chains can be thousands of nodes deep.
+    let mut computed: std::collections::HashMap<DepsetDigestKey, Arc<str>> =
+        std::collections::HashMap::new();
+    let mut stack: Vec<(Arc<zel_starlark::Depset>, bool)> = vec![(root.clone(), false)];
+    while let Some((node, children_done)) = stack.pop() {
+        let key = depset_digest_key(&node);
+        if computed.contains_key(&key) {
+            continue;
+        }
+        if !children_done {
+            if let Some(digest) = cached(&key) {
+                computed.insert(key, digest);
+                continue;
+            }
+            stack.push((node.clone(), true));
+            for child in &node.transitive {
+                stack.push((child.clone(), false));
+            }
+            continue;
+        }
+        let mut fp = zel_util::Fingerprint::new();
+        fp.add_str(node.order.as_str())
+            .add_str(node.node_order().as_str())
+            .add_u64(node.direct.len() as u64);
+        let mut state = StarlarkFingerprintState::default();
+        for item in &node.direct {
+            fingerprint_starlark_value(&mut fp, item, &mut state);
+        }
+        fp.add_u64(node.transitive.len() as u64);
+        for child in &node.transitive {
+            let child_key = depset_digest_key(child);
+            let digest = computed
+                .get(&child_key)
+                .cloned()
+                .or_else(|| cached(&child_key))
+                .expect("children are digested before their parent");
+            fp.add_str(&digest);
+        }
+        computed.insert(key, Arc::from(fp.hex_digest_and_reset()));
+    }
+    let digest = computed
+        .get(&depset_digest_key(root))
+        .cloned()
+        .expect("the root was digested");
+    if DEPSET_CYCLE_CUTS.with(std::cell::Cell::get) != cuts_before {
+        // A digest cut short at a depset further up depends on where the walk started. Only a
+        // walk that started with nothing in progress cuts at its own root, whose digest is then
+        // its own; the nodes below were cut at the root.
+        if !top_level {
+            return digest;
+        }
+        computed.retain(|key, _| *key == root_key);
+    }
+    let mut shared = DEPSET_DIGESTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if shared.len() + computed.len() > DEPSET_DIGESTS_MAX {
+        shared.clear();
+    }
+    shared.extend(computed);
+    digest
+}
+
+
+type SharedDigests<T> =
+    std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<usize, (Arc<T>, Arc<str>)>>>;
+
+/// Digests of module-level functions and of modules, by identity. The cache holds an `Arc` of
+/// each node, so an address is never reused for another node while its digest is cached. Functions
+/// without a closure and modules do not change once their module finished loading, which is
+/// before any action that uses them is created.
+static USER_FUNCTION_DIGESTS: SharedDigests<zel_starlark::syntax::ast::UserFunctionDef> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+static MODULE_DIGESTS: SharedDigests<zel_starlark::syntax::ast::ModuleEnv> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+const SHARED_DIGESTS_MAX: usize = 200_000;
+
+/// [`StarlarkFingerprintState::enter_node`] for a node whose digest is cached process-wide.
+#[allow(clippy::too_many_arguments)]
+fn fingerprint_shared_node<T>(
+    fp: &mut zel_util::Fingerprint,
+    state: &mut StarlarkFingerprintState,
+    cache: &'static SharedDigests<T>,
+    node: &Arc<T>,
+    kind: FingerprintNodeKind,
+    tag: &str,
+    build: impl FnOnce(&mut StarlarkFingerprintState, &mut zel_util::Fingerprint) -> Option<usize>,
+) -> Option<usize> {
+    let ptr = Arc::as_ptr(node) as usize;
+    if !digest_stack_is_empty() {
+        // Inside another digest: walk inline, without reading or filling the caches.
+        return state.enter_node(fp, kind, tag, ptr, build);
+    }
+    let cached = cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&ptr)
+        .map(|(_, digest)| digest.clone());
+    if let Some(digest) = cached {
+        fp.add_str(tag).add_str(&digest);
+        return None;
+    }
+    let digest: Arc<str> = {
+        let _frame = DigestFrame::enter(shared_stack_key(ptr));
+        let mut fresh = StarlarkFingerprintState::default();
+        let mut scratch = zel_util::Fingerprint::new();
+        fresh.enter_node(&mut scratch, kind, tag, ptr, build);
+        match fresh.memo.remove(&(kind, ptr)) {
+            Some(d) => Arc::from(d),
+            None => Arc::from(scratch.hex_digest_and_reset()),
+        }
+    };
+    {
+        let mut shared = cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if shared.len() >= SHARED_DIGESTS_MAX {
+            shared.clear();
+        }
+        shared.insert(ptr, (node.clone(), digest.clone()));
+    }
+    fp.add_str(tag).add_str(&digest);
+    None
+}
+
+fn fingerprint_user_function(
+    u: &Arc<zel_starlark::syntax::ast::UserFunctionDef>,
+    st: &mut StarlarkFingerprintState,
+    sub: &mut zel_util::Fingerprint,
+) -> Option<usize> {
+    sub.add_str(&u.name)
+        .add_str(&u.location.to_string())
+        .add_str(u.repr_override.as_deref().unwrap_or(""))
+        .add_str(&format!("{:?}", u.params))
+        .add_str(&format!("{:?}", u.body));
+    sub.add_u64(u.closure.scopes.len() as u64);
+    let mut min_anc = None;
+    for scope in &u.closure.scopes {
+        let sptr = Arc::as_ptr(scope) as usize;
+        min_anc = merge_min_anc(
+            min_anc,
+            st.enter_node(
+                sub,
+                FingerprintNodeKind::ClosureScope,
+                "ClosureScope",
+                sptr,
+                |st2, ssub| {
+                    let vars: Vec<(String, Value)> = scope
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect();
+                    ssub.add_u64(vars.len() as u64);
+                    let mut sm = None;
+                    for (k, v) in &vars {
+                        ssub.add_str(k);
+                        sm = merge_min_anc(sm, fingerprint_starlark_value(ssub, v, st2));
+                    }
+                    sm
+                },
+            ),
+        );
+    }
+    if let Some(m) = &u.module {
+        let mlabel = m.label_string.lock().unwrap().clone().unwrap_or_default();
+        sub.add_str(&mlabel);
+        min_anc = merge_min_anc(
+            min_anc,
+            fingerprint_shared_node(
+                sub,
+                st,
+                &MODULE_DIGESTS,
+                m,
+                FingerprintNodeKind::Module,
+                "Module",
+                |st2, msub| {
+                    let globals: Vec<(String, Value)> = m
+                        .globals
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect();
+                    msub.add_u64(globals.len() as u64);
+                    let mut mm = None;
+                    for (k, v) in &globals {
+                        msub.add_str(k);
+                        mm = merge_min_anc(mm, fingerprint_starlark_value(msub, v, st2));
+                    }
+                    mm
+                },
+            ),
+        );
+    }
+    min_anc
+}
+
 fn fingerprint_starlark_value(
     fp: &mut zel_util::Fingerprint,
     val: &Value,
@@ -2030,7 +2326,11 @@ fn fingerprint_starlark_value(
             .add_str(art.exec_path.path_string())
             .add_bool(art.is_source)
             .add_bool(art.is_tree_artifact)
-            .add_bool(art.is_unresolved_symlink);
+            .add_bool(art.is_unresolved_symlink)
+            // `map_each` can read `owner` and `short_path`, which the execution path alone
+            // does not determine.
+            .add_str(&format!("{:?}", art.owner_label))
+            .add_str(art.root_relative_path.path_string());
         return None;
     }
     if let Some(rf) = runfiles_of(val) {
@@ -2154,16 +2454,8 @@ fn fingerprint_starlark_value(
             })
         }
         Value::Depset(d) => {
-            let ptr = Arc::as_ptr(d) as usize;
-            state.enter_node(fp, FingerprintNodeKind::Depset, "Depset", ptr, |st, sub| {
-                let items = d.to_list();
-                sub.add_str(d.order.as_str()).add_u64(items.len() as u64);
-                let mut min_anc = None;
-                for item in &items {
-                    min_anc = merge_min_anc(min_anc, fingerprint_starlark_value(sub, item, st));
-                }
-                min_anc
-            })
+            fp.add_str("Depset").add_str(&depset_digest(d));
+            None
         }
         Value::Struct(s) => {
             let ptr = Arc::as_ptr(s) as usize;
@@ -2211,6 +2503,25 @@ fn fingerprint_starlark_value(
             fp.add_str("BuiltinFunction").add_str(name);
             None
         }
+        Value::UserFunction(u) if state.functions_by_identity => {
+            fp.add_str("UserFunctionIdentity")
+                .add_u64(Arc::as_ptr(u) as usize as u64);
+            state.pins.push(u.clone());
+            None
+        }
+        Value::UserFunction(u) if u.closure.scopes.is_empty() => {
+            // A module-level function (a typical `map_each`) is the same value in every action
+            // that uses it: digest it, and the module it lives in, once per process.
+            fingerprint_shared_node(
+                fp,
+                state,
+                &USER_FUNCTION_DIGESTS,
+                u,
+                FingerprintNodeKind::UserFunction,
+                "UserFunction",
+                |st, sub| fingerprint_user_function(u, st, sub),
+            )
+        }
         Value::UserFunction(u) => {
             let ptr = Arc::as_ptr(u) as usize;
             state.enter_node(
@@ -2218,79 +2529,7 @@ fn fingerprint_starlark_value(
                 FingerprintNodeKind::UserFunction,
                 "UserFunction",
                 ptr,
-                |st, sub| {
-                    sub.add_str(&u.name)
-                        .add_str(&u.location.to_string())
-                        .add_str(u.repr_override.as_deref().unwrap_or(""))
-                        .add_str(&format!("{:?}", u.params))
-                        .add_str(&format!("{:?}", u.body));
-                    sub.add_u64(u.closure.scopes.len() as u64);
-                    let mut min_anc = None;
-                    for scope in &u.closure.scopes {
-                        let sptr = Arc::as_ptr(scope) as usize;
-                        min_anc = merge_min_anc(
-                            min_anc,
-                            st.enter_node(
-                                sub,
-                                FingerprintNodeKind::ClosureScope,
-                                "ClosureScope",
-                                sptr,
-                                |st2, ssub| {
-                                    let vars: Vec<(String, Value)> = scope
-                                        .lock()
-                                        .unwrap()
-                                        .iter()
-                                        .map(|(k, v)| (k.clone(), v.clone()))
-                                        .collect();
-                                    ssub.add_u64(vars.len() as u64);
-                                    let mut sm = None;
-                                    for (k, v) in &vars {
-                                        ssub.add_str(k);
-                                        sm = merge_min_anc(
-                                            sm,
-                                            fingerprint_starlark_value(ssub, v, st2),
-                                        );
-                                    }
-                                    sm
-                                },
-                            ),
-                        );
-                    }
-                    if let Some(m) = &u.module {
-                        let mptr = Arc::as_ptr(m) as usize;
-                        let mlabel = m.label_string.lock().unwrap().clone().unwrap_or_default();
-                        sub.add_str(&mlabel);
-                        min_anc = merge_min_anc(
-                            min_anc,
-                            st.enter_node(
-                                sub,
-                                FingerprintNodeKind::Module,
-                                "Module",
-                                mptr,
-                                |st2, msub| {
-                                    let globals: Vec<(String, Value)> = m
-                                        .globals
-                                        .lock()
-                                        .unwrap()
-                                        .iter()
-                                        .map(|(k, v)| (k.clone(), v.clone()))
-                                        .collect();
-                                    msub.add_u64(globals.len() as u64);
-                                    let mut mm = None;
-                                    for (k, v) in &globals {
-                                        msub.add_str(k);
-                                        mm = merge_min_anc(
-                                            mm,
-                                            fingerprint_starlark_value(msub, v, st2),
-                                        );
-                                    }
-                                    mm
-                                },
-                            ),
-                        );
-                    }
-                    min_anc
-                },
+                |st, sub| fingerprint_user_function(u, st, sub),
             )
         }
         Value::Host(k, id) => {
@@ -2596,6 +2835,28 @@ fn args_context_factory(st: &Arc<CtxState>) -> ArgsContextFactory {
     })
 }
 
+/// Identifies the arguments of one vector operation by what they are made of: values by
+/// content, user functions by identity. Returns the pins that keep those functions alive for as
+/// long as the identity is used as a key.
+pub(crate) fn fingerprint_args_identity(
+    pos: &[Value],
+    kw: &BTreeMap<String, Value>,
+) -> (String, Vec<Arc<dyn std::any::Any + Send + Sync>>) {
+    let mut fp = zel_util::Fingerprint::new();
+    let mut state = StarlarkFingerprintState {
+        functions_by_identity: true,
+        ..Default::default()
+    };
+    for v in pos {
+        fingerprint_starlark_value(&mut fp, v, &mut state);
+    }
+    for (key, value) in kw {
+        fp.add_str(key);
+        fingerprint_starlark_value(&mut fp, value, &mut state);
+    }
+    (fp.hex_digest_and_reset(), state.pins)
+}
+
 pub(crate) fn fingerprint_args_values(pos: &[Value], kw: &BTreeMap<String, Value>) -> String {
     let mut fp = zel_util::Fingerprint::new();
     let mut state = StarlarkFingerprintState::default();
@@ -2627,6 +2888,22 @@ impl ArgsExecutionContext {
             globals: ctx.globals.clone(),
             main_repo_mapping: ctx.main_repo_mapping.clone(),
             file_name: ctx.file_name.clone(),
+        }
+    }
+
+    /// What the context contributes to the strings an expansion produces.
+    pub(crate) fn add_identity(&self, fp: &mut zel_util::Fingerprint) {
+        fp.add_str(&self.file_name);
+        match &self.main_repo_mapping {
+            Some(mapping) => {
+                fp.add_u64(mapping.len() as u64 + 1);
+                for (k, v) in mapping.iter() {
+                    fp.add_str(k).add_str(v);
+                }
+            }
+            None => {
+                fp.add_u64(0);
+            }
         }
     }
 

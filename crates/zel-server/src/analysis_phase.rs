@@ -958,7 +958,7 @@ impl ServerRuntime {
         let cpu = zel_util::phase_timing::process_cpu_time()
             .zip(cpu_start)
             .map(|(end, begin)| end.saturating_sub(begin));
-        let stats = zel_util::phase_timing::take();
+        let stats = zel_util::phase_timing::take_analysis();
         let mut table = zel_util::phase_timing::render(&stats, wall, cpu)
             .trim_end()
             .to_string();

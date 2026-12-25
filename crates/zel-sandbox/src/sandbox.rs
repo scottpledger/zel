@@ -2772,11 +2772,13 @@ impl SandboxRunner {
             }
         }
 
+        let prepare_span = zel_util::phase_timing::span("spawn.sandbox_prepare");
         let (layout, env) = io_context(
             self.prepare_with_hooks(spawn, id, hooks),
             "preparing sandbox",
             &self.sandbox_base.join(self.name()).join(id.to_string()),
         )?;
+        drop(prepare_span);
         if matches!(parsed_timeout, Some(s) if s < 0) {
             if !self.options.debug {
                 self.delete_sandbox_tree(&layout.sandbox_path)?;
@@ -3251,7 +3253,9 @@ impl SandboxRunner {
         } else {
             &env
         };
+        let process_span = zel_util::phase_timing::span("spawn.process");
         let outcome = process_wrapper::run(&opt, Some(run_env), Some(&cwd));
+        drop(process_span);
         if let (Some(name), Some(docker)) = (&docker_container, &self.options.docker_client) {
             // `--rm` only covers the start phase; a killed `docker run` can leave a created container.
             if let Some(cmd) = crate::docker::cleanup_command(docker, std::slice::from_ref(name)) {
@@ -3369,11 +3373,13 @@ impl SandboxRunner {
             return Err(crate::cancelled_error());
         }
         // Outputs are copied back even when the command failed; IO errors propagate as execution exceptions.
+        let move_span = zel_util::phase_timing::span("spawn.move_outputs");
         let move_res = SandboxHelpers::move_outputs(
             &layout.outputs,
             &layout.sandbox_exec_root,
             &self.exec_root,
         );
+        drop(move_span);
         if let Err(e) = move_res {
             if !self.options.debug {
                 let _ = self.delete_sandbox_tree(&layout.sandbox_path);
@@ -3434,6 +3440,7 @@ impl SandboxRunner {
             debug_output,
         });
         if !self.options.debug {
+            let _cleanup = zel_util::phase_timing::span("spawn.sandbox_cleanup");
             io_context(
                 self.stash_or_delete_sandbox(&spawn.mnemonic, &layout.sandbox_path),
                 "deleting sandbox directory",

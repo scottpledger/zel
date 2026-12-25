@@ -1723,6 +1723,7 @@ thread_local! {
 /// Resolves all symbolic links along `path`, returning `io::ErrorKind::InvalidData` (`ELOOP`) if
 /// more than 40 symlink indirections are encountered (`Path.resolveSymbolicLinks`).
 fn resolve_symlink_path(fs: &dyn FileSystem, path: &PathFragment) -> io::Result<PathFragment> {
+    let _timing = zel_util::phase_timing::span("ac.resolve_symlink");
     fn step(
         fs: &dyn FileSystem,
         orig: &PathFragment,
@@ -1795,6 +1796,7 @@ fn visit_tree_artifact<F>(
 where
     F: FnMut(&str, TreeVisitEvent<'_>) -> io::Result<()>,
 {
+    let _timing = zel_util::phase_timing::span("ac.visit_tree");
     fn walk<F>(
         fs: &dyn FileSystem,
         real_base: &PathFragment,
@@ -2699,8 +2701,18 @@ fn prune_scanned_include_inputs(
     });
 }
 
-/// The parts of `action` that define it for the action cache key.
+/// The parts of `action` that define it for the action cache key. Deferred arguments contribute
+/// their structural fingerprint; the executor uses [`action_key_parts_with`] to key them by the
+/// strings they expand to.
 pub fn action_key_parts(action: &ActionAnalysisMetadata) -> ActionKeyParts {
+    action_key_parts_with(action, &|deferred| deferred.fingerprint())
+}
+
+/// [`action_key_parts`] with the contribution of a deferred argument list chosen by the caller.
+pub fn action_key_parts_with(
+    action: &ActionAnalysisMetadata,
+    deferred_key: &dyn Fn(&zel_analysis::args::DeferredArgs) -> String,
+) -> ActionKeyParts {
     let mut p = ActionKeyParts {
         mnemonic: action.mnemonic().to_string(),
         input_paths: action
@@ -2766,7 +2778,7 @@ pub fn action_key_parts(action: &ActionAnalysisMetadata) -> ActionKeyParts {
                 }
                 if let Some(deferred) = &spec.deferred {
                     p.payload
-                        .extend_from_slice(deferred.fingerprint().as_bytes());
+                        .extend_from_slice(deferred_key(deferred).as_bytes());
                 }
             }
         }
@@ -2894,6 +2906,7 @@ fn expand_tree_dir_via_fs(
     dir: &str,
     remote: Option<&RemoteSpawnRunner>,
 ) -> Result<Vec<String>, String> {
+    let _timing = zel_util::phase_timing::span("exec.tree_listing");
     let dir_norm = dir.replace('\\', "/").trim_end_matches('/').to_string();
     let root = execroot.get_relative(&PathFragment::create(&dir_norm));
     let remote_entries = remote
@@ -2970,6 +2983,64 @@ fn expand_tree_dir_via_fs(
     Ok(files.into_iter().collect())
 }
 
+/// Lists the files of a tree artifact (once per build through the output metadata store).
+fn list_tree_dir(
+    opts: &ExecOptions,
+    fs: &dyn FileSystem,
+    execroot: &PathFragment,
+    remote: Option<&RemoteSpawnRunner>,
+    dir: &str,
+) -> Result<Vec<String>, String> {
+    match (opts.output_metadata.as_deref(), remote) {
+        // Every consumer of a tree artifact expands it; list it once per build.
+        (Some(store), None) => store
+            .get_or_compute_listing_with_deps(dir, || {
+                let (r, deps) =
+                    with_recorded_deps(|| expand_tree_dir_via_fs(fs, execroot, dir, None));
+                r.map(|l| (l, deps))
+            })
+            .map(|l| l.as_ref().clone()),
+        _ => expand_tree_dir_via_fs(fs, execroot, dir, remote),
+    }
+}
+
+/// Lowered actions of deferred command lines by [`deferred_expansion_key`].
+static DEFERRED_EXPANSIONS: std::sync::LazyLock<
+    Mutex<std::collections::HashMap<String, Arc<Vec<ActionAnalysisMetadata>>>>,
+> = std::sync::LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
+
+/// Upper bound on [`DEFERRED_EXPANSIONS`]; the map is emptied when it is reached.
+const DEFERRED_EXPANSIONS_MAX: usize = 50_000;
+
+/// Identifies one expansion of `original`: the action's key (which covers its deferred arguments
+/// and their `map_each` callbacks) and the contents of every tree input, the only other things
+/// the expansion reads. `None` if a tree cannot be listed; the caller then expands, and reports
+/// the error, as before.
+fn deferred_expansion_key(
+    original: &zel_analysis::action::Action,
+    list_tree: &dyn Fn(&str) -> Result<Vec<String>, String>,
+) -> Option<String> {
+    let _timing = zel_util::phase_timing::span("exec.deferred_memo_key");
+    let mut fp = zel_util::Fingerprint::new();
+    {
+        let _key = zel_util::phase_timing::span("exec.deferred_action_key");
+        fp.add_str(&original.key());
+        // Expansion copies the action's owner onto the files of its trees, where `map_each`
+        // can read it; `key()` does not cover it.
+        fp.add_str(&format!("{:?}", original.owner));
+    }
+    for input in original.inputs.iter().filter(|i| i.is_tree_artifact) {
+        let path = input.exec_path.path_string();
+        let listing = list_tree(path).ok()?;
+        let _hash = zel_util::phase_timing::span("exec.deferred_listing_hash");
+        // The whole tree artifact (owner, root, path) is read by `map_each`, not only its path.
+        fp.add_str(&format!("{input:?}"))
+            .add_u64(listing.len() as u64);
+        fp.add_strings(listing.iter());
+    }
+    Some(fp.hex_digest_and_reset())
+}
+
 pub fn execute_action_with(
     action: &ActionAnalysisMetadata,
     execroot: &PathFragment,
@@ -3019,6 +3090,7 @@ pub(crate) fn execute_action_with_rewind(
         force_rewind,
         implicit_generated_input,
     );
+    let _store_span = zel_util::phase_timing::span("exec.invalidate_store");
     if let Some(store) = opts.output_metadata.as_deref() {
         if !matches!(&result, Ok(o) if o.cache_hit) {
             invalidate_store_for_action(store, action, execroot, fs, opts, &resolved_before);
@@ -3104,12 +3176,14 @@ fn execute_action_inner(
     let digest = opts.digest;
     let outputs = action.outputs();
     let started = std::time::Instant::now();
+    let deferred_span = zel_util::phase_timing::span("exec.deferred_command_line");
     if let ActionAnalysisMetadata::SpawnAction {
         deferred_command_line: Some(original),
         ..
     } = action
     {
         let remote = opts.runtime.as_ref().and_then(|rt| rt.remote.as_deref());
+        let tree_check_span = zel_util::phase_timing::span("exec.deferred_tree_inputs");
         let missing: Vec<String> = original
             .inputs
             .iter()
@@ -3126,6 +3200,7 @@ fn execute_action_inner(
             })
             .map(|input| input.exec_path.path_string().to_string())
             .collect();
+        drop(tree_check_span);
         if !missing.is_empty() {
             for output in &outputs {
                 delete_path_recursive(fs, &execroot.get_relative(&output.exec_path));
@@ -3163,62 +3238,96 @@ fn execute_action_inner(
                 executor_hostname: None,
             });
         }
-        let expanded = match original.expand_command_line(&|dir| match (
-            opts.output_metadata.as_deref(),
-            remote,
-        ) {
-            // Every consumer of a tree artifact expands it; list it once per build.
-            (Some(store), None) => store
-                .get_or_compute_listing_with_deps(dir, || {
-                    let (r, deps) =
-                        with_recorded_deps(|| expand_tree_dir_via_fs(fs, execroot, dir, None));
-                    r.map(|l| (l, deps))
-                })
-                .map(|l| l.as_ref().clone()),
-            _ => expand_tree_dir_via_fs(fs, execroot, dir, remote),
-        }) {
-            Ok(expanded) => expanded,
-            Err(message) => {
-                for output in &outputs {
-                    delete_path_recursive(fs, &execroot.get_relative(&output.exec_path));
+        let expand_span = zel_util::phase_timing::span("exec.deferred_expand");
+        let list_tree = |dir: &str| list_tree_dir(opts, fs, execroot, remote, dir);
+        // The expansion (Starlark `map_each` callbacks, tree directory contents) and the lowering
+        // are pure functions of the action and the contents of its tree inputs, and only decide
+        // what the lowered actions look like. A repeat build that reuses its analysis finds the
+        // same action and the same listings, so it reuses the lowered actions instead of running
+        // the callbacks again (Bazel keys such actions without expanding the command line).
+        let memo_key = deferred_expansion_key(original, &list_tree);
+        let memoized = memo_key.as_ref().and_then(|k| {
+            DEFERRED_EXPANSIONS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(k)
+                .cloned()
+        });
+        let lowered_actions = match memoized {
+            Some(lowered) => lowered,
+            None => {
+                let expanded = match original.expand_command_line(&list_tree) {
+                    Ok(expanded) => expanded,
+                    Err(message) => {
+                        for output in &outputs {
+                            delete_path_recursive(fs, &execroot.get_relative(&output.exec_path));
+                        }
+                        action_cache.remove_all(outputs.iter().map(|o| o.exec_path.path_string()));
+                        return Ok(ActionExecutionOutcome {
+                            cache_hit: false,
+                            exit_code: 1,
+                            stdout: Vec::new(),
+                            stderr: Vec::new(),
+                            failure: Some(ActionFailure {
+                                messages: vec![format!(
+                                    "ERROR: {}: {} failed: {message}",
+                                    build_file_location(
+                                        opts.workspace_dir.as_ref(),
+                                        action.owner()
+                                    ),
+                                    action.mnemonic()
+                                )],
+                                exit_code: 1,
+                                catastrophic: false,
+                                lost_inputs: Vec::new(),
+                            }),
+                            wall_time_ms: started.elapsed().as_millis() as u64,
+                            runner: None,
+                            progress: String::new(),
+                            spawn_status: None,
+                            spawn_digest: None,
+                            executor_hostname: None,
+                        });
+                    }
+                };
+                let lowered = Arc::new(expanded.lower());
+                if let Some(k) = memo_key {
+                    let mut memo = DEFERRED_EXPANSIONS
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if memo.len() >= DEFERRED_EXPANSIONS_MAX {
+                        memo.clear();
+                    }
+                    memo.insert(k, lowered.clone());
                 }
-                action_cache.remove_all(outputs.iter().map(|o| o.exec_path.path_string()));
-                return Ok(ActionExecutionOutcome {
-                    cache_hit: false,
-                    exit_code: 1,
-                    stdout: Vec::new(),
-                    stderr: Vec::new(),
-                    failure: Some(ActionFailure {
-                        messages: vec![format!(
-                            "ERROR: {}: {} failed: {message}",
-                            build_file_location(opts.workspace_dir.as_ref(), action.owner()),
-                            action.mnemonic()
-                        )],
-                        exit_code: 1,
-                        catastrophic: false,
-                        lost_inputs: Vec::new(),
-                    }),
-                    wall_time_ms: started.elapsed().as_millis() as u64,
-                    runner: None,
-                    progress: String::new(),
-                    spawn_status: None,
-                    spawn_digest: None,
-                    executor_hostname: None,
-                });
+                lowered
             }
         };
+        drop(expand_span);
         let mut outcome = ActionExecutionOutcome::ok(false);
-        for lowered in expanded.lower() {
-            outcome = execute_action_with(&lowered, execroot, fs, action_cache, reporter, opts)?;
+        for lowered in lowered_actions.iter() {
+            outcome = execute_action_with(lowered, execroot, fs, action_cache, reporter, opts)?;
             if outcome.failure.is_some() {
                 break;
             }
         }
         return Ok(outcome);
     }
+    drop(deferred_span);
+    let ac_check = zel_util::phase_timing::span("exec.cache_check");
     let abs = |p: &PathFragment| execroot.get_relative(p);
 
-    let mut parts = action_key_parts(action);
+    let key_span = zel_util::phase_timing::span("ac.key");
+    // Deferred arguments are keyed by the strings they expand to, as Bazel keys `map_each`; if
+    // they cannot be expanded yet (a missing tree) the structural fingerprint stands in.
+    let action_inputs_for_key = action.inputs();
+    let mut parts = action_key_parts_with(action, &|deferred| {
+        let remote = opts.runtime.as_ref().and_then(|rt| rt.remote.as_deref());
+        let list_tree = |dir: &str| list_tree_dir(opts, fs, execroot, remote, dir);
+        deferred
+            .expanded_digest(&action_inputs_for_key, &list_tree)
+            .unwrap_or_else(|_| deferred.fingerprint())
+    });
     parts.action_execution_salt = opts.action_execution_salt.clone();
     parts.path_mapping_guid = zel_sandbox::path_mappers::fingerprint_contribution(
         zel_sandbox::path_mappers::effective_output_paths_mode(
@@ -3235,6 +3344,7 @@ fn execute_action_inner(
         }
     }
     let action_key = action_cache.compute_action_key(&parts);
+    drop(key_span);
     // `ActionCacheChecker.computeEffectiveEnvironment`: the values of the inherited variables
     // that exist in the client environment.
     let used_client_env: BTreeMap<String, String> = match action {
@@ -3282,6 +3392,7 @@ fn execute_action_inner(
         .filter(|a| a.is_source && !a.is_tree_artifact && !a.is_unresolved_symlink)
         .map(|a| (a.exec_path.path_string(), a))
         .collect();
+    let scan_span = zel_util::phase_timing::span("ac.include_scan");
     let include_scan_reachable = match action {
         ActionAnalysisMetadata::SpawnAction {
             mnemonic,
@@ -3300,6 +3411,7 @@ fn execute_action_inner(
         ),
         _ => None,
     };
+    drop(scan_span);
     let remote_runner = opts.runtime.as_ref().and_then(|rt| rt.remote.as_deref());
     let builtin_ijar_exe = match action {
         ActionAnalysisMetadata::SpawnAction { argv, mnemonic, .. }
@@ -3336,6 +3448,7 @@ fn execute_action_inner(
     // post-execution digests (discovered inputs) must observe the filesystem, not the store.
     let memoize_inputs = std::cell::Cell::new(true);
     let input_digest_with = |p: &str, check_ttl: bool| -> Option<String> {
+        let _timing = zel_util::phase_timing::span("ac.input_digest");
         let lookup_hybrid = || {
             hybrid_path_digest(
                 digest,
@@ -3453,6 +3566,7 @@ fn execute_action_inner(
         );
 
     let out_digest_with = |o: &Artifact, check_ttl: bool| -> Option<String> {
+        let _timing = zel_util::phase_timing::span("ac.output_digest");
         let p = abs(&o.exec_path);
         let rel = o.exec_path.path_string();
         if o.is_unresolved_symlink {
@@ -3488,6 +3602,7 @@ fn execute_action_inner(
             .iter()
             .map(|o| (o.exec_path.path_string().to_string(), out_digest(o)))
             .collect();
+        let must_exec_span = zel_util::phase_timing::span("ac.must_execute");
         let reason = action_cache.must_execute(
             primary.exec_path.path_string(),
             &action_key,
@@ -3495,6 +3610,7 @@ fn execute_action_inner(
             &md_digest_of,
             &current,
         );
+        drop(must_exec_span);
         if !is_unconditional
             && missing_generated_inputs().is_empty()
             && reason == MustExecuteReason::UpToDate
@@ -3645,6 +3761,7 @@ fn execute_action_inner(
         });
     }
 
+    drop(ac_check);
     // `ActionCacheChecker.getTokenIfNeedToExecute`: on a miss, evict the stale entry (under every
     // output key) before execution starts, so an interrupted run cannot leave it behind.
     action_cache.remove_all(outputs.iter().map(|o| o.exec_path.path_string()));
@@ -3730,6 +3847,13 @@ fn execute_action_inner(
     if !missing.is_empty() {
         return Ok(lost(missing, Vec::new(), Vec::new(), None));
     }
+    let _run = zel_util::phase_timing::span(
+        if matches!(action, ActionAnalysisMetadata::SpawnAction { .. }) {
+            "exec.run_spawn_action"
+        } else {
+            "exec.run_internal_action"
+        },
+    );
     if matches!(
         action,
         ActionAnalysisMetadata::TemplateExpansionAction { .. }
@@ -4633,6 +4757,7 @@ fn execute_action_inner(
                     }
                     execute_builtin_ijar(&spawn, execroot, fs)
                 } else {
+                    let _spawn = zel_util::phase_timing::span("spawn.execute");
                     match &opts.runtime {
                         Some(rt) => match rt.execute_opt(
                             &spawn,
@@ -5489,6 +5614,7 @@ fn execute_action_inner(
     // Record the action in the cache (`ActionCacheChecker.updateActionCache`): output digests and
     // the metadata digest over declared + discovered inputs (from `.d` depfiles and `/showIncludes`).
     if let Some(primary) = outputs.first() {
+        let _record = zel_util::phase_timing::span("ac.record");
         let mut discovered: Vec<String> = Vec::new();
         let mut malformed_depfile = false;
         if let Some(reachable) = &include_scan_reachable {
