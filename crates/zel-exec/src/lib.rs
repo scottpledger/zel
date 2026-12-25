@@ -2257,6 +2257,13 @@ fn walk_hybrid_dir(
                     );
                 }
                 Ok(st) => {
+                    // A file that is a symlink also depends on where it points.
+                    if dirent.dirent_type == zel_vfs::DirentType::Symlink {
+                        match resolve_symlink_path(fs, &p) {
+                            Ok(real) => record_dep(&real),
+                            Err(_) => DIGEST_DEPS.with(|d| *d.borrow_mut() = None),
+                        }
+                    }
                     // Unchanged files are served from the computed-digest cache (keyed by the
                     // stat), like `path_digest`, instead of being read and hashed in every build.
                     match cached_file_digest_bytes(
@@ -2371,9 +2378,8 @@ fn exists_in_action_fs(
 /// the directory, no symlink or missing path that remote metadata could resolve), it is memoized
 /// per build when a store is given: without that every action that has the directory as an input
 /// reads and hashes all of its files again. Such a digest has no expiry and cannot change when
-/// remote outputs are restored, so the TTL check does not matter for it. The entry has no
-/// dependency paths, so any action that runs drops it, like every other entry whose inputs are
-/// not known.
+/// remote outputs are restored, so the TTL check does not matter for it. Its dependency paths are
+/// the directory and the symlinks involved, so only actions that write there drop it.
 #[allow(clippy::too_many_arguments)]
 fn hybrid_tree_digest(
     digest: DigestFunction,
@@ -2412,16 +2418,28 @@ fn hybrid_tree_digest(
     let Some(st) = store else {
         return walk().0;
     };
+    let abs_path = execroot.get_relative_str(rel);
     // Digests that involve remote metadata are returned but not recorded.
     let mut unrecorded = None;
     let recorded = st.get_or_compute_with_deps(
         // The NUL keeps the key apart from any artifact path.
         &format!("\0hybrid-tree\0{rel}"),
-        || match walk() {
-            (Some(d), true) => Some((d, None)),
-            (d, _) => {
-                unrecorded = d;
-                None
+        || {
+            // The digest depends on the directory (so an action writing anywhere inside it, or
+            // replacing it, drops the entry) and on every symlink resolved to reach it or found
+            // among its files; other actions leave it alone.
+            let (result, deps) = with_recorded_deps(|| {
+                record_dep(&abs_path);
+                let _ = canonicalize_in_execroot(fs, execroot, &abs_path);
+                record_dep(canon_abs);
+                walk()
+            });
+            match result {
+                (Some(d), true) => Some((d, deps)),
+                (d, _) => {
+                    unrecorded = d;
+                    None
+                }
             }
         },
     );
@@ -6314,6 +6332,11 @@ mod tests {
         }
         // The same value without a store, and a change followed by an invalidation is seen.
         assert_eq!(digest(None), first);
+        // An action that writes somewhere else leaves the entry alone.
+        let reads_before = fs.reads.load(Ordering::SeqCst);
+        store.invalidate_outputs(&[root.join("elsewhere/out.o").to_str().unwrap().to_string()]);
+        assert_eq!(digest(Some(&store)), first);
+        assert_eq!(fs.reads.load(Ordering::SeqCst), reads_before);
         std::fs::write(root.join("dir/b.h"), "changed").unwrap();
         store.invalidate_outputs(&[root.join("dir/b.h").to_str().unwrap().to_string()]);
         assert_ne!(digest(Some(&store)), first);
