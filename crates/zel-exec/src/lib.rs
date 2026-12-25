@@ -2340,6 +2340,50 @@ fn exists_in_action_fs(
             .is_some_and(|(cr, traversed)| traversed && r.is_pending_output(&cr))
 }
 
+/// The digest of directory `canon_abs` as seen through local files and remote metadata
+/// (`walk_hybrid_dir`), memoized per build when a store is given. Without the memo every action
+/// that has the directory as an input reads and hashes all of its files again. Digests that
+/// depend on an expired remote entry are not recorded. The entry has no dependency paths, so any
+/// action that runs drops it, like every other entry whose inputs are not known.
+#[allow(clippy::too_many_arguments)]
+fn hybrid_tree_digest(
+    digest: DigestFunction,
+    fs: &dyn FileSystem,
+    execroot: &PathFragment,
+    rel: &str,
+    canon_abs: &PathFragment,
+    rtree: &RemoteTreeNode,
+    remote: &zel_remote::spawn_runner::RemoteSpawnRunner,
+    check_ttl: bool,
+    store: Option<&artifact_metadata::ArtifactMetadataStore>,
+) -> Option<String> {
+    let walk = || {
+        let mut expired = false;
+        let mut buf = Vec::new();
+        walk_hybrid_dir(
+            digest,
+            fs,
+            execroot,
+            canon_abs,
+            "",
+            (!rtree.is_empty()).then_some(rtree),
+            Some(remote),
+            check_ttl,
+            &mut expired,
+            &mut buf,
+            0,
+        );
+        (!expired).then(|| digest.hex(&buf))
+    };
+    match store {
+        // A key of its own: this digest is not the format `path_digest` produces.
+        Some(st) => {
+            st.get_or_compute_with_deps(&format!("hybrid-tree:{rel}"), || walk().map(|d| (d, None)))
+        }
+        None => walk(),
+    }
+}
+
 /// Computes the digest of an exec-root-relative artifact path over the union of `fs` (local disk)
 /// and `remote` (unmaterialized BwoB entries), matching `RemoteActionFileSystem` +
 /// `ActionCacheChecker.loadCachedOutputMetadata` (local filesystem entries override remote entries,
@@ -2418,43 +2462,17 @@ fn hybrid_path_digest(
                 return local_digest(&canon_abs);
             }
             let rtree = RemoteTreeNode::from_entries(remote_children);
-            let mut expired = false;
-            let mut buf = Vec::new();
-            walk_hybrid_dir(
-                digest,
-                fs,
-                execroot,
-                &canon_abs,
-                "",
-                (!rtree.is_empty()).then_some(&rtree),
-                Some(r),
-                check_ttl,
-                &mut expired,
-                &mut buf,
-                0,
-            );
-            (!expired).then(|| digest.hex(&buf))
+            hybrid_tree_digest(
+                digest, fs, execroot, rel, &canon_abs, &rtree, r, check_ttl, store,
+            )
         }
         Ok(_) => local_digest(&canon_abs),
         Err(_) => {
             if !remote_children.is_empty() {
                 let rtree = RemoteTreeNode::from_entries(remote_children);
-                let mut expired = false;
-                let mut buf = Vec::new();
-                walk_hybrid_dir(
-                    digest,
-                    fs,
-                    execroot,
-                    &canon_abs,
-                    "",
-                    Some(&rtree),
-                    Some(r),
-                    check_ttl,
-                    &mut expired,
-                    &mut buf,
-                    0,
+                return hybrid_tree_digest(
+                    digest, fs, execroot, rel, &canon_abs, &rtree, r, check_ttl, store,
                 );
-                return (!expired).then(|| digest.hex(&buf));
             }
             if let Some((hash, valid)) = r.remote_file_entry(&canon_rel) {
                 return (!check_ttl || valid).then_some(hash);
@@ -6141,6 +6159,81 @@ mod tests {
         // A new computation starts fresh instead of being treated as nested in the failed one.
         let ((), deps) = with_recorded_deps(|| record_dep(&PathFragment::create("/y")));
         assert_eq!(deps, Some(vec!["/y".to_string()]));
+    }
+
+    #[test]
+    fn directory_inputs_are_hashed_once_per_build_while_remote_outputs_are_pending() {
+        use crate::file_cache::tests::CountingFs;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use zel_remote::options::{options_from_args, RemoteOptions};
+        use zel_remote::spawn_runner::{
+            LocalSpawnRunner, PersistedRemoteOutput, RemoteSpawnRunner,
+        };
+        let root = std::env::temp_dir().join(format!("zel-hybrid-tree-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("dir/sub")).unwrap();
+        std::fs::write(root.join("dir/sub/a.h"), "a").unwrap();
+        std::fs::write(root.join("dir/b.h"), "b").unwrap();
+        let root = std::fs::canonicalize(&root).unwrap();
+        let execroot = PathFragment::create(root.to_str().unwrap());
+        let remote = RemoteSpawnRunner::new(
+            RemoteOptions::from_source(&options_from_args(&[])).unwrap(),
+            None,
+            std::sync::Arc::new(LocalSpawnRunner),
+        )
+        .unwrap();
+        // An output known only by digest elsewhere keeps the runner in its "pending" state, so
+        // directory inputs take the hybrid walk.
+        let far_future = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64
+            + 3_600_000;
+        remote.restore_remote_outputs(&std::collections::BTreeMap::from([(
+            "out/remote.bin".to_string(),
+            PersistedRemoteOutput {
+                hash: "0".repeat(64),
+                size_bytes: 1,
+                executable: false,
+                expires_at_ms: far_future,
+            },
+        )]));
+        assert_eq!(remote.pending_remote_outputs(), 1);
+        let fs = CountingFs {
+            inner: zel_vfs::LocalFileSystem::default(),
+            reads: std::sync::Arc::new(AtomicUsize::new(0)),
+            stats: AtomicUsize::new(0),
+        };
+        let store = artifact_metadata::ArtifactMetadataStore::new();
+        let digest = |store: Option<&artifact_metadata::ArtifactMetadataStore>| {
+            super::hybrid_path_digest(
+                DigestFunction::Sha256,
+                &fs,
+                &execroot,
+                "dir",
+                Some(&remote),
+                true,
+                store,
+            )
+        };
+        let first = digest(Some(&store));
+        assert!(first.is_some());
+        let reads = fs.reads.load(Ordering::SeqCst);
+        assert!(reads >= 2, "the first lookup reads the files: {reads}");
+        for _ in 0..5 {
+            assert_eq!(digest(Some(&store)), first);
+        }
+        assert_eq!(
+            fs.reads.load(Ordering::SeqCst),
+            reads,
+            "a directory already digested in this build is not read again"
+        );
+        // The same value without a store, and a change followed by an invalidation is seen.
+        assert_eq!(digest(None), first);
+        std::fs::write(root.join("dir/b.h"), "changed").unwrap();
+        store.invalidate_outputs(&[root.join("dir/b.h").to_str().unwrap().to_string()]);
+        assert_ne!(digest(Some(&store)), first);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
