@@ -188,22 +188,35 @@ pub struct HeaderInfoData {
     pub separate_module_headers: Vec<Value>,
     pub deps: Vec<Arc<HeaderInfoData>>,
     pub transitive_headers: Vec<Value>,
+    /// `transitive_headers` as a set, built the first time a dependent asks for it.
+    transitive_set: std::sync::OnceLock<std::collections::HashSet<Value>>,
 }
 
 impl HeaderInfoData {
+    // Header values are frozen artifacts, so their hash does not change while they are in a set.
+    #[allow(clippy::mutable_key_type)]
     fn direct_modular_headers(&self) -> Vec<Value> {
         let mut out = Vec::new();
+        let mut seen = std::collections::HashSet::new();
         for v in self
             .modular_public_headers
             .iter()
             .chain(&self.modular_private_headers)
             .chain(&self.separate_module_headers)
         {
-            if !out.contains(v) {
+            if seen.insert(v) {
                 out.push(v.clone());
             }
         }
         out
+    }
+
+    // Header values are frozen artifacts, so their hash does not change while they are in a set.
+    #[allow(clippy::mutable_key_type)]
+    fn has_transitive_header(&self, v: &Value) -> bool {
+        self.transitive_set
+            .get_or_init(|| self.transitive_headers.iter().cloned().collect())
+            .contains(v)
     }
 }
 
@@ -235,16 +248,21 @@ fn is_inc_header(v: &Value) -> bool {
     }
 }
 
+// Header values are frozen artifacts, so their hash does not change while they are in a set.
+#[allow(clippy::mutable_key_type)]
 fn dedupe_preserving_order(items: impl IntoIterator<Item = Value>) -> Vec<Value> {
     let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     for v in items {
-        if !out.contains(&v) {
+        if seen.insert(v.clone()) {
             out.push(v);
         }
     }
     out
 }
 
+// Header values are frozen artifacts, so their hash does not change while they are in a set.
+#[allow(clippy::mutable_key_type)]
 fn compute_transitive_headers(
     direct_modular: &[Value],
     deps: &[Arc<HeaderInfoData>],
@@ -257,39 +275,37 @@ fn compute_transitive_headers(
         .max_by_key(|d| d.transitive_headers.len())
         .expect("non-empty deps");
     let mut out: Vec<Value> = Vec::new();
-    let in_largest = |v: &Value| largest_dep.transitive_headers.contains(v);
+    let mut in_out: std::collections::HashSet<Value> = std::collections::HashSet::new();
     for h in direct_modular {
-        if !in_largest(h) && !out.contains(h) {
+        if !largest_dep.has_transitive_header(h) && in_out.insert(h.clone()) {
             out.push(h.clone());
         }
     }
     let mut visited_ids = std::collections::HashSet::new();
     visited_ids.insert(largest_dep.id);
+    // Header values are frozen artifacts, so their hash does not change while they are in a set.
+    #[allow(clippy::mutable_key_type)]
     fn dfs(
         node: &HeaderInfoData,
         visited: &mut std::collections::HashSet<u64>,
-        largest_headers: &[Value],
+        largest: &HeaderInfoData,
+        in_out: &mut std::collections::HashSet<Value>,
         out: &mut Vec<Value>,
     ) {
         if !visited.insert(node.id) {
             return;
         }
         for h in node.direct_modular_headers() {
-            if !largest_headers.contains(&h) && !out.contains(&h) {
+            if !largest.has_transitive_header(&h) && in_out.insert(h.clone()) {
                 out.push(h);
             }
         }
         for child in &node.deps {
-            dfs(child, visited, largest_headers, out);
+            dfs(child, visited, largest, in_out, out);
         }
     }
     for dep in deps {
-        dfs(
-            dep,
-            &mut visited_ids,
-            &largest_dep.transitive_headers,
-            &mut out,
-        );
+        dfs(dep, &mut visited_ids, largest_dep, &mut in_out, &mut out);
     }
     out.extend(largest_dep.transitive_headers.iter().cloned());
     out
@@ -433,6 +449,7 @@ pub fn call(name: &str, pos: Vec<Value>, kw: Kwargs) -> Result<Value, StarlarkEr
                 separate_module_headers,
                 deps: Vec::new(),
                 transitive_headers: Vec::new(),
+                transitive_set: Default::default(),
             };
             data.transitive_headers = data.direct_modular_headers();
             Ok(cc_features::register(
@@ -507,6 +524,7 @@ pub fn call(name: &str, pos: Vec<Value>, kw: Kwargs) -> Result<Value, StarlarkEr
                 separate_module_headers: base.separate_module_headers.clone(),
                 deps: all_deps,
                 transitive_headers: Vec::new(),
+                transitive_set: Default::default(),
             };
             let direct_modular = data.direct_modular_headers();
             data.transitive_headers = compute_transitive_headers(&direct_modular, &data.deps);
@@ -702,6 +720,53 @@ pub fn call(name: &str, pos: Vec<Value>, kw: Kwargs) -> Result<Value, StarlarkEr
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn hdr(names: &[&str]) -> Vec<Value> {
+        names
+            .iter()
+            .map(|n| Value::String((*n).to_string()))
+            .collect()
+    }
+
+    fn info(id: u64, public: &[&str], deps: Vec<Arc<HeaderInfoData>>) -> Arc<HeaderInfoData> {
+        let mut data = HeaderInfoData {
+            id,
+            header_module: Value::None,
+            pic_header_module: Value::None,
+            separate_module: Value::None,
+            separate_pic_module: Value::None,
+            modular_public_headers: hdr(public),
+            modular_private_headers: Vec::new(),
+            textual_headers: Vec::new(),
+            separate_module_headers: Vec::new(),
+            deps,
+            transitive_headers: Vec::new(),
+            transitive_set: Default::default(),
+        };
+        let direct = data.direct_modular_headers();
+        data.transitive_headers = compute_transitive_headers(&direct, &data.deps);
+        Arc::new(data)
+    }
+
+    #[test]
+    fn transitive_headers_keep_the_serial_order_without_duplicates() {
+        let base = info(1, &["a.h", "b.h", "a.h"], vec![]);
+        let left = info(2, &["c.h", "a.h"], vec![base.clone()]);
+        let right = info(3, &["d.h", "c.h", "e.h"], vec![]);
+        let top = info(4, &["f.h", "b.h", "f.h"], vec![left.clone(), right]);
+        // The last of the largest dependencies (right, a tie with left) goes last; the others are
+        // walked depth first, skipping what it or an earlier header already has.
+        assert_eq!(base.transitive_headers, hdr(&["a.h", "b.h"]));
+        assert_eq!(left.transitive_headers, hdr(&["c.h", "a.h", "b.h"]));
+        assert_eq!(
+            top.transitive_headers,
+            hdr(&["f.h", "b.h", "a.h", "d.h", "c.h", "e.h"])
+        );
+        assert_eq!(
+            dedupe_preserving_order(hdr(&["x", "y", "x"])),
+            hdr(&["x", "y"])
+        );
+    }
 
     #[test]
     fn header_info_roundtrip() {
