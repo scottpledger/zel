@@ -378,7 +378,7 @@ pub(crate) fn config_setting(n: &Nctx) -> Result<ConfiguredTarget, String> {
     let mut errors: Vec<String> = Vec::new();
     let mut matches = true;
     let mut seen_flags: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let bo = n.cfg.build_options();
+    let bo = n.cfg.build_options_arc();
 
     let mut flag_aliases: std::collections::HashMap<String, String> =
         std::collections::HashMap::new();

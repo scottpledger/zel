@@ -1665,7 +1665,7 @@ label_setting(name = "selected_setting", build_setting_default = ":test_option")
         r.analyze(&Label::parse_canonical(label).unwrap(), &cfg)
             .unwrap()
             .configuration
-            .build_options()
+            .build_options_arc()
             .fragments
             .contains_key(zel_analysis::build_options::TEST_OPTIONS)
     };
@@ -1706,7 +1706,7 @@ label_setting(name = "selected_setting", build_setting_default = ":test_option")
             .unwrap();
         assert!(
             !ct.configuration
-                .build_options()
+                .build_options_arc()
                 .fragments
                 .contains_key(zel_analysis::build_options::TEST_OPTIONS),
             "{label}"

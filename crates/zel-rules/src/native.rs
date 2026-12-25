@@ -721,7 +721,7 @@ pub(crate) fn java_plugins_flag_alias(n: &Nctx) -> Result<ConfiguredTarget, Stri
     {
         return Err(format!("Rule {l} cannot use private rule"));
     }
-    let bo = n.cfg.build_options();
+    let bo = n.cfg.build_options_arc();
     let raw_plugins: Vec<String> = if let Some(s) = n.cfg.options.get("plugin") {
         s.split([',', zel_analysis::build_options::MULTI_OPT_SEP])
             .filter(|x| !x.is_empty())
@@ -855,7 +855,7 @@ pub(crate) fn java_plugins_flag_alias(n: &Nctx) -> Result<ConfiguredTarget, Stri
 pub(crate) fn cc_libc_top_alias(n: &Nctx) -> Result<ConfiguredTarget, String> {
     let raw_top = n
         .cfg
-        .build_options()
+        .build_options_arc()
         .get("grte_top")
         .map(zel_analysis::build_options::ConfigValue::display)
         .filter(|s| !s.is_empty() && s != "null")
