@@ -234,6 +234,9 @@ impl ArtifactMetadataStore {
             DigestOutcome::Recorded(d, deps) => (d, deps),
         };
         if let Ok(mut m) = self.digests.lock() {
+            if m.0 != generation && walk_diag() {
+                eprintln!("[zel-walk] discarded {rel}: invalidated while it was computed");
+            }
             if m.0 == generation {
                 m.1.insert(
                     rel.to_string(),

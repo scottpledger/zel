@@ -2595,7 +2595,7 @@ fn hybrid_tree_digest(
                     *n
                 };
                 eprintln!(
-                    "[zel-walk] build={} walk {rel} nth={nth} recorded={} deps={} found={} ttl={check_ttl}",
+                    "[zel-walk] build={} walk {rel} nth={nth} record_eligible={} deps={} found={} ttl={check_ttl}",
                     BUILD_SERIAL.load(std::sync::atomic::Ordering::Relaxed),
                     result.1,
                     if deps.is_some() { "known" } else { "unknown" },
