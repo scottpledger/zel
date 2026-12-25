@@ -3873,9 +3873,16 @@ fn execute_action_inner(
                 if restored_remote > 0 {
                     // `ZEL_ANALYSIS_TIMING`: actions whose remote outputs were restored.
                     drop(zel_util::phase_timing::span("ac.restored_remote_outputs"));
-                    // Restored outputs are visible through remote metadata only.
+                    // Restored outputs are visible through remote metadata only: what was
+                    // memoized about them is stale, the rest of the store is not (hundreds of
+                    // actions restore their outputs in a build; dropping everything each time
+                    // makes the others recompute the digests of all their inputs).
                     if let Some(store) = opts.output_metadata.as_deref() {
-                        store.invalidate_all();
+                        let restored: Vec<String> = absent
+                            .keys()
+                            .map(|p| execroot.get_relative_str(p).path_string().to_string())
+                            .collect();
+                        store.invalidate_outputs(&restored);
                     }
                 }
             }
