@@ -42,8 +42,6 @@ pub(super) enum OutEntry {
     Warn(String),
     /// The analysis looked up this key at this point (its output goes here when first replayed).
     Dep(NodeKey),
-    /// The analysis stored this aspect result (dropped again if the walk is given up).
-    Aspect(String),
 }
 
 type Job = (Label, BuildConfigurationKey);
@@ -198,27 +196,6 @@ impl TargetResolver {
         }
     }
 
-    /// A worker stored an aspect result under `key`.
-    pub(super) fn record_aspect(key: &str) {
-        if Self::is_worker() {
-            FRAMES.with(|f| {
-                if let Some((_, top)) = f.borrow_mut().last_mut() {
-                    top.push(OutEntry::Aspect(key.to_string()));
-                }
-            });
-        }
-    }
-
-    /// The walk was given up: aspect results it stored are removed again.
-    pub(super) fn forget_aspects(&self, entries: &[OutEntry]) {
-        let mut aspects = self.aspects.lock().unwrap();
-        for e in entries {
-            if let OutEntry::Aspect(k) = e {
-                aspects.remove(k);
-            }
-        }
-    }
-
     /// Reports analysis-time rule warnings.
     pub(super) fn report_warnings(&self, ws: impl IntoIterator<Item = String>) {
         for w in ws {
@@ -251,11 +228,12 @@ impl TargetResolver {
         if let Some(e) = cache.get(&k) {
             return Some(e.clone());
         }
-        cache.insert(k, ct.clone());
-        drop(cache);
+        // The outputs are in place before the entry is visible (`replay_outputs` skips the
+        // lookup when nothing is parked), and both locks are held until both are done.
         if pending.insert(k, entries).is_none() {
             self.par.pending_len.fetch_add(1, SeqCst);
         }
+        cache.insert(k, ct.clone());
         None
     }
 
@@ -278,7 +256,6 @@ impl TargetResolver {
         while let Some((cur, it)) = work.last_mut() {
             match it.next() {
                 Some(OutEntry::Warn(w)) => self.warnings.lock().unwrap().push(w),
-                Some(OutEntry::Aspect(_)) => {}
                 Some(OutEntry::Dep(d)) => {
                     if let Some(e) = self.take_pending(d) {
                         work.push((d, e.into_iter()));
