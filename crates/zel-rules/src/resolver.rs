@@ -1770,15 +1770,28 @@ impl TargetResolver {
         if let Some(restored) = self.try_restore(k) {
             return Ok(restored);
         }
+        // Another thread may be analyzing this key: wait for it instead of analyzing it twice.
+        let mut claim = parallel::InflightClaim {
+            resolver: self,
+            key: k,
+            held: false,
+        };
         if self.parallel_enabled() {
-            if self.wait_for_inflight(&k).is_err() && Self::is_worker() {
-                // Waiting would never end; the analysis thread analyzes this itself.
-                return Err("waiting for a target this thread is analyzing".to_string());
-            }
-            let hit = self.cache.lock().unwrap().get(&k).cloned();
-            if let Some(c) = hit {
-                self.replay_outputs(k);
-                return Ok(c);
+            match self.claim_inflight(&k) {
+                parallel::Claim::Mine => claim.held = true,
+                parallel::Claim::Ready => {
+                    let hit = self.cache.lock().unwrap().get(&k).cloned();
+                    if let Some(c) = hit {
+                        self.replay_outputs(k);
+                        return Ok(c);
+                    }
+                }
+                parallel::Claim::Refused if Self::is_worker() => {
+                    // Waiting would never end; the analysis thread analyzes this itself.
+                    Self::note_abort();
+                    return Err("cycle (speculative)".to_string());
+                }
+                parallel::Claim::Refused => {}
             }
         }
         {
@@ -1787,6 +1800,7 @@ impl TargetResolver {
                 if Self::is_worker() {
                     // A speculative walk that meets a cycle is dropped; the analysis thread
                     // reports the cycle itself.
+                    Self::note_abort();
                     return Err("cycle (speculative)".to_string());
                 }
                 let cfgs = self.stack_cfg.lock().unwrap().clone();
@@ -1905,7 +1919,6 @@ impl TargetResolver {
             self.stack_cfg.lock().unwrap().push(cfg.clone());
         }
         prologue.take();
-        self.mark_inflight(k);
         Self::begin_frame();
         let r = {
             let _t = zel_util::phase_timing::span("analyze_target");
@@ -1915,15 +1928,15 @@ impl TargetResolver {
         self.edge_warnings.lock().unwrap().remove(&k);
         self.stack.lock().unwrap().pop();
         self.stack_cfg.lock().unwrap().pop();
-        let outputs = Self::end_frame();
-        let ct = r.map(Arc::new);
-        let ct = match ct {
-            Ok(ct) => ct,
-            Err(e) => {
-                self.finish_inflight(&k);
-                return Err(e);
-            }
+        let (outputs, aborted) = Self::end_frame();
+        // A walk that gave up below this target may have turned the abort into an analysis
+        // failure of this one (`--allow_analysis_failures`); such a result is not kept.
+        let r = if aborted {
+            Err("cycle (speculative)".to_string())
+        } else {
+            r
         };
+        let ct = r.map(Arc::new)?;
         let actual_k = key(&ct.label, &ct.configuration);
         if actual_k != k {
             // Incoming rule-level transitions (e.g. `process_wrapper` in `rules_rust`) change
@@ -1947,17 +1960,25 @@ impl TargetResolver {
             // Parked before the cache entry exists, so a reader of the entry finds the outputs.
             self.park_outputs(k, outputs);
         }
-        let fresh = zel_util::phase_timing::locked(&self.cache, "lock:cache")
-            .insert(k, ct.clone())
-            .is_none();
-        if worker {
-            if !fresh {
-                self.drop_parked(k);
+        // An analysis that ran without the claim (a refused wait) must not replace an entry a
+        // worker made meanwhile: its outputs are parked under that entry.
+        let existing = {
+            let mut cache = zel_util::phase_timing::locked(&self.cache, "lock:cache");
+            match cache.get(&k) {
+                Some(e) => Some(e.clone()),
+                None => {
+                    cache.insert(k, ct.clone());
+                    None
+                }
             }
-        } else if fresh {
+        };
+        if let Some(existing) = existing {
+            self.replay_outputs(k);
+            return Ok(existing);
+        }
+        if !worker {
             self.order.lock().unwrap().push(ct.clone());
         }
-        self.finish_inflight(&k);
         self.bump_reach_epoch();
         Ok(ct)
     }
@@ -2018,6 +2039,7 @@ impl TargetResolver {
     /// outside handle therefore frees nothing; call this when the analysis is discarded to cut the
     /// cycle (the resolver is unusable for analysis afterwards).
     pub fn release_analysis_state(&self) {
+        self.quiesce_workers();
         self.cache.lock().unwrap().clear();
         self.order.lock().unwrap().clear();
         self.edges.lock().unwrap().clear();
@@ -2168,6 +2190,7 @@ impl TargetResolver {
     /// Resets per-command transient bookkeeping while preserving cached configured targets,
     /// loaded packages, dependency edges, and toolchain/platform expansion caches.
     pub fn prepare_for_reuse(&self) {
+        self.quiesce_workers();
         self.stack.clear_all();
         self.stack_cfg.clear_all();
         self.package_pieces.lock().unwrap().clear();
@@ -2456,6 +2479,7 @@ impl TargetResolver {
     }
 
     pub fn clear_exec(&self) {
+        self.quiesce_workers();
         let mut cache = zel_util::phase_timing::locked(&self.cache, "lock:cache");
         cache.retain(|_, ct| ct.configuration.core_only);
         let mut kept_keys: std::collections::HashSet<NodeKey> = cache.keys().copied().collect();
@@ -2489,6 +2513,7 @@ impl TargetResolver {
     }
 
     pub fn retain_exec_only(&self) {
+        self.quiesce_workers();
         let mut cache = zel_util::phase_timing::locked(&self.cache, "lock:cache");
         cache.retain(|_, ct| {
             (ct.configuration.is_exec && ct.configuration.short_hash() == "04bf134")
@@ -2529,6 +2554,7 @@ impl TargetResolver {
     }
 
     pub fn update_for_command(&self, mut config: AnalysisConfig) {
+        self.quiesce_workers();
         if config.expander.is_none() {
             config.expander = Some(Arc::new(LoaderExpander {
                 loader: self.loader.clone(),
@@ -2679,10 +2705,7 @@ impl TargetResolver {
             }
         }
         if !ct.warnings.is_empty() {
-            self.warnings
-                .lock()
-                .unwrap()
-                .extend(ct.warnings.iter().cloned());
+            self.report_warnings(ct.warnings.iter().cloned());
         }
         if ct.incompatible.is_none() {
             if let Target::Rule(r) = &target {
@@ -2718,10 +2741,10 @@ impl TargetResolver {
                         let opt = k.trim_start_matches("--");
                         if matches!(opt, "cpu" | "host_cpu" | "crosstool_top") {
                             let loc = r.extra.location.clone().unwrap_or_default();
-                            self.report_warning(format!(
+                            self.report_warnings([format!(
                                 "WARNING: {loc}: in config_setting rule {}: select() on {opt} is deprecated. Use platform constraints instead: https://bazel.build/docs/configurable-attributes#platforms.",
                                 label.canonical_form().trim_start_matches("@@")
-                            ));
+                            )]);
                         }
                     }
                 }

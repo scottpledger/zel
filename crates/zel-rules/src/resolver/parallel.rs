@@ -29,8 +29,11 @@ use zel_cmdline::Label;
 thread_local! {
     /// Set on the analysis worker threads.
     static WORKER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// Output buffers of the analyses running on this worker thread (innermost last).
-    static FRAMES: std::cell::RefCell<Vec<Vec<OutEntry>>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// Output buffers of the analyses running on this worker thread (innermost last), each with
+    /// the number of aborts seen when it started.
+    static FRAMES: std::cell::RefCell<Vec<(u64, Vec<OutEntry>)>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// Walks this worker thread gave up (a cycle, or a wait that could never finish).
+    static ABORTS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// Something an analysis reports that the serial analysis would append to a shared list.
@@ -43,14 +46,29 @@ pub(super) enum OutEntry {
 
 type Job = (Label, BuildConfigurationKey);
 
+/// The job queue and slot counts. Worker threads share it without holding the resolver, so an
+/// idle worker never keeps the analysis state alive.
+struct Pool {
+    queue: Mutex<VecDeque<Job>>,
+    cv: Condvar,
+    queued: AtomicUsize,
+    /// Threads that may run at the same time (`--loading_phase_threads`).
+    limit: AtomicUsize,
+    /// Workers running a job (not blocked).
+    running: AtomicUsize,
+    /// Workers inside a job, blocked or not.
+    active: AtomicUsize,
+    /// Workers waiting for a job.
+    idle: AtomicUsize,
+    nthreads: AtomicUsize,
+    shutdown: AtomicBool,
+}
+
 pub(super) struct ParallelAnalysis {
     /// Threads that run analysis at the same time, the calling thread included (0 or 1: none).
     threads: AtomicUsize,
     overridden: AtomicBool,
-    queue: Mutex<VecDeque<Job>>,
-    queue_cv: Condvar,
-    queued: AtomicUsize,
-    started: AtomicBool,
+    pool: std::sync::Arc<Pool>,
     /// Keys already handed to the workers.
     seen: Mutex<HashSet<NodeKey>>,
     /// Keys being analyzed, with the thread analyzing them.
@@ -59,14 +77,16 @@ pub(super) struct ParallelAnalysis {
     waiting_on: Mutex<HashMap<std::thread::ThreadId, NodeKey>>,
     done: Condvar,
     waiters: AtomicUsize,
-    /// Workers running a job (not blocked).
-    running: AtomicUsize,
-    /// Workers waiting for a job.
-    idle: AtomicUsize,
-    nthreads: AtomicUsize,
     /// Outputs of the analyses a worker finished, until the analysis thread first looks them up.
     pending: Mutex<HashMap<NodeKey, Vec<OutEntry>>>,
     pending_len: AtomicUsize,
+}
+
+impl Drop for ParallelAnalysis {
+    fn drop(&mut self) {
+        self.pool.shutdown.store(true, SeqCst);
+        self.pool.cv.notify_all();
+    }
 }
 
 impl ParallelAnalysis {
@@ -74,21 +94,26 @@ impl ParallelAnalysis {
         let env = std::env::var("ZEL_ANALYSIS_THREADS")
             .ok()
             .and_then(|v| v.parse::<usize>().ok());
+        let threads = env.unwrap_or(0);
         Self {
-            threads: AtomicUsize::new(env.unwrap_or(0)),
+            threads: AtomicUsize::new(threads),
             overridden: AtomicBool::new(env.is_some()),
-            queue: Mutex::new(VecDeque::new()),
-            queue_cv: Condvar::new(),
-            queued: AtomicUsize::new(0),
-            started: AtomicBool::new(false),
+            pool: std::sync::Arc::new(Pool {
+                queue: Mutex::new(VecDeque::new()),
+                cv: Condvar::new(),
+                queued: AtomicUsize::new(0),
+                limit: AtomicUsize::new(threads),
+                running: AtomicUsize::new(0),
+                active: AtomicUsize::new(0),
+                idle: AtomicUsize::new(0),
+                nthreads: AtomicUsize::new(0),
+                shutdown: AtomicBool::new(false),
+            }),
             seen: Mutex::new(HashSet::new()),
             inflight: Mutex::new(HashMap::new()),
             waiting_on: Mutex::new(HashMap::new()),
             done: Condvar::new(),
             waiters: AtomicUsize::new(0),
-            running: AtomicUsize::new(0),
-            idle: AtomicUsize::new(0),
-            nthreads: AtomicUsize::new(0),
             pending: Mutex::new(HashMap::new()),
             pending_len: AtomicUsize::new(0),
         }
@@ -106,8 +131,9 @@ impl TargetResolver {
     /// Sets how many threads analyze at once (`--loading_phase_threads`). Ignored when
     /// `ZEL_ANALYSIS_THREADS` is set. Workers start with the first batch of dependencies.
     pub fn set_analysis_threads(&self, threads: usize) {
-        if !self.par.overridden.load(SeqCst) && !self.par.started.load(SeqCst) {
+        if !self.par.overridden.load(SeqCst) {
             self.par.threads.store(threads, SeqCst);
+            self.par.pool.limit.store(threads, SeqCst);
         }
     }
 
@@ -133,56 +159,71 @@ impl TargetResolver {
     /// A worker starts analyzing a key: its outputs go to a fresh buffer.
     pub(super) fn begin_frame() {
         if Self::is_worker() {
-            FRAMES.with(|f| f.borrow_mut().push(Vec::new()));
+            let aborts = ABORTS.with(std::cell::Cell::get);
+            FRAMES.with(|f| f.borrow_mut().push((aborts, Vec::new())));
         }
     }
 
-    /// The analysis of the innermost key ended; returns what it reported.
-    pub(super) fn end_frame() -> Vec<OutEntry> {
-        if Self::is_worker() {
-            FRAMES.with(|f| f.borrow_mut().pop()).unwrap_or_default()
-        } else {
-            Vec::new()
+    /// The analysis of the innermost key ended; returns what it reported, and whether a walk
+    /// below it was given up (its result must not be kept: a dependency it converted into an
+    /// analysis failure may only be a speculative abort).
+    pub(super) fn end_frame() -> (Vec<OutEntry>, bool) {
+        if !Self::is_worker() {
+            return (Vec::new(), false);
         }
+        let (start, entries) = FRAMES
+            .with(|f| f.borrow_mut().pop())
+            .unwrap_or((0, Vec::new()));
+        (entries, ABORTS.with(std::cell::Cell::get) != start)
+    }
+
+    /// A worker gives up the walk it is on.
+    pub(super) fn note_abort() {
+        ABORTS.with(|a| a.set(a.get() + 1));
     }
 
     /// The analysis on the stack looked `k` up.
     pub(super) fn record_lookup(k: NodeKey) {
         if Self::is_worker() {
             FRAMES.with(|f| {
-                if let Some(top) = f.borrow_mut().last_mut() {
+                if let Some((_, top)) = f.borrow_mut().last_mut() {
                     top.push(OutEntry::Dep(k));
                 }
             });
         }
     }
 
-    /// Reports an analysis-time rule warning.
-    pub(super) fn report_warning(&self, w: String) {
-        if Self::is_worker() {
-            let buffered = FRAMES.with(|f| {
-                f.borrow_mut()
-                    .last_mut()
-                    .map(|top| top.push(OutEntry::Warn(w.clone())))
-                    .is_some()
-            });
-            if buffered {
-                return;
+    /// Reports analysis-time rule warnings.
+    pub(super) fn report_warnings(&self, ws: impl IntoIterator<Item = String>) {
+        for w in ws {
+            if Self::is_worker() {
+                let buffered = FRAMES.with(|f| {
+                    f.borrow_mut()
+                        .last_mut()
+                        .map(|(_, top)| top.push(OutEntry::Warn(w.clone())))
+                        .is_some()
+                });
+                if buffered {
+                    continue;
+                }
             }
+            self.warnings.lock().unwrap().push(w);
         }
-        self.warnings.lock().unwrap().push(w);
     }
 
     /// A worker finished analyzing `k` (a new cache entry): keep its outputs until the analysis
     /// thread asks for it. Must run before the cache insert.
     pub(super) fn park_outputs(&self, k: NodeKey, entries: Vec<OutEntry>) {
-        self.par.pending.lock().unwrap().insert(k, entries);
-        self.par.pending_len.fetch_add(1, SeqCst);
-    }
-
-    /// A worker analyzed a key that already had an entry: its outputs are not needed.
-    pub(super) fn drop_parked(&self, k: NodeKey) {
-        let _ = self.take_pending(k);
+        if self
+            .par
+            .pending
+            .lock()
+            .unwrap()
+            .insert(k, entries)
+            .is_none()
+        {
+            self.par.pending_len.fetch_add(1, SeqCst);
+        }
     }
 
     fn take_pending(&self, k: NodeKey) -> Option<Vec<OutEntry>> {
@@ -221,8 +262,37 @@ impl TargetResolver {
         }
     }
 
-    /// Drops the buffered outputs (the analysis state is being reset).
+    /// Stops the workers' queue and waits until none is inside an analysis, so a reset or an
+    /// invalidation cannot race with a worker that inserts a stale result afterwards.
+    pub(super) fn quiesce_workers(&self) {
+        if Self::is_worker() || self.par.pool.nthreads.load(SeqCst) == 0 {
+            return;
+        }
+        let pool = &self.par.pool;
+        let dropped = {
+            let mut q = pool.queue.lock().unwrap();
+            let n = q.len();
+            q.clear();
+            n
+        };
+        pool.queued.fetch_sub(dropped, SeqCst);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(300);
+        while pool.active.load(SeqCst) > 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
+
+    /// Forgets what workers analyzed ahead and the analysis thread never asked for: their cache
+    /// entries go too, or a later lookup would find a target whose outputs are lost.
     pub(super) fn clear_parallel_state(&self) {
+        self.quiesce_workers();
+        let keys: Vec<NodeKey> = self.par.pending.lock().unwrap().keys().copied().collect();
+        if !keys.is_empty() {
+            let mut cache = self.cache.lock().unwrap();
+            for k in &keys {
+                cache.remove(k);
+            }
+        }
         self.par.pending.lock().unwrap().clear();
         self.par.pending_len.store(0, SeqCst);
         self.par.seen.lock().unwrap().clear();
@@ -230,152 +300,196 @@ impl TargetResolver {
 
     // ---- in-flight keys ----
 
-    pub(super) fn mark_inflight(&self, k: NodeKey) {
-        if self.parallel_enabled() {
-            self.par
-                .inflight
-                .lock()
-                .unwrap()
-                .insert(k, std::thread::current().id());
-        }
-    }
-
+    /// Releases the claim this thread holds on `k`.
     pub(super) fn finish_inflight(&self, k: &NodeKey) {
-        if self.parallel_enabled() {
-            self.par.inflight.lock().unwrap().remove(k);
-            if self.par.waiters.load(SeqCst) > 0 {
-                self.par.done.notify_all();
-            }
+        let me = std::thread::current().id();
+        let mut inflight = self.par.inflight.lock().unwrap();
+        if inflight.get(k) == Some(&me) {
+            inflight.remove(k);
+        }
+        drop(inflight);
+        if self.par.waiters.load(SeqCst) > 0 {
+            self.par.done.notify_all();
         }
     }
 
-    /// Waits while another thread analyzes `k`, so the same target is not analyzed twice at once.
-    /// Returns `Err` without waiting when that wait could never finish: the holder is this
-    /// thread, or waits (through other holders) for a key this thread holds.
-    pub(super) fn wait_for_inflight(&self, k: &NodeKey) -> Result<(), ()> {
-        let mut inflight = self.par.inflight.lock().unwrap();
-        let Some(holder) = inflight.get(k).copied() else {
-            return Ok(());
-        };
+    /// Takes the right to analyze `k`, waiting while another thread has it. The claim and the
+    /// check that nobody holds it are one step, so two threads never analyze the same key.
+    pub(super) fn claim_inflight(&self, k: &NodeKey) -> Claim {
         let me = std::thread::current().id();
-        {
-            let waiting = self.par.waiting_on.lock().unwrap();
-            let mut cur = holder;
-            for _ in 0..10_000 {
-                if cur == me {
-                    return Err(());
-                }
-                let Some(next) = waiting.get(&cur).and_then(|nk| inflight.get(nk)) else {
-                    break;
-                };
-                cur = *next;
-            }
-        }
-        let prev = self.par.waiting_on.lock().unwrap().insert(me, *k);
-        self.par.waiters.fetch_add(1, SeqCst);
         let worker = Self::is_worker();
-        if worker {
-            drop(inflight);
-            self.release_slot();
-            inflight = self.par.inflight.lock().unwrap();
-        }
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-        while inflight.contains_key(k) && std::time::Instant::now() < deadline {
+        let mut inflight = self.par.inflight.lock().unwrap();
+        let mut registered: Option<Option<NodeKey>> = None;
+        let result = loop {
+            let Some(holder) = inflight.get(k).copied() else {
+                if self.cache.lock().unwrap().contains_key(k) {
+                    break Claim::Ready;
+                }
+                inflight.insert(*k, me);
+                break Claim::Mine;
+            };
+            // Wait-for chain: holder -> key it waits on -> that key's holder -> ...
+            let cycle = {
+                let waiting = self.par.waiting_on.lock().unwrap();
+                let mut cur = holder;
+                let mut cycle = false;
+                for _ in 0..10_000 {
+                    if cur == me {
+                        cycle = true;
+                        break;
+                    }
+                    let Some(next) = waiting.get(&cur).and_then(|nk| inflight.get(nk)) else {
+                        break;
+                    };
+                    cur = *next;
+                }
+                cycle
+            };
+            if cycle {
+                break Claim::Refused;
+            }
+            if registered.is_none() {
+                registered = Some(self.par.waiting_on.lock().unwrap().insert(me, *k));
+                self.par.waiters.fetch_add(1, SeqCst);
+                if worker {
+                    drop(inflight);
+                    self.release_slot();
+                    inflight = self.par.inflight.lock().unwrap();
+                    continue;
+                }
+            }
+            let start = std::time::Instant::now();
+            // A holder blocked on something this table does not know (a lock outside it) would
+            // hang the build; give up after a long time and let the caller analyze it itself.
             inflight = self
                 .par
                 .done
                 .wait_timeout(inflight, std::time::Duration::from_millis(5))
                 .unwrap()
                 .0;
-        }
-        drop(inflight);
-        if worker {
-            self.par.running.fetch_add(1, SeqCst);
-        }
-        self.par.waiters.fetch_sub(1, SeqCst);
-        let mut waiting = self.par.waiting_on.lock().unwrap();
-        match prev {
-            Some(p) => waiting.insert(me, p),
-            None => waiting.remove(&me),
+            if start.elapsed() > std::time::Duration::from_secs(600) {
+                break Claim::Refused;
+            }
         };
-        Ok(())
+        drop(inflight);
+        if let Some(prev) = registered {
+            if worker {
+                self.par.pool.running.fetch_add(1, SeqCst);
+            }
+            self.par.waiters.fetch_sub(1, SeqCst);
+            let mut waiting = self.par.waiting_on.lock().unwrap();
+            match prev {
+                Some(p) => waiting.insert(me, p),
+                None => waiting.remove(&me),
+            };
+        }
+        result
     }
 
     // ---- workers ----
 
     fn spawn_worker(&self) {
-        let i = self.par.nthreads.fetch_add(1, SeqCst);
+        let pool = self.par.pool.clone();
+        let i = pool.nthreads.fetch_add(1, SeqCst);
         let me = self.me.clone();
-        let limit = self.par.workers();
         let _ = std::thread::Builder::new()
             .name(format!("zel-analysis-{i}"))
             .stack_size(256 << 20)
             .spawn(move || {
                 WORKER.with(|w| w.set(true));
                 loop {
-                    let Some(r) = me.upgrade() else { break };
+                    // Only the pool is held while idle: the resolver may be dropped meanwhile.
                     let job = {
-                        let mut q = r.par.queue.lock().unwrap();
+                        let mut q = pool.queue.lock().unwrap();
                         loop {
-                            if r.par.running.load(SeqCst) < limit {
+                            if pool.shutdown.load(SeqCst) || me.strong_count() == 0 {
+                                break None;
+                            }
+                            if pool.running.load(SeqCst) < pool.limit.load(SeqCst) {
                                 if let Some(j) = q.pop_front() {
-                                    r.par.running.fetch_add(1, SeqCst);
+                                    pool.running.fetch_add(1, SeqCst);
+                                    pool.active.fetch_add(1, SeqCst);
                                     break Some(j);
                                 }
                             }
-                            r.par.idle.fetch_add(1, SeqCst);
-                            let (g, t) = r
-                                .par
-                                .queue_cv
+                            pool.idle.fetch_add(1, SeqCst);
+                            q = pool
+                                .cv
                                 .wait_timeout(q, std::time::Duration::from_millis(200))
-                                .unwrap();
-                            q = g;
-                            r.par.idle.fetch_sub(1, SeqCst);
-                            if t.timed_out() && me.strong_count() == 0 {
-                                break None;
-                            }
+                                .unwrap()
+                                .0;
+                            pool.idle.fetch_sub(1, SeqCst);
                         }
                     };
                     let Some((label, cfg)) = job else { break };
-                    r.par.queued.fetch_sub(1, SeqCst);
-                    // The result is in the memo; an error is found again by the analysis thread.
-                    let _ = r.analyze(&label, &cfg);
-                    r.par.running.fetch_sub(1, SeqCst);
-                    r.par.queue_cv.notify_all();
+                    pool.queued.fetch_sub(1, SeqCst);
+                    if let Some(r) = me.upgrade() {
+                        // The result is in the memo; an error is found again by the analysis thread.
+                        let _ = r.analyze(&label, &cfg);
+                    }
+                    pool.running.fetch_sub(1, SeqCst);
+                    pool.active.fetch_sub(1, SeqCst);
+                    pool.cv.notify_all();
                 }
+                pool.nthreads.fetch_sub(1, SeqCst);
             });
     }
 
     /// A worker about to block gives up its running slot; a spare thread takes over when work
     /// is queued and no worker is idle.
     fn release_slot(&self) {
-        self.par.running.fetch_sub(1, SeqCst);
-        if self.par.queued.load(SeqCst) > 0
-            && self.par.idle.load(SeqCst) == 0
-            && self.par.nthreads.load(SeqCst) < self.par.workers() * 8
+        let pool = &self.par.pool;
+        pool.running.fetch_sub(1, SeqCst);
+        if pool.queued.load(SeqCst) > 0
+            && pool.idle.load(SeqCst) == 0
+            && pool.nthreads.load(SeqCst) < self.par.workers() * 8
         {
             self.spawn_worker();
         }
-        self.par.queue_cv.notify_all();
+        pool.cv.notify_all();
     }
 
     /// Queues `deps` (analyzed in `cfg`) for the workers, starting them on first use.
     pub(super) fn queue_dependencies(&self, deps: &[Label], cfg: &BuildConfigurationKey) {
-        if !self.par.started.swap(true, SeqCst) {
-            for _ in 0..self.par.workers() {
-                self.spawn_worker();
-            }
+        let pool = &self.par.pool;
+        while pool.nthreads.load(SeqCst) < self.par.workers() {
+            self.spawn_worker();
         }
         let mut seen = self.par.seen.lock().unwrap();
-        let mut q = self.par.queue.lock().unwrap();
+        let mut q = pool.queue.lock().unwrap();
         for dep in deps {
             let k = key(dep, cfg);
             if seen.insert(k) && !self.cache.lock().unwrap().contains_key(&k) {
-                self.par.queued.fetch_add(1, SeqCst);
+                pool.queued.fetch_add(1, SeqCst);
                 q.push_back((dep.clone(), cfg.clone()));
             }
         }
         drop(q);
-        self.par.queue_cv.notify_all();
+        pool.cv.notify_all();
+    }
+}
+
+/// The outcome of [`TargetResolver::claim_inflight`].
+pub(super) enum Claim {
+    /// This thread analyzes the key and must release it (`InflightClaim`).
+    Mine,
+    /// Another thread finished it; read the cache.
+    Ready,
+    /// Waiting could never finish (the holder waits on this thread) or took too long.
+    Refused,
+}
+
+/// Releases a claimed key when the analysis ends, however it ends.
+pub(super) struct InflightClaim<'a> {
+    pub(super) resolver: &'a TargetResolver,
+    pub(super) key: NodeKey,
+    pub(super) held: bool,
+}
+
+impl Drop for InflightClaim<'_> {
+    fn drop(&mut self) {
+        if self.held {
+            self.resolver.finish_inflight(&self.key);
+        }
     }
 }

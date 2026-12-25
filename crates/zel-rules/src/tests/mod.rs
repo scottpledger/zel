@@ -10829,3 +10829,42 @@ sh_library(name = "a", deps = [":b", ":c"])
     let err = r.analyze(&label("x"), &cfg).unwrap_err();
     assert!(err.contains("cycle in dependency graph:") && !err.contains("already-reported"));
 }
+
+/// Real worker threads give the serial output, and idle workers do not keep the resolver alive.
+#[test]
+fn worker_threads_match_serial_output_and_release_the_resolver() {
+    let files = [(
+        "BUILD",
+        r#"
+config_setting(name = "cs1", values = {"cpu": "k8"})
+config_setting(name = "cs2", values = {"cpu": "k9"})
+sh_library(name = "d", deps = select({":cs1": [], "//conditions:default": []}))
+sh_library(name = "e", deps = select({":cs2": [], "//conditions:default": []}))
+sh_library(name = "b", deps = [":d"])
+sh_library(name = "c", deps = [":d", ":e"])
+sh_library(name = "a", deps = [":b", ":c", ":d", ":e"])
+"#,
+    )];
+    let cfg = BuildConfigurationKey::target("k8", "fastbuild");
+    let label = |n: &str| Label::parse_canonical(&format!("//:{n}")).unwrap();
+    let run = |threads: usize| {
+        let r = Ws::new(&files).resolver();
+        r.set_analysis_threads(threads);
+        r.prefetch_configured_targets(&[label("b"), label("c"), label("d"), label("e")], &cfg);
+        r.analyze(&label("a"), &cfg).unwrap();
+        let order: Vec<String> = r
+            .analyzed_targets()
+            .iter()
+            .map(|ct| ct.label.canonical_form())
+            .collect();
+        let out = (order, r.take_warnings());
+        (out, Arc::downgrade(&r))
+    };
+    let (serial, _) = run(1);
+    for _ in 0..20 {
+        let (parallel, weak) = run(4);
+        assert_eq!(parallel, serial);
+        // The resolver was dropped when `run` returned; idle workers hold no strong reference.
+        assert_eq!(weak.strong_count(), 0);
+    }
+}
