@@ -432,7 +432,7 @@ impl PathFragment {
         if other.is_empty() {
             return self.clone();
         }
-        if self.joins_without_normalizing() && !Self::has_dot_dot_segment(&other.normalized) {
+        if self.joins_without_normalizing() && Self::is_plain(&other.normalized) {
             // Two normalized paths, the second with nothing to cancel: the join is normalized.
             return self.join_normalized(&other.normalized);
         }
@@ -462,11 +462,10 @@ impl PathFragment {
         self.get_relative(&Self::create(other))
     }
 
-    /// Whether appending a normalized relative path to `self` needs no normalization: not a
-    /// drive prefix that was never recognized as one (`C:` made by `create_already_normalized`,
-    /// which a join turns into `C:/x`).
+    /// Whether appending a plain relative path to `self` needs no normalization: `self` must
+    /// itself be plain (no backslash, drive, UNC or NT prefix, dot segment or trailing slash).
     fn joins_without_normalizing(&self) -> bool {
-        self.drive_str_len > 0 || self.normalized.as_bytes().get(1) != Some(&b':')
+        Self::is_plain(&self.normalized)
     }
 
     /// `self` joined with the normalized relative path `other` (not containing `..`).
@@ -481,13 +480,6 @@ impl PathFragment {
             normalized: joined.into(),
             drive_str_len: self.drive_str_len,
         }
-    }
-
-    fn has_dot_dot_segment(normalized: &str) -> bool {
-        normalized == ".."
-            || normalized.starts_with("../")
-            || normalized.ends_with("/..")
-            || normalized.contains("/../")
     }
 
     pub fn starts_with(&self, other: &PathFragment) -> bool {
@@ -3147,11 +3139,34 @@ mod tests {
     fn joins_equal_normalizing_the_concatenation() {
         let bases: Vec<PathFragment> = token_paths(3)
             .iter()
-            .map(|r| PathFragment::create_normalized(r, false))
+            .flat_map(|r| {
+                [
+                    PathFragment::create_normalized(r, false),
+                    PathFragment::create_already_normalized(r.clone()),
+                ]
+            })
             .collect();
         let tails = token_paths(3);
         for base in bases.iter().step_by(7) {
             for tail in tails.iter().step_by(5) {
+                let reference = |other: &PathFragment| -> PathFragment {
+                    if other.is_absolute() || base.is_empty() {
+                        other.clone()
+                    } else if other.is_empty() {
+                        base.clone()
+                    } else {
+                        let allow = cfg!(windows) || base.drive_str_len == 2;
+                        let sep = if base.normalized.ends_with('/') {
+                            ""
+                        } else {
+                            "/"
+                        };
+                        PathFragment::create_normalized(
+                            &format!("{}{sep}{}", base.normalized, other.normalized),
+                            allow,
+                        )
+                    }
+                };
                 let other = PathFragment::create_normalized(tail, false);
                 let expected = if other.is_absolute() || base.is_empty() {
                     other.clone()
@@ -3178,7 +3193,7 @@ mod tests {
                 let via_str = base.get_relative_str(tail);
                 assert_eq!(
                     via_str,
-                    base.get_relative(&PathFragment::create(tail)),
+                    reference(&PathFragment::create_normalized(tail, false)),
                     "{base:?} + {tail:?}"
                 );
             }
