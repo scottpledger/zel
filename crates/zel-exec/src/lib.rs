@@ -2228,6 +2228,11 @@ fn walk_hybrid_dir(
                         .flatten()
                         .filter(|(_, traversed)| *traversed);
                     *remote_used |= remote.is_some() && resolved_link.is_some();
+                    if dirent.dirent_type == zel_vfs::DirentType::Symlink {
+                        // A linked directory (possibly outside the execroot) is walked through
+                        // its target, which this entry cannot name: any action may change it.
+                        DIGEST_DEPS.with(|d| *d.borrow_mut() = None);
+                    }
                     let next_dir_abs;
                     let linked_tree;
                     let (sub_abs, sub_rnode) = if let Some((target_rel, _)) = resolved_link {
@@ -2430,7 +2435,10 @@ fn hybrid_tree_digest(
             // among its files; other actions leave it alone.
             let (result, deps) = with_recorded_deps(|| {
                 record_dep(&abs_path);
-                let _ = canonicalize_in_execroot(fs, execroot, &abs_path);
+                if canonicalize_in_execroot(fs, execroot, &abs_path).is_none() {
+                    // The directory is reached through a path that leaves the execroot.
+                    DIGEST_DEPS.with(|d| *d.borrow_mut() = None);
+                }
                 record_dep(canon_abs);
                 walk()
             });
@@ -6329,6 +6337,36 @@ mod tests {
             assert!(dangling(&store).is_some());
             assert!(dangling(&store).is_some());
             assert_eq!(store.computes() - before, 2, "not memoized");
+        }
+        // A linked directory outside the execroot cannot be named as a dependency, so the entry
+        // is dropped by any action, though it is still reused until one runs.
+        #[cfg(unix)]
+        {
+            let outside = std::env::temp_dir()
+                .join(format!("zel-hybrid-tree-outside-{}", std::process::id()));
+            std::fs::create_dir_all(&outside).unwrap();
+            std::fs::write(outside.join("x.h"), "x").unwrap();
+            std::fs::create_dir_all(root.join("ext")).unwrap();
+            std::os::unix::fs::symlink(&outside, root.join("ext/link")).unwrap();
+            let ext = |store: &artifact_metadata::ArtifactMetadataStore| {
+                super::hybrid_path_digest(
+                    DigestFunction::Sha256,
+                    &fs,
+                    &execroot,
+                    "ext",
+                    Some(&remote),
+                    true,
+                    Some(store),
+                )
+            };
+            let before = store.computes();
+            assert!(ext(&store).is_some());
+            assert!(ext(&store).is_some());
+            assert_eq!(store.computes() - before, 1, "reused until an action runs");
+            store.invalidate_outputs(&[root.join("elsewhere/out.o").to_str().unwrap().to_string()]);
+            assert!(ext(&store).is_some());
+            assert_eq!(store.computes() - before, 2, "dropped by any action");
+            let _ = std::fs::remove_dir_all(&outside);
         }
         // The same value without a store, and a change followed by an invalidation is seen.
         assert_eq!(digest(None), first);
