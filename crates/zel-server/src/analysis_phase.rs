@@ -252,6 +252,49 @@ const CONFIG_OPTIONS: &[&str] = &[
     "minimum_os_version",
 ];
 
+/// Releases the analysis state of a freshly created resolver when the analysis fails.
+///
+/// A resolver that is not stored as `last_resolver` is only referenced by the failed command, but
+/// its configured targets form reference cycles with it (see
+/// [`TargetResolver::release_analysis_state`]), so simply dropping it would keep every analysed
+/// target alive for the life of the server (about 1.7 GB per failed build of a large gVisor
+/// target).
+struct ReleaseOnFailure<'a> {
+    resolver: Option<Arc<TargetResolver>>,
+    server: &'a ServerRuntime,
+    /// An overlapped (Skymeld) executor may still be running actions of already analyzed roots
+    /// (reading the object table) when analysis fails, so the release waits for the next discard.
+    defer: bool,
+}
+
+impl ReleaseOnFailure<'_> {
+    fn disarm(&mut self) {
+        self.resolver = None;
+    }
+}
+
+impl Drop for ReleaseOnFailure<'_> {
+    fn drop(&mut self) {
+        let Some(r) = self.resolver.take() else {
+            return;
+        };
+        if self.defer {
+            self.server
+                .failed_resolvers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(r);
+            return;
+        }
+        // The process-wide object table holds this analysis' configured targets and `Args`
+        // snapshots, which in turn hold the resolver.
+        zel_analysis::objects::clear_all();
+        r.release_analysis_state();
+        drop(r);
+        crate::return_freed_memory_to_os();
+    }
+}
+
 /// Result of analysing the requested targets.
 pub(crate) struct AnalysisOutcome {
     /// The memoizing analyzer (kept alive so callers can look up further configured targets).
@@ -367,6 +410,23 @@ impl ServerRuntime {
 
     /// Parses a label-valued option (`--platforms=//:p`, `--host_platform=@x//:y`) into canonical
     /// form using the main repository's mapping.
+    /// `BuildView`: "legacy" `--aspects` values (not starting with `//` or `@`) are
+    /// workspace-root-relative file paths, not labels relative to the working directory.
+    pub(crate) fn aspect_file_label(file: &str) -> String {
+        if file.starts_with("//") || file.starts_with('@') {
+            return file.to_string();
+        }
+        let path = file.strip_prefix('/').unwrap_or(file);
+        let mut label = match path.rsplit_once('/') {
+            Some((dir, base)) => format!("//{dir}:{base}"),
+            None => format!("//:{path}"),
+        };
+        if !label.ends_with(".bzl") {
+            label.push_str(".bzl");
+        }
+        label
+    }
+
     pub(crate) fn canonical_option_label(
         loader: &Arc<PackageLoader>,
         raw: &str,
@@ -386,7 +446,7 @@ impl ServerRuntime {
         let Some((file, _)) = spec.rsplit_once('%') else {
             return false;
         };
-        Self::canonical_bzl_option_label(loader, file, relative_dir)
+        Self::canonical_bzl_option_label(loader, &Self::aspect_file_label(file), relative_dir)
             .map(|l| {
                 err.lines().last()
                     == Some(format!("cannot load '{}': no such file", l.canonical_form()).as_str())
@@ -484,11 +544,13 @@ impl ServerRuntime {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut result = Ok(());
         let mut cache_discarded = false;
+        let mut discard_reason = "configuration change discarded analysis cache";
         let mut env_changed = false;
         if let Some(prev) = guard.as_ref() {
             if prev.was_discarded {
                 zel_analysis::reset_registered_configurations();
                 cache_discarded = true;
+                discard_reason = "--discard_analysis_cache used in the previous build";
                 writeln_bytes(stderr, "WARNING: --discard_analysis_cache was used in the previous build, discarding analysis cache.");
             } else {
                 let mut relevant: Vec<String> = Vec::new();
@@ -502,7 +564,7 @@ impl ServerRuntime {
                         relevant.push(format!("--{label}"));
                     }
                 }
-                if prev.platforms != key.platforms {
+                if prev.platforms != *key.platforms {
                     relevant.push("--platforms".to_string());
                 }
                 relevant.extend(
@@ -541,7 +603,7 @@ impl ServerRuntime {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if cache_discarded {
-                self.bump_state_generation();
+                self.bump_state_generation(discard_reason);
                 // The discarded configured targets no longer count towards `dump --rules`.
                 self.rule_action_counts
                     .lock()
@@ -574,7 +636,7 @@ impl ServerRuntime {
                 key: key.clone(),
                 options: new,
                 was_discarded: discard_now,
-                platforms: key.platforms.clone(),
+                platforms: (*key.platforms).clone(),
             });
             // The top-level configurations exist in Skyframe even when the command analyses no target
             // (`--build_tag_filters` filtering everything out): `bazel config` still lists them.
@@ -629,7 +691,7 @@ impl ServerRuntime {
         )?;
         self.install_exec_config_hook(parsed, loader)?;
         let mut key = BuildConfigurationKey::target(cpu, &parsed.compilation_mode);
-        key.user_defines = parsed.user_defines.clone();
+        key.user_defines = parsed.user_defines.clone().into();
         // `--define=k=v` (repeatable; later values win).
         for d in opt_list(parsed, "define") {
             if let Some((k, v)) = d.split_once('=') {
@@ -656,7 +718,7 @@ impl ServerRuntime {
         // `Label`, not a `List<Label>`), so trailing entries are not part of the configuration and
         // changing them must neither discard the analysis cache nor change configuration keys.
         platforms.truncate(1);
-        key.platforms = platforms;
+        key.platforms = platforms.into();
         for name in CONFIG_OPTIONS {
             if let Some(d) = parsed.parsed_options.get(*name) {
                 let unsplit =
@@ -753,7 +815,7 @@ impl ServerRuntime {
                     s.raw = r.clone();
                 }
             }
-            key.native = native;
+            key.native = native.into();
         }
         // The environment options in command-line order (`--action_env`, `--host_action_env`,
         // `--test_env` are `EnvVar`s: `NAME=value`, `NAME`, `=NAME`; the latest one per name
@@ -761,7 +823,7 @@ impl ServerRuntime {
         let env_vars = |name: &str| {
             zel_util::action_env::parse_env_vars(crate::exec_phase::opt_all(parsed, name))
         };
-        key.env = zel_util::action_env::EnvConfig {
+        key.env = zel_util::shared_map::Shared::new(zel_util::action_env::EnvConfig {
             strict_action_env: parsed
                 .get_bool("incompatible_strict_action_env")
                 .unwrap_or(true),
@@ -769,7 +831,7 @@ impl ServerRuntime {
             host_action_env: env_vars("host_action_env"),
             test_env: env_vars("test_env"),
             runfiles_enabled: crate::exec_phase::runfiles_enabled(parsed),
-        };
+        });
         key.keep_test = true;
         let mut acfg = AnalysisConfig::new();
         acfg.platform_mapping = self.platform_mapping(parsed, loader)?;
@@ -874,6 +936,47 @@ impl ServerRuntime {
     /// [`analyze_roots`](Self::analyze_roots) that tells `hook` about each top-level target as
     /// soon as its analysis succeeded (Skymeld overlaps execution with the remaining analysis).
     pub(crate) fn analyze_roots_with_hook(
+        &self,
+        parsed: &ParsedCommandOptions,
+        loader: &Arc<PackageLoader>,
+        roots: &[PkgTarget],
+        key: &BuildConfigurationKey,
+        stderr: &mut Vec<u8>,
+        hook: Option<&mut dyn crate::skymeld::RootAnalysisHook>,
+    ) -> Result<AnalysisOutcome, ExitCode> {
+        if !zel_util::phase_timing::enabled() {
+            return self.analyze_roots_impl(parsed, loader, roots, key, stderr, hook);
+        }
+        // `ZEL_ANALYSIS_TIMING`: the table is printed on every exit path, failures included. Spans
+        // recorded before this call (bzlmod discovery and repository fetches done while the
+        // requested packages were loaded) are kept so they show up in the table; each command drains
+        // earlier spans when it starts. The wall time shown covers only this call.
+        let start = std::time::Instant::now();
+        let cpu_start = zel_util::phase_timing::process_cpu_time();
+        let result = self.analyze_roots_impl(parsed, loader, roots, key, stderr, hook);
+        let wall = start.elapsed();
+        let cpu = zel_util::phase_timing::process_cpu_time()
+            .zip(cpu_start)
+            .map(|(end, begin)| end.saturating_sub(begin));
+        let stats = zel_util::phase_timing::take();
+        let mut table = zel_util::phase_timing::render(&stats, wall, cpu)
+            .trim_end()
+            .to_string();
+        table.push('\n');
+        // A failed analysis ends its stderr with `ERROR: Build did NOT complete successfully`,
+        // which callers look for (`test` adds its own trailer after it): keep it the last line. Any other
+        // ending (for example a multiline diagnostic) is left intact and the table is appended.
+        let trailer: &[u8] = b"ERROR: Build did NOT complete successfully\n";
+        let at = if result.is_err() && stderr.ends_with(trailer) {
+            stderr.len() - trailer.len()
+        } else {
+            stderr.len()
+        };
+        stderr.splice(at..at, table.into_bytes());
+        result
+    }
+
+    fn analyze_roots_impl(
         &self,
         parsed: &ParsedCommandOptions,
         loader: &Arc<PackageLoader>,
@@ -1085,28 +1188,129 @@ impl ServerRuntime {
             && opt_list(parsed, "exec_aspects").is_empty()
             && self.last_resolver_gen.load(Ordering::SeqCst)
                 == self.state_generation.load(Ordering::SeqCst);
+        // Why the previous resolver could not be reused (None when it was).
+        let mut miss_reason: Option<String> = None;
         let resolver = if can_reuse_resolver {
             let prev = self.last_resolver.lock().unwrap().clone();
-            if let Some(r) =
-                prev.filter(|r| !r.has_cli_aspects() && r.config.matches_for_reuse(&acfg))
-            {
-                match r.project_inputs_changed() {
+            match prev {
+                None => {
+                    miss_reason = Some("no previous resolver".to_string());
+                    {
+                        // Free the previous analysis state before the replacement is built, or a
+                        // warm server holds two analysis states at once.
+                        self.discard_last_resolver();
+                        TargetResolver::new(loader.clone(), acfg)
+                    }
+                }
+                Some(r) if r.has_cli_aspects() => {
+                    miss_reason = Some("previous resolver had command-line aspects".to_string());
+                    {
+                        // Free the previous analysis state before the replacement is built, or a
+                        // warm server holds two analysis states at once.
+                        drop(r); // `r` would otherwise keep the old state alive.
+                        self.discard_last_resolver();
+                        TargetResolver::new(loader.clone(), acfg)
+                    }
+                }
+                Some(r) if !r.config.matches_for_reuse(&acfg) => {
+                    miss_reason = Some(
+                        "analysis configuration (toolchains/platforms/repo mapping/etc.) differs from the previous resolver".to_string(),
+                    );
+                    {
+                        // Free the previous analysis state before the replacement is built, or a
+                        // warm server holds two analysis states at once.
+                        drop(r); // `r` would otherwise keep the old state alive.
+                        self.discard_last_resolver();
+                        TargetResolver::new(loader.clone(), acfg)
+                    }
+                }
+                Some(r) => match r.project_inputs_changed() {
                     Ok(false) => {
                         r.prepare_for_reuse();
                         r
                     }
-                    Ok(true) => TargetResolver::new(loader.clone(), acfg),
+                    Ok(true) => {
+                        miss_reason = Some("project inputs changed".to_string());
+                        {
+                            // Free the previous analysis state before the replacement is built, or a
+                            // warm server holds two analysis states at once.
+                            drop(r); // `r` would otherwise keep the old state alive.
+                            self.discard_last_resolver();
+                            TargetResolver::new(loader.clone(), acfg)
+                        }
+                    }
                     Err(e) => {
                         writeln_bytes(stderr, &format!("ERROR: {e}"));
                         return Err(ExitCode::BUILD_FAILURE);
                     }
-                }
-            } else {
-                TargetResolver::new(loader.clone(), acfg)
+                },
             }
         } else {
-            TargetResolver::new(loader.clone(), acfg)
+            let mut reasons: Vec<String> = Vec::new();
+            if !self.skyframe.is_tracking_incremental_state() {
+                reasons.push("Skyframe is not tracking incremental state".to_string());
+            }
+            if parsed.get_bool("discard_analysis_cache").unwrap_or(false) {
+                reasons.push("--discard_analysis_cache".to_string());
+            }
+            if !top_level_aspect_specs(parsed).is_empty()
+                || !opt_list(parsed, "exec_aspects").is_empty()
+            {
+                reasons.push("command line requests aspects".to_string());
+            }
+            let (last_gen, cur_gen) = (
+                self.last_resolver_gen.load(Ordering::SeqCst),
+                self.state_generation.load(Ordering::SeqCst),
+            );
+            if last_gen != cur_gen {
+                let invalidations = self
+                    .analysis_invalidation_reasons
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .join("; ");
+                reasons.push(format!(
+                    "state generation changed ({last_gen} -> {cur_gen}): {}",
+                    if invalidations.is_empty() {
+                        "unknown"
+                    } else {
+                        &invalidations
+                    }
+                ));
+            }
+            miss_reason = Some(reasons.join(", "));
+            {
+                // Free the previous analysis state before the replacement is built, or a
+                // warm server holds two analysis states at once.
+                self.discard_last_resolver();
+                TargetResolver::new(loader.clone(), acfg)
+            }
         };
+        // A new resolver is only referenced by this command until it is stored as `last_resolver`.
+        let mut release_on_failure = ReleaseOnFailure {
+            resolver: miss_reason.is_some().then(|| resolver.clone()),
+            server: self,
+            defer: hook.is_some(),
+        };
+        // Always consumed so a later command never reports another command's partial invalidation.
+        let partial = std::mem::take(
+            &mut *self
+                .analysis_partial_invalidations
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        if self.explain_analysis_reuse() {
+            let msg = match &miss_reason {
+                None if partial.is_empty() => {
+                    "INFO: Analysis reuse: reusing the previous analysis state".to_string()
+                }
+                None => format!(
+                    "INFO: Analysis reuse: reusing the previous analysis state ({})",
+                    partial.join("; ")
+                ),
+                Some(r) => format!("INFO: Analysis reuse: starting with a new analysis state: {r}"),
+            };
+            writeln_bytes(stderr, &msg);
+        }
         let cache_session = match self.remote_analysis_cache_session(parsed, &resolver.config, key)
         {
             Ok(session) => session,
@@ -1196,6 +1400,8 @@ impl ServerRuntime {
                         "Invalid aspect '{spec}': must be of the form //pkg:file.bzl%aspect_name"
                     )
                 })?;
+                let file = Self::aspect_file_label(file);
+                let file = file.as_str();
                 let label = Self::canonical_bzl_option_label(loader, file, &rel)?;
                 loader.load_bzl_export(&label, name)
             })();
@@ -1225,8 +1431,19 @@ impl ServerRuntime {
                     if e.contains("no such target")
                         || Self::is_missing_top_level_bzl(loader, &spec, &rel, &e) =>
                 {
-                    let file = spec.rsplit_once('%').map(|(f, _)| f).unwrap_or(&spec);
-                    let all = aspect_specs.join(", ");
+                    // Bazel reports the converted label of a legacy `--aspects` path.
+                    let file = spec
+                        .rsplit_once('%')
+                        .map(|(f, _)| Self::aspect_file_label(f))
+                        .unwrap_or_else(|| spec.clone());
+                    let all = aspect_specs
+                        .iter()
+                        .map(|s| match s.rsplit_once('%') {
+                            Some((f, name)) => format!("{}%{name}", Self::aspect_file_label(f)),
+                            None => s.clone(),
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ");
                     let on = roots
                         .first()
                         .map(|r| r.label().canonical_form())
@@ -2038,7 +2255,10 @@ impl ServerRuntime {
             .chain(decorated.iter())
             .flat_map(|ct| ct.typed_actions.iter())
             .partition(|a| streamed.contains(&a.instance_key()));
-        let conflicts = zel_analysis::collect_action_conflicts(first.into_iter().chain(rest));
+        let conflicts = {
+            let _timing = zel_util::phase_timing::span("action_conflicts");
+            zel_analysis::collect_action_conflicts(first.into_iter().chain(rest))
+        };
         for c in &conflicts {
             report_analysis_error(stderr, &c.conflict.message);
         }
@@ -2101,10 +2321,44 @@ impl ServerRuntime {
                 stderr,
             )?
         };
-        if let Err(c) = TargetResolver::action_graph_for_targets(&reachable, &healthy) {
-            report_analysis_error(stderr, &c.message);
-            writeln_bytes(stderr, "ERROR: Build did NOT complete successfully");
-            return Err(ExitCode::BUILD_FAILURE);
+        // Action conflict detection registers every action of the reachable graph. It only has a
+        // result to remember when there is no conflict, and the graph being unchanged means the
+        // same actions, so skip the walk (Bazel checks conflicts once per analysed target).
+        let mut conflict_fingerprint = TargetResolver::slice_fingerprint(&reachable).to_vec();
+        // The requested roots are rebuilt as new `Arc`s on every command (they can carry
+        // top-level aspects), so identify them by content: label, configuration and the outputs
+        // of their actions.
+        conflict_fingerprint.push({
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            for ct in &healthy {
+                ct.label.canonical_form().hash(&mut h);
+                ct.configuration.checksum().hash(&mut h);
+                ct.typed_actions.len().hash(&mut h);
+                for action in &ct.typed_actions {
+                    for out in &action.outputs {
+                        out.exec_path.path_string().hash(&mut h);
+                    }
+                }
+            }
+            h.finish() as usize
+        });
+        let conflict_epoch = resolver.graph_epoch();
+        if resolver
+            .graph_memo_get::<()>("action_conflicts_ok", &conflict_fingerprint)
+            .is_none()
+        {
+            if let Err(c) = TargetResolver::action_graph_for_targets(&reachable, &healthy) {
+                report_analysis_error(stderr, &c.message);
+                writeln_bytes(stderr, "ERROR: Build did NOT complete successfully");
+                return Err(ExitCode::BUILD_FAILURE);
+            }
+            resolver.graph_memo_put(
+                "action_conflicts_ok",
+                &conflict_fingerprint,
+                conflict_epoch,
+                Arc::new(()),
+            );
         }
         let configured = select_actions(
             &resolver,
@@ -2252,6 +2506,7 @@ impl ServerRuntime {
             writeln_bytes(stderr, "ERROR: Build did NOT complete successfully");
             return Err(ExitCode::BUILD_FAILURE);
         }
+        release_on_failure.disarm();
         Ok(AnalysisOutcome {
             resolver,
             roots: out_roots,
@@ -2423,7 +2678,27 @@ impl ServerRuntime {
         failed: &mut Vec<String>,
         stderr: &mut Vec<u8>,
     ) -> Result<HashSet<String>, ExitCode> {
-        let incompat = platform_incompatibility(loader, resolver, all, stderr)?;
+        // O(reachable graph) per command (a package load and select evaluation per target), but a
+        // pure function of the unchanged graph: reuse the last answer (Bazel computes this once per
+        // configured target node).
+        let fingerprint = TargetResolver::slice_fingerprint(all);
+        let epoch = resolver.graph_epoch();
+        let incompat = match resolver.graph_memo_get::<HashMap<(String, String), IncompatInfo>>(
+            "platform_incompatibility",
+            &fingerprint,
+        ) {
+            Some(cached) => cached,
+            None => {
+                let computed = Arc::new(platform_incompatibility(loader, resolver, all, stderr)?);
+                resolver.graph_memo_put(
+                    "platform_incompatibility",
+                    &fingerprint,
+                    epoch,
+                    computed.clone(),
+                );
+                computed
+            }
+        };
         if incompat.is_empty() {
             return Ok(HashSet::new());
         }

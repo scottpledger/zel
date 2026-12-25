@@ -68,6 +68,17 @@ pub(crate) fn opt_last(p: &ParsedCommandOptions, name: &str) -> Option<String> {
     opt_all(p, name).pop()
 }
 
+/// `--cache_computed_file_digests` (default 50,000; zero or negative disables the cache). Zel keeps the
+/// digests of the last builds' working set regardless of the size, like Bazel's Skyframe graph, so the
+/// number only decides whether the cache is on.
+fn computed_digest_cache_size(p: &ParsedCommandOptions) -> usize {
+    opt_last(p, "cache_computed_file_digests")
+        .and_then(|v| zel_options::converters::convert_long(&v).ok())
+        .map_or(zel_exec::DEFAULT_COMPUTED_DIGEST_CACHE_CAPACITY, |n| {
+            n.max(0) as usize
+        })
+}
+
 /// `--experimental_cpu_load_scheduling_window_size` (default 5s).
 fn cpu_load_window_size(p: &ParsedCommandOptions) -> std::time::Duration {
     opt_last(p, "experimental_cpu_load_scheduling_window_size")
@@ -1691,9 +1702,12 @@ pub(crate) fn prepare_execution(
         .and_then(|v| v.parse().ok())
         .unwrap_or(20),
         experimental_precise_rewinding: opt_bool(parsed, "experimental_precise_rewinding", false),
-        cache_computed_file_digests: opt_last(parsed, "cache_computed_file_digests")
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(50000),
+        cache_computed_file_digests: {
+            let n = computed_digest_cache_size(parsed);
+            zel_exec::set_computed_digest_cache_capacity(n);
+            zel_exec::begin_computed_digest_cache_build();
+            n
+        },
         experimental_cpu_load_scheduling: opt_bool(
             parsed,
             "experimental_cpu_load_scheduling",
@@ -1734,6 +1748,9 @@ pub(crate) fn prepare_execution(
         output_paths_mode: output_paths_mode(parsed),
         tool_runfiles: Default::default(),
         action_execution_salt: action_execution_salt(parsed),
+        output_metadata: Some(Arc::new(
+            zel_exec::artifact_metadata::ArtifactMetadataStore::new(),
+        )),
         file_cache: Some(Arc::new(
             zel_exec::file_cache::SingleBuildFileCache::new_owned(
                 execroot.clone(),
@@ -1742,11 +1759,7 @@ pub(crate) fn prepare_execution(
                 Arc::new(zel_vfs::LocalFileSystem::default()),
                 server_digest_function(),
             )
-            .with_computed_digest_cache(
-                opt_last(parsed, "cache_computed_file_digests")
-                    .and_then(|v| v.parse().ok())
-                    .unwrap_or(50000),
-            ),
+            .with_computed_digest_cache(computed_digest_cache_size(parsed)),
         )),
     };
     register_execution_targets(&opts, parsed, targets);
@@ -3242,16 +3255,18 @@ fn display_label(label: &str, mapping: &zel_cmdline::RepositoryMapping) -> Strin
 /// A derived artifact at an arbitrary exec path (the `_coverage` tree is not under a configuration
 /// output directory).
 fn coverage_artifact(exec_path: &str, owner: &zel_cmdline::Label) -> Artifact {
-    Artifact {
+    Artifact::from(zel_analysis::ArtifactData {
         is_source: false,
         is_tree_artifact: false,
         root: zel_analysis::ArtifactRoot::Bin,
         is_unresolved_symlink: false,
         is_constant_metadata: false,
-        exec_path: PathFragment::create(exec_path),
-        root_relative_path: PathFragment::create(exec_path),
+        exec_path: zel_vfs::typed_paths::ExecPath::from_fragment(PathFragment::create(exec_path)),
+        root_relative_path: zel_vfs::typed_paths::RootRelativePath::from_fragment(
+            PathFragment::create(exec_path),
+        ),
         owner_label: owner.clone(),
-    }
+    })
 }
 
 /// Exec path of a test's `InstrumentedFileManifestAction` output
@@ -3319,6 +3334,9 @@ fn run_coverage_actions(
         tool_runfiles: tool_runfiles.into(),
         action_execution_salt: action_execution_salt(parsed),
         output_paths_mode: output_paths_mode(parsed),
+        output_metadata: Some(Arc::new(
+            zel_exec::artifact_metadata::ArtifactMetadataStore::new(),
+        )),
         file_cache: Some(Arc::new(
             zel_exec::file_cache::SingleBuildFileCache::new_owned(
                 input.execroot.clone(),
@@ -4041,6 +4059,12 @@ pub(crate) fn run_tests(
                     }
                 }
             }
+        }
+        // `TestRunnerAction.getExecProperties`: the target's and platform's `exec_properties` for
+        // the `test` exec group reach the test spawn's platform.
+        for (k, v) in &ct.test_exec_properties {
+            info.entry(format!("exec-property:{k}"))
+                .or_insert_with(|| v.clone());
         }
         let test_strat = opt_last(parsed, "test_strategy");
         let is_exclusive_tag = attrs.tags.iter().any(|t| t == "exclusive");
@@ -6552,7 +6576,7 @@ pub(crate) fn collect_test_attempt_outputs(
                     dirs_to_visit.push_back(child);
                 } else if md.is_file() {
                     if let Ok(rel) = child.strip_prefix(&outputs_dir) {
-                        let rel_s = rel.to_string_lossy().replace('\\', "/");
+                        let rel_s = zel_vfs::path_encoding::slash_separated(rel);
                         outputs.push((format!("test.outputs/{rel_s}"), uri(&child)));
                     }
                 }
@@ -6639,10 +6663,7 @@ mod test_bep_outputs_tests {
         std::fs::write(dir.join("test.infrastructure_failure"), b"").unwrap();
 
         let rel_uri = |p: &std::path::Path| {
-            p.strip_prefix(&dir)
-                .unwrap()
-                .to_string_lossy()
-                .replace('\\', "/")
+            zel_vfs::path_encoding::slash_separated(p.strip_prefix(&dir).unwrap())
         };
 
         // 1. `--nozip_undeclared_test_outputs` (Bazel default): `test.outputs/<rel>` with slashes,

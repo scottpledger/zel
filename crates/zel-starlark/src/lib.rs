@@ -3356,7 +3356,12 @@ impl EvalContext {
                         v => v.to_string(),
                     })
                     .collect();
-                let msg = parts.join(sep);
+                let mut msg = parts.join(sep);
+                // `MethodLibrary.print`: tests use the marker to verify that command-line options
+                // reach the evaluation (see starlark_flag_test.sh).
+                if self.semantics.print_test_marker {
+                    msg.push_str("<== Starlark flag test ==>");
+                }
                 if let Some(handler) = &self.print_handler {
                     handler(loc, &msg);
                 } else if let Some(buf) = self.captured_prints.as_mut() {
@@ -4011,7 +4016,7 @@ impl EvalContext {
                     }
                     return Ok(Value::ProviderInstance {
                         provider_name: name,
-                        fields: converted,
+                        fields: converted.into(),
                     });
                 }
                 let fields = construct_native_provider(&name, eval_pos, eval_kw)?;
@@ -4021,7 +4026,7 @@ impl EvalContext {
                     } else {
                         name
                     },
-                    fields,
+                    fields: fields.into(),
                 })
             }
             Value::RuleCallable { rule_class, .. } => {

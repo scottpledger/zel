@@ -84,7 +84,7 @@ fn host_method(
                                 type_name(&i)
                             ))
                         })?;
-                        out = out.merge(&o);
+                        out.merge_in_place(&o);
                     }
                     Ok(runfiles_value(out))
                 }
@@ -328,12 +328,12 @@ fn collect_attr_runfiles(st: &Arc<CtxState>, data: bool) -> Runfiles {
                     continue;
                 }
                 if is_data_attr && always_files_in_data {
-                    out = out.merge(&Runfiles {
+                    out.merge_in_place(&Runfiles {
                         artifacts: t.default_info.files.clone(),
                         ..Default::default()
                     });
                 }
-                out = out.merge(&target_runfiles_with(
+                out.merge_in_place(&target_runfiles_with(
                     t,
                     is_data_attr || data,
                     // The flag governs the `data` attribute only.
@@ -377,7 +377,7 @@ pub fn target_runfiles_with(t: &ConfiguredTarget, data: bool, include_files: boo
     if data && include_files {
         // `--incompatible_always_include_files_in_data` (default true in Bazel 9):
         // targets in `data` also contribute their `DefaultInfo.files`.
-        rf = rf.merge(&Runfiles { artifacts: t.default_info.files.clone(), ..Default::default() });
+        rf.merge_in_place(&Runfiles { artifacts: t.default_info.files.clone(), ..Default::default() });
     }
     rf
 }
@@ -509,7 +509,7 @@ fn ctx_method(
             // then transitive_files, then symlinks, then root_symlinks.
             for (idx, data) in [(2usize, true), (3, false)] {
                 if arg(pos, kw, idx, if data { "collect_data" } else { "collect_default" }).map(zel_starlark::Value::is_truthy).unwrap_or(false) {
-                    out = out.merge(&collect_attr_runfiles(st, data));
+                    out.merge_in_place(&collect_attr_runfiles(st, data));
                     let always_files_in_data = st
                         .cfg
                         .bool_option("incompatible_always_include_files_in_data", true);
@@ -541,7 +541,7 @@ fn ctx_method(
                 None => Vec::new(),
             };
             if !explicit.is_empty() {
-                out = out.merge(&Runfiles { artifacts: explicit.clone(), ..Default::default() });
+                out.merge_in_place(&Runfiles { artifacts: explicit.clone(), ..Default::default() });
             }
             if let Some(t) = none_or(arg(pos, kw, 1, "transitive_files")) {
                 let Value::Depset(d) = t else {
@@ -558,7 +558,7 @@ fn ctx_method(
                 }
                 let trans_files = files_in(t, "transitive_files")?;
                 if !trans_files.is_empty() {
-                    out = out.merge(&Runfiles { artifacts: trans_files, ..Default::default() });
+                    out.merge_in_place(&Runfiles { artifacts: trans_files, ..Default::default() });
                 }
                 let mut memo = std::collections::HashMap::new();
                 transitive_sets.push(depset_nested(d, &mut memo));
@@ -1161,10 +1161,17 @@ fn actions_method(
                     ));
                 }
             }
-            let mut a = match wrapped_cfg {
-                Some(cfg) => st.derived_in(cfg, PathFragment::create(&path)),
-                None => st.derived(PathFragment::create(&path)),
-            };
+            // A root-relative path may not leave the root (`Artifact` rejects uplevel references
+            // and absolute paths), now that no `external/<repo>/` prefix is prepended to it.
+            let frag = PathFragment::create(&path);
+            let fs = path_of_frag(&frag);
+            if fs == ".." || fs.starts_with("../") || frag.is_absolute() {
+                return err(format!(
+                    "the output artifact '{fs}' contains uplevel references or is absolute for target '{}'",
+                    st.label.canonical_form()
+                ));
+            }
+            let mut a = st.shareable(wrapped_cfg, frag);
             if method == "declare_shareable_directory" {
                 a.is_tree_artifact = true;
                 st.declared_trees.lock().unwrap().insert(a.exec_path.path_string().to_string());
@@ -1311,24 +1318,24 @@ fn actions_method(
             let template = want_file(arg(pos, kw, 1, "template").ok_or_else(|| StarlarkError(format!("{method}() missing argument: template")))?, method, "template")?;
             let name = want_str(arg(pos, kw, 2, "output_file_name").ok_or_else(|| StarlarkError(format!("{method}() missing argument: output_file_name")))?, method, "output_file_name")?;
             let is_volatile = method == "transform_version_file";
-            let status_file = Artifact {
+            let status_file = Artifact::from(crate::ArtifactData {
                 is_source: false,
                 is_tree_artifact: false,
                 root: ArtifactRoot::Bin,
                 is_unresolved_symlink: false,
                 is_constant_metadata: is_volatile,
-                exec_path: PathFragment::create(if is_volatile {
+                exec_path: zel_vfs::typed_paths::ExecPath::from_fragment(PathFragment::create(if is_volatile {
                     "bazel-out/volatile-status.txt"
                 } else {
                     "bazel-out/stable-status.txt"
-                }),
-                root_relative_path: PathFragment::create(if is_volatile {
+                })),
+                root_relative_path: zel_vfs::typed_paths::RootRelativePath::from_fragment(PathFragment::create(if is_volatile {
                     "volatile-status.txt"
                 } else {
                     "stable-status.txt"
-                }),
+                })),
                 owner_label: st.label.clone(),
-            };
+            });
             let out_v = declare_ext(
                 st,
                 "file",
@@ -3093,16 +3100,16 @@ fn eval_template_ctx_method(
                     "declare_file(): invalid relative filename '{filename}'"
                 ));
             }
-            let a = Artifact {
+            let a = Artifact::from(crate::ArtifactData {
                 is_source: false,
                 is_tree_artifact: false,
                 root: dir.root,
                 is_unresolved_symlink: false,
                 is_constant_metadata: false,
-                exec_path: dir.exec_path.get_relative_str(&norm),
-                root_relative_path: dir.root_relative_path.get_relative_str(&norm),
-                owner_label: dir.owner_label,
-            };
+                exec_path: zel_vfs::typed_paths::ExecPath::from_fragment(dir.exec_path.get_relative_str(&norm)),
+                root_relative_path: zel_vfs::typed_paths::RootRelativePath::from_fragment(dir.root_relative_path.get_relative_str(&norm)),
+                owner_label: dir.owner_label.clone(),
+            });
             st.declared_files
                 .lock()
                 .unwrap()

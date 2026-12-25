@@ -281,58 +281,58 @@ mod tests {
         ));
     }
 
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingFs {
+        inner: LocalFileSystem,
+        reads: Arc<AtomicUsize>,
+    }
+    impl FileSystem for CountingFs {
+        fn stat(&self, path: &PathFragment, follow: bool) -> io::Result<zel_vfs::FileStatus> {
+            self.inner.stat(path, follow)
+        }
+        fn read_file(&self, path: &PathFragment) -> io::Result<Vec<u8>> {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            self.inner.read_file(path)
+        }
+        fn write_file(&self, path: &PathFragment, content: &[u8]) -> io::Result<()> {
+            self.inner.write_file(path, content)
+        }
+        fn create_directory(&self, path: &PathFragment) -> io::Result<bool> {
+            self.inner.create_directory(path)
+        }
+        fn delete(&self, path: &PathFragment) -> io::Result<bool> {
+            self.inner.delete(path)
+        }
+        fn readdir(&self, path: &PathFragment) -> io::Result<Vec<zel_vfs::Dirent>> {
+            self.inner.readdir(path)
+        }
+        fn read_symbolic_link(&self, path: &PathFragment) -> io::Result<PathFragment> {
+            self.inner.read_symbolic_link(path)
+        }
+        fn create_symbolic_link(
+            &self,
+            link: &PathFragment,
+            target: &PathFragment,
+        ) -> io::Result<()> {
+            self.inner.create_symbolic_link(link, target)
+        }
+        fn rename(&self, src: &PathFragment, dst: &PathFragment) -> io::Result<()> {
+            self.inner.rename(src, dst)
+        }
+        fn digest_hash_function(&self) -> zel_vfs::DigestHashFunction {
+            self.inner.digest_hash_function()
+        }
+        fn create_directory_and_parents(&self, path: &PathFragment) -> io::Result<()> {
+            self.inner.create_directory_and_parents(path)
+        }
+        fn set_last_modified_time(&self, path: &PathFragment, mtime_ms: i64) -> io::Result<()> {
+            self.inner.set_last_modified_time(path, mtime_ms)
+        }
+    }
+
     #[test]
     fn computed_digest_cache_reuses_unchanged_files_and_invalidates_on_edit() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
-        struct CountingFs {
-            inner: LocalFileSystem,
-            reads: Arc<AtomicUsize>,
-        }
-        impl FileSystem for CountingFs {
-            fn stat(&self, path: &PathFragment, follow: bool) -> io::Result<zel_vfs::FileStatus> {
-                self.inner.stat(path, follow)
-            }
-            fn read_file(&self, path: &PathFragment) -> io::Result<Vec<u8>> {
-                self.reads.fetch_add(1, Ordering::SeqCst);
-                self.inner.read_file(path)
-            }
-            fn write_file(&self, path: &PathFragment, content: &[u8]) -> io::Result<()> {
-                self.inner.write_file(path, content)
-            }
-            fn create_directory(&self, path: &PathFragment) -> io::Result<bool> {
-                self.inner.create_directory(path)
-            }
-            fn delete(&self, path: &PathFragment) -> io::Result<bool> {
-                self.inner.delete(path)
-            }
-            fn readdir(&self, path: &PathFragment) -> io::Result<Vec<zel_vfs::Dirent>> {
-                self.inner.readdir(path)
-            }
-            fn read_symbolic_link(&self, path: &PathFragment) -> io::Result<PathFragment> {
-                self.inner.read_symbolic_link(path)
-            }
-            fn create_symbolic_link(
-                &self,
-                link: &PathFragment,
-                target: &PathFragment,
-            ) -> io::Result<()> {
-                self.inner.create_symbolic_link(link, target)
-            }
-            fn rename(&self, src: &PathFragment, dst: &PathFragment) -> io::Result<()> {
-                self.inner.rename(src, dst)
-            }
-            fn digest_hash_function(&self) -> zel_vfs::DigestHashFunction {
-                self.inner.digest_hash_function()
-            }
-            fn create_directory_and_parents(&self, path: &PathFragment) -> io::Result<()> {
-                self.inner.create_directory_and_parents(path)
-            }
-            fn set_last_modified_time(&self, path: &PathFragment, mtime_ms: i64) -> io::Result<()> {
-                self.inner.set_last_modified_time(path, mtime_ms)
-            }
-        }
-
         let d = std::env::temp_dir().join(format!("zel-sbfc-digest-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         let ws = d.join("ws");
@@ -386,6 +386,58 @@ mod tests {
         assert_ne!(m3.digest, m1.digest);
         assert_eq!(reads.load(Ordering::SeqCst), 2);
 
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn computed_digests_of_a_working_set_larger_than_the_capacity_are_kept() {
+        let d = std::env::temp_dir().join(format!("zel-sbfc-working-set-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let ws = d.join("ws");
+        let er = d.join("ob/execroot/_main");
+        std::fs::create_dir_all(ws.join("pkg")).unwrap();
+        std::fs::create_dir_all(&er).unwrap();
+        let past = std::time::SystemTime::now() - std::time::Duration::from_secs(10);
+        let mut arts = Vec::new();
+        for i in 0..40 {
+            let f = ws.join(format!("pkg/f{i}.txt"));
+            std::fs::write(&f, format!("content {i}")).unwrap();
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&f)
+                .unwrap()
+                .set_modified(past)
+                .unwrap();
+            arts.push(Artifact::source(
+                PathFragment::create(&format!("pkg/f{i}.txt")),
+                Label::parse_canonical("//pkg:t").unwrap(),
+            ));
+        }
+        let reads = Arc::new(AtomicUsize::new(0));
+        let fs: Arc<dyn FileSystem> = Arc::new(CountingFs {
+            inner: LocalFileSystem::default(),
+            reads: Arc::clone(&reads),
+        });
+        // A capacity of 8 is far below the 40 files each build uses: every build still finds
+        // the digests of the previous one instead of evicting them in a cycle.
+        let build = || {
+            let c = SingleBuildFileCache::new_owned(
+                PathFragment::create(&er.to_string_lossy()),
+                Some(PathFragment::create(&ws.to_string_lossy())),
+                PathFragment::create("bazel-out"),
+                Arc::clone(&fs),
+                crate::DigestFunction::Sha256,
+            )
+            .with_computed_digest_cache(8);
+            for a in &arts {
+                c.get_artifact_metadata(a).unwrap();
+            }
+        };
+        build();
+        assert_eq!(reads.load(Ordering::SeqCst), 40);
+        build();
+        build();
+        assert_eq!(reads.load(Ordering::SeqCst), 40);
         let _ = std::fs::remove_dir_all(&d);
     }
 

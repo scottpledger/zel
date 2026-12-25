@@ -201,7 +201,8 @@ fn label_list_dict_conversion_and_validation() {
         "lld",
         &ctx,
     )
-    .unwrap_err();
+    .unwrap_err()
+    .to_string();
     assert!(
         err.contains("expected value of type 'string' for dict key element, but got 2 (int)"),
         "{err}"
@@ -215,7 +216,8 @@ fn label_list_dict_conversion_and_validation() {
         "lld",
         &ctx,
     )
-    .unwrap_err();
+    .unwrap_err()
+    .to_string();
     assert!(
         err.contains(
             "expected value of type 'list(label)' for dict value element, but got \"bar\" (string)"
@@ -282,6 +284,8 @@ fn glob_respects_bazelignore_and_repo_ignore_directories() {
         resolver: Arc::new(SimpleRepoResolver::new(root.clone())),
         deleted_packages: Default::default(),
         package_roots: Vec::new(),
+        execroot: None,
+        subpackage_memo: Default::default(),
     };
     let gctx = GlobContext {
         cost: None,
@@ -320,6 +324,67 @@ fn bzl_cache_invalidates_when_file_changes() {
         loader.load_bzl_export(&lbl, "y").unwrap(),
         Value::Int(zel_starlark::BigInt::from_i64(2))
     );
+}
+
+#[test]
+fn bzl_cache_shared_between_loaders_revalidates_by_digest() {
+    let fs = Arc::new(InMemoryFileSystem::default());
+    let root = PathFragment::create("/ws");
+    fs.create_directory_and_parents(&root).unwrap();
+    write(&fs, &root, "BUILD", "");
+    write(&fs, &root, "pkg/BUILD", "");
+    write(&fs, &root, "pkg/foo.bzl", "y = 1\n");
+
+    let caches = Arc::new(zel_packages::LoaderCaches::default());
+    let new_loader = || {
+        PackageLoader::with_caches(
+            LoaderConfig::new(
+                Arc::clone(&fs) as Arc<dyn FileSystem>,
+                Arc::new(SimpleRepoResolver::new(root.clone())),
+            ),
+            Arc::clone(&caches),
+        )
+    };
+    let lbl = Label::parse_canonical("//pkg:foo.bzl").unwrap();
+    let int = |n| Value::Int(zel_starlark::BigInt::from_i64(n));
+    assert_eq!(new_loader().load_bzl_export(&lbl, "y").unwrap(), int(1));
+
+    // A second loader starts a new epoch, re-validates the cached module by digest and keeps it.
+    let second = new_loader();
+    assert_eq!(second.load_bzl_export(&lbl, "y").unwrap(), int(1));
+    assert!(second.bzl_observed_files(&lbl).is_ok());
+
+    // A changed file is detected by the next loader that shares the caches.
+    write(&fs, &root, "pkg/foo.bzl", "y = 2\n");
+    assert_eq!(new_loader().load_bzl_export(&lbl, "y").unwrap(), int(2));
+}
+
+#[test]
+fn shared_bzl_cache_rechecks_package_boundaries() {
+    let fs = Arc::new(InMemoryFileSystem::default());
+    let root = PathFragment::create("/ws");
+    fs.create_directory_and_parents(&root).unwrap();
+    write(&fs, &root, "BUILD", "");
+    write(&fs, &root, "pkg/BUILD", "");
+    write(&fs, &root, "pkg/sub/foo.bzl", "y = 1\n");
+
+    let caches = Arc::new(zel_packages::LoaderCaches::default());
+    let new_loader = || {
+        PackageLoader::with_caches(
+            LoaderConfig::new(
+                Arc::clone(&fs) as Arc<dyn FileSystem>,
+                Arc::new(SimpleRepoResolver::new(root.clone())),
+            ),
+            Arc::clone(&caches),
+        )
+    };
+    let lbl = Label::parse_canonical("//pkg:sub/foo.bzl").unwrap();
+    assert!(new_loader().load_bzl_export(&lbl, "y").is_ok());
+
+    // A new BUILD file turns `pkg/sub` into a subpackage; the unchanged .bzl must not be reused.
+    write(&fs, &root, "pkg/sub/BUILD", "");
+    assert!(new_loader().load_bzl_export(&lbl, "y").is_err());
+    assert!(caches.stale_reloads() >= 1);
 }
 
 #[test]
@@ -1082,6 +1147,34 @@ fn recursive_traversal_sentinel_external_execroot_and_bazelignore_warning() {
     fs.create_symbolic_link(&root.get_relative_str("d/c"), &exec_out)
         .unwrap();
 
+    // A custom `--symlink_prefix` link is recognized by its `-bin` suffix and a target inside
+    // an execroot marked with DO_NOT_BUILD_HERE, even when it is outside this execroot.
+    let other_bin = PathFragment::create("/tmp/ob2/execroot/_main/bazel-out/k8-fastbuild/bin");
+    fs.create_directory_and_parents(&other_bin).unwrap();
+    fs.write_file(
+        &other_bin.get_relative_str("BUILD"),
+        b"filegroup(name = 'from_bin')\n",
+    )
+    .unwrap();
+    fs.write_file(
+        &PathFragment::create("/tmp/ob2/execroot/DO_NOT_BUILD_HERE"),
+        b"",
+    )
+    .unwrap();
+    fs.create_symbolic_link(&root.get_relative_str("out-bin"), &other_bin)
+        .unwrap();
+    // Bazel does not decide by the `bazel-` name: a user symlink with that name to an ordinary
+    // directory is traversed.
+    let user_dir = PathFragment::create("/user_dir");
+    fs.create_directory_and_parents(&user_dir).unwrap();
+    fs.write_file(
+        &user_dir.get_relative_str("BUILD"),
+        b"filegroup(name = 'user_fg')\n",
+    )
+    .unwrap();
+    fs.create_symbolic_link(&root.get_relative_str("bazel-user"), &user_dir)
+        .unwrap();
+
     // `DONT_FOLLOW_SYMLINKS_WHEN_TRAVERSING_THIS_DIRECTORY_VIA_A_RECURSIVE_TARGET_PATTERN`
     let real_target = PathFragment::create("/real_ext_dir");
     fs.create_directory_and_parents(&real_target).unwrap();
@@ -1109,10 +1202,11 @@ fn recursive_traversal_sentinel_external_execroot_and_bazelignore_warning() {
     fs.create_symbolic_link(&root.get_relative_str("a/c/symlink"), &real_target)
         .unwrap();
 
-    let cfg = LoaderConfig::new(
+    let mut cfg = LoaderConfig::new(
         Arc::clone(&fs) as Arc<dyn FileSystem>,
         Arc::new(SimpleRepoResolver::new(root)),
     );
+    cfg.lookup.execroot = Some(PathFragment::create("/tmp/ob/execroot/_main"));
     let loader = PackageLoader::new(cfg);
     let pr = PatternResolver::new(loader, PathFragment::empty());
 
@@ -1140,6 +1234,14 @@ fn recursive_traversal_sentinel_external_execroot_and_bazelignore_warning() {
     );
     assert!(
         !all_labels.contains(&"//d/c:from_execroot".to_string()),
+        "{all_labels:?}"
+    );
+    assert!(
+        !all_labels.contains(&"//out-bin:from_bin".to_string()),
+        "{all_labels:?}"
+    );
+    assert!(
+        all_labels.contains(&"//bazel-user:user_fg".to_string()),
         "{all_labels:?}"
     );
 
@@ -2046,4 +2148,53 @@ exec_only = rule(implementation = _impl, attrs = {"dep": attr.label(cfg = "exec"
         no_default.contains("attribute must have a default value"),
         "{no_default}"
     );
+}
+
+#[test]
+fn symbolic_macro_called_from_a_legacy_macro_is_located_at_the_build_call() {
+    let fs = Arc::new(InMemoryFileSystem::default());
+    let root = PathFragment::create("/ws");
+    fs.create_directory_and_parents(&root).unwrap();
+    write(
+        &fs,
+        &root,
+        "pkg/defs.bzl",
+        r#"
+def _impl(name, visibility):
+    native.filegroup(name = name, visibility = visibility)
+
+sym = macro(implementation = _impl)
+
+def legacy(name):
+    sym(name = name)
+"#,
+    );
+    write(
+        &fs,
+        &root,
+        "pkg/BUILD",
+        "load(\":defs.bzl\", \"legacy\", \"sym\")\nlegacy(name = \"a\")\nsym(name = \"b\")\n",
+    );
+    let cfg = LoaderConfig::new(
+        Arc::clone(&fs) as Arc<dyn FileSystem>,
+        Arc::new(SimpleRepoResolver::new(root)),
+    );
+    let pkg = PackageLoader::new(cfg)
+        .load_package(&PackageIdentifier::create_in_main_repo("pkg").unwrap())
+        .unwrap();
+    assert!(!pkg.contains_errors, "{:?}", pkg.events);
+    for (name, line) in [("a", 2), ("b", 3)] {
+        match pkg.targets.get(name) {
+            Some(zel_packages::Target::Rule(r)) => {
+                let loc = r.extra.location.clone().unwrap_or_default();
+                assert!(
+                    loc.contains("pkg/BUILD") && loc.contains(&format!(":{line}:")),
+                    "{name}: {loc}"
+                );
+                let gen = r.extra.generator_location.clone().unwrap_or_default();
+                assert!(gen.starts_with("pkg/BUILD"), "{name}: {gen}");
+            }
+            other => panic!("expected rule {name}, got {other:?}"),
+        }
+    }
 }

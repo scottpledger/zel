@@ -54,15 +54,19 @@ impl<E: Clone + PartialEq> NSet<E> {
             }
         }
         let mut t: Vec<NSet<E>> = Vec::new();
+        // Identity of the arrays already taken: a linear scan per part is quadratic when a
+        // runfiles merge joins thousands of parts at once.
+        let mut seen_arrays: std::collections::HashSet<*const Vec<NNode<E>>> =
+            std::collections::HashSet::new();
         for s in transitive {
             if s.is_empty() {
                 continue;
             }
             // `CompactHashSet<NestedSet>`: identity (`NestedSet` has no `equals`).
-            let dup = t.iter().any(|x| match (&x.children, &s.children) {
-                (Some(NNode::Arr(a)), Some(NNode::Arr(b))) => Arc::ptr_eq(a, b),
+            let dup = match &s.children {
+                Some(NNode::Arr(b)) => !seen_arrays.insert(Arc::as_ptr(b)),
                 _ => false,
-            });
+            };
             if !dup {
                 t.push(s);
             }

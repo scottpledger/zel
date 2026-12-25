@@ -46,14 +46,23 @@ pub struct Runfiles {
 /// Deduplicates `artifacts` in compile-order (later element wins on equal runfiles path / exec path),
 /// preserving postorder insertion semantics.
 fn dedup_keep_last(items: Vec<Artifact>) -> Vec<Artifact> {
-    let mut seen = BTreeSet::new();
     let mut rev = Vec::with_capacity(items.len());
-    for a in items.into_iter().rev() {
-        if seen.insert(a.exec_path.path_string().to_string()) {
-            rev.push(a);
+    {
+        let mut seen: std::collections::HashSet<&str> =
+            std::collections::HashSet::with_capacity(items.len());
+        let mut keep = vec![false; items.len()];
+        for (i, a) in items.iter().enumerate().rev() {
+            if seen.insert(a.exec_path.path_string()) {
+                keep[i] = true;
+            }
+        }
+        drop(seen);
+        for (a, k) in items.into_iter().zip(keep) {
+            if k {
+                rev.push(a);
+            }
         }
     }
-    rev.reverse();
     rev
 }
 
@@ -148,64 +157,105 @@ impl Runfiles {
     /// runfiles paths and adopts the stricter `conflict_policy_error`.
     pub fn merge(&self, other: &Runfiles) -> Runfiles {
         let mut out = self.clone();
-        out.conflict_policy_error |= other.conflict_policy_error;
-        out.generate_init_py_files |= other.generate_init_py_files;
-        if other.is_empty() {
-            out.nested = self.nested_set();
-            out.symlink_entries = self.ordered_symlinks();
-            out.root_symlink_entries = self.ordered_root_symlinks();
-            for e in &other.empty_filenames {
-                if !out.empty_filenames.contains(e) {
-                    out.empty_filenames.push(e.clone());
-                }
-            }
-            out.suppress_init |= other.suppress_init;
-            return out;
-        }
-        out.nested = crate::nested_set::NSet::build(
-            crate::nested_set::COMPILE_ORDER,
-            vec![],
-            vec![self.nested_set(), other.nested_set()],
-        );
-        out.artifacts.extend(other.artifacts.iter().cloned());
-        out.artifacts = dedup_keep_last(std::mem::take(&mut out.artifacts));
-        for (k, v) in other.ordered_symlinks() {
-            out.symlinks.insert(k, v);
-        }
-        if !self.symlinks.is_empty()
-            || !other.symlinks.is_empty()
-            || !self.symlink_entries.is_empty()
-            || !other.symlink_entries.is_empty()
-        {
-            let mut combined = self.ordered_symlinks();
-            combined.extend(other.ordered_symlinks());
-            out.symlink_entries = combined;
-        }
-        for (k, v) in other.ordered_root_symlinks() {
-            out.root_symlinks.insert(k, v);
-        }
-        if !self.root_symlinks.is_empty()
-            || !other.root_symlinks.is_empty()
-            || !self.root_symlink_entries.is_empty()
-            || !other.root_symlink_entries.is_empty()
-        {
-            let mut combined = self.ordered_root_symlinks();
-            combined.extend(other.ordered_root_symlinks());
-            out.root_symlink_entries = combined;
-        }
-        for e in &other.empty_filenames {
-            if !out.empty_filenames.contains(e) {
-                out.empty_filenames.push(e.clone());
-            }
-        }
-        out.suppress_init |= other.suppress_init;
+        out.merge_in_place(other);
         out
     }
 
+    /// [`Runfiles::merge`] that accumulates into `self` instead of cloning it.
+    pub fn merge_in_place(&mut self, other: &Runfiles) {
+        self.merge_many(std::iter::once(other));
+    }
+
+    /// Merges `others` into `self` in order, with the same result as calling
+    /// [`Runfiles::merge_in_place`] for each of them, but doing the expensive work once:
+    /// `merge` de-duplicates the whole accumulated artifact list and rebuilds the nested set on
+    /// every call, so folding N runfiles (a `filegroup` over thousands of files) was quadratic.
+    /// Bazel keeps runfiles artifacts in a `NestedSet` that is only flattened on demand; here the
+    /// nested sets of all parts are joined in one node and the flat list is de-duplicated once.
+    pub fn merge_many<'a>(&mut self, others: impl IntoIterator<Item = &'a Runfiles>) {
+        let mut parts: Vec<crate::nested_set::NSet<(String, String)>> = Vec::new();
+        let mut merged_any = false;
+        let mut combined_symlinks: Option<Vec<(String, Artifact)>> = None;
+        let mut combined_root: Option<Vec<(String, Artifact)>> = None;
+        for other in others {
+            self.conflict_policy_error |= other.conflict_policy_error;
+            self.generate_init_py_files |= other.generate_init_py_files;
+            if other.is_empty() {
+                if !merged_any {
+                    self.nested = self.nested_set();
+                    self.symlink_entries = self.ordered_symlinks();
+                    self.root_symlink_entries = self.ordered_root_symlinks();
+                }
+                // After a non-empty merge `nested` and the entry lists are already materialized
+                // (and are rebuilt from `parts` below), exactly as the sequential merge leaves them.
+                for e in &other.empty_filenames {
+                    if !self.empty_filenames.contains(e) {
+                        self.empty_filenames.push(e.clone());
+                    }
+                }
+                self.suppress_init |= other.suppress_init;
+                continue;
+            }
+            if !merged_any {
+                parts.push(self.nested_set());
+                merged_any = true;
+            }
+            parts.push(other.nested_set());
+            self.artifacts.extend(other.artifacts.iter().cloned());
+            if combined_symlinks.is_none()
+                && (!self.symlinks.is_empty()
+                    || !other.symlinks.is_empty()
+                    || !self.symlink_entries.is_empty()
+                    || !other.symlink_entries.is_empty())
+            {
+                combined_symlinks = Some(self.ordered_symlinks());
+            }
+            if combined_root.is_none()
+                && (!self.root_symlinks.is_empty()
+                    || !other.root_symlinks.is_empty()
+                    || !self.root_symlink_entries.is_empty()
+                    || !other.root_symlink_entries.is_empty())
+            {
+                combined_root = Some(self.ordered_root_symlinks());
+            }
+            for (k, v) in other.ordered_symlinks() {
+                if let Some(c) = &mut combined_symlinks {
+                    c.push((k.clone(), v.clone()));
+                }
+                self.symlinks.insert(k, v);
+            }
+            for (k, v) in other.ordered_root_symlinks() {
+                if let Some(c) = &mut combined_root {
+                    c.push((k.clone(), v.clone()));
+                }
+                self.root_symlinks.insert(k, v);
+            }
+            for e in &other.empty_filenames {
+                if !self.empty_filenames.contains(e) {
+                    self.empty_filenames.push(e.clone());
+                }
+            }
+            self.suppress_init |= other.suppress_init;
+        }
+        if merged_any {
+            self.nested =
+                crate::nested_set::NSet::build(crate::nested_set::COMPILE_ORDER, vec![], parts);
+            self.artifacts = dedup_keep_last(std::mem::take(&mut self.artifacts));
+            if let Some(c) = combined_symlinks {
+                self.symlink_entries = c;
+            }
+            if let Some(c) = combined_root {
+                self.root_symlink_entries = c;
+            }
+        }
+    }
+
     pub fn merge_all<'a>(items: impl IntoIterator<Item = &'a Runfiles>) -> Runfiles {
-        items
-            .into_iter()
-            .fold(Runfiles::default(), |acc, r| acc.merge(r))
+        let mut acc = Runfiles::default();
+        for r in items {
+            acc.merge_in_place(r);
+        }
+        acc
     }
 
     /// Computes the manifest entries `(runfiles-relative path, source exec path or "")` matching
@@ -344,6 +394,74 @@ impl RunfilesSupport {
         v.extend(self.runfiles.root_symlinks.values().cloned());
         v.push(self.manifest.clone());
         v
+    }
+}
+
+#[cfg(test)]
+impl Runfiles {
+    /// The one-at-a-time merge that `merge_many` must stay equivalent to.
+    fn merge_reference(&mut self, other: &Runfiles) {
+        self.conflict_policy_error |= other.conflict_policy_error;
+        self.generate_init_py_files |= other.generate_init_py_files;
+        if other.is_empty() {
+            self.nested = self.nested_set();
+            self.symlink_entries = self.ordered_symlinks();
+            self.root_symlink_entries = self.ordered_root_symlinks();
+            for e in &other.empty_filenames {
+                if !self.empty_filenames.contains(e) {
+                    self.empty_filenames.push(e.clone());
+                }
+            }
+            self.suppress_init |= other.suppress_init;
+            return;
+        }
+        let both_nested = vec![self.nested_set(), other.nested_set()];
+        self.nested =
+            crate::nested_set::NSet::build(crate::nested_set::COMPILE_ORDER, vec![], both_nested);
+        self.artifacts.extend(other.artifacts.iter().cloned());
+        self.artifacts = dedup_keep_last(std::mem::take(&mut self.artifacts));
+        let mut combined_symlinks = if !self.symlinks.is_empty()
+            || !other.symlinks.is_empty()
+            || !self.symlink_entries.is_empty()
+            || !other.symlink_entries.is_empty()
+        {
+            Some(self.ordered_symlinks())
+        } else {
+            None
+        };
+        let mut combined_root = if !self.root_symlinks.is_empty()
+            || !other.root_symlinks.is_empty()
+            || !self.root_symlink_entries.is_empty()
+            || !other.root_symlink_entries.is_empty()
+        {
+            Some(self.ordered_root_symlinks())
+        } else {
+            None
+        };
+        for (k, v) in other.ordered_symlinks() {
+            if let Some(c) = &mut combined_symlinks {
+                c.push((k.clone(), v.clone()));
+            }
+            self.symlinks.insert(k, v);
+        }
+        if let Some(c) = combined_symlinks {
+            self.symlink_entries = c;
+        }
+        for (k, v) in other.ordered_root_symlinks() {
+            if let Some(c) = &mut combined_root {
+                c.push((k.clone(), v.clone()));
+            }
+            self.root_symlinks.insert(k, v);
+        }
+        if let Some(c) = combined_root {
+            self.root_symlink_entries = c;
+        }
+        for e in &other.empty_filenames {
+            if !self.empty_filenames.contains(e) {
+                self.empty_filenames.push(e.clone());
+            }
+        }
+        self.suppress_init |= other.suppress_init;
     }
 }
 
@@ -570,5 +688,72 @@ mod tests {
         assert!(got.contains(unres_art.exec_path.path_string()));
         assert!(got.contains(unres_sym.exec_path.path_string()));
         assert!(got.contains(unres_root.exec_path.path_string()));
+    }
+
+    #[test]
+    #[allow(clippy::vec_init_then_push)]
+    fn merge_many_matches_folding_merge_in_place() {
+        let mut parts: Vec<Runfiles> = Vec::new();
+        // Empty, duplicates across parts, symlinks (map and entry forms), root symlinks,
+        // empty filenames, flags, and nested-set carrying runfiles.
+        parts.push(Runfiles::default());
+        parts.push(Runfiles {
+            artifacts: vec![art("p/a"), art("p/b")],
+            ..Default::default()
+        });
+        parts.push(Runfiles {
+            empty_filenames: vec!["x/__init__.py".into()],
+            suppress_init: true,
+            ..Default::default()
+        });
+        parts.push(Runfiles {
+            artifacts: vec![art("p/b"), art("p/c")],
+            symlinks: BTreeMap::from([("l".to_string(), art("s/1"))]),
+            generate_init_py_files: true,
+            ..Default::default()
+        });
+        parts.push(Runfiles {
+            symlink_entries: vec![("l".into(), art("s/2")), ("m".into(), art("s/3"))],
+            root_symlinks: BTreeMap::from([("r".to_string(), art("s/4"))]),
+            conflict_policy_error: true,
+            ..Default::default()
+        });
+        parts.push(Runfiles::default());
+        let mut nested_part = Runfiles {
+            artifacts: vec![art("n/1")],
+            ..Default::default()
+        };
+        nested_part.nested = nested_part.nested_set();
+        parts.push(nested_part);
+        parts.push(Runfiles {
+            artifacts: vec![art("p/a")],
+            root_symlink_entries: vec![("r".into(), art("s/5"))],
+            empty_filenames: vec!["x/__init__.py".into(), "y".into()],
+            ..Default::default()
+        });
+        for start in 0..parts.len() {
+            for init in [Runfiles::default(), parts[1].clone(), parts[3].clone()] {
+                let mut seq = init.clone();
+                for p in &parts[start..] {
+                    seq.merge_reference(p);
+                }
+                let mut batch = init;
+                batch.merge_many(&parts[start..]);
+                assert_eq!(batch.artifacts, seq.artifacts, "artifacts, start {start}");
+                assert_eq!(batch.symlinks, seq.symlinks);
+                assert_eq!(batch.root_symlinks, seq.root_symlinks);
+                assert_eq!(batch.symlink_entries, seq.symlink_entries);
+                assert_eq!(batch.root_symlink_entries, seq.root_symlink_entries);
+                assert_eq!(batch.empty_filenames, seq.empty_filenames);
+                assert_eq!(batch.generate_init_py_files, seq.generate_init_py_files);
+                assert_eq!(batch.suppress_init, seq.suppress_init);
+                assert_eq!(batch.conflict_policy_error, seq.conflict_policy_error);
+                assert_eq!(
+                    batch.nested_set().to_vec(),
+                    seq.nested_set().to_vec(),
+                    "nested order, start {start}"
+                );
+            }
+        }
     }
 }

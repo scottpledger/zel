@@ -263,6 +263,12 @@ fn finish(
     ct.typed_actions = actions;
     ct.testonly = n.rule.testonly;
     ct.is_test = n.rule.is_test_rule() && n.rule.rule_class != "test_suite";
+    if ct.is_test {
+        let platform = n.default_exec_platform()?;
+        ct.test_exec_properties =
+            n.resolver
+                .execution_properties(n.rule, n.cfg, Some(&platform), Some("test"))?;
+    }
     Ok(ct)
 }
 
@@ -306,6 +312,9 @@ pub(crate) fn filegroup(n: &Nctx) -> Result<ConfiguredTarget, String> {
     };
     // Each `data` dep contributes its files (when `always_include_files_in_data`) *before* its data
     // runfiles; the `srcs` runfiles follow.
+    // Collected first and merged in one batch each: folding the runfiles of thousands of srcs
+    // one `merge` at a time re-deduplicated the whole accumulator on every step (quadratic).
+    let mut data_parts: Vec<Runfiles> = Vec::with_capacity(data.len());
     for d in &data {
         let mut r = Runfiles::default();
         if always_files {
@@ -314,16 +323,18 @@ pub(crate) fn filegroup(n: &Nctx) -> Result<ConfiguredTarget, String> {
                 ..Default::default()
             };
         }
-        r = r.merge(&target_runfiles_with(d, true, false));
-        default_rf = default_rf.merge(&r);
-        data_rf = data_rf.merge(&r);
+        r.merge_in_place(&target_runfiles_with(d, true, false));
+        data_parts.push(r);
     }
-    for s in &srcs {
-        default_rf = default_rf.merge(&target_runfiles(s, false));
-        // `--noincompatible_filegroup_runfiles_for_data`: the data runfiles are built from the
-        // srcs' default runfiles, as for non-data attributes.
-        data_rf = data_rf.merge(&target_runfiles(s, rf_for_data));
-    }
+    let src_default: Vec<Runfiles> = srcs.iter().map(|s| target_runfiles(s, false)).collect();
+    // `--noincompatible_filegroup_runfiles_for_data`: the data runfiles are built from the
+    // srcs' default runfiles, as for non-data attributes.
+    let src_data: Vec<Runfiles> = srcs
+        .iter()
+        .map(|s| target_runfiles(s, rf_for_data))
+        .collect();
+    default_rf.merge_many(data_parts.iter().chain(src_default.iter()));
+    data_rf.merge_many(data_parts.iter().chain(src_data.iter()));
     // `Filegroup.getExecutable`: the single file of the group, if there is exactly one.
     let exe = if files.len() == 1 {
         Some(files[0].clone())
@@ -589,7 +600,7 @@ pub(crate) fn test_suite(n: &Nctx) -> Result<ConfiguredTarget, String> {
             artifacts: ct.default_info.files.clone(),
             ..Default::default()
         });
-        data_rf = data_rf.merge(&dep_rf);
+        data_rf.merge_in_place(&dep_rf);
     }
     if !vis_errors.is_empty() {
         return Err(vis_errors.join("\n"));
@@ -1624,16 +1635,20 @@ pub(crate) fn genrule(n: &Nctx) -> Result<ConfiguredTarget, String> {
     };
     if should_stamp {
         for status_file in ["stable-status.txt", "volatile-status.txt"] {
-            inputs.push(Artifact {
+            inputs.push(Artifact::from(zel_analysis::ArtifactData {
                 is_source: false,
                 is_tree_artifact: false,
                 root: ArtifactRoot::Bin,
                 is_unresolved_symlink: false,
                 is_constant_metadata: status_file == "volatile-status.txt",
-                exec_path: PathFragment::create(&format!("bazel-out/{status_file}")),
-                root_relative_path: PathFragment::create(status_file),
+                exec_path: zel_vfs::typed_paths::ExecPath::from_fragment(PathFragment::create(
+                    &format!("bazel-out/{status_file}"),
+                )),
+                root_relative_path: zel_vfs::typed_paths::RootRelativePath::from_fragment(
+                    PathFragment::create(status_file),
+                ),
                 owner_label: label.clone(),
-            });
+            }));
         }
     }
     action.inputs = dedup(inputs);

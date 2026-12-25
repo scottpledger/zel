@@ -1495,6 +1495,20 @@ impl RemoteSpawnRunner {
 
     /// Fetches a blob from the disk cache first, trying the remote cache only on disk cache
     /// `NotFound`, and staging downloaded remote blobs into the disk cache (`CombinedCache`).
+    /// Downloads `digests` concurrently into `out` (see [`crate::reapi_client::run_transfers`]).
+    fn fetch_blobs_into(
+        &self,
+        digests: &[Digest],
+        limit: usize,
+        meta: &ActionMeta,
+        out: &mut HashMap<Digest, Vec<u8>>,
+    ) -> Result<(), RemoteError> {
+        let fetched =
+            crate::reapi_client::run_transfers(digests, limit, |d| self.fetch_blob(d, meta))?;
+        out.extend(digests.iter().cloned().zip(fetched));
+        Ok(())
+    }
+
     fn fetch_blob(&self, d: &Digest, meta: &ActionMeta) -> Result<Vec<u8>, RemoteError> {
         if d.size_bytes == 0 {
             return Ok(Vec::new());
@@ -1602,7 +1616,7 @@ impl RemoteSpawnRunner {
         let optional: HashSet<&str> = spawn
             .optional_outputs
             .iter()
-            .map(zel_vfs::PathFragment::path_string)
+            .map(|o| o.path_string())
             .collect();
         for o in &spawn.outputs {
             let p = o.path_string();
@@ -1626,6 +1640,18 @@ struct StagedTreeOutput {
     subdirs: Vec<String>,
     files: Vec<(String, Vec<u8>, bool)>,
     symlinks: Vec<(String, String)>,
+}
+
+/// Distinct digests in first-seen order.
+fn unique_digests<'a>(it: impl Iterator<Item = &'a Digest>) -> Vec<Digest> {
+    let mut seen = HashSet::new();
+    it.filter(|d| seen.insert((*d).clone())).cloned().collect()
+}
+
+/// Where a concurrently downloaded blob goes once it arrives.
+enum DownloadSlot {
+    File(usize),
+    TreeFile(usize, usize),
 }
 
 struct StagedResult {
@@ -1706,6 +1732,9 @@ impl RemoteSpawnRunner {
         let mut unmaterialized_files: Vec<String> = Vec::new();
         let mut trees: Vec<StagedTreeOutput> = Vec::new();
 
+        // Blobs to download, started concurrently once all outputs are classified
+        // (`RemoteExecutionService.downloadOutputs`).
+        let mut file_jobs: Vec<(DownloadSlot, Digest)> = Vec::new();
         let inline_outputs: HashSet<&str> = spawn
             .execution_info
             .get("internal-inline-outputs")
@@ -1731,12 +1760,10 @@ impl RemoteSpawnRunner {
                     ),
                 );
             } else if dl || digest.size_bytes == 0 {
-                let b = if digest.size_bytes == 0 {
-                    Vec::new()
-                } else {
-                    self.fetch_blob(&digest, meta)?
-                };
-                files.push((f.path.clone(), b, f.is_executable));
+                if digest.size_bytes != 0 {
+                    file_jobs.push((DownloadSlot::File(files.len()), digest));
+                }
+                files.push((f.path.clone(), Vec::new(), f.is_executable));
             } else {
                 all_downloaded = false;
                 unmaterialized_files.push(f.path.clone());
@@ -1751,12 +1778,26 @@ impl RemoteSpawnRunner {
             }
         }
 
+        let mut tree_digests: Vec<Digest> = Vec::new();
         for od in &r.output_directories {
-            let td = od
-                .tree_digest
-                .clone()
-                .ok_or_else(|| RemoteError::Other("output directory without tree digest".into()))?;
-            let tree_bytes = self.fetch_blob(&td, meta)?;
+            tree_digests.push(od.tree_digest.clone().ok_or_else(|| {
+                RemoteError::Other("output directory without tree digest".into())
+            })?);
+        }
+        let transfer_limit = crate::reapi_client::transfer_parallelism(
+            self.opts.max_connections,
+            self.opts.max_concurrency_per_connection,
+        );
+        // First batch: the top-level output files together with every output tree blob, so a
+        // failure among them is aggregated and a missing blob is never hidden by a tree error.
+        // Files inside trees are only known once the trees are decoded (second batch).
+        let mut blobs: HashMap<Digest, Vec<u8>> = HashMap::new();
+        let first: Vec<Digest> =
+            unique_digests(file_jobs.iter().map(|(_, d)| d).chain(tree_digests.iter()));
+        self.fetch_blobs_into(&first, transfer_limit, meta, &mut blobs)?;
+
+        for (od, td) in r.output_directories.iter().zip(&tree_digests) {
+            let tree_bytes = blobs.get(td).cloned().unwrap_or_default();
             let tree = Tree::decode(&tree_bytes)?;
             let entries = flatten_tree(&tree, self.opts.digest_fn).map_err(RemoteError::Other)?;
             let mut subdirs = Vec::new();
@@ -1793,12 +1834,13 @@ impl RemoteSpawnRunner {
                                 ),
                             ));
                         } else if dl || digest.size_bytes == 0 {
-                            let b = if digest.size_bytes == 0 {
-                                Vec::new()
-                            } else {
-                                self.fetch_blob(&digest, meta)?
-                            };
-                            tree_files.push((path, b, executable));
+                            if digest.size_bytes != 0 {
+                                file_jobs.push((
+                                    DownloadSlot::TreeFile(trees.len(), tree_files.len()),
+                                    digest,
+                                ));
+                            }
+                            tree_files.push((path, Vec::new(), executable));
                         } else {
                             all_downloaded = false;
                             lazy_updates.push((
@@ -1819,6 +1861,34 @@ impl RemoteSpawnRunner {
                 files: tree_files,
                 symlinks: tree_symlinks,
             });
+        }
+
+        // Second batch: files inside output trees. Identical digests are fetched once, and each
+        // blob is moved (not copied) into its last consumer.
+        let second: Vec<Digest> = unique_digests(
+            file_jobs
+                .iter()
+                .filter(|(slot, _)| matches!(slot, DownloadSlot::TreeFile(..)))
+                .map(|(_, d)| d)
+                .filter(|d| !blobs.contains_key(*d)),
+        );
+        self.fetch_blobs_into(&second, transfer_limit, meta, &mut blobs)?;
+        let mut uses: HashMap<Digest, usize> = HashMap::new();
+        for (_, d) in &file_jobs {
+            *uses.entry(d.clone()).or_default() += 1;
+        }
+        for (slot, d) in file_jobs {
+            let left = uses.get_mut(&d).expect("counted above");
+            *left -= 1;
+            let b = if *left == 0 {
+                blobs.remove(&d).unwrap_or_default()
+            } else {
+                blobs.get(&d).cloned().unwrap_or_default()
+            };
+            match slot {
+                DownloadSlot::File(i) => files[i].1 = b,
+                DownloadSlot::TreeFile(t, i) => trees[t].files[i].1 = b,
+            }
         }
 
         Ok(StagedResult {
@@ -3334,9 +3404,7 @@ mod path_mapping_tests {
             output_root: zel_vfs::PathFragment::create("bazel-out"),
         };
         let spawn = Spawn {
-            outputs: vec![zel_vfs::PathFragment::create(
-                "bazel-out/k8-opt/bin/p/o.txt",
-            )],
+            outputs: vec!["bazel-out/k8-opt/bin/p/o.txt".into()],
             path_mapper: mapper.clone(),
             ..Default::default()
         };

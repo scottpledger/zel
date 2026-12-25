@@ -606,6 +606,7 @@ fn convert_rule_attrs(
     wrap: &dyn Fn(String) -> String,
     hook: Option<&AspectHook>,
 ) -> Result<AttrBundle, String> {
+    let _timing = zel_util::phase_timing::span("convert_rule_attrs");
     let mut attr_fields: BTreeMap<String, Value> = BTreeMap::new();
     let mut file_fields: BTreeMap<String, Value> = BTreeMap::new();
     let mut files_fields: BTreeMap<String, Value> = BTreeMap::new();
@@ -1066,7 +1067,7 @@ pub fn make_analysis_failure_target(
         "OutputGroupInfo".to_string(),
         Value::ProviderInstance {
             provider_name: "OutputGroupInfo".to_string(),
-            fields: BTreeMap::new(),
+            fields: BTreeMap::new().into(),
         },
     );
     ct.providers.insert(
@@ -1350,6 +1351,11 @@ pub fn analyze_starlark_rule(
         .map(|loader| loader.config().incompatible_enable_deprecated_label_apis)
         .unwrap_or(true);
     ectx.semantics.incompatible_enable_deprecated_label_apis = deprecated_label_apis;
+    let print_test_marker = st.inputs.resolver.package_loader()
+        .map(|loader| loader.config().semantics.print_test_marker)
+        .unwrap_or(false);
+    ectx.semantics.print_test_marker = print_test_marker;
+    ectx.thread.semantics.print_test_marker = print_test_marker;
     ectx.thread.semantics.incompatible_enable_deprecated_label_apis = deprecated_label_apis;
     let stop_build_file_path = st
         .cfg
@@ -1363,8 +1369,10 @@ pub fn analyze_starlark_rule(
     let st2 = st.clone();
     ectx.host = Some(Arc::new(move |c, n, p, k| dispatch(&st2, c, n, p, k)));
     crate::debug_lines::install_print_handler(&mut ectx);
-    let ret = ectx
-        .call_value(spec.implementation.clone(), vec![Value::Host("ctx".into(), st.ctx_id.clone())], BTreeMap::new());
+    let ret = {
+        let _timing = zel_util::phase_timing::span("starlark_rule_impl");
+        ectx.call_value(spec.implementation.clone(), vec![Value::Host("ctx".into(), st.ctx_id.clone())], BTreeMap::new())
+    };
     // `StarlarkRuleContext.close()`: an extended rule's implementation must call `ctx.super()`.
     if ret.is_ok()
         && !is_analysis_test
@@ -1709,7 +1717,7 @@ fn finish_target(
             }
             fields.clone()
         }
-        _ => BTreeMap::new(),
+        _ => BTreeMap::new().into(),
     };
     let is_exec_rule = rc.is_executable || rc.is_test;
     let rule_warnings: Vec<String> = Vec::new();
@@ -2011,7 +2019,7 @@ fn finish_target(
         "OutputGroupInfo".to_string(),
         Value::ProviderInstance {
             provider_name: "OutputGroupInfo".to_string(),
-            fields: normalized_og_fields,
+            fields: normalized_og_fields.into(),
         },
     );
 
@@ -2035,6 +2043,15 @@ fn finish_target(
     ct.testonly = rule.testonly;
     ct.is_test = rc.is_test;
     ct.test_exec_group = test_exec_group;
+    if rc.is_test {
+        let platform = test_execution_platform
+            .clone()
+            .or_else(|| st.inputs.exec_platform.clone());
+        ct.test_exec_properties = st
+            .inputs
+            .resolver
+            .execution_properties(rule, cfg, platform.as_deref(), ct.test_exec_group.as_deref().or(Some("test")))?;
+    }
     ct.test_execution_platform = test_execution_platform;
     ct.required_defines = st.required_defines.lock().unwrap().clone();
     ct.warnings = rule_warnings;

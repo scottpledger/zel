@@ -23,6 +23,7 @@ use crate::{ActionAnalysisMetadata, Artifact};
 use std::collections::BTreeMap;
 use zel_cmdline::Label;
 use zel_util::Fingerprint;
+use zel_vfs::typed_paths::{ExecPath, RootRelativePath};
 use zel_vfs::PathFragment;
 
 mod codec;
@@ -370,7 +371,8 @@ pub struct Action {
 pub struct PkgMeta {
     pub package: String,
     pub repo: String,
-    pub mapping: Vec<(String, String)>,
+    /// Shared by every package of the repository (the mapping can have hundreds of entries).
+    pub mapping: zel_util::shared_map::Shared<Vec<(String, String)>>,
 }
 
 /// Extra `computeKey` inputs of specific action types.
@@ -834,8 +836,8 @@ impl Action {
                         .add_bool(*compact);
                     for p in packages.to_vec() {
                         fp.add_str(&p.package).add_str(&p.repo);
-                        for (k, v) in p.mapping {
-                            fp.add_str(&k).add_str(&v);
+                        for (k, v) in p.mapping.iter() {
+                            fp.add_str(k).add_str(v);
                         }
                     }
                     for (ep, r) in runfiles_owner_repos.to_vec() {
@@ -1205,14 +1207,14 @@ impl Action {
                             continue;
                         }
                     }
-                    let art = Artifact {
+                    let art = Artifact::from(crate::ArtifactData {
                         is_source: false,
                         is_tree_artifact: false,
                         root: crate::ArtifactRoot::Bin,
                         is_unresolved_symlink: false,
                         is_constant_metadata: false,
-                        exec_path: PathFragment::create(&path),
-                        root_relative_path: PathFragment::create(
+                        exec_path: ExecPath::from_fragment(PathFragment::create(&path)),
+                        root_relative_path: RootRelativePath::from_fragment(PathFragment::create(
                             path.strip_prefix(&format!(
                                 "{}/",
                                 self.outputs
@@ -1221,9 +1223,9 @@ impl Action {
                                     .unwrap_or_default()
                             ))
                             .unwrap_or(&path),
-                        ),
+                        )),
                         owner_label: self.owner.clone(),
-                    };
+                    });
                     let param_inputs = if spec.has_tree_artifacts() {
                         tree_inputs.clone()
                     } else {
@@ -1334,7 +1336,7 @@ impl Action {
             } => {
                 if let Some(output) = self.outputs.first() {
                     let input_path = match (target_file, target_path) {
-                        (Some(f), _) => f.exec_path.clone(),
+                        (Some(f), _) => f.exec_path.clone().into_fragment(),
                         (None, Some(p)) => PathFragment::create(p),
                         (None, None) => PathFragment::empty(),
                     };

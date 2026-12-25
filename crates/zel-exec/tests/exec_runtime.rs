@@ -1939,3 +1939,270 @@ fn sandboxed_flaky_retry_cleans_failed_attempt_extras() {
     assert!(!log_dir.join("test.outputs_manifest/MANIFEST").exists());
     assert!(!log_dir.join("test.outputs_manifest/ANNOTATIONS").exists());
 }
+
+#[test]
+fn derived_input_digest_is_computed_once_per_build() {
+    let w = ws("output-metadata-store");
+    let er = std::path::Path::new(w.execroot.path_string());
+    let bin = er.join("bazel-out/k8-fastbuild/bin/pkg");
+    std::fs::create_dir_all(&bin).unwrap();
+    let mid = out("bazel-out/k8-fastbuild/bin/pkg/mid");
+    let cache = CompactPersistentActionCache::new();
+    let store = Arc::new(artifact_metadata::ArtifactMetadataStore::new());
+    let opts = ExecOptions {
+        output_metadata: Some(store.clone()),
+        ..Default::default()
+    };
+    let producer = spawn(
+        "Gen",
+        "echo one > bazel-out/k8-fastbuild/bin/pkg/mid",
+        vec![],
+        vec![mid.clone()],
+        &[("local", "1")],
+    );
+    assert!(run(&producer, &w, &cache, &opts).failure.is_none());
+    // Two consumers of `mid`, each run twice (cold then up-to-date): `mid` is digested once.
+    let consumers: Vec<_> = ["a", "b"]
+        .iter()
+        .map(|n| {
+            spawn(
+                "Use",
+                &format!(
+                    "cp bazel-out/k8-fastbuild/bin/pkg/mid bazel-out/k8-fastbuild/bin/pkg/{n}"
+                ),
+                vec![mid.clone()],
+                vec![out(&format!("bazel-out/k8-fastbuild/bin/pkg/{n}"))],
+                &[("local", "1")],
+            )
+        })
+        .collect();
+    for c in &consumers {
+        assert!(!run(c, &w, &cache, &opts).cache_hit);
+    }
+    let before = store.computes();
+    for c in &consumers {
+        assert!(run(c, &w, &cache, &opts).cache_hit);
+    }
+    // `mid` was digested once while the first consumer ran cold; that entry survives the
+    // consumers' own executions (they rewrite only their outputs), so the up-to-date checks reuse it.
+    assert_eq!(store.computes() - before, 0);
+    assert!(store.hits() >= 1);
+    // Re-running the producer drops the memoized digest so consumers rerun.
+    let producer_again = spawn(
+        "Gen",
+        "echo two > bazel-out/k8-fastbuild/bin/pkg/mid",
+        vec![],
+        vec![mid],
+        &[("local", "1")],
+    );
+    assert!(!run(&producer_again, &w, &cache, &opts).cache_hit);
+    assert!(!run(&consumers[0], &w, &cache, &opts).cache_hit);
+    assert_eq!(std::fs::read_to_string(bin.join("a")).unwrap(), "two\n");
+}
+
+#[test]
+fn tree_listing_is_refreshed_after_an_action_changes_the_tree() {
+    let w = ws("tree-listing-memo");
+    let er = std::path::Path::new(w.execroot.path_string());
+    std::fs::create_dir_all(er.join("bazel-out/k8-fastbuild/bin/pkg")).unwrap();
+    let mut tree = out("bazel-out/k8-fastbuild/bin/pkg/tree");
+    tree.is_tree_artifact = true;
+    let producer = |files: &str| {
+        spawn(
+            "Gen",
+            &format!(
+                "mkdir -p bazel-out/k8-fastbuild/bin/pkg/tree && cd bazel-out/k8-fastbuild/bin/pkg/tree && touch {files}"
+            ),
+            vec![],
+            vec![tree.clone()],
+            &[("local", "1")],
+        )
+    };
+    let consumer = |name: &str| {
+        let mut action = Action::new(
+            Label::parse_canonical("//pkg:t").unwrap(),
+            "TreeConsumer",
+            ActionKind::Spawn {
+                executable: "/bin/sh".into(),
+                arguments: vec![
+                    CommandLineArgs {
+                        args: vec![
+                            "-c".into(),
+                            format!("echo \"$@\" > bazel-out/k8-fastbuild/bin/pkg/{name}"),
+                            "sh".into(),
+                        ],
+                        param_file: None,
+                        deferred: None,
+                    },
+                    CommandLineArgs {
+                        args: vec![format!(
+                            "{}\u{1}\u{1}{}",
+                            zel_analysis::args::TREE_MARKER,
+                            tree.exec_path
+                        )],
+                        param_file: None,
+                        deferred: None,
+                    },
+                ],
+                shell_command: None,
+            },
+        );
+        action.inputs.push(tree.clone());
+        action
+            .outputs
+            .push(out(&format!("bazel-out/k8-fastbuild/bin/pkg/{name}")));
+        action
+    };
+    let cache = CompactPersistentActionCache::new();
+    let opts = ExecOptions {
+        output_metadata: Some(Arc::new(artifact_metadata::ArtifactMetadataStore::new())),
+        ..Default::default()
+    };
+    let run_consumer = |name: &str| {
+        for a in consumer(name).lower() {
+            let r = run(&a, &w, &cache, &opts);
+            assert!(r.failure.is_none(), "{:?}", r.failure);
+        }
+        std::fs::read_to_string(er.join(format!("bazel-out/k8-fastbuild/bin/pkg/{name}"))).unwrap()
+    };
+    assert!(run(&producer("a.txt"), &w, &cache, &opts).failure.is_none());
+    let first = run_consumer("out1");
+    assert!(
+        first.contains("a.txt") && !first.contains("b.txt"),
+        "{first}"
+    );
+    // A later action rewrites the tree; a consumer analysed afterwards must see the new listing,
+    // not the one memoized for the first consumer.
+    assert!(run(&producer("a.txt b.txt"), &w, &cache, &opts)
+        .failure
+        .is_none());
+    let second = run_consumer("out2");
+    assert!(
+        second.contains("a.txt") && second.contains("b.txt"),
+        "{second}"
+    );
+}
+
+#[test]
+fn unrelated_actions_keep_memoized_input_digests_but_aliased_outputs_drop_them() {
+    let w = ws("output-metadata-deps");
+    let er = std::path::Path::new(w.execroot.path_string());
+    let bin = er.join("bazel-out/k8-fastbuild/bin/pkg");
+    std::fs::create_dir_all(&bin).unwrap();
+    let mid = out("bazel-out/k8-fastbuild/bin/pkg/mid");
+    let cache = CompactPersistentActionCache::new();
+    let store = Arc::new(artifact_metadata::ArtifactMetadataStore::new());
+    let opts = ExecOptions {
+        output_metadata: Some(store.clone()),
+        ..Default::default()
+    };
+    let gen = |content: &str| {
+        spawn(
+            "Gen",
+            &format!("echo {content} > bazel-out/k8-fastbuild/bin/pkg/mid"),
+            vec![],
+            vec![mid.clone()],
+            &[("local", "1")],
+        )
+    };
+    assert!(run(&gen("one"), &w, &cache, &opts).failure.is_none());
+    let consumers: Vec<_> = ["a", "b"]
+        .iter()
+        .map(|n| {
+            spawn(
+                "Use",
+                &format!(
+                    "cp bazel-out/k8-fastbuild/bin/pkg/mid bazel-out/k8-fastbuild/bin/pkg/{n}"
+                ),
+                vec![mid.clone()],
+                vec![out(&format!("bazel-out/k8-fastbuild/bin/pkg/{n}"))],
+                &[("local", "1")],
+            )
+        })
+        .collect();
+    for c in &consumers {
+        assert!(!run(c, &w, &cache, &opts).cache_hit);
+    }
+    // The digest of `mid` computed for the cold runs is still memoized: an unrelated action that
+    // executes (rewriting only its own output) between up-to-date checks does not drop it.
+    let before = store.computes();
+    assert!(run(&consumers[0], &w, &cache, &opts).cache_hit);
+    let unrelated = spawn(
+        "Other",
+        "echo x > bazel-out/k8-fastbuild/bin/pkg/other",
+        vec![],
+        vec![out("bazel-out/k8-fastbuild/bin/pkg/other")],
+        &[("local", "1")],
+    );
+    assert!(!run(&unrelated, &w, &cache, &opts).cache_hit);
+    assert!(run(&consumers[1], &w, &cache, &opts).cache_hit);
+    assert_eq!(store.computes() - before, 0);
+
+    // An input that reaches `mid` through a symlink depends on `mid`'s location: rewriting `mid`
+    // must drop it even though no output has the symlink's own path.
+    std::os::unix::fs::symlink("mid", bin.join("link")).unwrap();
+    let link = out("bazel-out/k8-fastbuild/bin/pkg/link");
+    let via_link = spawn(
+        "UseLink",
+        "cp bazel-out/k8-fastbuild/bin/pkg/link bazel-out/k8-fastbuild/bin/pkg/c",
+        vec![link],
+        vec![out("bazel-out/k8-fastbuild/bin/pkg/c")],
+        &[("local", "1")],
+    );
+    assert!(!run(&via_link, &w, &cache, &opts).cache_hit);
+    assert!(run(&via_link, &w, &cache, &opts).cache_hit);
+    assert!(run(&gen("two"), &w, &cache, &opts).failure.is_none());
+    assert!(!run(&via_link, &w, &cache, &opts).cache_hit);
+    assert_eq!(std::fs::read_to_string(bin.join("c")).unwrap(), "two\n");
+}
+
+#[test]
+fn rewriting_an_intermediate_symlink_drops_digests_that_resolved_through_it() {
+    let w = ws("output-metadata-chain");
+    let er = std::path::Path::new(w.execroot.path_string());
+    let bin = er.join("bazel-out/k8-fastbuild/bin/pkg");
+    std::fs::create_dir_all(&bin).unwrap();
+    let cache = CompactPersistentActionCache::new();
+    let store = Arc::new(artifact_metadata::ArtifactMetadataStore::new());
+    let opts = ExecOptions {
+        output_metadata: Some(store),
+        ..Default::default()
+    };
+    for (name, content) in [("c1", "one"), ("c2", "two")] {
+        let gen = spawn(
+            "Gen",
+            &format!("echo {content} > bazel-out/k8-fastbuild/bin/pkg/{name}"),
+            vec![],
+            vec![out(&format!("bazel-out/k8-fastbuild/bin/pkg/{name}"))],
+            &[("local", "1")],
+        );
+        assert!(run(&gen, &w, &cache, &opts).failure.is_none());
+    }
+    // a -> b -> c1: the digest of `a` depends on every link of the chain.
+    std::os::unix::fs::symlink("c1", bin.join("b")).unwrap();
+    std::os::unix::fs::symlink("b", bin.join("a")).unwrap();
+    let use_a = spawn(
+        "UseChain",
+        "cp bazel-out/k8-fastbuild/bin/pkg/a bazel-out/k8-fastbuild/bin/pkg/result",
+        vec![out("bazel-out/k8-fastbuild/bin/pkg/a")],
+        vec![out("bazel-out/k8-fastbuild/bin/pkg/result")],
+        &[("local", "1")],
+    );
+    assert!(!run(&use_a, &w, &cache, &opts).cache_hit);
+    assert!(run(&use_a, &w, &cache, &opts).cache_hit);
+    // Re-pointing the middle link changes what `a` resolves to, though neither `a` nor `c1` is
+    // an output of the action doing it.
+    let retarget = spawn(
+        "Retarget",
+        "rm -f bazel-out/k8-fastbuild/bin/pkg/b && ln -s c2 bazel-out/k8-fastbuild/bin/pkg/b",
+        vec![],
+        vec![out("bazel-out/k8-fastbuild/bin/pkg/b")],
+        &[("local", "1")],
+    );
+    assert!(run(&retarget, &w, &cache, &opts).failure.is_none());
+    assert!(!run(&use_a, &w, &cache, &opts).cache_hit);
+    assert_eq!(
+        std::fs::read_to_string(bin.join("result")).unwrap(),
+        "two\n"
+    );
+}

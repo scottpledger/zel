@@ -18,8 +18,8 @@
 use std::fmt::Write as _;
 type HostResult = Result<Value, StarlarkError>;
 
-fn herr(ctx: &EvalContext, msg: impl AsRef<str>) -> StarlarkError {
-    StarlarkError(format!("{}: {}", fmt_loc(&ctx.last_call_loc), msg.as_ref()))
+fn herr(ctx: &EvalContext, msg: impl std::fmt::Display) -> StarlarkError {
+    StarlarkError(format!("{}: {msg}", fmt_loc(&ctx.last_call_loc)))
 }
 
 fn type_mismatch(param: &str, v: &Value, want: &str, func: &str) -> String {
@@ -90,6 +90,8 @@ fn default_test_runner_exec_group() -> Value {
     let mut eg_fields: BTreeMap<String, Value> = BTreeMap::new();
     eg_fields.insert("_exec_group".into(), Value::Bool(true));
     eg_fields.insert("_default_test_exec_group".into(), Value::Bool(true));
+    // `StarlarkRuleClassFunctions`: the test exec group copies the rule's constraints and toolchains.
+    eg_fields.insert("copy_from_rule".into(), Value::Bool(true));
     eg_fields.insert("toolchains".into(), mk_list(vec![tt_val]));
     Value::Struct(Arc::new(zel_starlark::StructValue::new_builtin(
         eg_fields,
@@ -817,7 +819,7 @@ impl PackageLoader {
                     format!("{target_name}_test")
                 };
                 let rc_arc = {
-                    let mut reg = self.registry.lock().unwrap();
+                    let mut reg = self.caches.registry.lock().unwrap();
                     let r = reg
                         .rules
                         .get_mut(idx)
@@ -2788,7 +2790,7 @@ impl PackageLoader {
         let rule = RuleInstance {
             label: label.clone(),
             rule_class: rc.name.clone(),
-            attrs,
+            attrs: attrs.into(),
             srcs,
             deps,
             outs,
@@ -3463,21 +3465,10 @@ impl PackageLoader {
                 };
                 let converted = convert_value(d, &a, &cctx)
                     .map_err(|e| format!("for attribute '{name}': {e}"))?;
-                if a.mandatory {
-                    // Bazel's `attr.*` Starlark signatures declare `default` with the type's
-                    // empty/zero value (`[]`, `{}`, `""`, `0`, `False`, `None`), so passing it
-                    // explicitly alongside `mandatory = True` is indistinguishable from omitting
-                    // `default` and leaves the attribute mandatory with no default.
-                    let is_empty_default =
-                        !matches!(d, Value::SelectorList(_)) && converted == a.default_value();
-                    if !is_empty_default {
-                        return Err(format!(
-                            "attribute '{name}' has mandatory=True and a default value"
-                        ));
-                    }
-                } else {
-                    a.default = Some(converted);
-                }
+                // `StarlarkAttrModule.createAttribute` / `Attribute.Builder` accept `mandatory = True`
+                // together with a `default`: the attribute still has to be set explicitly by every
+                // rule instance ("missing value for mandatory attribute"), the default is just kept.
+                a.default = Some(converted);
             }
         } else if !a.mandatory && ty == AttrType::String {
             a.default = Some(AttrValue::Str(String::new()));
@@ -4112,7 +4103,7 @@ impl PackageLoader {
                     ));
                 }
                 let pidx: usize = pid.parse().unwrap_or(usize::MAX);
-                let reg = self.registry.lock().unwrap();
+                let reg = self.caches.registry.lock().unwrap();
                 let Some(pr) = reg.rules.get(pidx) else {
                     return Err(herr(ctx, "unknown parent rule"));
                 };
@@ -4600,7 +4591,7 @@ impl PackageLoader {
             let last_func = ctx.thread.frames.last().unwrap().function_name.clone();
             definition_stack.push((fmt_loc(&ctx.last_call_loc), last_func));
         }
-        let mut reg = self.registry.lock().unwrap();
+        let mut reg = self.caches.registry.lock().unwrap();
         if own_initializer {
             initializer_owners.push(reg.rules.len());
         }
@@ -4640,7 +4631,7 @@ impl PackageLoader {
         pos.remove(0);
         let idx: usize = id.parse().unwrap_or(usize::MAX);
         let (class, initializers, mut initializer_labels) = {
-            let reg = self.registry.lock().unwrap();
+            let reg = self.caches.registry.lock().unwrap();
             match reg.rules.get(idx) {
                 Some(r) => {
                     // The definition label of the rule that declared each initializer.
@@ -4878,7 +4869,7 @@ impl PackageLoader {
                         copy_inherited(&ordered, &mut attrs);
                     }
                     Value::Host(k, id) if k == "rule" => {
-                        let reg = self.registry.lock().unwrap();
+                        let reg = self.caches.registry.lock().unwrap();
                         if let Ok(idx) = id.parse::<usize>() {
                             if let Some(r) = reg.rules.get(idx) {
                                 let rc = r.class.clone().unwrap_or_else(|| {
@@ -4901,7 +4892,7 @@ impl PackageLoader {
                         }
                     }
                     Value::Host(k, id) if k == "macro" => {
-                        let reg = self.registry.lock().unwrap();
+                        let reg = self.caches.registry.lock().unwrap();
                         if let Ok(idx) = id.parse::<usize>() {
                             if let Some(m) = reg.macros.get(idx) {
                                 copy_inherited(&m.attrs, &mut attrs);
@@ -4943,7 +4934,7 @@ impl PackageLoader {
                 attrs.push(attr);
             }
         }
-        let mut reg = self.registry.lock().unwrap();
+        let mut reg = self.caches.registry.lock().unwrap();
         reg.macros.push(MacroDef {
             name: None,
             attrs,
@@ -4976,7 +4967,7 @@ impl PackageLoader {
         pos.remove(0);
         let idx: usize = id.parse().unwrap_or(usize::MAX);
         let (mname, attrs, is_finalizer, definition_package) = {
-            let reg = self.registry.lock().unwrap();
+            let reg = self.caches.registry.lock().unwrap();
             let Some(m) = reg.macros.get(idx) else {
                 return Err(herr(ctx, "unknown macro"));
             };
@@ -5223,15 +5214,28 @@ impl PackageLoader {
                 }
             }
             values.remove("name");
-            s.macro_names.insert(inst_name.clone(), loc.clone());
             let parent = s.macro_stack.last().map(|(n, _, _)| n.clone());
+            // A symbolic macro instantiated from a legacy macro is located at the legacy macro's
+            // call in the BUILD file (the outermost frame), not at the call inside its `.bzl`.
+            let location = if s.macro_stack.is_empty() {
+                // Frames without a location (such as a BUILD comprehension) are skipped.
+                ctx.thread
+                    .frames
+                    .iter()
+                    .map(|f| f.location.to_string())
+                    .find(|l| !l.is_empty())
+                    .unwrap_or(loc)
+            } else {
+                loc
+            };
+            s.macro_names.insert(inst_name.clone(), location.clone());
             let call = MacroCall {
                 macro_id: idx,
                 name: inst_name,
                 values,
                 parent,
                 visibility_chain,
-                location: loc,
+                location,
             };
             s.any_target_declared = true;
             let defer = is_finalizer && !s.in_finalizer_phase;
@@ -5264,7 +5268,7 @@ impl PackageLoader {
         call: MacroCall,
     ) -> Result<(), StarlarkError> {
         let (imp, def_name, dloc, def_pkg, is_finalizer, macro_type_str, attr_names) = {
-            let reg = self.registry.lock().unwrap();
+            let reg = self.caches.registry.lock().unwrap();
             let m = &reg.macros[call.macro_id];
             let sym = m.name.clone().unwrap_or_default();
             let mtype = match &m.bzl_label {
@@ -5611,11 +5615,9 @@ impl PackageLoader {
             if s.targets.contains_key(l.name()) {
                 continue;
             }
-            if self.cfg.lookup.label_crossing_subpackage_error(&l).is_some() {
-                if let Some(msg) = self.cfg.lookup.label_crossing_subpackage_error(&l) {
-                    if reported.insert(msg.clone()) {
-                        s.error(Some(rloc), msg);
-                    }
+            if let Some(msg) = self.cfg.lookup.label_crossing_subpackage_error(&l) {
+                if reported.insert(msg.clone()) {
+                    s.error(Some(rloc), msg);
                 }
                 continue;
             }

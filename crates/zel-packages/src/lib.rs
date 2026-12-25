@@ -41,8 +41,8 @@ use zel_vfs::{FileSystem, PathFragment};
 pub use attr::{AttrType, AttrValue, Attribute};
 pub use autoload::AutoloadSymbols;
 pub use loader::{
-    lookup_attr_descriptor, register_attr_descriptor, BzlOverride, LoaderConfig, PackageCache,
-    PackageLoadError, PackageLoader,
+    lookup_attr_descriptor, register_attr_descriptor, BzlOverride, LoaderCaches, LoaderConfig,
+    PackageCache, PackageLoadError, PackageLoader,
 };
 pub use lookup::{PackageEvent, PackageLookupConfig, RepoResolver, SimpleRepoResolver};
 pub use resolve::{PackageErrors, PatternError, PatternResolver, ResolveOutcome};
@@ -106,7 +106,7 @@ pub struct RuleExtra {
 pub struct RuleInstance {
     pub label: Label,
     pub rule_class: String,
-    pub attrs: BTreeMap<String, Value>,
+    pub attrs: zel_util::shared_map::SharedMap<String, Value>,
     pub srcs: Vec<String>,
     pub deps: Vec<String>,
     pub outs: Vec<String>,
@@ -139,6 +139,8 @@ impl RuleInstance {
             "aspect_hints",
         ];
         let mut out: Vec<Label> = Vec::new();
+        // First-seen order with O(1) membership: targets can have tens of thousands of deps.
+        let mut seen: std::collections::HashSet<Label> = std::collections::HashSet::new();
         for (name, v) in &self.extra.attr_values {
             if NON_DEPS.contains(&name.as_str()) {
                 continue;
@@ -154,7 +156,7 @@ impl RuleInstance {
                 continue;
             }
             for l in v.labels() {
-                if !out.contains(&l) {
+                if seen.insert(l.clone()) {
                     out.push(l);
                 }
             }
@@ -162,7 +164,7 @@ impl RuleInstance {
         for values in self.extra.computed_defaults.values() {
             for (_, value) in values {
                 for label in value.labels() {
-                    if !out.contains(&label) {
+                    if seen.insert(label.clone()) {
                         out.push(label);
                     }
                 }
@@ -422,22 +424,22 @@ impl PackageArgs {
 pub struct Package {
     pub id: PackageIdentifier,
     pub build_file: PathFragment,
-    pub targets: BTreeMap<String, Target>,
+    pub targets: zel_util::shared_map::SharedMap<String, Target>,
     pub loads: Vec<LoadStatement>,
     pub default_visibility: Vec<String>,
     pub args: PackageArgs,
     /// Visibility declared through `exports_files(..., visibility = ...)`, by file name.
-    pub exported_files: BTreeMap<String, Vec<Label>>,
+    pub exported_files: zel_util::shared_map::SharedMap<String, Vec<Label>>,
     /// `package_group` includes, by group name.
-    pub group_includes: BTreeMap<String, Vec<Label>>,
+    pub group_includes: zel_util::shared_map::SharedMap<String, Vec<Label>>,
     /// `/path/BUILD:line:col` of the call that declared each target, by target name (for
     /// package groups, files declared by `exports_files` and generated files).
-    pub target_locations: BTreeMap<String, String>,
+    pub target_locations: zel_util::shared_map::SharedMap<String, String>,
     /// `environment_group()` declarations: name → (environments, defaults).
-    pub environment_groups: BTreeMap<String, (Vec<Label>, Vec<Label>)>,
+    pub environment_groups: zel_util::shared_map::SharedMap<String, (Vec<Label>, Vec<Label>)>,
     /// Targets declared by a symbolic macro outside that macro's namespace
     /// (`target name → macro instance name`); enforced at analysis time.
-    pub macro_namespace_violating_targets: BTreeMap<String, String>,
+    pub macro_namespace_violating_targets: zel_util::shared_map::SharedMap<String, String>,
     /// Source files originally declared by symbolic macros.
     pub macro_created_sources: std::collections::BTreeSet<String>,
     /// Messages produced while loading (errors, warnings, `print()` output).

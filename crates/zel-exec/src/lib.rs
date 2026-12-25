@@ -23,6 +23,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
 pub mod action_cache;
+pub mod artifact_metadata;
 pub mod bin_tools;
 pub mod buildjar;
 pub mod digest;
@@ -47,6 +48,7 @@ use zel_analysis::{ActionAnalysisMetadata, Artifact};
 use zel_events::{Event, Reporter};
 use zel_remote::spawn_runner::{ExecMode, RemoteSpawnRunner, SpawnRunner};
 use zel_sandbox::{execute_spawn_local, Spawn, SpawnStatus};
+use zel_vfs::typed_paths::ExecPath;
 use zel_vfs::{FileSystem, PathFragment};
 
 pub use action_cache::{
@@ -122,8 +124,18 @@ pub fn stage_source_artifacts(
     source_artifacts: &[Artifact],
     package_roots: &[PathFragment],
 ) -> io::Result<()> {
+    // Many actions share the same source inputs (toolchain files in particular: a repeat build of
+    // a mid-sized Rust target lists ~800k of them for a few thousand distinct paths), so stage
+    // each (exec path, workspace path) pair once.
+    let mut seen: std::collections::HashSet<(&str, &str)> =
+        std::collections::HashSet::with_capacity(source_artifacts.len().min(1 << 16));
     for art in source_artifacts {
-        if art.is_source {
+        if art.is_source
+            && seen.insert((
+                art.exec_path.path_string(),
+                art.root_relative_path.path_string(),
+            ))
+        {
             let ws_file = workspace_dir.get_relative(&art.root_relative_path);
             let exec_file = execroot.get_relative(&art.exec_path);
             if package_roots.len() <= 1
@@ -1120,6 +1132,9 @@ pub struct ExecOptions {
     pub action_execution_salt: String,
     /// Per-build source / non-derived input metadata cache (`SingleBuildFileCache`).
     pub file_cache: Option<Arc<file_cache::SingleBuildFileCache<'static>>>,
+    /// Per-build digests of generated artifacts (`ActionOutputMetadataStore`); `None` disables
+    /// memoization.
+    pub output_metadata: Option<Arc<artifact_metadata::ArtifactMetadataStore>>,
 }
 
 /// Shared compiled `--output_filter` cache (`OutputFilter.RegexOutputFilter`).
@@ -1383,12 +1398,99 @@ fn describe_command(
     s
 }
 
-#[allow(clippy::type_complexity)]
-static COMPUTED_DIGEST_CACHE: std::sync::LazyLock<
-    std::sync::RwLock<
-        std::collections::HashMap<(DigestFunction, String), (u64, u64, u64, u64, Vec<u8>)>,
-    >,
-> = std::sync::LazyLock::new(|| std::sync::RwLock::new(std::collections::HashMap::new()));
+type DigestKey = (DigestFunction, String);
+type DigestEntry = (u64, u64, u64, u64, Vec<u8>);
+
+/// Digests of files whose metadata is unchanged, kept for the working set of the last builds.
+///
+/// Bazel keeps each file's digest with its metadata in the Skyframe graph, validated once per
+/// build by a stat and shared by every action that uses the file; only digests of files it
+/// reads outside the graph go through a size-limited (`--cache_computed_file_digests`) cache.
+/// Zel mirrors that with two generations: `current` holds every digest used since the build
+/// started, `previous` those of the build before. A lookup in `previous` promotes the entry,
+/// and `begin_build` drops what the last build did not use. The capacity only bounds how many
+/// *unused* entries survive (none), so a build touching more files than the capacity keeps
+/// its digests instead of evicting them in a cycle.
+#[derive(Default)]
+struct DigestCache {
+    current: std::collections::HashMap<DigestKey, DigestEntry>,
+    previous: std::collections::HashMap<DigestKey, DigestEntry>,
+}
+
+impl DigestCache {
+    fn get(&mut self, key: &DigestKey) -> Option<&DigestEntry> {
+        if !self.current.contains_key(key) {
+            let e = self.previous.remove(key)?;
+            self.current.insert(key.clone(), e);
+        }
+        self.current.get(key)
+    }
+
+    fn insert(&mut self, key: DigestKey, entry: DigestEntry) {
+        self.previous.remove(&key);
+        self.current.insert(key, entry);
+    }
+
+    /// Starts a build: digests the previous build did not use are dropped.
+    fn begin_build(&mut self) {
+        // A start without any digest used since the previous one (execution set up twice, or a
+        // command that never reached the file cache) must not discard the last real build.
+        if self.current.is_empty() {
+            return;
+        }
+        self.previous = std::mem::take(&mut self.current);
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.current.len() + self.previous.len()
+    }
+
+    fn clear(&mut self) {
+        self.current.clear();
+        self.previous.clear();
+    }
+
+    fn remove(&mut self, key: &DigestKey) {
+        self.current.remove(key);
+        self.previous.remove(key);
+    }
+
+    fn retain(&mut self, mut f: impl FnMut(&DigestKey) -> bool) {
+        self.current.retain(|k, _| f(k));
+        self.previous.retain(|k, _| f(k));
+    }
+}
+
+static COMPUTED_DIGEST_CACHE: std::sync::LazyLock<std::sync::RwLock<DigestCache>> =
+    std::sync::LazyLock::new(|| std::sync::RwLock::new(DigestCache::default()));
+
+/// `--cache_computed_file_digests` default (Bazel: 50,000).
+pub const DEFAULT_COMPUTED_DIGEST_CACHE_CAPACITY: usize = 50_000;
+
+static COMPUTED_DIGEST_CACHE_CAPACITY: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(DEFAULT_COMPUTED_DIGEST_CACHE_CAPACITY);
+
+/// Applies `--cache_computed_file_digests`: the maximum number of cached digests used by
+/// [`path_digest`]. `0` disables the cache.
+pub fn set_computed_digest_cache_capacity(max_entries: usize) {
+    COMPUTED_DIGEST_CACHE_CAPACITY.store(max_entries, std::sync::atomic::Ordering::Relaxed);
+    if max_entries == 0 {
+        clear_computed_digests();
+    }
+}
+
+/// Marks the start of a build for the computed digest cache: digests that the previous build did
+/// not use are released.
+pub fn begin_computed_digest_cache_build() {
+    if let Ok(mut w) = COMPUTED_DIGEST_CACHE.write() {
+        w.begin_build();
+    }
+}
+
+fn computed_digest_cache_capacity() -> usize {
+    COMPUTED_DIGEST_CACHE_CAPACITY.load(std::sync::atomic::Ordering::Relaxed)
+}
 
 /// Drops every entry of the process-wide computed digest cache (`clean --expunge`).
 pub fn clear_computed_digests() {
@@ -1415,7 +1517,7 @@ pub fn invalidate_computed_digests_under_prefix(prefix: &str) {
     }
     let with_slash = format!("{trimmed}/");
     if let Ok(mut w) = COMPUTED_DIGEST_CACHE.write() {
-        w.retain(|(_, key_path), _| {
+        w.retain(|(_, key_path)| {
             let norm = key_path.replace('\\', "/");
             if cfg!(windows) {
                 let lower = norm.to_ascii_lowercase();
@@ -1448,7 +1550,8 @@ pub(crate) fn cached_file_digest_bytes(
         && st.last_modified_time_ms != 0
         && now_ms.saturating_sub(st.last_modified_time_ms) >= 2000;
     if cacheable {
-        if let Ok(r) = COMPUTED_DIGEST_CACHE.read() {
+        // A write lock is needed because a hit refreshes the entry's recency.
+        if let Ok(mut r) = COMPUTED_DIGEST_CACHE.write() {
             if let Some((nid, sz, mt, ct, cached)) =
                 r.get(&(digest, path.path_string().to_string()))
             {
@@ -1466,18 +1569,16 @@ pub(crate) fn cached_file_digest_bytes(
     let sum = digest.hash(&bytes);
     if cacheable {
         if let Ok(mut w) = COMPUTED_DIGEST_CACHE.write() {
-            if w.len() < max_entries {
-                w.insert(
-                    (digest, path.path_string().to_string()),
-                    (
-                        st.node_id,
-                        st.size,
-                        st.last_modified_time_ms,
-                        st.last_change_time_ms,
-                        sum.clone(),
-                    ),
-                );
-            }
+            w.insert(
+                (digest, path.path_string().to_string()),
+                (
+                    st.node_id,
+                    st.size,
+                    st.last_modified_time_ms,
+                    st.last_change_time_ms,
+                    sum.clone(),
+                ),
+            );
         }
     }
     Ok(sum)
@@ -1558,6 +1659,33 @@ fn delete_path_recursive(fs: &dyn FileSystem, path: &PathFragment) {
     let _ = fs.delete(path);
 }
 
+thread_local! {
+    /// Paths read by the digest or listing currently being computed for the per-build
+    /// [`artifact_metadata::ArtifactMetadataStore`] (see [`record_dep`]).
+    static DIGEST_DEPS: std::cell::RefCell<Option<Vec<String>>> = const { std::cell::RefCell::new(None) };
+}
+
+fn record_dep(path: &PathFragment) {
+    DIGEST_DEPS.with(|d| {
+        if let Some(v) = d.borrow_mut().as_mut() {
+            v.push(path.path_string().to_string());
+        }
+    });
+}
+
+/// Runs `f` collecting every path it records through [`record_dep`] (nested calls share the
+/// outermost collection).
+fn with_recorded_deps<T>(f: impl FnOnce() -> T) -> (T, Option<Vec<String>>) {
+    let outer = DIGEST_DEPS.with(|d| d.borrow().is_some());
+    if outer {
+        return (f(), None);
+    }
+    DIGEST_DEPS.with(|d| *d.borrow_mut() = Some(Vec::new()));
+    let r = f();
+    let deps = DIGEST_DEPS.with(|d| d.borrow_mut().take());
+    (r, deps)
+}
+
 /// Resolves all symbolic links along `path`, returning `io::ErrorKind::InvalidData` (`ELOOP`) if
 /// more than 40 symlink indirections are encountered (`Path.resolveSymbolicLinks`).
 fn resolve_symlink_path(fs: &dyn FileSystem, path: &PathFragment) -> io::Result<PathFragment> {
@@ -1582,6 +1710,8 @@ fn resolve_symlink_path(fs: &dyn FileSystem, path: &PathFragment) -> io::Result<
                 if !st.is_symlink {
                     break;
                 }
+                // The link itself is a dependency: rewriting it redirects everything below.
+                record_dep(&acc);
                 *depth += 1;
                 if *depth > 40 {
                     return Err(io::Error::new(
@@ -1648,6 +1778,7 @@ where
             let lst = fs.stat(&child_abs, false)?;
             if e.dirent_type == zel_vfs::DirentType::Symlink || lst.is_symlink {
                 let real_target = resolve_symlink_path(fs, &child_abs)?;
+                record_dep(&real_target);
                 let Some(target_st) = fs.stat_if_found(&real_target, false)? else {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
@@ -1686,6 +1817,7 @@ where
                 ));
             } else if lst.is_directory {
                 let real_dir = resolve_symlink_path(fs, &child_abs)?;
+                record_dep(&real_dir);
                 let inserted = active_dirs.insert(real_dir.clone());
                 on_entry(&rel, TreeVisitEvent::EnterDir)?;
                 let res = walk(fs, real_base, &rel, &child_abs, active_dirs, on_entry);
@@ -1702,6 +1834,8 @@ where
     }
 
     let real_base = resolve_symlink_path(fs, base_abs)?;
+    record_dep(base_abs);
+    record_dep(&real_base);
     let mut active_dirs = BTreeSet::new();
     active_dirs.insert(real_base.clone());
     walk(
@@ -1724,16 +1858,20 @@ fn collect_tree_children(
 ) -> io::Result<()> {
     visit_tree_artifact(fs, base_abs, |rel, ev| {
         if matches!(ev, TreeVisitEvent::File(_)) {
-            let child_art = Artifact {
+            let child_art = Artifact::from(zel_analysis::ArtifactData {
                 is_source: false,
                 is_tree_artifact: false,
                 root: parent_art.root,
                 is_unresolved_symlink: false,
                 is_constant_metadata: false,
-                exec_path: parent_art.exec_path.get_relative_str(rel),
-                root_relative_path: parent_art.root_relative_path.get_relative_str(rel),
+                exec_path: zel_vfs::typed_paths::ExecPath::from_fragment(
+                    parent_art.exec_path.get_relative_str(rel),
+                ),
+                root_relative_path: zel_vfs::typed_paths::RootRelativePath::from_fragment(
+                    parent_art.root_relative_path.get_relative_str(rel),
+                ),
                 owner_label: owner.clone(),
-            };
+            });
             out.push((rel.to_string(), child_art));
         }
         Ok(())
@@ -1748,6 +1886,7 @@ pub fn path_digest(
     path: &PathFragment,
 ) -> Option<String> {
     let st = fs.stat(path, true).ok()?;
+    let cache_capacity = computed_digest_cache_capacity();
     if st.is_directory {
         let mut buf = Vec::new();
         visit_tree_artifact(fs, path, |rel, ev| {
@@ -1757,9 +1896,13 @@ pub fn path_digest(
                     buf.extend_from_slice(slash_rel.as_bytes());
                     buf.push(0);
                     if let Ok(fst) = fs.stat(resolved_path, true) {
-                        if let Ok(d) =
-                            cached_file_digest_bytes(digest, fs, resolved_path, &fst, 100_000)
-                        {
+                        if let Ok(d) = cached_file_digest_bytes(
+                            digest,
+                            fs,
+                            resolved_path,
+                            &fst,
+                            cache_capacity,
+                        ) {
                             buf.extend_from_slice(zel_util::to_hex(&d).as_bytes());
                         }
                     } else if let Ok(b) = fs.read_file(resolved_path) {
@@ -1784,7 +1927,13 @@ pub fn path_digest(
     if !st.is_file {
         return None;
     }
-    cached_file_digest_bytes(digest, fs, path, &st, 100_000)
+    record_dep(path);
+    match resolve_symlink_path(fs, path) {
+        Ok(real) => record_dep(&real),
+        // Unknown real location: make the entry depend on everything.
+        Err(_) => DIGEST_DEPS.with(|d| *d.borrow_mut() = None),
+    }
+    cached_file_digest_bytes(digest, fs, path, &st, cache_capacity)
         .ok()
         .map(|d| zel_util::to_hex(&d))
 }
@@ -1907,6 +2056,7 @@ fn canonicalize_in_execroot(
                 if hops > 32 {
                     return None;
                 }
+                record_dep(&acc);
                 let target = fs.read_symbolic_link(&acc).ok()?;
                 let resolved_head = if target.is_absolute() {
                     target
@@ -2108,10 +2258,25 @@ fn hybrid_path_digest(
     rel: &str,
     remote: Option<&zel_remote::spawn_runner::RemoteSpawnRunner>,
     check_ttl: bool,
+    store: Option<&artifact_metadata::ArtifactMetadataStore>,
 ) -> Option<String> {
     let abs_path = execroot.get_relative_str(rel);
+    // The digest of what is on disk at `path`, memoized per build when a store is given.
+    let local_digest = |path: &PathFragment| match store {
+        Some(st) => st.get_or_compute_with_deps(rel, || {
+            let (d, deps) = with_recorded_deps(|| {
+                // The entry is keyed by `rel` but may be computed from the canonical path, so
+                // it also depends on `rel` itself and on every symlink resolved to get there.
+                record_dep(&abs_path);
+                let _ = canonicalize_in_execroot(fs, execroot, &abs_path);
+                path_digest(digest, fs, path)
+            });
+            d.map(|d| (d, deps))
+        }),
+        None => path_digest(digest, fs, path),
+    };
     let Some(r) = remote else {
-        return path_digest(digest, fs, &abs_path);
+        return local_digest(&abs_path);
     };
 
     let (canon_rel, canon_abs) = match canonicalize_in_execroot(fs, execroot, &abs_path) {
@@ -2131,7 +2296,7 @@ fn hybrid_path_digest(
             // unmaterialized remote artifact elsewhere in `execroot`, so keep consulting
             // `walk_hybrid_dir` whenever any unmaterialized remote outputs exist.
             if remote_children.is_empty() && r.pending_remote_outputs() == 0 {
-                return path_digest(digest, fs, &canon_abs);
+                return local_digest(&canon_abs);
             }
             let rtree = RemoteTreeNode::from_entries(remote_children);
             let mut expired = false;
@@ -2151,7 +2316,7 @@ fn hybrid_path_digest(
             );
             (!expired).then(|| digest.hex(&buf))
         }
-        Ok(_) => path_digest(digest, fs, &canon_abs),
+        Ok(_) => local_digest(&canon_abs),
         Err(_) => {
             if !remote_children.is_empty() {
                 let rtree = RemoteTreeNode::from_entries(remote_children);
@@ -2324,7 +2489,7 @@ impl<'a> GrepSpawnRunner<'a> {
             argv: command.to_vec(),
             inputs: vec![PathFragment::create(tool), PathFragment::create(input)],
             tool_inputs: vec![PathFragment::create(tool)],
-            outputs: vec![PathFragment::create(output)],
+            outputs: vec![output.as_str().into()],
             ..Default::default()
         };
         let description = format!("Extracting include lines from {input}");
@@ -2369,8 +2534,14 @@ fn scan_compile_inputs(
     let spawn = zel_sandbox::Spawn {
         mnemonic: mnemonic.to_string(),
         argv: argv.to_vec(),
-        inputs: inputs.iter().map(|input| input.exec_path.clone()).collect(),
-        tool_inputs: tools.iter().map(|tool| tool.exec_path.clone()).collect(),
+        inputs: inputs
+            .iter()
+            .map(|input| input.exec_path.clone().into_fragment())
+            .collect(),
+        tool_inputs: tools
+            .iter()
+            .map(|tool| tool.exec_path.clone().into_fragment())
+            .collect(),
         execution_info: execution_info.clone(),
         ..Default::default()
     };
@@ -2687,6 +2858,11 @@ fn expand_tree_dir_via_fs(
     let remote_entries = remote
         .map(|r| r.remote_tree_entries(&dir_norm))
         .unwrap_or_default();
+    record_dep(&root);
+    match resolve_symlink_path(fs, &root) {
+        Ok(real) => record_dep(&real),
+        Err(_) => DIGEST_DEPS.with(|d| *d.borrow_mut() = None),
+    }
     let mut files = std::collections::BTreeSet::new();
     let mut stack: Vec<(PathFragment, String)> = if fs.exists(&root, true) {
         vec![(root.clone(), dir_norm.clone())]
@@ -2716,6 +2892,13 @@ fn expand_tree_dir_via_fs(
                     .unwrap_or(false),
                 zel_vfs::DirentType::File => false,
             };
+            if is_dir && entry.dirent_type != zel_vfs::DirentType::Directory {
+                // A symlinked directory: its target may live anywhere.
+                match resolve_symlink_path(fs, &child_abs) {
+                    Ok(real) => record_dep(&real),
+                    Err(_) => DIGEST_DEPS.with(|d| *d.borrow_mut() = None),
+                }
+            }
             if is_dir {
                 stack.push((child_abs, child_rel));
             } else {
@@ -2766,8 +2949,108 @@ pub fn execute_action_with(
     )
 }
 
+/// Runs `execute_action_inner`, then drops every memoized artifact digest if the action ran or
+/// failed (it may have rewritten outputs, including ones reachable through symlinks or nested
+/// inside tree artifacts). Up-to-date actions touch nothing, so a warm build keeps its store.
 #[allow(clippy::too_many_arguments)]
-fn execute_action_with_rewind(
+pub(crate) fn execute_action_with_rewind(
+    action: &ActionAnalysisMetadata,
+    execroot: &PathFragment,
+    fs: &dyn FileSystem,
+    action_cache: &CompactPersistentActionCache,
+    reporter: &Reporter,
+    opts: &ExecOptions,
+    force_rewind: bool,
+    implicit_generated_input: Option<&PathFragment>,
+) -> io::Result<ActionExecutionOutcome> {
+    let resolved_before = if opts.output_metadata.is_some() {
+        store_invalidation_paths(action, execroot, fs, opts)
+    } else {
+        Vec::new()
+    };
+    let result = execute_action_inner(
+        action,
+        execroot,
+        fs,
+        action_cache,
+        reporter,
+        opts,
+        force_rewind,
+        implicit_generated_input,
+    );
+    if let Some(store) = opts.output_metadata.as_deref() {
+        if !matches!(&result, Ok(o) if o.cache_hit) {
+            invalidate_store_for_action(store, action, execroot, fs, opts, &resolved_before);
+        }
+    }
+    result
+}
+
+/// Drops the memoized digests an action that ran (or failed) may have invalidated: those derived
+/// from paths overlapping its declared outputs. A `MapDirectoryAction` also runs sub-actions with
+/// outputs of their own, so it drops everything.
+fn invalidate_store_for_action(
+    store: &artifact_metadata::ArtifactMetadataStore,
+    action: &ActionAnalysisMetadata,
+    execroot: &PathFragment,
+    fs: &dyn FileSystem,
+    opts: &ExecOptions,
+    resolved_before: &[String],
+) {
+    if matches!(action, ActionAnalysisMetadata::MapDirectoryAction(_)) {
+        store.invalidate_all();
+        return;
+    }
+    let mut paths = store_invalidation_paths(action, execroot, fs, opts);
+    // A write-through symlink may be gone after the action (it failed, or replaced the link), so
+    // the locations resolved before it ran count too.
+    paths.extend(resolved_before.iter().cloned());
+    store.invalidate_outputs(&paths);
+}
+
+/// The paths an action may change: its declared outputs, the tool runfiles trees that running
+/// it rebuilds (not declared outputs), and where each of those currently resolves to, because
+/// an action can write through a symlink left at (or above) such a path.
+fn store_invalidation_paths(
+    action: &ActionAnalysisMetadata,
+    execroot: &PathFragment,
+    fs: &dyn FileSystem,
+    opts: &ExecOptions,
+) -> Vec<String> {
+    let mut raw: Vec<PathFragment> = action
+        .outputs()
+        .iter()
+        .map(|o| execroot.get_relative_str(o.exec_path.path_string()))
+        .collect();
+    if let ActionAnalysisMetadata::SpawnAction { tools, .. } = action {
+        for tp in tools {
+            if opts.tool_runfiles.get(tp.exec_path.path_string()).is_some() {
+                let abs = execroot.get_relative_str(tp.exec_path.path_string());
+                raw.push(PathFragment::create(&format!(
+                    "{}.runfiles",
+                    abs.path_string()
+                )));
+                raw.push(PathFragment::create(&format!(
+                    "{}.runfiles_manifest",
+                    abs.path_string()
+                )));
+            }
+        }
+    }
+    let mut paths = Vec::with_capacity(raw.len());
+    for abs in raw {
+        if let Ok(real) = resolve_symlink_path(fs, &abs) {
+            if real != abs {
+                paths.push(real.path_string().to_string());
+            }
+        }
+        paths.push(abs.path_string().to_string());
+    }
+    paths
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_action_inner(
     action: &ActionAnalysisMetadata,
     execroot: &PathFragment,
     fs: &dyn FileSystem,
@@ -2839,9 +3122,20 @@ fn execute_action_with_rewind(
                 executor_hostname: None,
             });
         }
-        let expanded = match original
-            .expand_command_line(&|dir| expand_tree_dir_via_fs(fs, execroot, dir, remote))
-        {
+        let expanded = match original.expand_command_line(&|dir| match (
+            opts.output_metadata.as_deref(),
+            remote,
+        ) {
+            // Every consumer of a tree artifact expands it; list it once per build.
+            (Some(store), None) => store
+                .get_or_compute_listing_with_deps(dir, || {
+                    let (r, deps) =
+                        with_recorded_deps(|| expand_tree_dir_via_fs(fs, execroot, dir, None));
+                    r.map(|l| (l, deps))
+                })
+                .map(|l| l.as_ref().clone()),
+            _ => expand_tree_dir_via_fs(fs, execroot, dir, remote),
+        }) {
             Ok(expanded) => expanded,
             Err(message) => {
                 for output in &outputs {
@@ -2997,9 +3291,23 @@ fn execute_action_with_rewind(
         }
         missing
     };
+    // Cleared once the action is committed to running: from then on its own sub-actions and
+    // post-execution digests (discovered inputs) must observe the filesystem, not the store.
+    let memoize_inputs = std::cell::Cell::new(true);
     let input_digest_with = |p: &str, check_ttl: bool| -> Option<String> {
-        let lookup_hybrid =
-            || hybrid_path_digest(digest, fs, execroot, p, remote_runner, check_ttl);
+        let lookup_hybrid = || {
+            hybrid_path_digest(
+                digest,
+                fs,
+                execroot,
+                p,
+                remote_runner,
+                check_ttl,
+                opts.output_metadata
+                    .as_deref()
+                    .filter(|_| memoize_inputs.get()),
+            )
+        };
         if constant_metadata_paths.contains(p) || p == "bazel-out/volatile-status.txt" {
             let target = execroot.get_relative_str(p);
             fs.exists(&target, true)
@@ -3111,7 +3419,7 @@ fn execute_action_with_rewind(
                 .ok()
                 .map(|t| digest.hex_unresolved_symlink(&t))
         } else {
-            hybrid_path_digest(digest, fs, execroot, rel, remote_runner, check_ttl)
+            hybrid_path_digest(digest, fs, execroot, rel, remote_runner, check_ttl, None)
         }
     };
     let out_digest = |o: &Artifact| -> Option<String> { out_digest_with(o, true) };
@@ -3299,6 +3607,17 @@ fn execute_action_with_rewind(
     // `ActionCacheChecker.getTokenIfNeedToExecute`: on a miss, evict the stale entry (under every
     // output key) before execution starts, so an interrupted run cannot leave it behind.
     action_cache.remove_all(outputs.iter().map(|o| o.exec_path.path_string()));
+    // The action will (re)write outputs: drop memoized digests and stop memoizing for the rest of
+    // this execution (sub-actions, discovered inputs) until the wrapper clears the store again.
+    if let Some(store) = opts.output_metadata.as_deref() {
+        invalidate_store_for_action(store, action, execroot, fs, opts, &[]);
+    }
+    // Entries overlapping this action's outputs were just dropped, so later lookups (the input
+    // digests recorded after execution, discovered inputs) stay sound. Only a map-directory action
+    // runs sub-actions that write outputs of their own; those must observe the filesystem.
+    if matches!(action, ActionAnalysisMetadata::MapDirectoryAction(_)) {
+        memoize_inputs.set(false);
+    }
 
     let owner = action.owner();
     let loc = build_file_location(opts.workspace_dir.as_ref(), owner);
@@ -3594,6 +3913,9 @@ fn execute_action_with_rewind(
                 },
             );
             let final_bytes = crate::runfiles_tree::encode_source_manifest_iso_8859_1(&resolved);
+            // The previous build left the manifest read-only (`0555`); remove it first, as Bazel
+            // does for every action output before the action runs, so it can be rewritten.
+            clean_stale_output(fs, &out_path);
             let host_parent_exists = out_path
                 .parent_directory()
                 .is_some_and(|pd| std::path::Path::new(pd.path_string()).is_dir());
@@ -4014,7 +4336,7 @@ fn execute_action_with_rewind(
                 .collect();
             let mut java_fallback = false;
             loop {
-                let (attempt_inputs, optional_outputs): (Vec<PathFragment>, Vec<PathFragment>) =
+                let (attempt_inputs, optional_outputs): (Vec<PathFragment>, Vec<ExecPath>) =
                     match jc {
                         Some(spec) => {
                             let cp: Vec<String> = if java_fallback {
@@ -4061,12 +4383,17 @@ fn execute_action_with_rewind(
                             (ins, opt)
                         }
                         None => (
-                            inputs.iter().map(|a| a.exec_path.clone()).collect(),
+                            inputs
+                                .iter()
+                                .map(|a| a.exec_path.clone().into_fragment())
+                                .collect(),
                             Vec::new(),
                         ),
                     };
-                let tool_paths: Vec<PathFragment> =
-                    tools.iter().map(|a| a.exec_path.clone()).collect();
+                let tool_paths: Vec<PathFragment> = tools
+                    .iter()
+                    .map(|a| a.exec_path.clone().into_fragment())
+                    .collect();
                 for tp in &tool_paths {
                     if let Some(spec) = opts.tool_runfiles.get(tp.path_string()) {
                         let er_path = std::path::Path::new(execroot.path_string());
@@ -4103,7 +4430,7 @@ fn execute_action_with_rewind(
                 let symlink_inputs: Vec<PathFragment> = inputs
                     .iter()
                     .filter(|a| a.is_unresolved_symlink)
-                    .map(|a| a.exec_path.clone())
+                    .map(|a| a.exec_path.clone().into_fragment())
                     .collect();
                 let mut spawn_execution_info = execution_info.clone();
                 if force_rewind {
@@ -5095,10 +5422,12 @@ fn execute_action_with_rewind(
                     ));
                 }
             }
-        } else if !pending
-            && !out_art.is_unresolved_symlink
-            && matches!(action, ActionAnalysisMetadata::SpawnAction { .. })
-        {
+        } else if !pending && !out_art.is_unresolved_symlink {
+            // Bazel's `ActionMetadataHandler` makes every regular-file action output read-only and
+            // executable (`0555`, or `0755` with `--experimental_writable_outputs`) once its
+            // metadata is read, whatever kind of action produced it. Write, template-expansion and
+            // copy actions therefore end up with the same mode as spawn outputs, which is part of a
+            // file's entry in a remote action's input tree and so of the action cache key.
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
@@ -5322,11 +5651,9 @@ fn validate_and_chmod_tree_artifact(
                         return Err("Too many levels of symbolic links".to_string());
                     }
                     Err(_) => {
-                        let rel = child
-                            .strip_prefix(root)
-                            .unwrap_or(&child)
-                            .to_string_lossy()
-                            .replace('\\', "/");
+                        let rel = zel_vfs::path_encoding::slash_separated(
+                            child.strip_prefix(root).unwrap_or(&child),
+                        );
                         return Err(format!("child {rel} is a dangling symbolic link"));
                     }
                 }
@@ -5540,6 +5867,123 @@ fn execute_builtin_ijar(
 
 #[cfg(test)]
 mod tests {
+    fn digest_entry(n: u64) -> DigestEntry {
+        (n, 1, 1, 1, vec![n as u8])
+    }
+
+    #[test]
+    fn hybrid_path_digest_memoizes_local_inputs_when_a_remote_runner_is_configured() {
+        use zel_remote::options::{options_from_args, RemoteOptions};
+        use zel_remote::spawn_runner::{LocalSpawnRunner, RemoteSpawnRunner};
+        let root = std::env::temp_dir().join(format!("zel-hybrid-memo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("tree/sub")).unwrap();
+        std::fs::write(root.join("tree/sub/a.h"), "a").unwrap();
+        std::fs::write(root.join("f.h"), "f").unwrap();
+        let root = std::fs::canonicalize(&root).unwrap();
+        let execroot = PathFragment::create(root.to_str().unwrap());
+        let remote = RemoteSpawnRunner::new(
+            RemoteOptions::from_source(&options_from_args(&[])).unwrap(),
+            None,
+            std::sync::Arc::new(LocalSpawnRunner),
+        )
+        .unwrap();
+        let fs = zel_vfs::LocalFileSystem::default();
+        let store = artifact_metadata::ArtifactMetadataStore::new();
+        let digest = |rel: &str| {
+            super::hybrid_path_digest(
+                DigestFunction::Sha256,
+                &fs,
+                &execroot,
+                rel,
+                Some(&remote),
+                true,
+                Some(&store),
+            )
+        };
+        let (tree1, file1) = (digest("tree"), digest("f.h"));
+        assert!(tree1.is_some() && file1.is_some());
+        assert_eq!(store.computes(), 2, "both inputs go through the store");
+        let before = store.computes();
+        // Repeated lookups, as for every action sharing these inputs, hit the store.
+        assert_eq!((digest("tree"), digest("f.h")), (tree1, file1));
+        assert_eq!(store.computes() - before, 0);
+        #[cfg(unix)]
+        {
+            // An entry reached through a symlink depends on the link itself, not just its target.
+            std::os::unix::fs::symlink(root.join("f.h"), root.join("lnk")).unwrap();
+            assert!(digest("lnk").is_some());
+            let before = store.computes();
+            assert!(digest("lnk").is_some());
+            assert_eq!(store.computes() - before, 0);
+            store.invalidate_outputs(&[root.join("lnk").to_str().unwrap().to_string()]);
+            assert!(digest("lnk").is_some());
+            assert_eq!(
+                store.computes() - before,
+                1,
+                "rewriting the link drops the entry"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn digest_cache_keeps_the_whole_working_set_of_a_build() {
+        let mut c = DigestCache::default();
+        let key = |i: u64| (DigestFunction::Sha256, format!("f{i}"));
+        // Far more files than any LRU capacity: all of them are served within the build and
+        // survive into the next one while they are used.
+        for i in 0..1000 {
+            c.insert(key(i), digest_entry(i));
+        }
+        c.begin_build();
+        for round in 0..3 {
+            for i in 0..1000 {
+                assert!(c.get(&key(i)).is_some(), "f{i} evicted in round {round}");
+            }
+            c.begin_build();
+        }
+    }
+
+    #[test]
+    fn digest_cache_drops_files_a_whole_build_did_not_use() {
+        let mut c = DigestCache::default();
+        let key = |i: u64| (DigestFunction::Sha256, format!("f{i}"));
+        c.insert(key(0), digest_entry(0));
+        c.insert(key(1), digest_entry(1));
+        c.begin_build();
+        assert!(c.get(&key(0)).is_some());
+        c.begin_build();
+        assert!(c.get(&key(0)).is_some());
+        assert!(c.get(&key(1)).is_none());
+        assert_eq!(c.len(), 1);
+    }
+
+    #[test]
+    fn digest_cache_repeated_build_start_keeps_the_last_working_set() {
+        let mut c = DigestCache::default();
+        let key = |i: u64| (DigestFunction::Sha256, format!("f{i}"));
+        c.insert(key(0), digest_entry(0));
+        c.begin_build();
+        c.begin_build();
+        c.begin_build();
+        assert!(c.get(&key(0)).is_some());
+    }
+
+    #[test]
+    fn digest_cache_remove_and_retain_cover_both_generations() {
+        let mut c = DigestCache::default();
+        let key = |i: u64| (DigestFunction::Sha256, format!("f{i}"));
+        c.insert(key(0), digest_entry(0));
+        c.begin_build();
+        c.insert(key(1), digest_entry(1));
+        c.remove(&key(0));
+        assert!(c.get(&key(0)).is_none());
+        c.begin_build();
+        c.retain(|(_, p)| p != "f1");
+        assert!(c.get(&key(1)).is_none());
+    }
+
     #[test]
     fn shell_quote_matches_shell_escaper() {
         assert_eq!(super::shell_quote(""), "''");
@@ -5613,8 +6057,11 @@ mod tests {
         let mut spawn = Spawn {
             argv,
             mnemonic: "CppCompile".into(),
-            inputs: inputs.iter().map(|input| input.exec_path.clone()).collect(),
-            tool_inputs: vec![tool.exec_path],
+            inputs: inputs
+                .iter()
+                .map(|input| input.exec_path.clone().into_fragment())
+                .collect(),
+            tool_inputs: vec![tool.exec_path.clone().into_fragment()],
             ..Default::default()
         };
         prune_scanned_include_inputs(&mut spawn, Some(&reachable));
@@ -5714,7 +6161,7 @@ mod tests {
     }
 
     #[test]
-    fn file_write_preserves_raw_bytes_and_ors_executable_bits() {
+    fn file_write_preserves_raw_bytes_and_makes_outputs_read_only_executable() {
         let d = std::env::temp_dir().join(format!("zel-fw-raw-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
@@ -5746,7 +6193,8 @@ mod tests {
             raw
         );
 
-        // Make-executable ORs 0111 onto existing mode (preserving group-write / umask bits).
+        // The action ORs 0111 onto the written file's mode, and the post-action step then makes
+        // every regular-file output read-only and executable like Bazel's `ActionMetadataHandler`.
         let exe_art = Artifact::derived(
             "k8-fastbuild",
             PathFragment::create("pkg/script.sh"),
@@ -5770,9 +6218,86 @@ mod tests {
                 .permissions()
                 .mode()
                 & 0o777;
-            assert_ne!(mode & 0o111, 0);
-            assert_eq!(mode & 0o600, 0o600);
+            assert_eq!(mode, 0o555);
         }
+
+        // Non-executable write outputs get the same mode (this is what Bazel's execroot has for
+        // params, json and other generated files, and it is part of the remote input tree).
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(d.join(out_art.exec_path.path_string()))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o555);
+        }
+    }
+
+    /// A read-only manifest left by the previous build (every output is made `0555`) is replaced
+    /// when the `SourceSymlinkManifestAction` runs again with different content.
+    #[cfg(unix)]
+    #[test]
+    fn source_symlink_manifest_is_rewritten_over_read_only_output() {
+        let d = std::env::temp_dir().join(format!("zel-ssm-ro-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("pkg")).unwrap();
+        std::fs::write(d.join("pkg/a.txt"), b"a").unwrap();
+        std::fs::write(d.join("pkg/b.txt"), b"b").unwrap();
+        let execroot = PathFragment::create(d.to_str().unwrap());
+        let fs = zel_vfs::LocalFileSystem::default();
+        let cache = CompactPersistentActionCache::new();
+        let reporter = Reporter::new();
+        let lbl = Label::parse_canonical("//pkg:m").unwrap();
+        let out = Artifact::derived(
+            "k8-fastbuild",
+            PathFragment::create("pkg/m_manifest"),
+            lbl.clone(),
+        );
+        let make = |names: &[&str]| ActionAnalysisMetadata::SourceSymlinkManifestAction {
+            owner: lbl.clone(),
+            output: out.clone(),
+            spec: zel_analysis::SourceSymlinkManifestSpec {
+                entries: names
+                    .iter()
+                    .map(|n| (format!("_main/pkg/{n}"), format!("pkg/{n}")))
+                    .collect(),
+                workspace_name: "_main".into(),
+                legacy_external_runfiles: false,
+            },
+            inputs: Vec::new(),
+        };
+        let path = d.join(out.exec_path.path_string());
+        let first =
+            execute_action(&make(&["a.txt"]), &execroot, &fs, &cache, &reporter, false).unwrap();
+        assert!(first.succeeded());
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o555);
+        }
+        // Keep the old file alive through a hard link: it only keeps its content if the action
+        // deletes the output instead of truncating it in place.
+        let old_copy = d.join("old_manifest");
+        std::fs::hard_link(&path, &old_copy).unwrap();
+        let second = execute_action(
+            &make(&["a.txt", "b.txt"]),
+            &execroot,
+            &fs,
+            &cache,
+            &reporter,
+            false,
+        )
+        .unwrap();
+        assert!(second.succeeded(), "{:?}", second.failure);
+        assert!(std::fs::read_to_string(&path).unwrap().contains("b.txt"));
+        // Truncating the read-only file in place would fail for an ordinary user, and as root
+        // (where the open succeeds) it would also change the hard-linked copy.
+        assert!(!std::fs::read_to_string(&old_copy)
+            .unwrap()
+            .contains("b.txt"));
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
@@ -6210,19 +6735,20 @@ mod tests {
                 let mut acts = Vec::new();
                 for (rel, in_art) in discovered_children.get("src").into_iter().flatten() {
                     let out_rel = format!("{rel}.out");
-                    let out_art = Artifact {
+                    let out_art = Artifact::from(zel_analysis::ArtifactData {
                         is_source: false,
                         is_tree_artifact: false,
                         root: self.out_dir.root,
                         is_unresolved_symlink: false,
                         is_constant_metadata: false,
-                        exec_path: self.out_dir.exec_path.get_relative_str(&out_rel),
-                        root_relative_path: self
-                            .out_dir
-                            .root_relative_path
-                            .get_relative_str(&out_rel),
+                        exec_path: zel_vfs::typed_paths::ExecPath::from_fragment(
+                            self.out_dir.exec_path.get_relative_str(&out_rel),
+                        ),
+                        root_relative_path: zel_vfs::typed_paths::RootRelativePath::from_fragment(
+                            self.out_dir.root_relative_path.get_relative_str(&out_rel),
+                        ),
                         owner_label: self.owner.clone(),
-                    };
+                    });
                     let env = BTreeMap::from([
                         ("ZEL_SUB_MAPPER_MODE".to_string(), "1".to_string()),
                         ("ZEL_SUB_MAPPER_REL".to_string(), rel.clone()),

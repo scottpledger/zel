@@ -51,6 +51,9 @@ jobs:
       - name: Check Cargo compilation & Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
+      - name: Install the linux-arm64 C cross compiler (jemalloc builds C code)
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu libc6-dev-arm64-cross
+
       - name: Check Cargo compilation & Clippy (linux-arm64)
         run: cargo clippy --workspace --all-targets --locked --target aarch64-unknown-linux-gnu -- -D warnings
 
@@ -94,6 +97,10 @@ jobs:
   # whole upstream test files, so every file's cases keep their original order in one job.
   parity-shell-shard:
     name: Upstream shell parity shard (${{ matrix.shard }}/8)
+    # Skipped while the PR is a draft (`plan` decides from the PR's live state); `ready_for_review`
+    # starts them, and they run on every push to a ready PR and on main.
+    needs: plan
+    if: needs.plan.outputs.parity == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 60
     strategy:
@@ -124,16 +131,26 @@ jobs:
   # Keeps the original `Upstream shell parity` check name for the sharded job above.
   parity-shell:
     name: Upstream shell parity
+    # Always runs, so it is never a skipped check that could count as a pass. While the PR is a
+    # draft it passes without the shards; otherwise it requires every shard to have succeeded
+    # (a skipped or cancelled shard fails it).
     if: always()
-    needs: parity-shell-shard
+    needs: [plan, parity-shell-shard]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - name: Require every shell parity shard to pass
         env:
+          PARITY: ${{ needs.plan.outputs.parity }}
+          PLAN_RESULT: ${{ needs.plan.result }}
           SHARDS_RESULT: ${{ needs.parity-shell-shard.result }}
         run: |
-          echo "shard result: $SHARDS_RESULT"
+          echo "plan: $PLAN_RESULT, parity required: $PARITY, shard result: $SHARDS_RESULT"
+          [ "$PLAN_RESULT" = success ] || exit 1
+          if [ "$PARITY" != true ]; then
+            echo "draft PR: shell parity is skipped until it is marked ready"
+            exit 0
+          fi
           [ "$SHARDS_RESULT" = success ]
 
   # Which OSes run, and on which runner. macOS only runs on pushes, manual runs, non-draft
@@ -145,12 +162,17 @@ jobs:
     name: Plan CI matrix
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    # `pull-requests: read` lets the draft lookup below read the PR's live state.
+    permissions:
+      contents: read
+      pull-requests: read
     outputs:
       all: ${{ steps.m.outputs.all }}
       unix: ${{ steps.m.outputs.unix }}
       tests: ${{ steps.m.outputs.tests }}
       macos: ${{ steps.m.outputs.macos }}
       winrunner: ${{ steps.m.outputs.winrunner }}
+      parity: ${{ steps.p.outputs.parity }}
     env:
       WINVM: >-
         ${{ ((github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.WINDOWS_CI_RUNNER == 'self') && 'true' || 'false' }}
@@ -161,6 +183,27 @@ jobs:
       STUDIO: >-
         ${{ ((github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.MACOS_RUNNER != 'hosted') && 'true' || 'false' }}
     steps:
+      # Shell parity is skipped for draft PRs. The draft flag is read from the PR's live state,
+      # not the event payload: a stale `synchronize` run that started before `ready_for_review`
+      # still carries `draft: true` and could otherwise skip parity for a ready PR.
+      - id: p
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          parity=true
+          if [ "$EVENT" = pull_request ]; then
+            # If the lookup fails, run parity: extra CI is safer than a skip that passes the gate.
+            if draft=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" --jq .draft); then
+              [ "$draft" = true ] && parity=false
+            else
+              echo "could not read the PR's draft state; running parity"
+            fi
+          fi
+          echo "parity=$parity" >> "$GITHUB_OUTPUT"
+
       - id: m
         shell: bash
         run: |
@@ -753,10 +796,28 @@ jobs:
       github.event_name != 'pull_request' ||
       github.event.pull_request.draft == false ||
       contains(github.event.pull_request.labels.*.name, 'windows-compat')
-    runs-on: windows-latest
+    # Opt-in self-hosted Windows runner (labels: self-hosted, Windows, X64, zel-windows, zel-windows-vm): set the
+    # repository variable WINDOWS_RUNNER=self to use it. Fork PRs always use the hosted runner (see the
+    # macOS security note above: this is routing, not a security boundary).
+    runs-on: ${{ (vars.WINDOWS_RUNNER == 'self' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && fromJSON('["self-hosted","Windows","zel-windows-vm"]') || 'windows-latest' }}
     continue-on-error: true
     timeout-minutes: 60
     steps:
+      - name: Clean up stale Bazel servers (self-hosted)
+        if: runner.environment == 'self-hosted'
+        shell: pwsh
+        run: |
+          # Each runner is a fresh single-job VM, but be defensive: wait for the processes to exit
+          # (Stop-Process returns before the files are released) and retry the delete.
+          Get-Process bazel,java -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+          Get-Process bazel,java -ErrorAction SilentlyContinue | Wait-Process -Timeout 30 -ErrorAction SilentlyContinue
+          for ($i = 0; $i -lt 5 -and (Test-Path C:\bo); $i++) {
+            Remove-Item -Recurse -Force C:\bo -ErrorAction SilentlyContinue
+            if (Test-Path C:\bo) { Start-Sleep 3 }
+          }
+          if (Test-Path C:\bo) { Write-Warning 'could not fully clear C:\bo' }
+          New-Item -ItemType Directory -Force C:\bo | Out-Null
+
       - name: Checkout repository
         uses: actions/checkout@v4
 

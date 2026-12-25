@@ -25,6 +25,7 @@ mod constraints;
 pub mod failure;
 mod legacy;
 mod native;
+mod per_thread;
 pub mod platform_mapping;
 pub mod project_flags;
 pub mod project_loader;
@@ -369,6 +370,7 @@ pub(crate) fn resolve_ctx_toolchains(
     acfg: &AnalysisConfig,
     resolver: &Arc<dyn DepResolver>,
 ) -> Result<ToolchainCtx, String> {
+    let _timing = zel_util::phase_timing::span("toolchain_resolution");
     let exec_platforms = acfg.all_execution_platforms()?;
     let core_cfg = cfg.to_core_only();
     let mut resolved_requests: Vec<ToolchainTypeRequest> = Vec::new();
@@ -1012,6 +1014,17 @@ fn analyze_rule_inner(
                     .insert("test".to_string(), BTreeMap::new());
             }
         }
+    }
+    // Legacy (toolchain-less) tests have no analysis-time exec properties: resolve them for the
+    // test exec group's platform chosen above.
+    if rule.rule_class == "rust_test" && ct.is_test {
+        let platform = ct
+            .exec_group_platforms
+            .get("test")
+            .cloned()
+            .unwrap_or_else(|| acfg.default_exec_platform());
+        ct.test_exec_properties =
+            resolver.execution_properties(rule, config, Some(&platform), Some("test"))?;
     }
     if ct.incompatible.is_none()
         && !is_plat

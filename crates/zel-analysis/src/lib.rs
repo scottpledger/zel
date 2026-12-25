@@ -22,6 +22,7 @@ use std::fmt::Write as _;
 use std::sync::Arc;
 use zel_cmdline::Label;
 use zel_util::Fingerprint;
+use zel_vfs::typed_paths::{ExecPath, RootRelativePath};
 use zel_vfs::PathFragment;
 
 pub mod action;
@@ -74,6 +75,45 @@ impl From<bool> for SourceTrimming {
     }
 }
 
+/// Values derived purely from a [`BuildConfigurationKey`], memoized per distinct key.
+struct DerivedConfigData {
+    checksum: String,
+    node_key: Arc<str>,
+    /// [`REGISTRY_EPOCH`] this configuration was last recorded in the registry at, so
+    /// `short_hash()` takes the registry lock once per configuration, not once per call.
+    registered_epoch: std::sync::atomic::AtomicU64,
+}
+
+/// Hashes a `u64` that is already a hash.
+#[derive(Default)]
+struct PreHashed(u64);
+
+impl std::hash::Hasher for PreHashed {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for b in bytes {
+            self.0 = self.0.rotate_left(8) ^ u64::from(*b);
+        }
+    }
+    fn write_u64(&mut self, n: u64) {
+        self.0 = n;
+    }
+}
+
+type DerivedBucket = Vec<(BuildConfigurationKey, Arc<DerivedConfigData>)>;
+type DerivedShard = std::sync::RwLock<
+    std::collections::HashMap<u64, DerivedBucket, std::hash::BuildHasherDefault<PreHashed>>,
+>;
+
+const DERIVED_SHARDS: usize = 32;
+/// Entries per shard before it is cleared (2048 configurations overall, as before).
+const DERIVED_SHARD_CAPACITY: usize = 64;
+
+/// Bumped by [`reset_registered_configurations`]; see `DerivedConfigData::registered_epoch`.
+static REGISTRY_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 /// Key identifying a `BuildConfigurationValue` in Skyframe.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct BuildConfigurationKey {
@@ -93,28 +133,30 @@ pub struct BuildConfigurationKey {
     pub keep_test_exec: bool,
     /// Options a transition sets *after* the exec transition (`name` without dashes -> value);
     /// they also contribute to the `ST-<hash>` suffix through `transition_changes`.
-    pub post_exec: BTreeMap<String, String>,
+    pub post_exec: zel_util::shared_map::SharedMap<String, String>,
     /// `--define=k=v` values.
-    pub user_defines: BTreeMap<String, String>,
+    pub user_defines: zel_util::shared_map::SharedMap<String, String>,
     /// Starlark build-setting values (`--//pkg:flag=v`), keyed by canonical label string.
-    pub flag_values: BTreeMap<String, String>,
+    pub flag_values: zel_util::shared_map::SharedMap<String, String>,
     /// Exact elements of list-valued Starlark settings in `flag_values`.
-    pub flag_list_values: BTreeMap<String, Vec<String>>,
+    pub flag_list_values: zel_util::shared_map::SharedMap<String, Vec<String>>,
     /// `config.<type>` of each Starlark flag in `flag_values` (label -> `string`/`bool`/`int`/`string_list`/...).
-    pub flag_types: BTreeMap<String, build_setting_type::BuildSettingType>,
+    pub flag_types: zel_util::shared_map::SharedMap<String, build_setting_type::BuildSettingType>,
     /// Resolved scopes for explicitly set Starlark build settings.
-    pub flag_scopes: BTreeMap<String, String>,
+    pub flag_scopes: zel_util::shared_map::SharedMap<String, String>,
     /// Original encoded values and types of Starlark settings touched by transitions.
-    pub flag_transition_baseline: BTreeMap<String, StarlarkTransitionBaseline>,
+    pub flag_transition_baseline:
+        zel_util::shared_map::SharedMap<String, StarlarkTransitionBaseline>,
     /// Other native options by name without dashes (`copt`, `cxxopt`, `platforms`, ...);
     /// comma-separated options are `,`-joined and repeatable unsplit options are `\x1f`-joined.
-    pub options: BTreeMap<String, String>,
+    pub options: zel_util::shared_map::SharedMap<String, String>,
     /// `--platforms` (target platform labels).
-    pub platforms: Vec<String>,
+    pub platforms: zel_util::shared_map::Shared<Vec<String>>,
     /// `affected by Starlark transition` (`CoreOptions.affectedByStarlarkTransition`): the sorted
     /// names of options Starlark transitions changed under the `legacy` naming scheme, plus the
     /// exec transition's diff with `--experimental_exec_configuration_distinguisher=diff_to_affected`.
-    pub affected_by_starlark_transition: std::collections::BTreeSet<String>,
+    pub affected_by_starlark_transition:
+        zel_util::shared_map::Shared<std::collections::BTreeSet<String>>,
     /// `platform_suffix` the exec transition fixed for `--experimental_exec_configuration_distinguisher=full_hash`
     /// (`exec-<hash of the configuration at exec time>`); later transitions do not change it.
     pub exec_platform_suffix: Option<String>,
@@ -125,18 +167,18 @@ pub struct BuildConfigurationKey {
     /// Java's `toString` (`[a, b]` for lists). Drives the `ST-<hash>` suffix of the output
     /// directory name; `cpu`, `compilation_mode` and `platform_suffix` never appear here (they
     /// are explicit in the directory name).
-    pub transition_changes: BTreeMap<String, String>,
+    pub transition_changes: zel_util::shared_map::SharedMap<String, String>,
     /// Baseline rendering (`None` = unset) of every option touched by a transition, so that a
     /// later transition restoring the baseline value removes the change again
     /// (`OptionsDiff` against the baseline options).
-    pub transition_baseline: BTreeMap<String, Option<String>>,
+    pub transition_baseline: zel_util::shared_map::SharedMap<String, Option<String>>,
     /// Environment-related options (`--action_env`, `--host_action_env`, `--test_env`,
     /// `--incompatible_strict_action_env`, `--enable_runfiles`) in command-line order.
-    pub env: zel_util::action_env::EnvConfig,
+    pub env: zel_util::shared_map::Shared<zel_util::action_env::EnvConfig>,
     /// Every native option set on the command line (post expansion), typed as its Java value
     /// (`build_options::ConfigValue`) together with the raw rendering that was put into
     /// [`options`](Self::options); drives [`build_options`](Self::build_options).
-    pub native: BTreeMap<String, NativeSetting>,
+    pub native: zel_util::shared_map::SharedMap<String, NativeSetting>,
 }
 
 /// A command-line native option: the raw (comma-joined) string mirrored in
@@ -351,22 +393,22 @@ impl BuildConfigurationKey {
             keep_test: false,
             test_options_trimmed: false,
             keep_test_exec: false,
-            post_exec: BTreeMap::new(),
-            user_defines: BTreeMap::new(),
-            flag_values: BTreeMap::new(),
-            flag_list_values: BTreeMap::new(),
-            flag_types: BTreeMap::new(),
-            flag_scopes: BTreeMap::new(),
-            flag_transition_baseline: BTreeMap::new(),
-            options: BTreeMap::new(),
-            platforms: Vec::new(),
+            post_exec: Default::default(),
+            user_defines: Default::default(),
+            flag_values: Default::default(),
+            flag_list_values: Default::default(),
+            flag_types: Default::default(),
+            flag_scopes: Default::default(),
+            flag_transition_baseline: Default::default(),
+            options: Default::default(),
+            platforms: Default::default(),
             exec_platform_suffix: None,
-            affected_by_starlark_transition: std::collections::BTreeSet::new(),
+            affected_by_starlark_transition: Default::default(),
             exec_baseline: None,
-            transition_changes: BTreeMap::new(),
-            transition_baseline: BTreeMap::new(),
-            env: zel_util::action_env::EnvConfig::default(),
-            native: BTreeMap::new(),
+            transition_changes: Default::default(),
+            transition_baseline: Default::default(),
+            env: Default::default(),
+            native: Default::default(),
         }
     }
 
@@ -985,7 +1027,7 @@ impl BuildConfigurationKey {
             KEY.to_string(),
             Some(render_list(std::slice::from_ref(&host_platform))),
         );
-        out.platforms = vec![exec_platform.to_string()];
+        out.platforms = vec![exec_platform.to_string()].into();
         let new = render_list(&out.platforms);
         if out.transition_baseline[KEY].as_deref() == Some(new.as_str()) {
             out.transition_changes.remove(KEY);
@@ -1092,8 +1134,8 @@ impl BuildConfigurationKey {
         }
         b.flag_transition_baseline.clear();
         b.platforms = match self.native.get("platforms").map(|n| &n.value) {
-            Some(build_options::ConfigValue::List(l)) => l.clone(),
-            _ => Vec::new(),
+            Some(build_options::ConfigValue::List(l)) => l.clone().into(),
+            _ => Default::default(),
         };
         if let Some(n) = self.native.get("compilation_mode") {
             b.compilation_mode = n.value.display();
@@ -1120,7 +1162,7 @@ impl BuildConfigurationKey {
         if scheme == OutputDirectoryNamingScheme::Legacy {
             // `affected by Starlark transition`: every option a Starlark transition ever touched,
             // hashed with its current value (no explicit-in-output-path exclusions).
-            for k in &self.affected_by_starlark_transition {
+            for k in self.affected_by_starlark_transition.iter() {
                 match k.strip_prefix("//command_line_option:") {
                     Some(name) => chosen_native.push(name.to_string()),
                     None => chosen_starlark.push(k.clone()),
@@ -1448,7 +1490,7 @@ impl BuildConfigurationKey {
                     }
                 }
                 let as_map: BTreeMap<String, String> = m.iter().cloned().collect();
-                if as_map == self.user_defines {
+                if as_map == *self.user_defines {
                     m.into_iter().map(|(k, v)| format!("{k}={v}")).collect()
                 } else {
                     self.user_defines
@@ -1465,7 +1507,7 @@ impl BuildConfigurationKey {
         };
         o.set("define", ConfigValue::List(defines));
         if !self.platforms.is_empty() {
-            o.set("platforms", ConfigValue::List(self.platforms.clone()));
+            o.set("platforms", ConfigValue::List((*self.platforms).clone()));
         }
         // Options written by transitions or direct map insertions differ from what the command line set.
         for (name, raw) in &self.options {
@@ -1670,27 +1712,89 @@ impl BuildConfigurationKey {
 
     /// `BuildOptions.checksum()` of the (test-trimmed) configuration non-test targets use.
     pub fn checksum(&self) -> String {
-        static CACHE: std::sync::OnceLock<
-            std::sync::RwLock<std::collections::HashMap<BuildConfigurationKey, String>>,
-        > = std::sync::OnceLock::new();
-        let cache = CACHE.get_or_init(|| std::sync::RwLock::new(std::collections::HashMap::new()));
-        if let Some(hit) = cache.read().unwrap().get(self) {
-            return hit.clone();
+        self.derived().checksum.clone()
+    }
+
+    /// The configuration part of [`analysis_node_key`](crate::serialization::analysis_node_key):
+    /// mnemonic, checksum, semantics and transition baselines. Memoized with the checksum so a
+    /// lookup does not re-render it (cf. Bazel's interned, hash-carrying `BuildConfigurationKey`).
+    pub fn node_cache_key(&self) -> Arc<str> {
+        self.derived().node_key.clone()
+    }
+
+    /// Memoized checksum and node key. The key is hashed once; that hash picks one of
+    /// [`DERIVED_SHARDS`] independent locks, so concurrent analysis threads rarely contend, and
+    /// nothing is computed while a lock is held.
+    fn derived(&self) -> Arc<DerivedConfigData> {
+        use std::hash::{Hash, Hasher};
+        static SHARDS: std::sync::OnceLock<Vec<DerivedShard>> = std::sync::OnceLock::new();
+        let shards =
+            SHARDS.get_or_init(|| (0..DERIVED_SHARDS).map(|_| Default::default()).collect());
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        self.hash(&mut hasher);
+        let h = hasher.finish();
+        let shard = &shards[(h as usize) % DERIVED_SHARDS];
+        let find = |bucket: Option<&DerivedBucket>| {
+            bucket.and_then(|b| b.iter().find(|(k, _)| k == self).map(|(_, d)| d.clone()))
+        };
+        if let Some(hit) = find(shard.read().unwrap().get(&h)) {
+            return hit;
         }
-        let sum = self.build_options().checksum();
-        let mut guard = cache.write().unwrap();
-        if guard.len() >= 2048 {
+        let checksum = self.build_options().checksum();
+        // A baseline entry of `None` for a setting that is unset here reverts nothing in
+        // `top_level_baseline`, so two configurations that differ only in such entries (a
+        // transition that touched a setting without leaving a value behind) are the same node.
+        let baseline: std::collections::BTreeMap<_, _> = self
+            .flag_transition_baseline
+            .iter()
+            .filter(|(label, base)| {
+                base.is_some()
+                    || self.flag_values.contains_key(*label)
+                    || self.flag_list_values.contains_key(*label)
+                    || self.flag_types.contains_key(*label)
+                    || self.flag_scopes.contains_key(*label)
+            })
+            .collect();
+        let node_key: Arc<str> = format!(
+            "{}#{}{}#{:?}",
+            self.mnemonic(),
+            checksum,
+            self.semantics_cache_key(),
+            baseline
+        )
+        .into();
+        let data = Arc::new(DerivedConfigData {
+            checksum,
+            node_key,
+            registered_epoch: std::sync::atomic::AtomicU64::new(0),
+        });
+        let mut guard = shard.write().unwrap();
+        if let Some(raced) = find(guard.get(&h)) {
+            return raced;
+        }
+        if guard.values().map(Vec::len).sum::<usize>() >= DERIVED_SHARD_CAPACITY {
             guard.clear();
         }
-        guard.insert(self.clone(), sum.clone());
-        sum
+        guard
+            .entry(h)
+            .or_default()
+            .push((self.clone(), data.clone()));
+        data
     }
 
     pub fn short_hash(&self) -> String {
-        let full = self.checksum();
+        let data = self.derived();
+        let full = &data.checksum;
         let hash = full[..7].to_string();
-        record_configuration(&hash, self);
-        record_configuration(&full, self);
+        let epoch = REGISTRY_EPOCH.load(std::sync::atomic::Ordering::Acquire);
+        if data
+            .registered_epoch
+            .swap(epoch, std::sync::atomic::Ordering::AcqRel)
+            != epoch
+        {
+            record_configuration(&hash, self);
+            record_configuration(full, self);
+        }
         hash
     }
 
@@ -1749,6 +1853,9 @@ pub fn reset_registered_configurations() {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .retain(|h, c| (c.is_exec && h == "04bf134") || c.core_only);
+    // After the retain, so a configuration recorded concurrently is never marked as registered
+    // and then dropped: `short_hash()` records it again under the new epoch.
+    REGISTRY_EPOCH.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
 }
 
 pub fn clear_exec_configurations() {
@@ -1784,8 +1891,42 @@ impl ConfigurationTransition {
 }
 
 /// Represents a source or generated file in the action graph, matching `Artifact.java`.
+///
+/// Artifacts are cloned constantly (every action carries its full flattened input list, and
+/// runfiles and depsets hold more), so the data sits behind an `Arc`: cloning is a refcount bump
+/// instead of copying three heap strings per artifact. Reads go through `Deref`; mutation is
+/// copy-on-write through `DerefMut`.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Artifact(std::sync::Arc<ArtifactData>);
+
+impl std::fmt::Debug for Artifact {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(&*self.0, f)
+    }
+}
+
+impl std::ops::Deref for Artifact {
+    type Target = ArtifactData;
+    fn deref(&self) -> &ArtifactData {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for Artifact {
+    fn deref_mut(&mut self) -> &mut ArtifactData {
+        std::sync::Arc::make_mut(&mut self.0)
+    }
+}
+
+impl From<ArtifactData> for Artifact {
+    fn from(d: ArtifactData) -> Self {
+        Self(std::sync::Arc::new(d))
+    }
+}
+
+/// The fields of an [`Artifact`].
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct Artifact {
+pub struct ArtifactData {
     pub is_source: bool,
     pub is_tree_artifact: bool,
     /// Which output root the artifact lives under (`Source` for source files).
@@ -1797,9 +1938,9 @@ pub struct Artifact {
     /// invalidate downstream actions.
     pub is_constant_metadata: bool,
     /// Path relative to `$EXECROOT/_main` (e.g. `src/main.rs` or `bazel-out/darwin_arm64-fastbuild/bin/src/app`).
-    pub exec_path: PathFragment,
+    pub exec_path: ExecPath,
     /// Path relative to the owning root (`src/main.rs` or `src/app`).
-    pub root_relative_path: PathFragment,
+    pub root_relative_path: RootRelativePath,
     pub owner_label: Label,
 }
 
@@ -1845,16 +1986,16 @@ impl Artifact {
             };
             (PathFragment::create(repo_rel), exec)
         };
-        Self {
+        Self::from(ArtifactData {
             is_source: true,
             is_tree_artifact: false,
             root: ArtifactRoot::Source,
             is_unresolved_symlink: false,
             is_constant_metadata: false,
-            exec_path,
-            root_relative_path,
+            exec_path: ExecPath::from_fragment(exec_path),
+            root_relative_path: RootRelativePath::from_fragment(root_relative_path),
             owner_label,
-        }
+        })
     }
 
     /// `OutputDirectories.getBinDirectory(repository)`: `bazel-out/<repo>/<mnemonic>/bin`
@@ -1900,6 +2041,37 @@ impl Artifact {
         } else {
             PathFragment::create(&format!("{prefix}{}", rel.path_string()))
         }
+    }
+
+    /// Like [`Artifact::derived_in_root_with_layout`], but `root_relative_path` is taken as is: no
+    /// `external/<repo>/` prefix is added for an external owner. This is
+    /// `ActionConstructionContext.getShareableArtifact(rootRelativePath, root)`, whose callers
+    /// (virtual includes, solib symlinks, ...) pass a path that is already root-relative.
+    pub fn derived_in_root_unprefixed(
+        config_mnemonic: &str,
+        root: ArtifactRoot,
+        root_relative_path: PathFragment,
+        owner_label: Label,
+        sibling_repository_layout: bool,
+    ) -> Self {
+        let repo = owner_label.package_identifier().repository();
+        let bin_dir =
+            Self::output_dir_for_repo(config_mnemonic, repo, sibling_repository_layout, root);
+        let exec_path = if root_relative_path.is_empty() {
+            PathFragment::create(&bin_dir)
+        } else {
+            PathFragment::create(&format!("{bin_dir}/{root_relative_path}"))
+        };
+        Self::from(ArtifactData {
+            is_source: false,
+            is_tree_artifact: false,
+            root,
+            is_unresolved_symlink: false,
+            is_constant_metadata: false,
+            exec_path: ExecPath::from_fragment(exec_path),
+            root_relative_path: RootRelativePath::from_fragment(root_relative_path),
+            owner_label,
+        })
     }
 
     pub fn derived(
@@ -1973,16 +2145,16 @@ impl Artifact {
         } else {
             PathFragment::create(&format!("{bin_dir}/{root_relative_path}"))
         };
-        Self {
+        Self::from(ArtifactData {
             is_source: false,
             is_tree_artifact: false,
             root,
             is_unresolved_symlink: false,
             is_constant_metadata: false,
-            exec_path,
-            root_relative_path,
+            exec_path: ExecPath::from_fragment(exec_path),
+            root_relative_path: RootRelativePath::from_fragment(root_relative_path),
             owner_label,
-        }
+        })
     }
 
     /// Base name (`foo.txt` of `a/b/foo.txt`).
@@ -2013,7 +2185,7 @@ impl Artifact {
     pub fn repository_relative_path(&self) -> PathFragment {
         let repo = self.owner_label.repository();
         if repo.is_main() {
-            return self.root_relative_path.clone();
+            return self.root_relative_path.clone().into_fragment();
         }
         let rel = self.root_relative_path.path_string();
         let legacy_exact = format!("external/{}", repo.name());
@@ -2027,7 +2199,7 @@ impl Artifact {
         } else if let Some(s) = rel.strip_prefix(sib_prefix.as_str()) {
             PathFragment::create(s)
         } else {
-            self.root_relative_path.clone()
+            self.root_relative_path.clone().into_fragment()
         }
     }
 
@@ -2038,10 +2210,10 @@ impl Artifact {
             if sibling_repository_layout {
                 self.repository_relative_path()
             } else {
-                self.exec_path.clone()
+                self.exec_path.clone().into_fragment()
             }
         } else {
-            self.root_relative_path.clone()
+            self.root_relative_path.clone().into_fragment()
         }
     }
 
@@ -2120,7 +2292,7 @@ impl From<&Artifact> for OwnerlessArtifactWrapper {
             is_tree_artifact: a.is_tree_artifact,
             is_unresolved_symlink: a.is_unresolved_symlink,
             root: a.root,
-            exec_path: a.exec_path.clone(),
+            exec_path: a.exec_path.clone().into_fragment(),
         }
     }
 }
@@ -2959,6 +3131,9 @@ pub struct ConfiguredTarget {
     pub test_exec_group: Option<String>,
     /// Execution platform resolved for `test_exec_group` on a test target.
     pub test_execution_platform: Option<String>,
+    /// The target's and execution platform's `exec_properties` for the test exec group
+    /// (`TestTargetProperties.getExecProperties`), applied to the test spawn.
+    pub test_exec_properties: BTreeMap<String, String>,
     /// Resolved default execution platform label of this target (`ToolchainContext.executionPlatform`).
     pub exec_platform: Option<String>,
     /// Resolved named `exec_group` execution platform labels of this target.
@@ -3056,6 +3231,7 @@ impl ConfiguredTarget {
             incompatible: None,
             test_exec_group: None,
             test_execution_platform: None,
+            test_exec_properties: BTreeMap::new(),
             exec_platform: None,
             exec_group_platforms: BTreeMap::new(),
             toolchains: BTreeMap::new(),
@@ -3470,6 +3646,36 @@ pub fn constraint_collection_settings(cc: &ConstraintCollectionData) -> Vec<zel_
 #[cfg(test)]
 mod tests {
     #[test]
+    fn node_key_ignores_baseline_entries_for_unset_settings() {
+        let plain = BuildConfigurationKey::target("k8", "fastbuild");
+        let mut touched = plain.clone();
+        touched
+            .flag_transition_baseline
+            .insert("//:unset".into(), None);
+        assert_eq!(plain.checksum(), touched.checksum());
+        assert_eq!(plain.node_cache_key(), touched.node_cache_key());
+        // An entry that restores a value, or one for a setting that is still set, stays.
+        let mut restoring = plain.clone();
+        restoring.flag_transition_baseline.insert(
+            "//:set".into(),
+            Some((
+                "a".into(),
+                build_setting_type::BuildSettingType::default(),
+                None,
+            )),
+        );
+        assert_ne!(plain.node_cache_key(), restoring.node_cache_key());
+        // Once the setting is set, the entry matters and stays in the key.
+        let mut still_set = touched.clone();
+        still_set.flag_values.insert("//:unset".into(), "x".into());
+        let mut without_entry = plain;
+        without_entry
+            .flag_values
+            .insert("//:unset".into(), "x".into());
+        assert_ne!(still_set.node_cache_key(), without_entry.node_cache_key());
+    }
+
+    #[test]
     fn mnemonic_includes_fragment_output_path_components() {
         let mut cfg = BuildConfigurationKey::target("ios_arm64", "fastbuild");
         assert_eq!(cfg.base_mnemonic(), "ios_arm64-fastbuild");
@@ -3493,7 +3699,7 @@ mod tests {
     fn platform_name_follows_bep_cpu_from_platform() {
         let mut cfg = BuildConfigurationKey::target("k8", "fastbuild");
         assert_eq!(cfg.platform_name(), "k8");
-        cfg.platforms = vec!["//plat:linux_arm".to_string()];
+        cfg.platforms = vec!["//plat:linux_arm".to_string()].into();
         assert_eq!(cfg.platform_name(), "k8");
         cfg.options
             .insert("incompatible_bep_cpu_from_platform".into(), "true".into());
@@ -3510,12 +3716,12 @@ mod tests {
             (".bashrc", ".".to_string(), "")
         );
         // Bazel's extension search considers the full exec path, not just its basename.
-        a.exec_path = PathFragment::create("dir/.bashrc");
+        a.exec_path = ExecPath::from_fragment(PathFragment::create("dir/.bashrc"));
         assert_eq!(
             (a.basename(), a.dirname(), a.extension()),
             (".bashrc", "dir".to_string(), "bashrc")
         );
-        a.exec_path = PathFragment::create("/file.txt");
+        a.exec_path = ExecPath::from_fragment(PathFragment::create("/file.txt"));
         assert_eq!(
             (a.basename(), a.dirname(), a.extension()),
             ("file.txt", "/".to_string(), "txt")
@@ -3697,7 +3903,7 @@ mod tests {
                 value: build_options::ConfigValue::Scalar("YES".into()),
             },
         );
-        cfg.platforms = vec!["//p:linux_x86".into()];
+        cfg.platforms = vec!["//p:linux_x86".into()].into();
         assert_eq!(cfg.base_mnemonic(), "linux_x86-fastbuild");
         cfg.options.insert(
             "experimental_use_platforms_in_output_dir_legacy_heuristic".into(),
@@ -3710,7 +3916,7 @@ mod tests {
             h = h.wrapping_mul(31).wrapping_add(u as i32);
         }
         assert_eq!(hashed, format!("platform-{:X}-fastbuild", h as u32));
-        cfg.platforms = vec!["//p:a".into(), "//p:b".into()];
+        cfg.platforms = vec!["//p:a".into(), "//p:b".into()].into();
         assert_eq!(cfg.base_mnemonic(), "multi-platform-fastbuild");
     }
 
@@ -4284,6 +4490,35 @@ mod tests {
         assert!(!disabled_cfg
             .to_exec()
             .bool_option("incompatible_stop_exporting_build_file_path", false));
+    }
+
+    #[test]
+    fn derived_cache_is_sound_across_threads_and_registry_reset() {
+        let cfgs: Vec<BuildConfigurationKey> = (0..40)
+            .map(|i| {
+                let mut c = BuildConfigurationKey::target("k8", "fastbuild");
+                c.user_defines.insert("N".to_string(), i.to_string());
+                c
+            })
+            .collect();
+        let expected: Vec<String> = cfgs.iter().map(|c| c.build_options().checksum()).collect();
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                s.spawn(|| {
+                    for (c, e) in cfgs.iter().zip(&expected) {
+                        assert_eq!(&c.checksum(), e);
+                        assert_eq!(c.short_hash(), e[..7]);
+                    }
+                });
+            }
+        });
+        let c = &cfgs[0];
+        let hash = c.short_hash();
+        reset_registered_configurations();
+        assert!(!registered_configurations().contains_key(&hash));
+        // Recorded again although its memo entry survived the reset.
+        assert_eq!(c.short_hash(), hash);
+        assert!(registered_configurations().contains_key(&hash));
     }
 
     #[test]
