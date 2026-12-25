@@ -1843,8 +1843,12 @@ fn record_os_resolution_deps(path: &str) {
         match Path::new(&part).components().next() {
             Some(Component::Prefix(_) | Component::RootDir) => cur.push(&part),
             Some(Component::ParentDir) => {
-                // The directory being left must stay what it is for the answer to hold.
-                record(&cur);
+                // The directory being left must stay what it is for the answer to hold. An
+                // ancestor of the path itself is covered by the path (it cannot go away without
+                // it), and recording it would make every write below it a hit.
+                if !path.starts_with(&cur) {
+                    record(&cur);
+                }
                 cur.pop();
             }
             Some(Component::Normal(name)) => {
