@@ -442,6 +442,11 @@ impl SkyframeExecutor {
         self.pkg_ctx.loads.load(Ordering::SeqCst)
     }
 
+    /// Ids of the packages the loader ran for so far, in order.
+    pub fn package_load_log(&self) -> Vec<String> {
+        self.pkg_ctx.load_log.lock().unwrap().clone()
+    }
+
     /// Packages loaded successfully since the last call (clears the count), as Bazel's
     /// `PackageManager.getAndClearStatistics().getPackagesLoaded()`.
     pub fn take_successful_package_loads(&self) -> usize {

@@ -4248,6 +4248,43 @@ mod tests {
         assert!(!locked.exists());
     }
 
+    /// Output trees are read-only (`0555`), including their subdirectories; unlinking an entry
+    /// needs write permission on its parent, so `delete_tree` must `chmod` and retry
+    /// (`Path.deleteTree`). Root ignores permissions and would hide the bug, so the test skips
+    /// itself there.
+    #[cfg(unix)]
+    #[test]
+    fn delete_tree_removes_read_only_directories() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tmp("dtro");
+        let tree = root.join("tree");
+        std::fs::create_dir_all(tree.join("a/b")).unwrap();
+        std::fs::write(tree.join("top.txt"), "x").unwrap();
+        std::fs::write(tree.join("a/f"), "x").unwrap();
+        std::fs::write(tree.join("a/b/g"), "x").unwrap();
+        for d in [tree.join("a/b"), tree.join("a"), tree.clone()] {
+            std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o555)).unwrap();
+        }
+        // Detect a user that bypasses permission checks (root).
+        if std::fs::write(tree.join("probe"), "x").is_ok() {
+            eprintln!("running as a user that ignores permissions; skipping");
+            for d in [tree.clone(), tree.join("a"), tree.join("a/b")] {
+                let _ = std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o755));
+            }
+            let _ = std::fs::remove_dir_all(&root);
+            return;
+        }
+        delete_tree(&tree).unwrap();
+        assert!(!tree.exists());
+        // A read-only file's parent that is read-only too (single file output).
+        std::fs::create_dir_all(root.join("d")).unwrap();
+        std::fs::write(root.join("d/out"), "x").unwrap();
+        std::fs::set_permissions(root.join("d"), std::fs::Permissions::from_mode(0o555)).unwrap();
+        delete_tree(&root.join("d/out")).unwrap();
+        assert!(!root.join("d/out").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn darwin_sandbox_enforces_write_policy_when_supported() {
         if !darwin_sandbox_supported() {
