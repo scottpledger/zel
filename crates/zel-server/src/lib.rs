@@ -2999,8 +2999,10 @@ impl ServerRuntime {
                     }
                     // The workspace status action is a dependency of the whole build and fails
                     // first: without --keep_going its error replaces the analysis failure.
+                    // A streamed build already ran the command successfully before analysis.
                     if code == ExitCode::BUILD_FAILURE
                         && !parsed.keep_going
+                        && stream_session.is_none()
                         && !zel_options::typed::WorkspaceStatusOptions::from_parsed(&parsed)
                             .status_command
                             .is_empty()
