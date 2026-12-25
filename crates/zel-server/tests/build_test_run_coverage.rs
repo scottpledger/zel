@@ -3079,6 +3079,103 @@ fn test_disk_cache_hit_materializes_top_level_output() {
 }
 
 #[test]
+fn test_disk_cache_hit_for_exec_tool_with_runfiles_across_output_bases() {
+    // The tool's `.runfiles_manifest` lists absolute execroot paths; it must not be a spawn input
+    // (Bazel passes the runfiles tree entries), or the action key changes with the output base.
+    let dc = std::env::temp_dir().join(format!("zel-btrc-tool-rf-dc-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dc);
+    let flag = format!("--disk_cache={}", dc.display());
+    let setup = |name: &str| {
+        let w = make_ws(name);
+        w.write(
+            "defs.bzl",
+            r##"
+def _tool_impl(ctx):
+    exe = ctx.actions.declare_file(ctx.label.name + ".sh")
+    ctx.actions.write(exe, "#!/bin/sh\nout=\"$1\"\necho tool > \"$out\"\n", is_executable = True)
+    return [DefaultInfo(executable = exe, runfiles = ctx.runfiles(files = [ctx.file.data]))]
+
+tool = rule(implementation = _tool_impl, executable = True, attrs = {"data": attr.label(allow_single_file = True)})
+
+def _probe_impl(ctx):
+    out = ctx.actions.declare_file(ctx.label.name + ".out")
+    ctx.actions.run(
+        executable = ctx.executable.tool,
+        arguments = [out.path],
+        outputs = [out],
+        mnemonic = "Probe",
+    )
+    return [DefaultInfo(files = depset([out]))]
+
+probe = rule(implementation = _probe_impl, attrs = {"tool": attr.label(executable = True, cfg = "exec")})
+"##,
+        );
+        w.write("data.txt", "data\n");
+        w.write(
+            "BUILD",
+            "load(\":defs.bzl\", \"probe\", \"tool\")\ntool(name = \"tool\", data = \"data.txt\")\nprobe(name = \"p\", tool = \":tool\")\n",
+        );
+        w
+    };
+    let first = setup("tool-rf-a");
+    let r = first.run(&["build", &flag, "//:p"]);
+    assert_eq!(r.code, 0, "{}", r.err);
+    assert!(!r.err.contains("disk cache hit"), "{}", r.err);
+    let second = setup("tool-rf-b");
+    let r = second.run(&["build", &flag, "//:p"]);
+    assert_eq!(r.code, 0, "{}", r.err);
+    assert!(r.err.contains("1 disk cache hit"), "{}", r.err);
+}
+
+#[test]
+fn test_disk_cache_hit_for_plain_tool_file_whose_runfiles_are_not_built() {
+    // A tool passed as a plain file (`tools = [file]`) brings no runfiles tree: its runfiles
+    // sources are not built before the action, so they must not become spawn inputs.
+    let dc = std::env::temp_dir().join(format!("zel-btrc-plain-tool-dc-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dc);
+    let flag = format!("--disk_cache={}", dc.display());
+    let setup = |name: &str| {
+        let w = make_ws(name);
+        w.write(
+            "defs.bzl",
+            r##"
+def _tool_impl(ctx):
+    exe = ctx.actions.declare_file(ctx.label.name + ".sh")
+    ctx.actions.write(exe, "#!/bin/sh\necho tool > \"$1\"\n", is_executable = True)
+    return [DefaultInfo(executable = exe, runfiles = ctx.runfiles(files = [ctx.file.data]))]
+
+tool = rule(implementation = _tool_impl, executable = True, attrs = {"data": attr.label(allow_single_file = True)})
+
+def _probe_impl(ctx):
+    out = ctx.actions.declare_file(ctx.label.name + ".out")
+    ctx.actions.run(
+        executable = "/bin/sh",
+        arguments = [ctx.executable.tool.path, out.path],
+        tools = [ctx.executable.tool],
+        outputs = [out],
+        mnemonic = "Probe",
+    )
+    return [DefaultInfo(files = depset([out]))]
+
+probe = rule(implementation = _probe_impl, attrs = {"tool": attr.label(executable = True, cfg = "exec")})
+"##,
+        );
+        w.write(
+            "BUILD",
+            "load(\":defs.bzl\", \"probe\", \"tool\")\ngenrule(name = \"gen\", outs = [\"data.txt\"], cmd = \"echo data > $@\")\ntool(name = \"tool\", data = \":gen\")\nprobe(name = \"p\", tool = \":tool\")\n",
+        );
+        w
+    };
+    let first = setup("plain-tool-a");
+    let r = first.run(&["build", &flag, "//:p"]);
+    assert_eq!(r.code, 0, "{}", r.err);
+    let second = setup("plain-tool-b");
+    let r = second.run(&["build", &flag, "//:p"]);
+    assert_eq!(r.code, 0, "{}", r.err);
+    assert!(r.err.contains("1 disk cache hit"), "{}", r.err);
+}
+
+#[test]
 fn test_empty_test_filter_still_sets_testbridge_env() {
     let w = make_ws("empty-filter");
     w.write("pkg/BUILD", "sh_test(name = \"t\", srcs = [\"t.sh\"])\n");
