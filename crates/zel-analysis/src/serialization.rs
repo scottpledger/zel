@@ -25,6 +25,74 @@ pub fn analysis_node_key(label: &Label, cfg: &BuildConfigurationKey) -> (String,
     (label.canonical_form(), cfg.node_cache_key().to_string())
 }
 
+/// A `Copy` handle to an interned configuration node key (see
+/// [`BuildConfigurationKey::node_cache_key`]). Equal ids mean equal node keys; ids are not ordered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ConfigId(zel_util::interner::InternId<Arc<str>>);
+
+fn config_interner() -> &'static zel_util::interner::Interner<Arc<str>> {
+    static T: std::sync::OnceLock<zel_util::interner::Interner<Arc<str>>> =
+        std::sync::OnceLock::new();
+    T.get_or_init(zel_util::interner::Interner::new)
+}
+
+impl ConfigId {
+    pub(crate) fn intern(node_key: &Arc<str>) -> Self {
+        Self(config_interner().intern(node_key))
+    }
+
+    /// The configuration node key string.
+    pub fn node_key(self) -> Arc<str> {
+        (*config_interner().get(self.0)).clone()
+    }
+}
+
+/// `Copy` form of [`analysis_node_key`]: the interned label and configuration of a
+/// configured-target node. Equality and hashing never touch a string, and a label that is already
+/// interned costs one shard read lock, no global lock. Not ordered: sort by [`NodeKey::strings`]
+/// wherever order reaches output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct NodeKey {
+    label: zel_cmdline::LabelId,
+    config: ConfigId,
+}
+
+impl NodeKey {
+    pub fn new(label: &Label, cfg: &BuildConfigurationKey) -> Self {
+        Self {
+            label: label.intern(),
+            config: cfg.node_config_id(),
+        }
+    }
+
+    pub fn label(self) -> Label {
+        self.label.label()
+    }
+
+    /// Inverse of [`strings`](Self::strings). `None` unless `label` parses to a label whose
+    /// canonical form is exactly `label`: a few forms (non-visible repository markers, target
+    /// names ending in `/.`) do not survive parsing, and a key that maps to a different label
+    /// would be a wrong cache hit, so callers treat `None` as "not available".
+    pub fn from_strings(label: &str, configuration: &str) -> Option<Self> {
+        let parsed = Label::parse_canonical(label).ok()?;
+        if parsed.canonical_form() != label {
+            return None;
+        }
+        Some(Self {
+            label: parsed.intern(),
+            config: ConfigId::intern(&Arc::from(configuration)),
+        })
+    }
+
+    /// The same pair of strings as [`analysis_node_key`].
+    pub fn strings(self) -> (String, String) {
+        (
+            self.label.label().canonical_form(),
+            self.config.node_key().to_string(),
+        )
+    }
+}
+
 /// Makes sure the host-object codec is installed before values that may contain host handles
 /// are serialized or restored.
 pub fn register_host_codec_for_serialization() {
@@ -670,6 +738,32 @@ impl Decode for ConfiguredTarget {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn node_key_strings_round_trip_exactly_or_not_at_all() {
+        use super::NodeKey;
+        use crate::BuildConfigurationKey;
+        let cfg = BuildConfigurationKey::target("k8", "fastbuild");
+        let label = zel_cmdline::Label::parse_canonical("@@dep+//pkg:name").unwrap();
+        let key = NodeKey::new(&label, &cfg);
+        let (l, c) = key.strings();
+        assert_eq!(NodeKey::from_strings(&l, &c), Some(key));
+        // Non-visible repository markers do not parse back to the same label.
+        let marker = zel_cmdline::RepositoryName::create_non_visible(
+            "missing",
+            &zel_cmdline::RepositoryName::main(),
+        );
+        let hidden = zel_cmdline::Label::create(
+            zel_cmdline::PackageIdentifier::create_unvalidated(
+                marker,
+                zel_vfs::PathFragment::create("p"),
+            ),
+            "t",
+        )
+        .unwrap();
+        let (l, c) = NodeKey::new(&hidden, &cfg).strings();
+        assert_eq!(NodeKey::from_strings(&l, &c), None);
+    }
+
     use super::*;
     use crate::action::{Action, ActionKind, CommandLineArgs, FileContent};
     use std::collections::BTreeMap;
