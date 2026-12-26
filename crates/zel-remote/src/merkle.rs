@@ -242,8 +242,7 @@ impl MerkleTreeComputer {
         if let Some(d) = self.cache.lock().unwrap().get(&key) {
             return Ok(d.clone());
         }
-        let data = std::fs::read(path)?;
-        let d = self.digest_fn.digest(&data);
+        let d = self.digest_fn.digest_file(path)?;
         self.cache.lock().unwrap().insert(key, d.clone());
         Ok(d)
     }
@@ -1171,8 +1170,7 @@ pub fn tree_from_local_dir_ext(
                             continue;
                         }
                         Ok(target_md) if target_md.is_file() => {
-                            let data = std::fs::read(&path)?;
-                            let dg = f.digest(&data);
+                            let dg = f.digest_file(&path)?;
                             if dg.size_bytes > 0 {
                                 blobs
                                     .entry(dg.clone())
@@ -1226,8 +1224,7 @@ pub fn tree_from_local_dir_ext(
                     digest: Some(dg),
                 });
             } else if ft.is_file() {
-                let data = std::fs::read(&path)?;
-                let dg = f.digest(&data);
+                let dg = f.digest_file(&path)?;
                 if dg.size_bytes > 0 {
                     blobs
                         .entry(dg.clone())
