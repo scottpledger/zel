@@ -230,6 +230,9 @@ impl Drop for ModuleGcGuard {
             }
             Err(std::sync::TryLockError::WouldBlock) => {}
         }
+        // The last thing a command does: its evaluation state and modules are gone now.
+        #[cfg(target_os = "macos")]
+        return_freed_memory_to_os();
     }
 }
 
@@ -418,6 +421,17 @@ pub(crate) fn return_freed_memory_to_os() {
         }
         // SAFETY: `malloc_trim` has no preconditions.
         unsafe { malloc_trim(0) };
+    }
+    // macOS' system allocator keeps large freed blocks mapped and dirty: about 15 of them (37 MB)
+    // were left behind by every no-change build of a large workspace, so the server's footprint
+    // rose linearly build after build. This hands everything it can free back to the kernel.
+    #[cfg(target_os = "macos")]
+    {
+        extern "C" {
+            fn malloc_zone_pressure_relief(zone: *mut std::ffi::c_void, goal: usize) -> usize;
+        }
+        // SAFETY: a null zone means every zone, and a goal of 0 means as much as possible.
+        unsafe { malloc_zone_pressure_relief(std::ptr::null_mut(), 0) };
     }
 }
 
