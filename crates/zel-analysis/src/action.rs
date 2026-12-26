@@ -334,7 +334,7 @@ pub struct Action {
     pub use_default_shell_env: bool,
     /// The complete environment of the action (`SpawnAction.createActionEnvironment`) once the
     /// configuration is known (`apply_configuration_env`); `None` means just `env`.
-    pub action_env: Option<zel_util::action_env::ActionEnvironment>,
+    pub action_env: Option<Box<zel_util::action_env::ActionEnvironment>>,
     /// `toolchain=` / `exec_group=` selecting the execution platform.
     pub exec_group: Option<String>,
     /// Execution platform label for this action (`ActionOwner.getExecutionPlatform`).
@@ -348,18 +348,18 @@ pub struct Action {
     /// True for `actions.do_nothing` (`PseudoAction`): recorded in analysis, no-op on execution.
     pub is_pseudo: bool,
     /// Python sources and transitive dependency sources exposed to extra actions.
-    pub python_extra_action: Option<(Vec<Artifact>, Vec<Artifact>)>,
+    pub python_extra_action: Option<Box<(Vec<Artifact>, Vec<Artifact>)>>,
     /// Runfiles-tree inputs (`input_manifests`): executable -> runfiles manifest artifact.
     pub input_manifests: Vec<Artifact>,
     /// File written by a Starlark `ctx.actions.run` action listing unused inputs (`StarlarkAction.unusedInputsList`).
     pub unused_inputs_list: Option<Artifact>,
     /// Set for `JavaCompileAction`s that run with a reduced classpath.
-    pub java_compile: Option<crate::JavaCompileSpec>,
+    pub java_compile: Option<Box<crate::JavaCompileSpec>>,
     /// Inputs of `Action.computeKey` that are not otherwise part of this model (nested sets).
     pub key_info: Option<std::sync::Arc<ActionKeyInfo>>,
     /// Set for `SourceSymlinkManifest` actions so lowering produces a `SourceSymlinkManifestAction`
     /// that resolves unresolved symlinks at execution time.
-    pub source_manifest: Option<crate::SourceSymlinkManifestSpec>,
+    pub source_manifest: Option<Box<crate::SourceSymlinkManifestSpec>>,
     /// Maximum command-line length used to decide whether to spill an Args segment.
     pub min_param_file_size: i32,
     pub kind: ActionKind,
@@ -599,10 +599,12 @@ impl Action {
             .expect("min_param_file_size has a default")
             .parse()
             .expect("min_param_file_size is a validated integer");
-        self.action_env = Some(zel_util::action_env::create_spawn_action_environment(
-            &cfg.action_environment(),
-            self.use_default_shell_env,
-            &self.env,
+        self.action_env = Some(Box::new(
+            zel_util::action_env::create_spawn_action_environment(
+                &cfg.action_environment(),
+                self.use_default_shell_env,
+                &self.env,
+            ),
         ));
         self.apply_modify_execution_info(cfg);
     }
@@ -1292,7 +1294,7 @@ impl Action {
                     execution_info,
                     tools: self.tools.clone(),
                     unused_inputs_list: self.unused_inputs_list.clone(),
-                    java_compile: java_compile.map(Box::new),
+                    java_compile,
                     deferred_command_line: deferred.then(|| Box::new(self.clone())),
                     resource_set: self.resource_set.clone(),
                     execute_unconditionally: self.execute_unconditionally,
@@ -1308,7 +1310,7 @@ impl Action {
                         out.push(ActionAnalysisMetadata::SourceSymlinkManifestAction {
                             owner: self.owner.clone(),
                             output: output.clone(),
-                            spec: spec.clone(),
+                            spec: (**spec).clone(),
                             inputs: self.inputs.clone(),
                         });
                     } else {

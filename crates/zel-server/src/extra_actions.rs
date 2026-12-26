@@ -22,7 +22,7 @@ fn action_info(action: &Action, aspect: Option<&str>) -> Vec<u8> {
         wire::encode_string(1, aspect, &mut descriptor);
         wire::encode_bytes_always(8, &descriptor, &mut info);
     }
-    if let Some((sources, deps)) = &action.python_extra_action {
+    if let Some((sources, deps)) = action.python_extra_action.as_deref() {
         let mut python = Vec::new();
         for source in sources {
             wire::encode_string(1, source.exec_path.path_string(), &mut python);
@@ -38,7 +38,7 @@ fn action_info(action: &Action, aspect: Option<&str>) -> Vec<u8> {
         }
         let env = action
             .action_env
-            .as_ref()
+            .as_deref()
             .map(zel_util::action_env::ActionEnvironment::fixed_env)
             .unwrap_or(&action.env);
         for (name, value) in env {
@@ -328,7 +328,7 @@ mod tests {
             },
         );
         action.is_pseudo = true;
-        action.python_extra_action = Some((vec![source], vec![dep]));
+        action.python_extra_action = Some(Box::new((vec![source], vec![dep])));
         let bytes = action_info(&action, None);
         let mut pos = 0;
         let mut python = None;

@@ -1951,11 +1951,11 @@ fn finish_target(
                 is_executable: false,
             },
         );
-        a.source_manifest = Some(crate::SourceSymlinkManifestSpec {
+        a.source_manifest = Some(Box::new(crate::SourceSymlinkManifestSpec {
             entries: manifest_entries,
             workspace_name: st.inputs.workspace_name.clone(),
             legacy_external_runfiles: cfg.bool_option("legacy_external_runfiles", false),
-        });
+        }));
         a.progress_message = Some(format!("Creating source manifest for {}", label.canonical_form()));
         let mut manifest_inputs = default_runfiles.artifacts.clone();
         manifest_inputs.extend(default_runfiles.symlinks.values().cloned());
