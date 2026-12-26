@@ -1159,7 +1159,7 @@ pub(crate) fn format_aquery(
             if let Some(&act_idx) = generating.get(&art) {
                 if reachable.insert(act_idx) {
                     for inp in &entries[act_idx].action.inputs {
-                        worklist.push_back(inp.clone());
+                        worklist.push_back(inp);
                     }
                 }
             }
