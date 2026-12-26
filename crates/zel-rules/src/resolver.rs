@@ -605,9 +605,35 @@ impl TargetResolver {
         };
         use std::fmt::Write as _;
         let mut out = String::new();
-        for (k, ns, worker) in self.trace.lock().unwrap().iter() {
+        for (k, ns, worker, t0, t1, parent, tid, cpu0, cpu1) in self.trace.lock().unwrap().iter() {
             let (l, c) = k.strings();
-            let _ = writeln!(out, "K\t{l}|{c}\t{ns}\t{}", u8::from(*worker));
+            let p = parent.map_or("-".to_string(), |p| {
+                let (pl, pc) = p.strings();
+                format!("{pl}|{pc}")
+            });
+            let _ = writeln!(
+                out,
+                "K\t{l}|{c}\t{ns}\t{}\t{t0}\t{t1}\t{p}\t{tid}\t{cpu0}\t{cpu1}",
+                u8::from(*worker)
+            );
+        }
+        for (tid, name, t0, t1, own, cpu) in zel_util::phase_timing::take_trace_spans() {
+            let _ = writeln!(out, "S\t{tid}\t{name}\t{t0}\t{t1}\t{own}\t{cpu}");
+        }
+        for (waiter, id, t0, t1) in self.pkg_waits.lock().unwrap().iter() {
+            let w = waiter.map_or("-".to_string(), |w| {
+                let (wl, wc) = w.strings();
+                format!("{wl}|{wc}")
+            });
+            let _ = writeln!(out, "P\t{w}\t{id}\t{t0}\t{t1}");
+        }
+        for (waiter, awaited, t0, t1) in self.waits.lock().unwrap().iter() {
+            let w = waiter.map_or("-".to_string(), |w| {
+                let (wl, wc) = w.strings();
+                format!("{wl}|{wc}")
+            });
+            let (al, ac) = awaited.strings();
+            let _ = writeln!(out, "W\t{w}\t{al}|{ac}\t{t0}\t{t1}");
         }
         for (o, deps) in self.all_deps.lock().unwrap().iter() {
             let (ol, oc) = o.strings();
@@ -649,7 +675,21 @@ pub struct TargetResolver {
     /// `CyclesReporter`: cycles (as sorted `label (config)` sets) already printed in full.
     reported_cycles: Mutex<std::collections::HashSet<Vec<String>>>,
     /// Exclusive analysis time per analyzed key (`ZEL_ANALYSIS_TRACE`).
-    trace: Mutex<Vec<(NodeKey, u128, bool)>>,
+    trace: Mutex<
+        Vec<(
+            NodeKey,
+            u128,
+            bool,
+            u128,
+            u128,
+            Option<NodeKey>,
+            u64,
+            u128,
+            u128,
+        )>,
+    >,
+    waits: Mutex<Vec<(Option<NodeKey>, NodeKey, u128, u128)>>,
+    pkg_waits: Mutex<Vec<(Option<NodeKey>, String, u128, u128)>>,
     /// Post-analysis queries print cycles in key-hash order themselves: report every cycle in full.
     defer_cycle_dedup: std::sync::atomic::AtomicBool,
     /// Analysis completion order (dependencies before dependents).
@@ -1186,6 +1226,8 @@ impl TargetResolver {
             repo_mappings: Mutex::new(HashMap::new()),
             reported_cycles: Mutex::new(Default::default()),
             trace: Mutex::new(Vec::new()),
+            waits: Mutex::new(Vec::new()),
+            pkg_waits: Mutex::new(Vec::new()),
             defer_cycle_dedup: std::sync::atomic::AtomicBool::new(false),
             order: Mutex::new(Vec::new()),
             reach_epoch: std::sync::atomic::AtomicU64::new(0),
@@ -1213,10 +1255,20 @@ impl TargetResolver {
         if let Some(p) = zel_util::phase_timing::locked(&self.packages, "lock:packages").get(id) {
             return Ok(p.clone());
         }
+        let pl_t0 = TRACE_ENABLED.then(|| zel_util::phase_timing::trace_ns());
         let load = {
             let _t = zel_util::phase_timing::span("package_load");
             self.loader.load_package(id)
         };
+        if let Some(t0) = pl_t0 {
+            let waiter = self.stack.lock().unwrap().last().copied();
+            self.pkg_waits.lock().unwrap().push((
+                waiter,
+                id.to_string(),
+                t0,
+                zel_util::phase_timing::trace_ns(),
+            ));
+        }
         let pkg = load.map_err(|e| {
             // The events (with locations and Starlark tracebacks) precede the summary message.
             let mut lines: Vec<String> = e
@@ -1870,7 +1922,16 @@ impl TargetResolver {
             held: false,
         };
         if self.parallel_enabled() {
-            match self.claim_inflight(&k) {
+            let wait_t0 = TRACE_ENABLED.then(|| zel_util::phase_timing::trace_ns());
+            let claimed = self.claim_inflight(&k);
+            if let Some(t0) = wait_t0 {
+                let t1 = zel_util::phase_timing::trace_ns();
+                if !matches!(claimed, parallel::Claim::Mine) {
+                    let waiter = self.stack.lock().unwrap().last().copied();
+                    self.waits.lock().unwrap().push((waiter, k, t0, t1));
+                }
+            }
+            match claimed {
                 parallel::Claim::Mine => claim.held = true,
                 parallel::Claim::Ready => {
                     let hit = self.cache.lock().unwrap().get(&k).cloned();
@@ -2013,19 +2074,34 @@ impl TargetResolver {
         }
         prologue.take();
         Self::begin_frame();
-        let trace_t0 = TRACE_ENABLED.then(|| (std::time::Instant::now(), CHILD_NS.replace(0)));
+        let trace_t0 = TRACE_ENABLED.then(|| {
+            (
+                std::time::Instant::now(),
+                CHILD_NS.replace(0),
+                zel_util::phase_timing::trace_ns(),
+                self.stack.lock().unwrap().iter().rev().nth(1).copied(),
+                zel_util::phase_timing::thread_cpu_ns(),
+            )
+        });
         let r = {
             let _t = zel_util::phase_timing::span("analyze_target");
             self.analyze_uncached(label, cfg)
         };
-        if let Some((t0, parent_children)) = trace_t0 {
+        if let Some((t0, parent_children, start_ns, parent, cpu0)) = trace_t0 {
             let total = t0.elapsed().as_nanos();
             let children = CHILD_NS.get();
             CHILD_NS.set(parent_children + total);
-            self.trace
-                .lock()
-                .unwrap()
-                .push((k, total.saturating_sub(children), Self::is_worker()));
+            self.trace.lock().unwrap().push((
+                k,
+                total.saturating_sub(children),
+                Self::is_worker(),
+                start_ns,
+                zel_util::phase_timing::trace_ns(),
+                parent,
+                zel_util::phase_timing::trace_tid(),
+                cpu0,
+                zel_util::phase_timing::thread_cpu_ns(),
+            ));
         }
         // A failed analysis must not leave staged warnings for a later analysis of this target.
         self.edge_warnings.lock().unwrap().remove(&k);

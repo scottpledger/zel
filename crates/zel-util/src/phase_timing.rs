@@ -101,6 +101,41 @@ pub struct Span {
 }
 
 /// CPU time of the calling thread so far, where the platform reports it.
+static TRACE_EPOCH: std::sync::LazyLock<Instant> = std::sync::LazyLock::new(Instant::now);
+static TRACE_SPANS: std::sync::LazyLock<bool> =
+    std::sync::LazyLock::new(|| std::env::var_os("ZEL_ANALYSIS_TRACE").is_some());
+
+/// One finished span for the wall-clock trace: thread, name, start, end, self time, self CPU.
+pub type TraceSpan = (u64, &'static str, u128, u128, u128, u128);
+static TRACE_EVENTS: Mutex<Vec<TraceSpan>> = Mutex::new(Vec::new());
+
+/// Nanoseconds since the first trace call (trace tooling).
+pub fn trace_ns() -> u128 {
+    TRACE_EPOCH.elapsed().as_nanos()
+}
+
+/// A short stable id of the calling thread (trace tooling).
+pub fn trace_tid() -> u64 {
+    use std::hash::{Hash as _, Hasher as _};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    std::thread::current().id().hash(&mut h);
+    h.finish() % 100_000
+}
+
+/// Takes the finished spans recorded for the trace.
+pub fn take_trace_spans() -> Vec<TraceSpan> {
+    std::mem::take(
+        &mut *TRACE_EVENTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+    )
+}
+
+/// CPU time of the calling thread in nanoseconds (trace tooling).
+pub fn thread_cpu_ns() -> u128 {
+    thread_cpu_time().as_nanos()
+}
+
 fn thread_cpu_time() -> Duration {
     #[cfg(unix)]
     {
@@ -172,6 +207,26 @@ impl Drop for Span {
         e.stats.inclusive += inclusive;
         e.stats.own += inclusive.saturating_sub(children);
         e.stats.cpu_own += cpu.saturating_sub(children_cpu);
+        if *TRACE_SPANS
+            && inclusive >= Duration::from_micros(100)
+            && !matches!(
+                self.name,
+                "analyze_lookup" | "analyze_target" | "analyze_with:rule"
+            )
+        {
+            let end = TRACE_EPOCH.elapsed().as_nanos();
+            TRACE_EVENTS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push((
+                    trace_tid(),
+                    self.name,
+                    end.saturating_sub(inclusive.as_nanos()),
+                    end,
+                    inclusive.saturating_sub(children).as_nanos(),
+                    cpu.saturating_sub(children_cpu).as_nanos(),
+                ));
+        }
         // A `take` while the span was open reset `active`; the entry then starts over.
         e.active = e.active.saturating_sub(1);
         if e.active == 0 {
