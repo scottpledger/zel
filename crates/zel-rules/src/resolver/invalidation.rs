@@ -194,7 +194,10 @@ impl TargetResolver {
                             zel_packages::Target::Rule(r)
                                 if DATA_ONLY_RULE_CLASSES.contains(&r.rule_class.as_str())
                                     && r.attr_or_default("aspects").is_none()
-                                    && r.attr_or_default("cfg").is_none() =>
+                                    && r.attr_or_default("cfg").is_none()
+                                    // Matching a Starlark flag converts its value by the type
+                                    // its (edited) rule declares.
+                                    && r.attr_or_default("flag_values").is_none() =>
                             {
                                 Some(name.clone())
                             }

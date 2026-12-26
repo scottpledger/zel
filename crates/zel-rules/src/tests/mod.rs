@@ -10715,7 +10715,7 @@ fn forced_package_keeps_data_only_targets_and_their_dependents() {
             .unwrap();
     }
     let p = zel_cmdline::PackageIdentifier::create_in_main_repo("p").unwrap();
-    let pkgs: std::collections::HashSet<_> = [p.clone()].into();
+    let pkgs: std::collections::HashSet<_> = [p].into();
     // `p` loaded an edited `.bzl` and evaluates to the same contents: the filegroup is data
     // only, the genrule is not (its definition may come from the edited file).
     let inv = r.invalidate_packages_forced(&pkgs, &pkgs, true).unwrap();

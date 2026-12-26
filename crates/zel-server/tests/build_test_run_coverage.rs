@@ -4407,6 +4407,80 @@ bin_like = rule(implementation = _bin_impl, executable = True)
 
 /// Editing a `.bzl` file keeps the analysis of everything that did not load it, and everything
 /// that did is re-analyzed: the rule implementation, a helper it loads, and a macro.
+/// An edited `.bzl` that changes behavior reaches aliases, filegroups and `select()`s over
+/// `config_setting`s that sit in packages the edit only reloaded: the incremental build must
+/// give the same outputs and actions as a fresh server on the same tree.
+#[test]
+fn bzl_edit_through_alias_and_config_setting_matches_a_fresh_build() {
+    let files = |text: &str, cmd: &str| {
+        vec![
+            (
+                "helper.bzl",
+                format!(
+                    "def text():\n    return \"{text}\"\n\ndef mk(name, **kw):\n    native.genrule(name = name, outs = [name + \".txt\"], cmd = \"echo {cmd} > $@\", **kw)\n"
+                ),
+            ),
+            (
+                "defs.bzl",
+                "load(\":helper.bzl\", \"text\")\ndef _put(ctx):\n    out = ctx.actions.declare_file(ctx.label.name + \".txt\")\n    ctx.actions.write(out, text())\n    return [DefaultInfo(files = depset([out]))]\nput = rule(implementation = _put)\n".to_string(),
+            ),
+            (
+                "BUILD",
+                "load(':defs.bzl', 'put')\nload(':helper.bzl', 'mk')\n\
+                 package(default_visibility = ['//visibility:public'])\n\
+                 put(name = 'p')\n\
+                 alias(name = 'a', actual = ':p')\n\
+                 filegroup(name = 'fg', srcs = [':a'])\n\
+                 config_setting(name = 'cs', define_values = {'k': 'v'})\n\
+                 mk('m')\n\
+                 genrule(name = 'sel', srcs = select({':cs': [':fg'], '//conditions:default': [':m']}), outs = ['sel.txt'], cmd = 'cat $(SRCS) > $@')\n"
+                    .to_string(),
+            ),
+        ]
+    };
+    let targets = ["//:fg", "//:sel", "//:m"];
+    let run_all = |w: &Ws| {
+        let mut args = vec!["build", "--define=k=v"];
+        args.extend(targets);
+        let res = w.run(&args);
+        assert_eq!(res.code, 0, "{}", res.err);
+        let expr = targets.join(" + ");
+        let aq = w.run(&["aquery", "--define=k=v", &expr]);
+        assert_eq!(aq.code, 0, "{}", aq.err);
+        let read = |rel: &str| std::fs::read_to_string(w.ws.join(rel)).unwrap_or_default();
+        let norm = |s: String| s.replace(w.ws.to_str().unwrap(), "<ws>");
+        (
+            read("bazel-bin/p.txt"),
+            read("bazel-bin/sel.txt"),
+            read("bazel-bin/m.txt"),
+            norm(aq.out),
+        )
+    };
+    let w = make_ws("bzl-alias-incremental");
+    for (f, c) in files("one", "m1") {
+        w.write(f, &c);
+    }
+    let first = run_all(&w);
+    assert_eq!(first.0.trim(), "one");
+    // The rule implementation's helper and the macro body change: the alias target `p`, the
+    // filegroup over the alias and the select branch all reload with identical-looking contents.
+    for (f, c) in files("threeeee", "m2") {
+        w.write(f, &c);
+    }
+    let incremental = run_all(&w);
+    assert_eq!(incremental.0.trim(), "threeeee");
+    assert_eq!(incremental.2.trim(), "m2");
+    let fresh_ws = make_ws("bzl-alias-fresh");
+    for (f, c) in files("threeeee", "m2") {
+        fresh_ws.write(f, &c);
+    }
+    let fresh = run_all(&fresh_ws);
+    assert_eq!(incremental.0, fresh.0);
+    assert_eq!(incremental.1, fresh.1);
+    assert_eq!(incremental.2, fresh.2);
+    assert_eq!(incremental.3, fresh.3);
+}
+
 #[test]
 fn bzl_edit_reanalyzes_what_depends_on_the_file() {
     let w = make_ws("bzl-edit-incremental");
