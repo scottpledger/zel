@@ -437,6 +437,36 @@ pub struct UserFunctionDef {
     pub repr_override: Option<String>,
     /// Enclosing function scopes (empty for module-level functions).
     pub closure: ClosureEnv,
+    /// The names local to the function, found on its first call.
+    pub local_names: LocalNamesCache,
+}
+
+/// The local names of a function (parameters and every name its body assigns), computed once per
+/// function definition instead of on every call. It never takes part in equality.
+#[derive(Clone, Default)]
+pub struct LocalNamesCache(std::sync::OnceLock<Arc<std::collections::HashSet<String>>>);
+
+impl LocalNamesCache {
+    pub fn get_or_init(
+        &self,
+        init: impl FnOnce() -> std::collections::HashSet<String>,
+    ) -> Arc<std::collections::HashSet<String>> {
+        self.0.get_or_init(|| Arc::new(init())).clone()
+    }
+}
+
+/// Prints nothing of the cached set: a function's debug text (used for fingerprints) must not
+/// depend on whether the function has been called, or on the set's iteration order.
+impl std::fmt::Debug for LocalNamesCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("LocalNamesCache")
+    }
+}
+
+impl PartialEq for LocalNamesCache {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
