@@ -531,7 +531,7 @@ r = rule(implementation = _i, attrs = {"tmpl": attr.label(allow_single_file = Tr
     assert_eq!(ct.typed_actions[0].mnemonic, "TemplateExpand");
     assert_eq!(ct.typed_actions[1].mnemonic, "Symlink");
     assert_eq!(
-        ct.typed_actions[1].inputs[0].exec_path.to_string(),
+        ct.typed_actions[1].inputs.to_vec()[0].exec_path.to_string(),
         "bazel-out/k8-fastbuild/bin/out.txt"
     );
 }

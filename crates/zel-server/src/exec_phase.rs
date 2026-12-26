@@ -5093,7 +5093,7 @@ pub(crate) fn run_tests(
                             .into(),
                             inherited_env: Default::default(),
                             unset_env: Default::default(),
-                            inputs,
+                            inputs: inputs.into(),
                             outputs: vec![out_art],
                             // The installed default merger is a client-local script that cannot be staged
                             // remotely.

@@ -353,7 +353,7 @@ pub struct Action {
     pub env: SharedMap<String, String>,
     pub execution_requirements: SharedMap<String, String>,
     /// All inputs, including tools (ordered, de-duplicated by exec path).
-    pub inputs: Vec<Artifact>,
+    pub inputs: crate::action_inputs::ActionInputs,
     /// Subset of the inputs that are tools (`tools=`/`executable=` of `run`).
     pub tools: Vec<Artifact>,
     pub outputs: Vec<Artifact>,
@@ -583,7 +583,7 @@ impl Action {
             progress_message: None,
             env: BTreeMap::new().into(),
             execution_requirements: BTreeMap::new().into(),
-            inputs: Vec::new(),
+            inputs: crate::action_inputs::ActionInputs::new(),
             tools: Vec::new(),
             outputs: Vec::new(),
             resource_set: ResourceSet::default(),
@@ -654,7 +654,7 @@ impl Action {
         self.outputs.first()
     }
 
-    pub fn primary_input(&self) -> Option<&Artifact> {
+    pub fn primary_input(&self) -> Option<Artifact> {
         self.inputs.first()
     }
 
@@ -681,7 +681,7 @@ impl Action {
             && other.is_shareable()
             && self.mnemonic == other.mnemonic
             && self.key() == other.key()
-            && same_artifacts_without_owner(&self.inputs, &other.inputs)
+            && same_artifacts_without_owner(&self.inputs.to_vec(), &other.inputs.to_vec())
             && same_artifacts_without_owner(&self.outputs, &other.outputs)
     }
 
@@ -960,7 +960,7 @@ impl Action {
         if let ActionKind::Spawn { arguments, .. } = &mut action.kind {
             for arg in arguments {
                 let (args, groups) = if let Some(deferred) = arg.deferred.take() {
-                    deferred.expand(&self.inputs, list_dir)?
+                    deferred.expand(&self.inputs.to_vec(), list_dir)?
                 } else if let Some(pf) = &arg.param_file {
                     let mut expanded = Vec::new();
                     let mut groups = Vec::new();
@@ -1243,12 +1243,8 @@ impl Action {
                     self.command_line_with_specs()
                 };
                 let mut inputs = self.inputs.clone();
-                let tree_inputs: Vec<Artifact> = self
-                    .inputs
-                    .iter()
-                    .filter(|a| a.is_tree_artifact)
-                    .cloned()
-                    .collect();
+                let tree_inputs: Vec<Artifact> =
+                    self.inputs.iter().filter(|a| a.is_tree_artifact).collect();
                 let mut java_compile = self.java_compile.clone();
                 for (arg_idx, path, body, spec) in params {
                     // The classpath param file of a reduced-classpath Java compile is written by
@@ -1361,7 +1357,7 @@ impl Action {
                             owner: self.owner.clone(),
                             output: output.clone(),
                             spec: (**spec).clone(),
-                            inputs: self.inputs.clone(),
+                            inputs: self.inputs.to_vec(),
                         });
                     } else {
                         let param_file_spec = match content {
@@ -1384,7 +1380,7 @@ impl Action {
                             output: output.clone(),
                             content: content.render(),
                             is_executable: *is_executable,
-                            inputs: self.inputs.clone(),
+                            inputs: self.inputs.to_vec(),
                             param_file_spec,
                         });
                     }
@@ -1457,7 +1453,7 @@ impl Action {
                         owner: self.owner.clone(),
                         input_directories: input_directories.clone(),
                         output_directories: output_directories.clone(),
-                        inputs: self.inputs.clone(),
+                        inputs: self.inputs.to_vec(),
                         outputs: self.outputs.clone(),
                         tools: self.tools.clone(),
                         env: self
@@ -1919,7 +1915,7 @@ pub(crate) fn debug_suffix(a: &Action, b: &Action) -> String {
     );
     let pi = |x: &Action| {
         x.primary_input()
-            .map(std::string::ToString::to_string)
+            .map(|a| a.to_string())
             .unwrap_or("(null)".into())
     };
     let pi_a = pi(a);
@@ -1932,7 +1928,12 @@ pub(crate) fn debug_suffix(a: &Action, b: &Action) -> String {
     };
     detail(&mut sb, "PrimaryOutput", &po(a), &po(b));
     if pi_a == pi_b {
-        diff_artifact_lists(&mut sb, "MandatoryInputs", &a.inputs, &b.inputs);
+        diff_artifact_lists(
+            &mut sb,
+            "MandatoryInputs",
+            &a.inputs.to_vec(),
+            &b.inputs.to_vec(),
+        );
         diff_artifact_lists(&mut sb, "Outputs", &a.outputs, &b.outputs);
     }
     sb
@@ -2739,7 +2740,8 @@ mod tests {
             tree_fmt.clone(),
             tree_pos.clone(),
             tree_short,
-        ];
+        ]
+        .into();
         ungrouped.outputs.push(art("a/ungrouped.out"));
         let lowered_ungrouped = ungrouped.expand_command_line(&list_dir).unwrap().lower();
         let crate::ActionAnalysisMetadata::FileWriteAction {
@@ -2831,7 +2833,7 @@ mod tests {
                 shell_command: None,
             },
         );
-        grouped.inputs = vec![tree_before, tree_fmt, tree_pos];
+        grouped.inputs = vec![tree_before, tree_fmt, tree_pos].into();
         grouped.outputs.push(art("a/grouped.out"));
         let lowered_grouped = grouped.expand_command_line(&list_dir).unwrap().lower();
         let crate::ActionAnalysisMetadata::FileWriteAction {

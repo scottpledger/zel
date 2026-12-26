@@ -961,7 +961,7 @@ mod tests {
             env: BTreeMap::new().into(),
             inherited_env: Default::default(),
             unset_env: Default::default(),
-            inputs,
+            inputs: inputs.into(),
             outputs,
             execution_info: BTreeMap::new().into(),
             tools: Vec::new(),

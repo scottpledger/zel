@@ -307,7 +307,7 @@ impl Encode for Action {
         self.progress_message.encode(w)?;
         self.env.encode(w)?;
         self.execution_requirements.encode(w)?;
-        self.inputs.encode(w)?;
+        self.inputs.to_vec().encode(w)?;
         self.tools.encode(w)?;
         self.outputs.encode(w)?;
         self.resource_set.encode(w)?;
@@ -349,7 +349,7 @@ impl Decode for Action {
             progress_message: Decode::decode(r)?,
             env: Decode::decode(r)?,
             execution_requirements: Decode::decode(r)?,
-            inputs: Decode::decode(r)?,
+            inputs: Vec::<Artifact>::decode(r)?.into(),
             tools: Decode::decode(r)?,
             outputs: Decode::decode(r)?,
             resource_set: Decode::decode(r)?,

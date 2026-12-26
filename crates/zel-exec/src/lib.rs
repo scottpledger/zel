@@ -5013,6 +5013,8 @@ fn execute_action_inner(
             let exec_platform_label = execution_platform
                 .as_deref()
                 .unwrap_or("@@platforms//host:host");
+            // Flatten the shared input sets once for this execution.
+            let inputs = &inputs.to_vec();
             for so in spawn_outputs {
                 let rel = execroot.get_relative(&so.exec_path);
                 let p = std::path::Path::new(rel.path_string());
@@ -7807,7 +7809,7 @@ mod tests {
             env: BTreeMap::new().into(),
             inherited_env: Default::default(),
             unset_env: Default::default(),
-            inputs: Vec::new(),
+            inputs: Default::default(),
             outputs: vec![out.clone()],
             execution_info: BTreeMap::new().into(),
             tools: Vec::new(),
@@ -8018,7 +8020,7 @@ mod tests {
             env: BTreeMap::new().into(),
             inherited_env: Default::default(),
             unset_env: Default::default(),
-            inputs: vec![in_art, tool_art.clone()],
+            inputs: vec![in_art, tool_art.clone()].into(),
             outputs: vec![out_art.clone()],
             execution_info: BTreeMap::new().into(),
             tools: vec![tool_art],
@@ -8455,7 +8457,7 @@ mod tests {
                         env: env.into(),
                         inherited_env: BTreeSet::new().into(),
                         unset_env: BTreeSet::new().into(),
-                        inputs: vec![in_art.clone()],
+                        inputs: vec![in_art.clone()].into(),
                         outputs: vec![out_art],
                         execution_info: BTreeMap::new().into(),
                         tools: Vec::new(),

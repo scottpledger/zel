@@ -845,7 +845,7 @@ fn java_register_ext(
     a.execution_requirements = info.into();
     let mut all_inputs = inputs;
     all_inputs.extend(tools.iter().cloned());
-    a.inputs = dedup(all_inputs);
+    a.inputs = dedup(all_inputs).into();
     a.tools = dedup(tools);
     a.outputs = outputs;
     a.use_default_shell_env = true;
@@ -938,7 +938,7 @@ fn java_register_compile(
     all_inputs.extend(tools.iter().cloned());
     all_inputs.extend(classpath.iter().cloned());
     all_inputs.extend(dep_artifacts.iter().cloned());
-    a.inputs = dedup(all_inputs);
+    a.inputs = dedup(all_inputs).into();
     if matches!(mode, "BAZEL" | "BAZEL_NO_FALLBACK") {
         if let Some(dp) = &deps_proto {
             let paths = |v: &[Artifact]| -> Vec<String> { v.iter().map(jpath).collect() };
@@ -1415,7 +1415,7 @@ fn java_local_optimization_action(
     inputs.extend(classpath.iter().cloned());
     inputs.extend(configs);
     inputs.extend(tool_inputs);
-    a.inputs = dedup(inputs);
+    a.inputs = dedup(inputs).into();
     a.outputs = vec![optimized.clone()];
     a.env = utf8_env(st).into();
     a.use_default_shell_env = true;
@@ -1614,7 +1614,7 @@ fn java_resource_jar_action(
     inputs.extend(classpath_resources.iter().cloned());
     add_files_to_run_inputs(fields, &mut inputs);
     a.tools = vec![exe];
-    a.inputs = dedup(inputs);
+    a.inputs = dedup(inputs).into();
     a.outputs = vec![output.clone()];
     a.use_default_shell_env = true;
     apply_java_rule_tags_and_exec_group(st, &mut a, true)?;
@@ -1660,7 +1660,7 @@ fn java_gen_jar_action(
     a.progress_message = Some(format!("Building genclass jar {}", gen_class_jar.root_relative_path));
     let mut inputs = vec![manifest.clone(), class_jar.clone(), genclass];
     inputs.extend(cc_artifacts(jf(&rt, "files").as_ref()));
-    a.inputs = dedup(inputs);
+    a.inputs = dedup(inputs).into();
     a.outputs = vec![gen_class_jar.clone()];
     a.env = utf8_env(st).into();
     a.use_default_shell_env = true;

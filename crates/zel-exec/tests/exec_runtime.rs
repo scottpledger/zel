@@ -63,7 +63,7 @@ fn spawn(
         env: BTreeMap::new().into(),
         inherited_env: Default::default(),
         unset_env: Default::default(),
-        inputs,
+        inputs: inputs.into(),
         outputs,
         execution_info: info
             .iter()
@@ -1736,7 +1736,7 @@ fn output_filter_compiled_once_and_applied_across_multiple_actions() {
             env: BTreeMap::new().into(),
             inherited_env: Default::default(),
             unset_env: Default::default(),
-            inputs: Vec::new(),
+            inputs: Default::default(),
             outputs: vec![art],
             execution_info: BTreeMap::from([("local".into(), String::new())]).into(),
             tools: Vec::new(),

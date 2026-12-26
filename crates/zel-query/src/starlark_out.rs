@@ -962,7 +962,7 @@ pub(crate) fn run(
                             let vals: Vec<Value> = act
                                 .inputs
                                 .iter()
-                                .map(zel_analysis::objects::file_value)
+                                .map(|a| zel_analysis::objects::file_value(&a))
                                 .collect();
                             Ok(Value::Depset(Arc::new(
                                 Depset::new(DepsetOrder::Default, vals, Vec::new())

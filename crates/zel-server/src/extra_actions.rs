@@ -177,14 +177,17 @@ pub(crate) fn create(
                     shell_command: Some(command),
                 },
             );
-            shadow.inputs.extend(action.inputs.iter().cloned());
+            shadow.inputs.extend(action.inputs.iter());
             shadow.inputs.extend(spec.inputs.iter().cloned());
             shadow.inputs.push(xa.clone());
             if spec.requires_action_output {
                 shadow.inputs.extend(action.outputs.iter().cloned());
             }
             let mut seen = BTreeSet::new();
-            shadow.inputs.retain(|a| seen.insert(a.exec_path.clone()));
+            shadow
+                .inputs
+                .make_flat()
+                .retain(|a| seen.insert(a.exec_path.clone()));
             shadow.outputs = generated.clone();
             shadow.execution_requirements = spec.execution_requirements.clone().into();
             shadow.use_default_shell_env = true;

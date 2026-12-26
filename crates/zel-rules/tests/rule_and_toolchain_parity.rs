@@ -2453,8 +2453,8 @@ no_files_rule(name = "bad_src", deps = [":src.cc"])
     let gr = r
         .analyze(&Label::parse_canonical("//a:stamped").unwrap(), &cfg1)
         .unwrap();
-    let gr_inputs: Vec<&str> = gr.typed_actions[0]
-        .inputs
+    let gr_inputs_flat = gr.typed_actions[0].inputs.to_vec();
+    let gr_inputs: Vec<&str> = gr_inputs_flat
         .iter()
         .map(|i| i.exec_path.path_string())
         .collect();

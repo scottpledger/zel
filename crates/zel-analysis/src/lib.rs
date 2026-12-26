@@ -26,6 +26,7 @@ use zel_vfs::typed_paths::{ExecPath, RootRelativePath};
 use zel_vfs::PathFragment;
 
 pub mod action;
+pub mod action_inputs;
 pub mod action_stats;
 pub mod args;
 pub mod build_options;
@@ -2652,7 +2653,7 @@ pub enum ActionAnalysisMetadata {
         inherited_env: zel_util::shared_map::Shared<std::collections::BTreeSet<String>>,
         /// Variables removed from the resolved environment (`ActionEnvironment.getUnsetEnv`).
         unset_env: zel_util::shared_map::Shared<std::collections::BTreeSet<String>>,
-        inputs: Vec<Artifact>,
+        inputs: crate::action_inputs::ActionInputs,
         outputs: Vec<Artifact>,
         execution_info: zel_util::shared_map::SharedMap<String, String>,
         /// Tool inputs of the spawn (`Action.getTools` / `Spawn.getToolFiles`).
@@ -2758,8 +2759,8 @@ impl ActionAnalysisMetadata {
 
     pub fn inputs(&self) -> Vec<Artifact> {
         match self {
-            Self::SpawnAction { inputs, .. }
-            | Self::FileWriteAction { inputs, .. }
+            Self::SpawnAction { inputs, .. } => inputs.to_vec(),
+            Self::FileWriteAction { inputs, .. }
             | Self::SourceSymlinkManifestAction { inputs, .. } => inputs.clone(),
             Self::TemplateExpansionAction { template, .. } => vec![template.clone()],
             Self::BuildInfoTranslateAction {

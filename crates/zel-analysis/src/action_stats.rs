@@ -113,11 +113,15 @@ pub fn summary<'a>(actions: impl Iterator<Item = &'a Action>) -> String {
         StrStat::default(),
     );
     let mut with_action_env = 0usize;
+    let (mut direct_files, mut shared_sets) = (0usize, 0usize);
     // Distinct input lists, and the pointer-sized cost of one copy of each distinct list.
     let mut lists: std::collections::HashMap<u64, usize> = std::collections::HashMap::new();
     for a in actions {
         n += 1;
         inputs += a.inputs.len();
+        let (f, st) = a.inputs.shape();
+        direct_files += f;
+        shared_sets += st;
         {
             use std::hash::{Hash, Hasher};
             let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -155,6 +159,16 @@ pub fn summary<'a>(actions: impl Iterator<Item = &'a Action>) -> String {
         "  input lists: {} distinct of {n}; one copy of each distinct list ~{:.1} MB of pointers",
         lists.len(),
         (lists.values().sum::<usize>() * 8) as f64 / 1e6
+    );
+    let _ = writeln!(
+        out,
+        "  inputs held directly: {direct_files} artifacts ({:.1} MB of pointers); shared sets referenced: {shared_sets}",
+        (direct_files * 8) as f64 / 1e6
+    );
+    let _ = writeln!(
+        out,
+        "  input lists flattened so far: {}",
+        crate::action_inputs::FLATTENS.load(std::sync::atomic::Ordering::Relaxed)
     );
     env.line("env", &mut out);
     exec_req.line("execution_requirements", &mut out);

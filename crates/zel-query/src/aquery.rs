@@ -694,6 +694,7 @@ fn collect(
                         {
                             action
                                 .inputs
+                                .make_flat()
                                 .retain(|i| used.contains(i.exec_path.path_string()));
                         }
                     }
@@ -706,6 +707,7 @@ fn collect(
                     // the build: `tool.runfiles` is the only runfiles input aquery reports.
                     action
                         .inputs
+                        .make_flat()
                         .retain(|i| !hidden.contains(i.exec_path.path_string()));
                     action
                         .tools
@@ -962,7 +964,11 @@ fn write_text(
     }
     let _ = writeln!(s, "  ActionKey: {}", entry_key(e));
     if popts.include_artifacts {
-        let _ = writeln!(s, "  Inputs: [{}]", sorted_paths(&a.inputs).join(", "));
+        let _ = writeln!(
+            s,
+            "  Inputs: [{}]",
+            sorted_paths(&a.inputs.to_vec()).join(", ")
+        );
         let _ = writeln!(s, "  Outputs: [{}]", sorted_paths(&a.outputs).join(", "));
     }
     let env = match &a.action_env {
@@ -1543,8 +1549,9 @@ fn proto_output(
                     e.owner_kind,
                     e.synth as u8,
                     a.inputs
+                        .to_vec()
                         .iter()
-                        .map(|x| x.exec_path.path_string())
+                        .map(|x| x.exec_path.path_string().to_string())
                         .collect::<Vec<_>>(),
                     a.tools
                         .iter()
@@ -1557,19 +1564,19 @@ fn proto_output(
                     // `GenRuleBase`: inputs = {transitive: srcs, tools(+runfiles); direct: genrule-setup.sh}.
                     let is_setup =
                         |x: &&Artifact| x.exec_path.path_string().ends_with("genrule-setup.sh");
-                    let setup: Vec<&Artifact> = a.inputs.iter().filter(is_setup).collect();
+                    let a_inputs = a.inputs.to_vec();
+                    let setup: Vec<&Artifact> = a_inputs.iter().filter(is_setup).collect();
                     let tool_paths: std::collections::HashSet<&str> =
                         a.tools.iter().map(|t| t.exec_path.path_string()).collect();
                     let tools_set: Vec<&Artifact> = a
                         .tools
                         .iter()
-                        .chain(a.inputs.iter().filter(|x| {
+                        .chain(a_inputs.iter().filter(|x| {
                             x.exec_path.path_string().ends_with(".runfiles")
                                 && !tool_paths.contains(x.exec_path.path_string())
                         }))
                         .collect();
-                    let srcs: Vec<&Artifact> = a
-                        .inputs
+                    let srcs: Vec<&Artifact> = a_inputs
                         .iter()
                         .filter(|x| {
                             !tool_paths.contains(x.exec_path.path_string())
@@ -1619,7 +1626,8 @@ fn proto_output(
                 } else if e.synth == Synth::RunfilesTree && a.inputs.len() >= 4 {
                     // `RunfilesTreeAction`: input nested set has a transitive child for the
                     // runfiles + executable, and direct leaves `[MANIFEST, repo_mapping]`.
-                    let all = dedup(a.inputs.iter().collect());
+                    let a_inputs = a.inputs.to_vec();
+                    let all = dedup(a_inputs.iter().collect());
                     let is_direct = |x: &&Artifact| {
                         x.exec_path.path_string().ends_with("/MANIFEST")
                             || x.exec_path.path_string().ends_with(".repo_mapping")
@@ -1665,7 +1673,8 @@ fn proto_output(
                     }
                     parent_id
                 } else if e.synth == Synth::RunfilesTree {
-                    let mut all = dedup(a.inputs.iter().collect());
+                    let a_inputs = a.inputs.to_vec();
+                    let mut all = dedup(a_inputs.iter().collect());
                     all.sort_by_key(|x| {
                         if x.exec_path.path_string().ends_with("/MANIFEST") {
                             1usize
@@ -1680,7 +1689,8 @@ fn proto_output(
                     push_set(&mut ids, &mut dep_sets, id, &all, &[]);
                     id
                 } else {
-                    let all = dedup(a.inputs.iter().collect());
+                    let a_inputs = a.inputs.to_vec();
+                    let all = dedup(a_inputs.iter().collect());
                     let id = dep_set_next;
                     dep_set_next += 1;
                     push_set(&mut ids, &mut dep_sets, id, &all, &[]);
