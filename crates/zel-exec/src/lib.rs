@@ -23,6 +23,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
 pub mod action_cache;
+pub mod action_verdicts;
 pub mod artifact_metadata;
 pub mod bin_tools;
 pub mod buildjar;
@@ -3605,6 +3606,7 @@ pub(crate) fn execute_action_with_rewind(
     } else {
         Vec::new()
     };
+    let verdict_mark = action_verdicts::mark();
     let result = execute_action_inner(
         action,
         execroot,
@@ -3615,6 +3617,21 @@ pub(crate) fn execute_action_with_rewind(
         force_rewind,
         implicit_generated_input,
     );
+    if action_verdicts::enabled() {
+        let discovered = action
+            .outputs()
+            .first()
+            .and_then(|primary| action_cache.get_entry(primary.exec_path.path_string()))
+            .map(|e| e.discovered_inputs)
+            .unwrap_or_default();
+        action_verdicts::finish(
+            verdict_mark,
+            fs,
+            execroot,
+            matches!(&result, Ok(o) if o.succeeded()),
+            &discovered,
+        );
+    }
     let _store_span = zel_util::phase_timing::span("exec.invalidate_store");
     if let Some(store) = opts.output_metadata.as_deref() {
         if !matches!(&result, Ok(o) if o.cache_hit) {
@@ -4166,6 +4183,27 @@ fn execute_action_inner(
             .iter()
             .map(|o| (o.exec_path.path_string().to_string(), out_digest(o)))
             .collect();
+        let skip_check = action_verdicts::enabled().then(|| {
+            action_verdicts::begin(
+                primary.exec_path.path_string(),
+                &action_key,
+                &env_digest,
+                &declared_inputs,
+                outputs
+                    .iter()
+                    .map(|o| o.exec_path.path_string().to_string())
+                    .collect(),
+                is_unconditional,
+            );
+            action_verdicts::would_skip(
+                primary.exec_path.path_string(),
+                &action_key,
+                &env_digest,
+                fs,
+                execroot,
+                is_unconditional,
+            )
+        });
         let must_exec_span = zel_util::phase_timing::span("ac.must_execute");
         let reason = action_cache.must_execute(
             primary.exec_path.path_string(),
@@ -4175,6 +4213,18 @@ fn execute_action_inner(
             &current,
         );
         drop(must_exec_span);
+        if let Some(skip) = &skip_check {
+            let up_to_date = !is_unconditional
+                && missing_generated_inputs().is_empty()
+                && reason == MustExecuteReason::UpToDate;
+            action_verdicts::compare(
+                primary.exec_path.path_string(),
+                skip,
+                up_to_date,
+                &format!("{reason:?}"),
+            )
+            .map_err(io::Error::other)?;
+        }
         if !is_unconditional
             && missing_generated_inputs().is_empty()
             && reason == MustExecuteReason::UpToDate
