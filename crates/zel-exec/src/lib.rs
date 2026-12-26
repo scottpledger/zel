@@ -3473,7 +3473,9 @@ fn expand_tree_dir_via_fs(
             if !is_dir && entry.dirent_type == zel_vfs::DirentType::Symlink {
                 // A dangling link: its target may be a directory known only by digest that is
                 // materialized later, so the listing cannot be kept or shared.
-                DIGEST_DEPS.with(|d| *d.borrow_mut() = None);
+                if fs.stat(&child_abs, true).is_err() {
+                    DIGEST_DEPS.with(|d| *d.borrow_mut() = None);
+                }
             }
             if is_dir && entry.dirent_type != zel_vfs::DirentType::Directory {
                 // A symlinked directory: its target may live anywhere.
