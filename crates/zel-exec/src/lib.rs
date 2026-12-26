@@ -8102,13 +8102,6 @@ mod tests {
         // The output is too recent to trust the first time: the action is checked in full.
         let out = dir.join("bazel-out/k8-fastbuild/bin/pkg/skip.params");
         assert!(out.exists(), "{}", out.display());
-        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
-        std::fs::File::options()
-            .write(true)
-            .open(&out)
-            .unwrap()
-            .set_modified(old)
-            .unwrap();
         // The verdict is recorded once the action is checked and its entries are old enough to
         // trust.
         std::thread::sleep(action_verdicts::RACY_WINDOW * 2);
@@ -8126,6 +8119,7 @@ mod tests {
         let empty = CompactPersistentActionCache::new();
         assert!(!run(&empty).cache_hit);
         // Rewriting the output makes the action run.
+        std::fs::remove_file(&out).unwrap();
         std::fs::write(&out, "tampered").unwrap();
         assert!(!run(&cache).cache_hit);
         action_verdicts::TEST_SKIP.with(|c| c.set(None));
