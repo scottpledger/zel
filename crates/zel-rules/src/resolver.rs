@@ -745,9 +745,12 @@ struct GraphMemoEntry {
     value: Arc<dyn std::any::Any + Send + Sync>,
 }
 
-/// Entries [`TargetResolver::ct_memo_put`] tolerates beyond two per graph target (the stale
+/// Entries [`TargetResolver::ct_memo_put`] tolerates beyond a few per graph target (the stale
 /// copies of top-level targets a command leaves behind) before it starts over.
-const CT_MEMO_SLACK: usize = 256;
+const CT_MEMO_SLACK: usize = 4096;
+/// Memo names per configured target times aspect and per-command clones: a generous upper bound
+/// so that a normal fill never reaches the limit.
+const CT_MEMO_PER_TARGET: usize = 8;
 
 /// How many [`TargetResolver::reachable_targets`] answers are kept.
 const REACH_CACHE_SLOTS: usize = 16;
@@ -2308,7 +2311,9 @@ impl TargetResolver {
         // Top-level targets are cloned for every command, so their entries are never found again:
         // start over once there are clearly more entries than the graph has targets.
         let graph_len = self.order.lock().unwrap().len();
-        if memo.epoch != epoch_at_start || memo.entries.len() > 2 * graph_len + CT_MEMO_SLACK {
+        if memo.epoch != epoch_at_start
+            || memo.entries.len() > CT_MEMO_PER_TARGET * graph_len + CT_MEMO_SLACK
+        {
             memo.entries.clear();
             memo.epoch = epoch_at_start;
         }
