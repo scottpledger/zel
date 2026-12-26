@@ -34,6 +34,7 @@ fn m(name: &str, v: Value) -> (String, Value) {
         module: None,
         repr_override: None,
         closure: ClosureEnv::default(),
+        local_names: Default::default(),
     }));
     (name.to_string(), f)
 }

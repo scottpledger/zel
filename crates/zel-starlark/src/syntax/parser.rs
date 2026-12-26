@@ -314,6 +314,7 @@ impl Parser {
             module: None,
             repr_override: None,
             closure: ClosureEnv::default(),
+            local_names: Default::default(),
         })))
     }
 

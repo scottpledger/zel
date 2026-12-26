@@ -980,6 +980,7 @@ impl EvalContext {
                     module: Some(self.current_module_env()),
                     repr_override: None,
                     closure: self.capture_closure(),
+                    local_names: Default::default(),
                 });
 
                 self.set_var(&func.name, Value::UserFunction(new_def));
@@ -2063,6 +2064,7 @@ impl EvalContext {
                     module: Some(self.current_module_env()),
                     repr_override: None,
                     closure: self.capture_closure(),
+                    local_names: Default::default(),
                 });
                 Ok(Value::UserFunction(user_def))
             }
@@ -2117,6 +2119,7 @@ impl EvalContext {
                 scopes: vec![scope],
                 local_names: vec![Arc::new(HashSet::new())],
             },
+            local_names: Default::default(),
         }))
     }
 
@@ -3817,8 +3820,9 @@ impl EvalContext {
                     }
                 }
                 if let Some(frame) = self.thread.current_frame_mut() {
-                    frame.local_names =
-                        Arc::new(collect_function_local_names(&func.params, &func.body));
+                    frame.local_names = func
+                        .local_names
+                        .get_or_init(|| collect_function_local_names(&func.params, &func.body));
                     frame.parents = func.closure.scopes.clone();
                     frame.parent_local_names = func.closure.local_names.clone();
                 }
