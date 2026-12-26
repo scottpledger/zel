@@ -418,8 +418,21 @@ pub(crate) fn return_freed_memory_to_os() {
     release_free_pages();
 }
 
+static ALLOCATOR_RELEASE_HOOK: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
+
+/// Registers how the process' global allocator returns its free pages to the OS. The binary
+/// installs it when its allocator is not the system one (jemalloc on Linux), where glibc's
+/// `malloc_trim` would only touch arenas nothing allocates from.
+pub fn set_allocator_release_hook(hook: fn()) {
+    let _ = ALLOCATOR_RELEASE_HOOK.set(hook);
+}
+
 /// Hands the allocator's free pages back to the OS, without touching any shared state.
 fn release_free_pages() {
+    if let Some(hook) = ALLOCATOR_RELEASE_HOOK.get() {
+        hook();
+        return;
+    }
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     {
         extern "C" {
@@ -464,16 +477,20 @@ impl PeriodicRelief {
                 let mut stopped = lock
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                loop {
+                // The flag is checked before every wait: a stop that arrived before the thread
+                // first took the lock has no wakeup left to deliver.
+                while !*stopped {
                     let (guard, timeout) = cv
                         .wait_timeout(stopped, Self::INTERVAL)
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                     stopped = guard;
-                    if *stopped {
-                        return;
-                    }
-                    if timeout.timed_out() {
+                    if !*stopped && timeout.timed_out() {
+                        // Not under the lock, so a finishing command never waits for a purge.
+                        drop(stopped);
                         release_free_pages();
+                        stopped = lock
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
                     }
                 }
             })

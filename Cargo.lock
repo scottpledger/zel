@@ -2023,6 +2023,7 @@ dependencies = [
  "pprof",
  "rustls-native-certs",
  "tikv-jemalloc-ctl",
+ "tikv-jemalloc-sys",
  "tikv-jemallocator",
  "ureq",
  "zel-cmdline",

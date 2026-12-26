@@ -213,7 +213,24 @@ fn start_cpu_profile_watcher() {
     });
 }
 
+/// Purges every jemalloc arena's dirty pages (`arena.<all>.purge`, `MALLCTL_ARENAS_ALL` = 4096).
+#[cfg(target_os = "linux")]
+fn purge_jemalloc_arenas() {
+    // SAFETY: a void control takes no input or output.
+    unsafe {
+        tikv_jemalloc_sys::mallctl(
+            c"arena.4096.purge".as_ptr(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            0,
+        );
+    }
+}
+
 fn main() {
+    #[cfg(target_os = "linux")]
+    zel_server::set_allocator_release_hook(purge_jemalloc_arenas);
     #[cfg(feature = "heap-profile")]
     start_heap_dump_watcher();
     #[cfg(all(feature = "cpu-profile", unix))]
