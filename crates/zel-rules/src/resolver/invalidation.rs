@@ -197,7 +197,16 @@ impl TargetResolver {
                                     && r.attr_or_default("cfg").is_none()
                                     // Matching a Starlark flag converts its value by the type
                                     // its (edited) rule declares.
-                                    && r.attr_or_default("flag_values").is_none() =>
+                                    && match r.attr_or_default("flag_values") {
+                                        None => true,
+                                        Some(zel_packages::attr::AttrValue::LabelKeyedStrDict(
+                                            d,
+                                        )) => d.is_empty(),
+                                        Some(zel_packages::attr::AttrValue::StrDict(d)) => {
+                                            d.is_empty()
+                                        }
+                                        Some(_) => false,
+                                    } =>
                             {
                                 Some(name.clone())
                             }

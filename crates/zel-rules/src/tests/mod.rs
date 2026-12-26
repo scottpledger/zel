@@ -10699,18 +10699,20 @@ fn forced_package_keeps_data_only_targets_and_their_dependents() {
             "p/BUILD",
             "package(default_visibility = [\"//visibility:public\"])\n\
              filegroup(name = \"f\", srcs = [\"x.txt\"])\n\
+             config_setting(name = \"cs\", define_values = {\"k\": \"v\"})\n\
              genrule(name = \"g\", outs = [\"g.txt\"], cmd = \"echo g > $@\")\n",
         ),
         ("p/x.txt", "x"),
         (
             "q/BUILD",
             "genrule(name = \"h\", srcs = [\"//p:f\"], outs = [\"h.txt\"], cmd = \"cat $(SRCS) > $@\")\n\
-             genrule(name = \"i\", srcs = [\"//p:g\"], outs = [\"i.txt\"], cmd = \"cat $(SRCS) > $@\")\n",
+             genrule(name = \"i\", srcs = [\"//p:g\"], outs = [\"i.txt\"], cmd = \"cat $(SRCS) > $@\")\n\
+             genrule(name = \"j\", srcs = select({\"//p:cs\": [\"//p:f\"], \"//conditions:default\": []}), outs = [\"j.txt\"], cmd = \"cat $(SRCS) > $@\")\n",
         ),
     ]);
     let r = ws.resolver();
     let cfg = BuildConfigurationKey::target("k8", "fastbuild");
-    for l in ["//q:h", "//q:i"] {
+    for l in ["//q:h", "//q:i", "//q:j"] {
         r.analyze(&Label::parse_canonical(l).unwrap(), &cfg)
             .unwrap();
     }
@@ -10728,6 +10730,12 @@ fn forced_package_keeps_data_only_targets_and_their_dependents() {
     assert!(dirtied.iter().any(|l| l.ends_with("//q:i")), "{dirtied:?}");
     assert!(!dirtied.iter().any(|l| l.ends_with("//p:f")), "{dirtied:?}");
     assert!(!dirtied.iter().any(|l| l.ends_with("//q:h")), "{dirtied:?}");
+    // A `config_setting` that matches on `--define` is data too, and so is what selects on it.
+    assert!(
+        !dirtied.iter().any(|l| l.ends_with("//p:cs")),
+        "{dirtied:?}"
+    );
+    assert!(!dirtied.iter().any(|l| l.ends_with("//q:j")), "{dirtied:?}");
 }
 
 #[test]
