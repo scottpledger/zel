@@ -415,6 +415,11 @@ thread_local! {
 /// 1366 MB on a 5,000-target graph).
 pub(crate) fn return_freed_memory_to_os() {
     zel_analysis::action::purge_shared_pools();
+    release_free_pages();
+}
+
+/// Hands the allocator's free pages back to the OS, without touching any shared state.
+fn release_free_pages() {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     {
         extern "C" {
@@ -433,6 +438,61 @@ pub(crate) fn return_freed_memory_to_os() {
         }
         // SAFETY: a null zone means every zone, and a goal of 0 means as much as possible.
         unsafe { malloc_zone_pressure_relief(std::ptr::null_mut(), 0) };
+    }
+}
+
+/// Returns freed pages to the OS every couple of seconds while a build runs.
+///
+/// Analysis and execution run on many threads whose freed temporaries (Starlark evaluation,
+/// package loading) stay resident until the command ends: a cold OpenROAD build peaked at 4.76 GB
+/// of RSS with 2.35 GB live. Dropping the guard stops the thread.
+struct PeriodicRelief {
+    stop: std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl PeriodicRelief {
+    const INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
+
+    fn start() -> Self {
+        let stop = std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let shared = std::sync::Arc::clone(&stop);
+        let thread = std::thread::Builder::new()
+            .name("memory-relief".into())
+            .spawn(move || {
+                let (lock, cv) = &*shared;
+                let mut stopped = lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                loop {
+                    let (guard, timeout) = cv
+                        .wait_timeout(stopped, Self::INTERVAL)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    stopped = guard;
+                    if *stopped {
+                        return;
+                    }
+                    if timeout.timed_out() {
+                        release_free_pages();
+                    }
+                }
+            })
+            .ok();
+        PeriodicRelief { stop, thread }
+    }
+}
+
+impl Drop for PeriodicRelief {
+    fn drop(&mut self) {
+        *self
+            .stop
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+        self.stop.1.notify_all();
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
     }
 }
 
@@ -2141,6 +2201,7 @@ impl ServerRuntime {
         obs: &observability::BuildObserver,
     ) -> ExitCode {
         let _cmd_start_guard = CommandStartGuard::ensure_started();
+        let _periodic_relief = PeriodicRelief::start();
         let parsed = match ParsedCommandOptions::parse_for_command(command, args) {
             Ok(p) => p,
             Err(e) => {
