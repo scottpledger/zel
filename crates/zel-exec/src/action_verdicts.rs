@@ -23,7 +23,11 @@ use zel_vfs::{FileSystem, PathFragment};
 
 /// An entry changed this recently could change again without its signature changing (coarse
 /// timestamps), so a verdict that depends on one is never used.
+#[cfg(not(test))]
 const RACY_WINDOW: Duration = Duration::from_secs(2);
+/// Short in tests, which wait it out.
+#[cfg(test)]
+pub(crate) const RACY_WINDOW: Duration = Duration::from_millis(400);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Mode {
@@ -41,9 +45,28 @@ fn mode() -> Mode {
     *MODE
 }
 
-/// Whether check mode is on (`ZEL_ACTION_SKIP_CHECK`).
+#[cfg(test)]
+thread_local! {
+    /// Overrides [`skip_enabled`] on this thread.
+    pub(crate) static TEST_SKIP: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether skipping is on (`ZEL_ACTION_SKIP=1`): an action whose recorded verdict still holds is
+/// treated as up to date without computing any digest.
+pub fn skip_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(v) = TEST_SKIP.with(std::cell::Cell::get) {
+        return v;
+    }
+    static ON: LazyLock<bool> =
+        LazyLock::new(|| std::env::var("ZEL_ACTION_SKIP").is_ok_and(|v| !v.is_empty() && v != "0"));
+    *ON
+}
+
+/// Whether verdicts are recorded and validated: check mode (`ZEL_ACTION_SKIP_CHECK`) or
+/// skipping (`ZEL_ACTION_SKIP`).
 pub fn enabled() -> bool {
-    mode() != Mode::Off
+    mode() != Mode::Off || skip_enabled()
 }
 
 /// What a file system entry looked like: `lstat` and `stat` (through links), so replacing a link
