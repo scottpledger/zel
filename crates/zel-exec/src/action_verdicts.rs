@@ -166,6 +166,8 @@ struct State {
     verdicts: Mutex<HashMap<String, Verdict>>,
     pass_build: AtomicU64,
     pass_lock: Mutex<()>,
+    /// Counts the calls of `note_written`, to tell whether an action wrote while an entry was read.
+    writes: AtomicU64,
 }
 
 static STATES: LazyLock<RwLock<HashMap<String, std::sync::Arc<State>>>> =
@@ -491,6 +493,7 @@ pub fn remember_tree_listing(
 
 /// Marks the outputs of an action that ran, and the directories above them, as changed.
 fn note_written(st: &State, outputs: &[String]) {
+    st.writes.fetch_add(1, Ordering::AcqRel);
     let mut t = st
         .table
         .write()
@@ -540,6 +543,7 @@ fn ensure_unit(
     depth: usize,
 ) -> Option<(u32, u32)> {
     let cur_build = BUILD.load(Ordering::Acquire);
+    let writes_before = st.writes.load(Ordering::Acquire);
     {
         let t = st
             .table
@@ -594,7 +598,7 @@ fn ensure_unit(
         u.changed = racy;
         u.tree_changed = tree_changed;
         u.build = cur_build;
-        u.touched = false;
+        u.touched = st.writes.load(Ordering::Acquire) != writes_before;
         Some((id, u.version))
     } else {
         let id = t.units.len() as u32;
@@ -609,7 +613,7 @@ fn ensure_unit(
             changed: racy,
             tree_changed,
             build: cur_build,
-            touched: false,
+            touched: st.writes.load(Ordering::Acquire) != writes_before,
         });
         t.ids.insert(rel.to_string(), id);
         Some((id, 0))
