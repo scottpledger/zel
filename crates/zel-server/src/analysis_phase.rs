@@ -2838,7 +2838,7 @@ pub(crate) fn platform_incompatibility(
             .or_insert_with(|| loader.load_package(pid).ok().map(Arc::new))
             .clone()
     };
-    let epoch = resolver.graph_epoch();
+    let epoch = resolver.ct_memo_epoch();
     let has_any_compat = all.iter().any(|ct| {
         if let Some(known) = resolver.ct_memo_get::<bool>("has_target_compatible_with", ct) {
             return *known;
