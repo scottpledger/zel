@@ -4155,6 +4155,44 @@ fn execute_action_inner(
     // Cache check (`ActionCacheChecker.mustExecute`): every output must exist and match the
     // recorded digest, and the action key / inputs (incl. discovered inputs) must be unchanged.
     if let Some(primary) = outputs.first() {
+        let skip_check = action_verdicts::enabled().then(|| {
+            action_verdicts::begin(
+                primary.exec_path.path_string(),
+                &action_key,
+                &env_digest,
+                &declared_inputs,
+                outputs
+                    .iter()
+                    .map(|o| o.exec_path.path_string().to_string())
+                    .collect(),
+                is_unconditional,
+            );
+            action_verdicts::would_skip(
+                primary.exec_path.path_string(),
+                &action_key,
+                &env_digest,
+                fs,
+                execroot,
+                is_unconditional,
+            )
+        });
+        // Skipping (`ZEL_ACTION_SKIP`): nothing the action depends on changed since it was last
+        // found up to date or ran, so none of the digests below need to be computed. An action
+        // with an output known only remotely goes through the full check (its lease must be
+        // looked at).
+        if action_verdicts::skip_enabled()
+            && matches!(skip_check, Some(Ok(())))
+            && action_cache.entry_matches_key(primary.exec_path.path_string(), &action_key)
+            && !remote_runner.is_some_and(|r| {
+                outputs.iter().any(|o| {
+                    r.has_remote_only_output(o.exec_path.path_string(), o.is_tree_artifact)
+                })
+            })
+        {
+            action_cache.account_hit();
+            action_verdicts::skipped();
+            return Ok(ActionExecutionOutcome::ok(true));
+        }
         // Remote-only outputs recorded by an earlier server are trusted again while their lease
         // lasts (`ActionCacheChecker` honoring the expiration time of remote metadata).
         if let (Some(r), Some(e)) = (
@@ -4190,27 +4228,6 @@ fn execute_action_inner(
             .iter()
             .map(|o| (o.exec_path.path_string().to_string(), out_digest(o)))
             .collect();
-        let skip_check = action_verdicts::enabled().then(|| {
-            action_verdicts::begin(
-                primary.exec_path.path_string(),
-                &action_key,
-                &env_digest,
-                &declared_inputs,
-                outputs
-                    .iter()
-                    .map(|o| o.exec_path.path_string().to_string())
-                    .collect(),
-                is_unconditional,
-            );
-            action_verdicts::would_skip(
-                primary.exec_path.path_string(),
-                &action_key,
-                &env_digest,
-                fs,
-                execroot,
-                is_unconditional,
-            )
-        });
         let must_exec_span = zel_util::phase_timing::span("ac.must_execute");
         let reason = action_cache.must_execute(
             primary.exec_path.path_string(),
@@ -4220,7 +4237,7 @@ fn execute_action_inner(
             &current,
         );
         drop(must_exec_span);
-        if let Some(skip) = &skip_check {
+        if let (Some(skip), false) = (&skip_check, action_verdicts::skip_enabled()) {
             let up_to_date = !is_unconditional
                 && missing_generated_inputs().is_empty()
                 && reason == MustExecuteReason::UpToDate;
@@ -8042,6 +8059,71 @@ mod tests {
         let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
         assert!(names.contains(&"META-INF/MANIFEST.MF"));
         assert!(names.contains(&"META-INF/my.kotlin_module"));
+    }
+
+    #[test]
+    fn skipping_treats_an_unchanged_action_as_up_to_date_without_the_cache_check() {
+        action_verdicts::TEST_SKIP.with(|c| c.set(Some(true)));
+        let dir = std::env::temp_dir().join(format!("zel-skip-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fs = zel_vfs::LocalFileSystem::new(zel_vfs::DigestHashFunction::Sha256);
+        let execroot = PathFragment::create(&dir.to_string_lossy());
+        let lbl = Label::parse_canonical("//pkg:writer").unwrap();
+        let out_art = Artifact::derived(
+            "k8-fastbuild",
+            PathFragment::create("pkg/skip.params"),
+            lbl.clone(),
+        );
+        let mut typed = zel_analysis::Action::new(
+            lbl,
+            "FileWrite",
+            zel_analysis::ActionKind::FileWrite {
+                content: zel_analysis::FileContent::Args {
+                    args: vec!["--header".into()],
+                    format: zel_analysis::ParamFileFormat::Shell,
+                    flag_groups: Vec::new(),
+                    deferred: None,
+                },
+                is_executable: false,
+            },
+        );
+        typed.outputs.push(out_art);
+        let lowered = typed.lower();
+        let reporter = Reporter::new();
+        let opts = ExecOptions::default();
+        let cache = CompactPersistentActionCache::new();
+        let run = |cache: &CompactPersistentActionCache| {
+            begin_computed_digest_cache_build();
+            execute_action_with(&lowered[0], &execroot, &fs, cache, &reporter, &opts).unwrap()
+        };
+        let first = run(&cache);
+        assert!(!first.cache_hit);
+        // The output is too recent to trust the first time: the action is checked in full.
+        let out = dir.join("bazel-out/k8-fastbuild/bin/pkg/skip.params");
+        assert!(out.exists(), "{}", out.display());
+        // The verdict is recorded once the action is checked and its entries are old enough to
+        // trust.
+        std::thread::sleep(action_verdicts::RACY_WINDOW * 2);
+        assert!(run(&cache).cache_hit);
+        std::thread::sleep(action_verdicts::RACY_WINDOW * 2);
+        assert!(run(&cache).cache_hit);
+        // From here the verdict holds. An entry that the full check would reject (its recorded
+        // output digests differ) is still a hit, which shows that the check was skipped.
+        let primary = "bazel-out/k8-fastbuild/bin/pkg/skip.params";
+        let mut entry = cache.get_entry(primary).unwrap();
+        entry.files.clear();
+        cache.put_entry(primary, entry);
+        assert!(run(&cache).cache_hit);
+        // A cache without the entry is checked in full, and the action runs.
+        let empty = CompactPersistentActionCache::new();
+        assert!(!run(&empty).cache_hit);
+        // Rewriting the output makes the action run.
+        std::fs::remove_file(&out).unwrap();
+        std::fs::write(&out, "tampered").unwrap();
+        assert!(!run(&cache).cache_hit);
+        action_verdicts::TEST_SKIP.with(|c| c.set(None));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

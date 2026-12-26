@@ -1101,6 +1101,23 @@ impl RemoteSpawnRunner {
         });
     }
 
+    /// Whether the output at the exec-root-relative `path` (or, for a tree artifact, a file in it)
+    /// is known only by digest.
+    pub fn has_remote_only_output(&self, path: &str, is_tree: bool) -> bool {
+        let lazy = self.lazy.read().unwrap();
+        if lazy.is_empty() {
+            return false;
+        }
+        if lazy.contains_key(path) {
+            return true;
+        }
+        if is_tree {
+            let prefix = format!("{path}/");
+            return lazy.keys().any(|k| k.starts_with(&prefix));
+        }
+        false
+    }
+
     /// Number of outputs currently known only by digest (not downloaded).
     pub fn pending_remote_outputs(&self) -> usize {
         self.lazy.read().unwrap().len()
