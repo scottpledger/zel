@@ -2838,17 +2838,22 @@ pub(crate) fn platform_incompatibility(
             .or_insert_with(|| loader.load_package(pid).ok().map(Arc::new))
             .clone()
     };
+    let epoch = resolver.graph_epoch();
     let has_any_compat = all.iter().any(|ct| {
-        load_pkg(ct.label.package_identifier())
-            .and_then(|pkg| pkg.targets.get(ct.label.name()).cloned())
-            .and_then(|t| match t {
-                PkgTarget::Rule(r) => r.attr_or_default("target_compatible_with"),
+        if let Some(known) = resolver.ct_memo_get::<bool>("has_target_compatible_with", ct) {
+            return *known;
+        }
+        let has = load_pkg(ct.label.package_identifier())
+            .and_then(|pkg| match pkg.targets.get(ct.label.name()) {
+                Some(PkgTarget::Rule(r)) => r.attr_or_default("target_compatible_with"),
                 _ => None,
             })
             .is_some_and(|v| {
                 !matches!(v, AttrValue::LabelList(ref l) if l.is_empty())
                     && !matches!(v, AttrValue::StrList(ref l) if l.is_empty())
-            })
+            });
+        resolver.ct_memo_put("has_target_compatible_with", ct, epoch, Arc::new(has));
+        has
     });
     if !has_any_compat {
         return Ok(HashMap::new());
@@ -2860,6 +2865,15 @@ pub(crate) fn platform_incompatibility(
     let mut incompat: HashMap<(String, String), IncompatInfo> = HashMap::new();
 
     for ct in all {
+        // Whether this target is incompatible depends only on it and what it depends on.
+        if let Some(known) = resolver
+            .ct_memo_get::<Option<((String, String), IncompatInfo)>>("platform_incompatibility", ct)
+        {
+            if let Some((key, info)) = known.as_ref() {
+                incompat.insert(key.clone(), info.clone());
+            }
+            continue;
+        }
         let ct_key = (ct.label.canonical_form(), ct.configuration.checksum());
         let mut direct_constraints: Vec<String> = Vec::new();
         let mut direct_config_settings: Vec<String> = Vec::new();
@@ -2967,32 +2981,37 @@ pub(crate) fn platform_incompatibility(
                     ));
                 }
             }
-            incompat.insert(
-                ct_key,
-                IncompatInfo {
-                    chain: vec![(ct.label.canonical_form(), ct.configuration.short_hash())],
-                    reason: parts.join(" and"),
-                },
+            let info = IncompatInfo {
+                chain: vec![(ct.label.canonical_form(), ct.configuration.short_hash())],
+                reason: parts.join(" and"),
+            };
+            resolver.ct_memo_put(
+                "platform_incompatibility",
+                ct,
+                epoch,
+                Arc::new(Some((ct_key.clone(), info.clone()))),
             );
+            incompat.insert(ct_key, info);
             continue;
         }
 
         // Indirect incompatibility via direct dependencies
+        let mut indirect: Option<((String, String), IncompatInfo)> = None;
         for (dep_lbl, dep_cfg) in resolver.direct_deps(&ct.label, &ct.configuration) {
             let dep_key = (dep_lbl.canonical_form(), dep_cfg.checksum());
             if let Some(dep_inc) = incompat.get(&dep_key).cloned() {
                 let mut chain = vec![(ct.label.canonical_form(), ct.configuration.short_hash())];
                 chain.extend(dep_inc.chain);
-                incompat.insert(
-                    ct_key,
-                    IncompatInfo {
-                        chain,
-                        reason: dep_inc.reason,
-                    },
-                );
+                let info = IncompatInfo {
+                    chain,
+                    reason: dep_inc.reason,
+                };
+                incompat.insert(ct_key.clone(), info.clone());
+                indirect = Some((ct_key, info));
                 break;
             }
         }
+        resolver.ct_memo_put("platform_incompatibility", ct, epoch, Arc::new(indirect));
     }
     Ok(incompat)
 }

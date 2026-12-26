@@ -621,8 +621,11 @@ pub struct TargetResolver {
     /// Bumped (after the change is visible) whenever `order`, `all_deps` or `aspects` change, so
     /// [`reachable_targets`](Self::reachable_targets) can reuse its last answer.
     reach_epoch: std::sync::atomic::AtomicU64,
-    reach_cache: Mutex<Option<ReachCache>>,
+    reach_cache: Mutex<Vec<ReachCache>>,
     graph_memo: Mutex<HashMap<&'static str, GraphMemoEntry>>,
+    /// Per configured target derived values (see [`ct_memo_get`](Self::ct_memo_get)), valid for
+    /// the graph epoch in the first field.
+    ct_memo: Mutex<CtMemo>,
     /// Memoized aspect applications (see `DepResolver::aspect_cache_get`).
     aspects: Mutex<HashMap<String, Arc<ConfiguredTarget>>>,
     exec_aspects: Mutex<(Vec<zel_starlark::Value>, BTreeMap<String, String>)>,
@@ -724,6 +727,16 @@ fn transitive_visibility_groups(ct: &ConfiguredTarget) -> Vec<String> {
     }
 }
 
+type CtMemoEntry = (Arc<ConfiguredTarget>, Arc<dyn std::any::Any + Send + Sync>);
+
+/// Values derived from one configured target, keyed by the target's address. Each entry holds
+/// the target, so the address cannot be reused while the entry exists.
+#[derive(Default)]
+struct CtMemo {
+    epoch: u64,
+    entries: HashMap<(&'static str, usize), CtMemoEntry>,
+}
+
 /// A derived value cached by [`TargetResolver::graph_memo_put`].
 struct GraphMemoEntry {
     epoch: u64,
@@ -732,7 +745,17 @@ struct GraphMemoEntry {
     value: Arc<dyn std::any::Any + Send + Sync>,
 }
 
-/// The last [`TargetResolver::reachable_targets`] answer, valid while `epoch` is current.
+/// Entries [`TargetResolver::ct_memo_put`] tolerates beyond a few per graph target (the stale
+/// copies of top-level targets a command leaves behind) before it starts over.
+const CT_MEMO_SLACK: usize = 4096;
+/// Memo names per configured target times aspect and per-command clones: a generous upper bound
+/// so that a normal fill never reaches the limit.
+const CT_MEMO_PER_TARGET: usize = 8;
+
+/// How many [`TargetResolver::reachable_targets`] answers are kept.
+const REACH_CACHE_SLOTS: usize = 16;
+
+/// A recent [`TargetResolver::reachable_targets`] answer, valid while `epoch` is current.
 struct ReachCache {
     epoch: u64,
     /// `(order, all_deps, aspects)` lengths: a cheap second guard for code that changes the graph
@@ -1152,8 +1175,9 @@ impl TargetResolver {
             defer_cycle_dedup: std::sync::atomic::AtomicBool::new(false),
             order: Mutex::new(Vec::new()),
             reach_epoch: std::sync::atomic::AtomicU64::new(0),
-            reach_cache: Mutex::new(None),
+            reach_cache: Mutex::new(Vec::new()),
             graph_memo: Mutex::new(HashMap::new()),
+            ct_memo: Mutex::new(CtMemo::default()),
             aspects: Mutex::new(HashMap::new()),
             exec_aspects: Mutex::new((Vec::new(), BTreeMap::new())),
             active_exec_aspects: PerThread::default(),
@@ -2109,7 +2133,12 @@ impl TargetResolver {
         self.edge_warnings.lock().unwrap().clear();
         self.config.clear_caches();
         self.transition_cache.clear();
-        *self.reach_cache.lock().unwrap() = None;
+        self.reach_cache.lock().unwrap().clear();
+        // The entries pin configured targets, which keep this resolver alive.
+        let mut memo = self.ct_memo.lock().unwrap();
+        memo.entries.clear();
+        self.graph_memo.lock().unwrap().clear();
+        drop(memo);
     }
 
     pub fn reachable_targets(&self, roots: &[Arc<ConfiguredTarget>]) -> Vec<Arc<ConfiguredTarget>> {
@@ -2127,10 +2156,14 @@ impl TargetResolver {
             zel_util::phase_timing::locked(&self.all_deps, "lock:all_deps").len(),
             self.aspects.lock().unwrap().len(),
         );
-        if let Some(c) = self.reach_cache.lock().unwrap().as_ref() {
-            if c.epoch == epoch && c.shape == shape && c.roots == root_keys {
-                return c.result.clone();
-            }
+        if let Some(c) = self
+            .reach_cache
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|c| c.epoch == epoch && c.shape == shape && c.roots == root_keys)
+        {
+            return c.result.clone();
         }
         let reachable = self.reachable_keys(roots);
         let mut v: Vec<Arc<ConfiguredTarget>> = self
@@ -2148,7 +2181,14 @@ impl TargetResolver {
         }
         // Only keep the answer if nothing changed while it was being computed.
         if self.reach_epoch.load(std::sync::atomic::Ordering::SeqCst) == epoch {
-            *self.reach_cache.lock().unwrap() = Some(ReachCache {
+            // Streaming analysis asks for each root's closure in turn, and again on the next
+            // command: keep the last few answers, not just one.
+            let mut cache = self.reach_cache.lock().unwrap();
+            cache.retain(|c| c.epoch == epoch && c.shape == shape);
+            if cache.len() >= REACH_CACHE_SLOTS {
+                cache.remove(0);
+            }
+            cache.push(ReachCache {
                 epoch,
                 shape,
                 roots: root_keys,
@@ -2236,6 +2276,49 @@ impl TargetResolver {
                 value,
             },
         );
+    }
+
+    /// A value derived from one configured target and what it depends on (a pure function of the
+    /// unchanged graph), cached under `name` until the graph changes. `ct` must be an instance this
+    /// resolver handed out: the key is its address.
+    pub fn ct_memo_get<T: std::any::Any + Send + Sync>(
+        &self,
+        name: &'static str,
+        ct: &Arc<ConfiguredTarget>,
+    ) -> Option<Arc<T>> {
+        let epoch = self.graph_epoch();
+        let memo = self.ct_memo.lock().unwrap();
+        if memo.epoch != epoch {
+            return None;
+        }
+        let (_, v) = memo.entries.get(&(name, Arc::as_ptr(ct) as usize))?;
+        v.clone().downcast::<T>().ok()
+    }
+
+    /// Stores `value` for [`ct_memo_get`](Self::ct_memo_get) unless the graph changed since
+    /// `epoch_at_start`.
+    pub fn ct_memo_put<T: std::any::Any + Send + Sync>(
+        &self,
+        name: &'static str,
+        ct: &Arc<ConfiguredTarget>,
+        epoch_at_start: u64,
+        value: Arc<T>,
+    ) {
+        let mut memo = self.ct_memo.lock().unwrap();
+        if self.graph_epoch() != epoch_at_start {
+            return;
+        }
+        // Top-level targets are cloned for every command, so their entries are never found again:
+        // start over once there are clearly more entries than the graph has targets.
+        let graph_len = self.order.lock().unwrap().len();
+        if memo.epoch != epoch_at_start
+            || memo.entries.len() > CT_MEMO_PER_TARGET * graph_len + CT_MEMO_SLACK
+        {
+            memo.entries.clear();
+            memo.epoch = epoch_at_start;
+        }
+        memo.entries
+            .insert((name, Arc::as_ptr(ct) as usize), (ct.clone(), value));
     }
 
     fn bump_reach_epoch(&self) {
