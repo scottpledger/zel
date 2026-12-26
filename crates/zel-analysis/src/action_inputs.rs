@@ -430,19 +430,27 @@ pub fn clear_flatten_memo() {
     let mut memo = MEMO
         .write()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    // Handles the memo itself holds per underlying set (a header list is held once per part).
-    let mut held: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
-    for key in memo.keys() {
-        *held.entry(key.0).or_insert(0) += 1;
+    // Forgetting a set can leave the sets nested in it unused (a memoized parent holds its
+    // children), so repeat until nothing more goes.
+    loop {
+        // Handles the memo itself holds per underlying set (a header list is held once per part).
+        let mut held: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+        for key in memo.keys() {
+            *held.entry(key.0).or_insert(0) += 1;
+        }
+        let before = memo.len();
+        memo.retain(|key, (segment, _)| {
+            let count = match segment {
+                Segment::Set(d) => Arc::strong_count(d),
+                Segment::Headers(hi, _) => Arc::strong_count(hi),
+                Segment::Files(_) => 0,
+            };
+            count > held.get(&key.0).copied().unwrap_or(0)
+        });
+        if memo.len() == before {
+            break;
+        }
     }
-    memo.retain(|key, (segment, _)| {
-        let count = match segment {
-            Segment::Set(d) => Arc::strong_count(d),
-            Segment::Headers(hi, _) => Arc::strong_count(hi),
-            Segment::Files(_) => 0,
-        };
-        count > held.get(&key.0).copied().unwrap_or(0)
-    });
 }
 
 fn header_values(
@@ -569,5 +577,21 @@ mod tests {
         first.visit_shared(&mut seen, |a| got.push(a));
         second.visit_shared(&mut seen, |a| got.push(a));
         assert_eq!(paths(&got), ["one.cc", "a.h", "b.h", "two.cc"]);
+    }
+
+    #[test]
+    fn clearing_the_memo_releases_sets_no_action_holds() {
+        let set = set_of(&["a.h", "b.h"]);
+        let mut inputs = ActionInputs::from(vec![art("x.cc")]);
+        inputs.extend_set(set.clone());
+        assert_eq!(paths(&inputs.to_vec()), ["x.cc", "a.h", "b.h"]);
+        // Held by the action's inputs and by the memo.
+        let weak = Arc::downgrade(&set);
+        drop(set);
+        clear_flatten_memo();
+        assert!(weak.upgrade().is_some(), "a live action keeps its set");
+        drop(inputs);
+        clear_flatten_memo();
+        assert!(weak.upgrade().is_none(), "nothing else refers to it");
     }
 }
