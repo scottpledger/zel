@@ -35,8 +35,11 @@ impl std::error::Error for LexerError {}
 
 pub struct Lexer<'a> {
     file_name: Arc<str>,
-    _src: &'a str,
-    chars: Vec<(usize, char)>, // (byte_offset, char)
+    /// The source text, read in place: a `Vec<(usize, char)>` of it cost 16 bytes per character
+    /// (57 MB for one 3.5 MB file), freed again right after, which the macOS allocator kept as
+    /// large cached blocks (51 of them, 2.4 GB resident, at the peak of an OpenROAD build).
+    src: &'a str,
+    /// Byte offset into `src`, always on a character boundary.
     pos: usize,
     line: usize,
     col: usize,
@@ -49,11 +52,9 @@ pub struct Lexer<'a> {
 
 impl<'a> Lexer<'a> {
     pub fn new(file_name: &str, src: &'a str) -> Self {
-        let chars: Vec<(usize, char)> = src.char_indices().collect();
         Self {
             file_name: Arc::from(file_name),
-            _src: src,
-            chars,
+            src,
             pos: 0,
             line: 1,
             col: 1,
@@ -70,21 +71,20 @@ impl<'a> Lexer<'a> {
     }
 
     fn peek(&self) -> Option<char> {
-        self.chars.get(self.pos).map(|&(_, c)| c)
+        self.src[self.pos..].chars().next()
     }
 
     fn peek_next(&self) -> Option<char> {
-        self.chars.get(self.pos + 1).map(|&(_, c)| c)
+        self.src[self.pos..].chars().nth(1)
     }
 
     fn peek_n(&self, n: usize) -> Option<char> {
-        self.chars.get(self.pos + n).map(|&(_, c)| c)
+        self.src[self.pos..].chars().nth(n)
     }
 
     fn advance(&mut self) -> Option<char> {
-        if self.pos < self.chars.len() {
-            let (_, c) = self.chars[self.pos];
-            self.pos += 1;
+        if let Some(c) = self.peek() {
+            self.pos += c.len_utf8();
             if c == '\n' {
                 self.line += 1;
                 self.col = 1;
@@ -100,7 +100,7 @@ impl<'a> Lexer<'a> {
     pub fn lex_all(&mut self) -> Result<Vec<Token>, LexerError> {
         let mut tokens = Vec::new();
 
-        while self.pos < self.chars.len() {
+        while self.pos < self.src.len() {
             if self.at_line_start && self.paren_depth == 0 {
                 let mut indent = 0;
                 let _start_pos = self.pos;
