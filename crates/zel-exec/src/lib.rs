@@ -1583,6 +1583,7 @@ pub fn begin_computed_digest_cache_build() {
         );
     }
     BUILD_SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    PLAIN_DIRS_EPOCH.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     COMPUTED_DIGEST_CACHE.begin_build();
 }
 
@@ -1961,11 +1962,9 @@ fn with_recorded_deps<T>(f: impl FnOnce() -> T) -> (T, Option<Vec<String>>) {
     impl Drop for Reset {
         fn drop(&mut self) {
             DIGEST_DEPS.with(|d| d.borrow_mut().take());
-            PLAIN_DIRS.with(|d| d.borrow_mut().clear());
         }
     }
     DIGEST_DEPS.with(|d| *d.borrow_mut() = Some(Vec::new()));
-    PLAIN_DIRS.with(|d| d.borrow_mut().clear());
     let reset = Reset;
     let r = f();
     let deps = DIGEST_DEPS.with(|d| d.borrow_mut().take());
@@ -1973,13 +1972,47 @@ fn with_recorded_deps<T>(f: impl FnOnce() -> T) -> (T, Option<Vec<String>>) {
     (r, deps)
 }
 
+/// Advances whenever something that could turn a plain directory into something else may have
+/// happened (an invalidation of any store, the start of a build); see [`PLAIN_DIRS`].
+pub(crate) static PLAIN_DIRS_EPOCH: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
 thread_local! {
-    /// Directories already seen to be plain (not symlinks) during the digest computation being
-    /// recorded, so resolving the thousands of entries of a tree does not stat every ancestor
-    /// again for each one. Only used while [`with_recorded_deps`] is active, i.e. for the
-    /// duration of one digest computation, which already assumes a stable filesystem.
-    static PLAIN_DIRS: std::cell::RefCell<std::collections::HashSet<String>> =
-        std::cell::RefCell::new(std::collections::HashSet::new());
+    /// Directories already seen to be plain (not symlinks) by this thread's digest computations,
+    /// so resolving the thousands of entries of a tree, or of the inputs below one directory,
+    /// does not stat every ancestor again for each one. Only used while [`with_recorded_deps`]
+    /// is active. Valid for one [`PLAIN_DIRS_EPOCH`]: anything that invalidates memoized digests
+    /// also drops it.
+    static PLAIN_DIRS: std::cell::RefCell<(u64, std::collections::HashSet<String>)> =
+        std::cell::RefCell::new((0, std::collections::HashSet::new()));
+}
+
+fn plain_dir_known(path: &str) -> bool {
+    PLAIN_DIRS.with(|d| {
+        let mut d = d.borrow_mut();
+        let epoch = PLAIN_DIRS_EPOCH.load(std::sync::atomic::Ordering::Acquire);
+        if d.0 != epoch {
+            d.0 = epoch;
+            d.1.clear();
+        }
+        d.1.contains(path)
+    })
+}
+
+fn note_plain_dir(path: &str, epoch_at_check: u64) {
+    PLAIN_DIRS.with(|d| {
+        let mut d = d.borrow_mut();
+        let epoch = PLAIN_DIRS_EPOCH.load(std::sync::atomic::Ordering::Acquire);
+        // An invalidation since the directory was looked at: do not remember it.
+        if epoch != epoch_at_check {
+            return;
+        }
+        if d.0 != epoch {
+            d.0 = epoch;
+            d.1.clear();
+        }
+        d.1.insert(path.to_string());
+    });
 }
 
 /// Resolves all symbolic links along `path`, returning `io::ErrorKind::InvalidData` (`ELOOP`) if
@@ -2004,13 +2037,14 @@ fn resolve_symlink_path(fs: &dyn FileSystem, path: &PathFragment) -> io::Result<
         for seg in &segs {
             acc = acc.get_relative_str(seg);
             let recording = DIGEST_DEPS.with(|d| d.borrow().is_some());
-            if recording && PLAIN_DIRS.with(|d| d.borrow().contains(acc.path_string())) {
+            if recording && plain_dir_known(acc.path_string()) {
                 continue;
             }
+            let epoch = PLAIN_DIRS_EPOCH.load(std::sync::atomic::Ordering::Acquire);
             while let Some(st) = fs.stat_if_found(&acc, false)? {
                 if !st.is_symlink {
                     if recording && st.is_directory {
-                        PLAIN_DIRS.with(|d| d.borrow_mut().insert(acc.path_string().to_string()));
+                        note_plain_dir(acc.path_string(), epoch);
                     }
                     break;
                 }
@@ -2763,8 +2797,8 @@ fn hybrid_path_digest(
 ) -> Option<String> {
     let abs_path = execroot.get_relative_str(rel);
     // The digest of what is on disk at `path`, memoized per build when a store is given.
-    let local_digest = |path: &PathFragment| match store {
-        Some(st) => st.get_or_compute_with_deps(rel, || {
+    let local_digest_at = |key: &str, path: &PathFragment| match store {
+        Some(st) => st.get_or_compute_with_deps(key, || {
             let (d, deps) = with_recorded_deps(|| {
                 // The entry is keyed by `rel` but may be computed from the canonical path, so
                 // it also depends on `rel` itself and on every symlink resolved to get there.
@@ -2776,6 +2810,7 @@ fn hybrid_path_digest(
         }),
         None => path_digest(digest, fs, path),
     };
+    let local_digest = |path: &PathFragment| local_digest_at(rel, path);
     let Some(r) = remote else {
         return local_digest(&abs_path);
     };
@@ -2806,6 +2841,23 @@ fn hybrid_path_digest(
         }
     }
 
+    // An input an earlier action of this build already digested (from local files only, so no
+    // remote metadata is involved) is answered from the store before any path is resolved or
+    // looked at again. Entries are dropped by the same invalidations that protect every other
+    // memoized digest, so this returns what the full path below would.
+    if let Some(st) = store {
+        if let Some(d) = st.recorded(&format!("\0slow-file\0{rel}")).or_else(|| {
+            // A tree digest that involved no remote metadata. It stands only while remote
+            // outputs are pending: without any, the local path decides (and rejects some
+            // trees the hybrid walk accepts).
+            (r.pending_remote_outputs() > 0)
+                .then(|| st.recorded(&format!("\0hybrid-tree\0{rel}")))
+                .flatten()
+        }) {
+            return Some(d);
+        }
+    }
+
     // `ZEL_ANALYSIS_TIMING`: how often an input takes the full path (remote outputs pending).
     let _slow_span = zel_util::phase_timing::span("ac.hybrid_slow_path");
     let (canon_rel, canon_abs) = match canonicalize_in_execroot_with(fs, execroot, &abs_path, store)
@@ -2832,7 +2884,10 @@ fn hybrid_path_digest(
                 digest, fs, execroot, rel, &canon_rel, &canon_abs, r, check_ttl, store,
             )
         }
-        Ok(_) => local_digest(&canon_abs),
+        // A file: kept under its own key, which later lookups of this input in a build with
+        // pending remote outputs answer first (a directory recorded under `rel` while nothing
+        // was pending is not reused there).
+        Ok(_) => local_digest_at(&format!("\0slow-file\0{rel}"), &canon_abs),
         Err(_) => {
             if !remote_children.is_empty() {
                 return hybrid_tree_digest(
@@ -6896,6 +6951,171 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn remembered_plain_directories_are_forgotten_after_an_invalidation() {
+        let root = std::fs::canonicalize(std::env::temp_dir())
+            .unwrap()
+            .join(format!("zel-plain-epoch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("d")).unwrap();
+        std::fs::create_dir_all(root.join("elsewhere")).unwrap();
+        std::fs::write(root.join("d/f"), "x").unwrap();
+        std::fs::write(root.join("elsewhere/f"), "y").unwrap();
+        let fs = zel_vfs::LocalFileSystem::default();
+        let path = PathFragment::create(root.join("d/f").to_str().unwrap());
+        let resolve = || {
+            with_recorded_deps(|| resolve_symlink_path(&fs, &path).unwrap())
+                .0
+                .path_string()
+                .to_string()
+        };
+        let before = resolve();
+        assert!(before.ends_with("/d/f"));
+        // The directory becomes a link; until something is invalidated the old answer may stand,
+        // after an invalidation it must not.
+        std::fs::remove_dir_all(root.join("d")).unwrap();
+        std::os::unix::fs::symlink(root.join("elsewhere"), root.join("d")).unwrap();
+        let store = artifact_metadata::ArtifactMetadataStore::new();
+        store.invalidate_outputs(&[root.join("d").to_str().unwrap().to_string()]);
+        assert!(resolve().ends_with("/elsewhere/f"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_directory_digested_while_nothing_was_pending_sees_remote_children_later() {
+        use zel_remote::options::{options_from_args, RemoteOptions};
+        use zel_remote::spawn_runner::{
+            LocalSpawnRunner, PersistedRemoteOutput, RemoteSpawnRunner,
+        };
+        let root = std::env::temp_dir().join(format!("zel-slow-dir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("dir")).unwrap();
+        std::fs::write(root.join("dir/a.h"), "a").unwrap();
+        let root = std::fs::canonicalize(&root).unwrap();
+        let execroot = PathFragment::create(root.to_str().unwrap());
+        let remote = RemoteSpawnRunner::new(
+            RemoteOptions::from_source(&options_from_args(&[])).unwrap(),
+            None,
+            std::sync::Arc::new(LocalSpawnRunner),
+        )
+        .unwrap();
+        let fs = zel_vfs::LocalFileSystem::default();
+        let store = artifact_metadata::ArtifactMetadataStore::new();
+        let digest = || {
+            super::hybrid_path_digest(
+                DigestFunction::Sha256,
+                &fs,
+                &execroot,
+                "dir",
+                Some(&remote),
+                true,
+                Some(&store),
+            )
+        };
+        let local_only = digest();
+        // Remote metadata for a child of the directory arrives (before the store hears of it):
+        // the next digest must include it, not the one recorded for local files only.
+        remote.restore_remote_outputs(&std::collections::BTreeMap::from([(
+            "dir/remote.o".to_string(),
+            PersistedRemoteOutput {
+                hash: "b".repeat(64),
+                size_bytes: 1,
+                executable: false,
+                expires_at_ms: std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_millis() as u64
+                    + 3_600_000,
+            },
+        )]));
+        store.invalidate_outputs(&[execroot
+            .get_relative_str("dir/remote.o")
+            .path_string()
+            .to_string()]);
+        assert_ne!(digest(), local_only);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn inputs_digested_again_in_a_build_with_pending_remote_outputs_touch_no_files() {
+        use crate::file_cache::tests::CountingFs;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use zel_remote::options::{options_from_args, RemoteOptions};
+        use zel_remote::spawn_runner::{LocalSpawnRunner, RemoteSpawnRunner};
+        let root = std::env::temp_dir().join(format!("zel-slow-memo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("dir/sub")).unwrap();
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        for f in ["dir/sub/a.h", "dir/b.h"] {
+            std::fs::write(root.join(f), f).unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(root.join(f))
+                .unwrap()
+                .set_modified(old)
+                .unwrap();
+        }
+        let root = std::fs::canonicalize(&root).unwrap();
+        let execroot = PathFragment::create(root.to_str().unwrap());
+        let remote = RemoteSpawnRunner::new(
+            RemoteOptions::from_source(&options_from_args(&[])).unwrap(),
+            None,
+            std::sync::Arc::new(LocalSpawnRunner),
+        )
+        .unwrap();
+        remote.restore_remote_outputs(&std::collections::BTreeMap::from([(
+            "out/remote.bin".to_string(),
+            zel_remote::spawn_runner::PersistedRemoteOutput {
+                hash: "0".repeat(64),
+                size_bytes: 1,
+                executable: false,
+                expires_at_ms: std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_millis() as u64
+                    + 3_600_000,
+            },
+        )]));
+        let fs = CountingFs {
+            inner: zel_vfs::LocalFileSystem::default(),
+            reads: std::sync::Arc::new(AtomicUsize::new(0)),
+            stats: AtomicUsize::new(0),
+        };
+        let store = artifact_metadata::ArtifactMetadataStore::new();
+        let digest = |rel: &str| {
+            super::hybrid_path_digest(
+                DigestFunction::Sha256,
+                &fs,
+                &execroot,
+                rel,
+                Some(&remote),
+                true,
+                Some(&store),
+            )
+        };
+        let (file, tree) = (digest("dir/b.h"), digest("dir"));
+        assert!(file.is_some() && tree.is_some());
+        let stats = fs.stats.load(Ordering::SeqCst);
+        // Every further action using these inputs is answered without touching the disk.
+        for _ in 0..3 {
+            assert_eq!(
+                (digest("dir/b.h"), digest("dir")),
+                (file.clone(), tree.clone())
+            );
+        }
+        assert_eq!(fs.stats.load(Ordering::SeqCst), stats);
+        // A write to the file drops its entry, and the new content is seen.
+        std::fs::write(root.join("dir/b.h"), "changed!").unwrap();
+        store.invalidate_outputs(&[execroot
+            .get_relative_str("dir/b.h")
+            .path_string()
+            .to_string()]);
+        assert_ne!(digest("dir/b.h"), file);
+        assert_ne!(digest("dir"), tree);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn hybrid_directory_walk_reuses_cached_file_digests() {
         use crate::file_cache::tests::CountingFs;
@@ -7132,6 +7352,98 @@ mod tests {
             recorded < plain / 2,
             "{recorded} stats with the cache, {plain} without"
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Not a test: `cargo test -p zel-exec --lib bench_no_change_inputs -- --ignored --nocapture`
+    /// times what a build with nothing changed spends digesting the inputs of its actions.
+    #[test]
+    #[ignore]
+    fn bench_no_change_inputs() {
+        use zel_remote::options::{options_from_args, RemoteOptions};
+        use zel_remote::spawn_runner::{
+            LocalSpawnRunner, PersistedRemoteOutput, RemoteSpawnRunner,
+        };
+        let root = std::env::temp_dir().join(format!("zel-bench-inputs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (dirs, per_dir) = (
+            std::env::var("BENCH_DIRS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(2000),
+            18,
+        );
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        let mut rels = Vec::new();
+        for d in 0..dirs {
+            let dir = root.join(format!("pkg{}/sub{}/inc", d % 50, d));
+            std::fs::create_dir_all(&dir).unwrap();
+            for f in 0..per_dir {
+                let path = dir.join(format!("f{f}.h"));
+                std::fs::write(&path, format!("{d} {f}")).unwrap();
+                std::fs::File::options()
+                    .write(true)
+                    .open(&path)
+                    .unwrap()
+                    .set_modified(old)
+                    .unwrap();
+                rels.push(format!("pkg{}/sub{}/inc/f{f}.h", d % 50, d));
+            }
+        }
+        let root = std::fs::canonicalize(&root).unwrap();
+        let execroot = PathFragment::create(root.to_str().unwrap());
+        let remote = RemoteSpawnRunner::new(
+            RemoteOptions::from_source(&options_from_args(&[])).unwrap(),
+            None,
+            std::sync::Arc::new(LocalSpawnRunner),
+        )
+        .unwrap();
+        let pending = std::env::var("BENCH_PENDING").is_ok();
+        if pending {
+            let far = u64::MAX / 4;
+            remote.restore_remote_outputs(&std::collections::BTreeMap::from([(
+                "bazel-out/x/out.o".to_string(),
+                PersistedRemoteOutput {
+                    hash: "a".repeat(64),
+                    size_bytes: 3,
+                    executable: false,
+                    expires_at_ms: far,
+                },
+            )]));
+        }
+        let fs = zel_vfs::LocalFileSystem::default();
+        for pass in 0..4 {
+            begin_computed_digest_cache_build();
+            let store = artifact_metadata::ArtifactMetadataStore::new();
+            let t = std::time::Instant::now();
+            std::thread::scope(|sc| {
+                for chunk in rels.chunks(rels.len() / 8 + 1) {
+                    let (fs, execroot, remote, store) = (&fs, &execroot, &remote, &store);
+                    sc.spawn(move || {
+                        // Every input is asked for by four actions.
+                        for _ in 0..4 {
+                            for rel in chunk {
+                                hybrid_path_digest(
+                                    DigestFunction::Sha256,
+                                    fs,
+                                    execroot,
+                                    rel,
+                                    Some(remote),
+                                    true,
+                                    Some(store),
+                                );
+                            }
+                        }
+                    });
+                }
+            });
+            eprintln!(
+                "pass {pass}: {:?} for {} inputs x4 (pending={pending}, computes {})",
+                t.elapsed(),
+                rels.len(),
+                store.computes()
+            );
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 

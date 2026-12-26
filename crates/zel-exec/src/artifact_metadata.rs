@@ -129,7 +129,7 @@ pub enum DigestOutcome {
 }
 
 /// Memoized digests of generated artifacts keyed by exec-root-relative path.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct ArtifactMetadataStore {
     /// `(generation, digests)`; the generation advances on every `invalidate_all`.
     digests: Mutex<StoreState>,
@@ -143,6 +143,22 @@ pub struct ArtifactMetadataStore {
     log: Mutex<InvalidationLog>,
     hits: AtomicU64,
     computes: AtomicU64,
+}
+
+impl Default for ArtifactMetadataStore {
+    /// A new store starts a new view of the file system: plain directories that threads
+    /// remembered for an earlier store are forgotten.
+    fn default() -> Self {
+        crate::PLAIN_DIRS_EPOCH.fetch_add(1, Ordering::AcqRel);
+        Self {
+            digests: Mutex::default(),
+            flights: Mutex::default(),
+            plain_dirs: std::sync::RwLock::default(),
+            log: Mutex::default(),
+            hits: AtomicU64::new(0),
+            computes: AtomicU64::new(0),
+        }
+    }
 }
 
 impl ArtifactMetadataStore {
@@ -173,6 +189,15 @@ impl ArtifactMetadataStore {
 
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// The digest recorded for `rel` in this build, if any (counted as a hit). Never waits for a
+    /// computation in progress and never computes.
+    pub fn recorded(&self, rel: &str) -> Option<String> {
+        let m = self.digests.lock().ok()?;
+        let d = m.1.get(rel)?.value.clone();
+        self.hits.fetch_add(1, Ordering::Relaxed);
+        Some(d)
     }
 
     /// Whether a value computed from `deps` since generation `started` is still good in the
@@ -395,6 +420,7 @@ impl ArtifactMetadataStore {
                 );
             }
             m.0 += 1;
+            crate::PLAIN_DIRS_EPOCH.fetch_add(1, Ordering::AcqRel);
             if let Ok(mut log) = self.log.lock() {
                 log.floor = m.0;
                 log.entries.clear();
@@ -415,6 +441,7 @@ impl ArtifactMetadataStore {
     pub fn invalidate_outputs(&self, outputs: &[String]) {
         if let Ok(mut m) = self.digests.lock() {
             m.0 += 1;
+            crate::PLAIN_DIRS_EPOCH.fetch_add(1, Ordering::AcqRel);
             if let Ok(mut log) = self.log.lock() {
                 log.entries.push_back((m.0, outputs.to_vec()));
                 if log.entries.len() > INVALIDATION_LOG_CAP {
