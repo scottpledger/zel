@@ -3517,13 +3517,27 @@ fn list_tree_dir(
 ) -> Result<Vec<String>, String> {
     match (opts.output_metadata.as_deref(), remote) {
         // Every consumer of a tree artifact expands it; list it once per build.
-        (Some(store), None) => store
-            .get_or_compute_listing_with_deps(dir, || {
+        (Some(store), None) => {
+            // With skipping on, a listing is kept from build to build while nothing under the
+            // directory changed (`action_verdicts`).
+            let token = if action_verdicts::skip_enabled() {
+                match action_verdicts::tree_listing(fs, execroot, dir) {
+                    Ok(listing) => return Ok(listing.as_ref().clone()),
+                    Err(token) => token,
+                }
+            } else {
+                None
+            };
+            let listing = store.get_or_compute_listing_with_deps(dir, || {
                 let (r, deps) =
                     with_recorded_deps(|| expand_tree_dir_via_fs(fs, execroot, dir, None));
                 r.map(|l| (l, deps))
-            })
-            .map(|l| l.as_ref().clone()),
+            });
+            if let (Some(token), Ok(l)) = (token, &listing) {
+                action_verdicts::remember_tree_listing(execroot, dir, token, Arc::clone(l));
+            }
+            listing.map(|l| l.as_ref().clone())
+        }
         _ => expand_tree_dir_via_fs(fs, execroot, dir, remote),
     }
 }
@@ -3596,6 +3610,13 @@ pub fn execute_action_with(
     )
 }
 
+thread_local! {
+    /// Where the outputs of the action about to run resolve (see `store_invalidation_paths`),
+    /// recorded by `execute_action_inner` just before the action runs.
+    static PRE_RUN_RESOLVED: std::cell::RefCell<Option<Vec<String>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 /// Runs `execute_action_inner`, then drops every memoized artifact digest if the action ran or
 /// failed (it may have rewritten outputs, including ones reachable through symlinks or nested
 /// inside tree artifacts). Up-to-date actions touch nothing, so a warm build keeps its store.
@@ -3610,11 +3631,15 @@ pub(crate) fn execute_action_with_rewind(
     force_rewind: bool,
     implicit_generated_input: Option<&PathFragment>,
 ) -> io::Result<ActionExecutionOutcome> {
-    let resolved_before = if opts.output_metadata.is_some() {
-        store_invalidation_paths(action, execroot, fs, opts)
-    } else {
-        Vec::new()
-    };
+    // Where the outputs resolved before the action ran is only needed if it runs: the inner
+    // function records it just before that point (`PRE_RUN_RESOLVED`). An action found up to date
+    // (or skipped) does not pay for resolving its outputs.
+    let saved_pre_run = PRE_RUN_RESOLVED.with(|c| c.borrow_mut().take());
+    // An action without declared outputs has no cache check to record it in.
+    if opts.output_metadata.is_some() && action.outputs().is_empty() {
+        let resolved = store_invalidation_paths(action, execroot, fs, opts);
+        PRE_RUN_RESOLVED.with(|c| *c.borrow_mut() = Some(resolved));
+    }
     let verdict_mark = action_verdicts::mark();
     let result = execute_action_inner(
         action,
@@ -3647,6 +3672,10 @@ pub(crate) fn execute_action_with_rewind(
                 .collect::<Vec<_>>(),
         );
     }
+    let resolved_before = PRE_RUN_RESOLVED
+        .with(|c| c.borrow_mut().take())
+        .unwrap_or_default();
+    PRE_RUN_RESOLVED.with(|c| *c.borrow_mut() = saved_pre_run);
     let _store_span = zel_util::phase_timing::span("exec.invalidate_store");
     if let Some(store) = opts.output_metadata.as_deref() {
         if !matches!(&result, Ok(o) if o.cache_hit) {
@@ -4286,6 +4315,10 @@ fn execute_action_inner(
                 }
             }
             return Ok(ActionExecutionOutcome::ok(true));
+        }
+        if opts.output_metadata.is_some() {
+            let resolved = store_invalidation_paths(action, execroot, fs, opts);
+            PRE_RUN_RESOLVED.with(|c| *c.borrow_mut() = Some(resolved));
         }
         // The action is going to run (`--check_up_to_date` never runs it): remote metadata of its
         // outputs (restored from the persisted entry, or carried over from an earlier build) is
