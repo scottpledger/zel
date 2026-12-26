@@ -2781,17 +2781,28 @@ impl TargetResolver {
         label: &Label,
         cfg: &BuildConfigurationKey,
     ) -> Vec<(Label, BuildConfigurationKey)> {
-        self.edges
-            .lock()
-            .unwrap()
-            .get(&key(label, cfg))
-            .map(|e| {
-                e.items
-                    .iter()
-                    .map(|(l, c)| (l.clone(), (**c).clone()))
-                    .collect()
-            })
-            .unwrap_or_default()
+        self.direct_deps_known(label, cfg).unwrap_or_default()
+    }
+
+    /// Whether any edges are recorded for `label` under `cfg`.
+    pub fn has_recorded_edges(&self, label: &Label, cfg: &BuildConfigurationKey) -> bool {
+        self.edges.lock().unwrap().contains_key(&key(label, cfg))
+    }
+
+    /// Like [`direct_deps`](Self::direct_deps), but `None` while no edges are recorded under this
+    /// configuration. A target whose incoming transition changed its configuration has its edges
+    /// recorded under the lookup key until the changed configuration is analyzed itself.
+    pub fn direct_deps_known(
+        &self,
+        label: &Label,
+        cfg: &BuildConfigurationKey,
+    ) -> Option<Vec<(Label, BuildConfigurationKey)>> {
+        self.edges.lock().unwrap().get(&key(label, cfg)).map(|e| {
+            e.items
+                .iter()
+                .map(|(l, c)| (l.clone(), (**c).clone()))
+                .collect()
+        })
     }
 
     /// Aspects applied to `label` recorded in the aspect cache.
