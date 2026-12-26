@@ -1655,7 +1655,7 @@ pub(crate) fn genrule(n: &Nctx) -> Result<ConfiguredTarget, String> {
             }));
         }
     }
-    action.inputs = dedup(inputs);
+    action.inputs = dedup(inputs).into();
     action.tools = dedup(tool_inputs);
     action.outputs = outs.clone();
     action.owner_kind = "genrule".to_string();

@@ -11,6 +11,14 @@ fn cc_artifacts(v: Option<&Value>) -> Vec<Artifact> {
     v.map(|v| items(v).iter().filter_map(artifact_of).collect()).unwrap_or_default()
 }
 
+/// Adds the files of `v` to `inputs`, keeping a depset as the shared set it is.
+fn cc_extend(inputs: &mut crate::action_inputs::ActionInputs, v: Option<&Value>) {
+    match v {
+        Some(Value::Depset(d)) => inputs.extend_set(d.clone()),
+        other => inputs.extend(cc_artifacts(other)),
+    }
+}
+
 fn host_exec_os() -> &'static str {
     if cfg!(target_os = "macos") {
         "DARWIN"
@@ -601,7 +609,10 @@ fn cc_build_compile_env(
     Ok(env)
 }
 
-fn cc_collect_compilation_context_inputs(ctxv: Option<&Value>, inputs: &mut Vec<Artifact>) {
+fn cc_collect_compilation_context_inputs(
+    ctxv: Option<&Value>,
+    inputs: &mut crate::action_inputs::ActionInputs,
+) {
     let Some(ctxv) = ctxv else {
         return;
     };
@@ -612,22 +623,13 @@ fn cc_collect_compilation_context_inputs(ctxv: Option<&Value>, inputs: &mut Vec<
         "direct_textual_headers",
         "_exporting_module_map_files",
     ] {
-        inputs.extend(cc_artifacts(field(ctxv, f).as_ref()));
+        cc_extend(inputs, field(ctxv, f).as_ref());
     }
     if let Some(hi) = field(ctxv, "_header_info")
         .as_ref()
         .and_then(zel_builtins::cc_internal::get_header_info)
     {
-        for h in &hi.transitive_headers {
-            if let Some(a) = artifact_of(h) {
-                inputs.push(a);
-            }
-        }
-        for h in &hi.textual_headers {
-            if let Some(a) = artifact_of(h) {
-                inputs.push(a);
-            }
-        }
+        inputs.extend_headers(hi);
     }
     if let Some(a) = field(ctxv, "_module_map")
         .as_ref()
@@ -637,7 +639,7 @@ fn cc_collect_compilation_context_inputs(ctxv: Option<&Value>, inputs: &mut Vec<
     {
         inputs.push(a);
     }
-    inputs.extend(cc_artifacts(field(ctxv, "_direct_module_maps").as_ref()));
+    cc_extend(inputs, field(ctxv, "_direct_module_maps").as_ref());
 }
 
 /// With include scanning on, expose the toolchain's `grep-includes` helper (if it provides one)
@@ -744,12 +746,12 @@ fn cc_create_compile_action(st: &Arc<CtxState>, pos: &[Value], kw: &BTreeMap<Str
     };
 
     // Inputs: source, additional inputs, headers of the compilation context, toolchain files.
-    let mut inputs: Vec<Artifact> = vec![source.clone()];
-    inputs.extend(cc_artifacts(cc_kw(pos, kw, 100, "additional_compilation_inputs")));
-    inputs.extend(cc_artifacts(cc_kw(pos, kw, 100, "additional_compilation_inputs_set")));
-    inputs.extend(cc_artifacts(cc_kw(pos, kw, 100, "additional_prunable_headers")));
-    inputs.extend(cc_artifacts(cc_kw(pos, kw, 100, "build_info_header_files")));
-    inputs.extend(cc_artifacts(cc_kw(pos, kw, 100, "module_files")));
+    let mut inputs: crate::action_inputs::ActionInputs = vec![source.clone()].into();
+    cc_extend(&mut inputs, cc_kw(pos, kw, 100, "additional_compilation_inputs"));
+    cc_extend(&mut inputs, cc_kw(pos, kw, 100, "additional_compilation_inputs_set"));
+    cc_extend(&mut inputs, cc_kw(pos, kw, 100, "additional_prunable_headers"));
+    cc_extend(&mut inputs, cc_kw(pos, kw, 100, "build_info_header_files"));
+    cc_extend(&mut inputs, cc_kw(pos, kw, 100, "module_files"));
     cc_collect_compilation_context_inputs(cc_kw(pos, kw, 1, "cc_compilation_context"), &mut inputs);
     for k in ["cpp_module_map", "separate_cpp_module_map"] {
         if let Some(a) = cc_kw(pos, kw, 100, k).and_then(|m| field(m, "file")).as_ref().and_then(artifact_of) {
@@ -864,9 +866,9 @@ fn cc_create_compile_action_template(st: &Arc<CtxState>, pos: &[Value], kw: &BTr
     {
         outputs.push(lto_tree);
     }
-    let mut inputs = vec![source.clone()];
-    inputs.extend(cc_artifacts(cc_kw(pos, kw, 100, "additional_compilation_inputs")));
-    inputs.extend(cc_artifacts(cc_kw(pos, kw, 100, "additional_compilation_inputs_set")));
+    let mut inputs: crate::action_inputs::ActionInputs = vec![source.clone()].into();
+    cc_extend(&mut inputs, cc_kw(pos, kw, 100, "additional_compilation_inputs"));
+    cc_extend(&mut inputs, cc_kw(pos, kw, 100, "additional_compilation_inputs_set"));
     cc_collect_compilation_context_inputs(cc_kw(pos, kw, 1, "cc_compilation_context"), &mut inputs);
     let mut tools = Vec::new();
     if let Some(tc) = cc_kw(pos, kw, 2, "cc_toolchain") {
@@ -1001,7 +1003,7 @@ fn cc_create_lto_backend_action(st: &Arc<CtxState>, pos: &[Value], kw: &BTreeMap
     a.env = env.into();
     a.execution_requirements = exec_reqs.into();
     inputs.extend(tools.iter().cloned());
-    a.inputs = dedup(inputs);
+    a.inputs = dedup(inputs).into();
     a.tools = dedup(tools);
     a.outputs = outputs;
     a.use_default_shell_env = false;
@@ -1081,7 +1083,7 @@ fn cc_create_lto_backend_action_template(st: &Arc<CtxState>, pos: &[Value], kw: 
     a.env = env.into();
     a.execution_requirements = exec_reqs.into();
     inputs.extend(tools.iter().cloned());
-    a.inputs = dedup(inputs);
+    a.inputs = dedup(inputs).into();
     a.tools = dedup(tools);
     a.outputs = outputs;
     a.use_default_shell_env = false;

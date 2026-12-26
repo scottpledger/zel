@@ -1064,7 +1064,7 @@ fn provider_of<'a>(ct: &'a ConfiguredTarget, pk: &str) -> Option<&'a Value> {
 fn action_attr(act: &Arc<Action>, attr: &str) -> HostResult {
     match attr {
         "mnemonic" => Ok(Value::String(act.mnemonic.clone())),
-        "inputs" => Ok(files_depset(&act.inputs)),
+        "inputs" => Ok(files_depset(&act.inputs.to_vec())),
         "outputs" => Ok(files_depset(&act.outputs)),
         "env" => {
             let env_map = match &act.action_env {

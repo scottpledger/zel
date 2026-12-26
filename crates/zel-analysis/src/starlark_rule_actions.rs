@@ -1103,13 +1103,27 @@ fn spill_command_script(st: &CtxState, shell: &str, command: &str) -> Result<Art
 
 /// Expands `%{label}` (display form, with ` [for tool]` in tool configurations), `%{input}` and
 /// `%{output}` like `StarlarkActionFactory`'s progress-message expansion.
-fn substitute_progress(st: &CtxState, label: &Label, inputs: &[Artifact], outputs: &[Artifact], msg: &str) -> String {
+fn substitute_progress(
+    st: &CtxState,
+    label: &Label,
+    inputs: &crate::action_inputs::ActionInputs,
+    outputs: &[Artifact],
+    msg: &str,
+) -> String {
     let mut label_str = display_label(st, label);
     if st.cfg.is_exec {
         label_str.push_str(" [for tool]");
     }
     msg.replace("%{label}", &label_str)
-        .replace("%{input}", inputs.first().map(|a| a.root_relative_path.path_string()).unwrap_or(""))
+        .replace(
+            "%{input}",
+            if msg.contains("%{input}") {
+                inputs.first().map(|a| a.root_relative_path.path_string().to_string()).unwrap_or_default()
+            } else {
+                String::new()
+            }
+            .as_str(),
+        )
         .replace("%{output}", outputs.first().map(|a| a.root_relative_path.path_string()).unwrap_or(""))
 }
 
@@ -1203,7 +1217,7 @@ fn actions_method(
                 ActionKind::Spawn { executable: String::new(), arguments: Vec::new(), shell_command: None },
             );
             a.is_pseudo = true;
-            a.inputs = inputs;
+            a.inputs = inputs.into();
             st.register(a)?;
             Ok(Value::None)
         }
@@ -1544,9 +1558,9 @@ fn run_action(
     }
 
     // inputs
-    let mut inputs: Vec<Artifact> = match get("inputs") {
-        Some(v) => files_in(v, "inputs")?,
-        None => Vec::new(),
+    let mut inputs: crate::action_inputs::ActionInputs = match get("inputs") {
+        Some(v) => files_in_set(v, "inputs")?,
+        None => Default::default(),
     };
     let mut unused_inputs_list: Option<Artifact> = None;
     if !shell {
@@ -1562,7 +1576,7 @@ fn run_action(
                 type_name(sa)
             ))
         })?;
-        inputs.extend(act.inputs.iter().cloned());
+        inputs.extend(act.inputs.iter());
         let env_map = match &act.action_env {
             Some(ae) => ae.fixed_env(),
             None => &act.env,
@@ -1846,7 +1860,7 @@ fn run_action(
                 }
                 ctx.call_value(
                     f.clone(),
-                    vec![Value::String(os.to_string()), Value::Int(BigInt::from_i64(inputs.len() as i64))],
+                    vec![Value::String(os.to_string()), Value::Int(BigInt::from_i64(inputs.raw_len() as i64))],
                     BTreeMap::new(),
                 )?
             }
@@ -3318,7 +3332,7 @@ fn map_directory_action(
     );
     a.env = env.into();
     a.execution_requirements = exec_req.into();
-    a.inputs = all_inputs;
+    a.inputs = all_inputs.into();
     a.tools = dedup(tool_files);
     a.outputs = outputs_vec;
     a.resource_set = resource_set;

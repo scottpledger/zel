@@ -1962,7 +1962,7 @@ fn finish_target(
         manifest_inputs.extend(default_runfiles.root_symlinks.values().cloned());
         manifest_inputs.push(rm_artifact.clone());
         manifest_inputs.retain(|inp| inp.exec_path != manifest.exec_path);
-        a.inputs = dedup(manifest_inputs);
+        a.inputs = dedup(manifest_inputs).into();
         a.outputs.push(manifest.clone());
         st.register(a).map_err(|e| e.0)?;
         runfiles_support = Some(crate::RunfilesSupport {

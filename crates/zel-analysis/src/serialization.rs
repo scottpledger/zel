@@ -404,7 +404,7 @@ impl Encode for ActionAnalysisMetadata {
                 env.encode(w)?;
                 inherited_env.encode(w)?;
                 unset_env.encode(w)?;
-                inputs.encode(w)?;
+                inputs.to_vec().encode(w)?;
                 outputs.encode(w)?;
                 execution_info.encode(w)?;
                 tools.encode(w)?;
@@ -505,7 +505,7 @@ impl Decode for ActionAnalysisMetadata {
                 env: Decode::decode(r)?,
                 inherited_env: Decode::decode(r)?,
                 unset_env: Decode::decode(r)?,
-                inputs: Decode::decode(r)?,
+                inputs: Vec::<Artifact>::decode(r)?.into(),
                 outputs: Decode::decode(r)?,
                 execution_info: Decode::decode(r)?,
                 tools: Decode::decode(r)?,
@@ -877,7 +877,7 @@ mod tests {
                 shell_command: None,
             },
         );
-        action.inputs = vec![src.clone()];
+        action.inputs = vec![src.clone()].into();
         action.env.insert("K".into(), "V".into());
         ct.typed_actions = vec![
             action,

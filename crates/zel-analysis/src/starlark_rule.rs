@@ -417,6 +417,21 @@ fn files_in(v: &Value, what: &str) -> Result<Vec<Artifact>, StarlarkError> {
         .collect()
 }
 
+/// Like [`files_in`], keeping a depset as the shared set it is instead of flattening it into every
+/// action that uses it.
+fn files_in_set(
+    v: &Value,
+    what: &str,
+) -> Result<crate::action_inputs::ActionInputs, StarlarkError> {
+    let flat = files_in(v, what)?;
+    let mut out = crate::action_inputs::ActionInputs::new();
+    match v {
+        Value::Depset(d) => out.extend_set(d.clone()),
+        _ => out.extend(flat),
+    }
+    Ok(out)
+}
+
 /// The node graph of a depset of files, as Bazel's `NestedSet` exposes it: direct files (singleton
 /// children are hoisted into them) and the other non-empty children, each identified by the
 /// depset's id. `None` if some member is not a file.
@@ -746,7 +761,7 @@ impl CtxState {
         }
         a.apply_modify_execution_info(&self.cfg);
         a.apply_configuration_env(&self.cfg);
-        a.inputs = dedup(std::mem::take(&mut a.inputs));
+        a.inputs.dedup();
         self.graph
             .lock()
             .unwrap()

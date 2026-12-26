@@ -110,7 +110,7 @@ fn py_native(
             act.execute_unconditionally = true;
             // Spawn-level caches (disk/remote) must not serve it either.
             act.execution_requirements = [("no-cache".to_string(), String::new())].into_iter().collect();
-            act.inputs = vec![from];
+            act.inputs = vec![from].into();
             act.outputs = vec![to];
             st.register(act)?;
             Ok(Value::None)
@@ -203,7 +203,7 @@ fn py_native(
                 ActionKind::FileWrite { content: FileContent::Literal(text), is_executable: false },
             );
             act.progress_message = Some("Creating file sources list".to_string());
-            act.inputs = rf.artifacts.clone();
+            act.inputs = rf.artifacts.clone().into();
             act.outputs = vec![out];
             st.register(act)?;
             Ok(Value::None)

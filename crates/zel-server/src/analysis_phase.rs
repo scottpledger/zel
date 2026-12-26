@@ -2417,6 +2417,7 @@ impl ServerRuntime {
                             .collect::<Vec<_>>()
                     })
                     .collect();
+            let mut seen_segments = std::collections::HashSet::new();
             let mut candidates = std::collections::BTreeSet::new();
             let mut active = std::collections::BTreeSet::new();
             for target in &reachable {
@@ -2429,7 +2430,13 @@ impl ServerRuntime {
             }
             for target in &reachable {
                 for action in &target.actions {
-                    for input in action.inputs().into_iter().filter(|input| input.is_source) {
+                    let mut sources = Vec::new();
+                    action.visit_inputs_shared(&mut seen_segments, |input| {
+                        if input.is_source {
+                            sources.push(input);
+                        }
+                    });
+                    for input in sources {
                         let label = input.owner_label.canonical_form();
                         if active_directory_for_label(&label, &active_directories) {
                             active.insert(label);
@@ -3065,10 +3072,16 @@ pub(crate) fn report_analysis_error(stderr: &mut Vec<u8>, e: &str) {
 
 /// Pushes the exec paths an action depends on. A `SymlinkAction` implicitly depends on the
 /// artifact it points to even though `inputs()` omits it (the scheduler adds that edge too).
-fn push_action_inputs(work: &mut Vec<String>, action: &ActionAnalysisMetadata) {
-    for i in action.inputs() {
+fn push_action_inputs(
+    work: &mut Vec<String>,
+    seen_segments: &mut HashSet<(usize, u8)>,
+    action: &ActionAnalysisMetadata,
+) {
+    // Shared input sets already pushed for an earlier action add nothing: the worklist visits each
+    // path once.
+    action.visit_inputs_shared(seen_segments, |i| {
         work.push(i.exec_path.path_string().to_string());
-    }
+    });
     if let ActionAnalysisMetadata::SymlinkAction { input_path, .. } = action {
         work.push(input_path.path_string().to_string());
     }
@@ -3209,9 +3222,10 @@ pub(crate) fn select_actions(
         }
     }
     let mut seen: HashSet<String> = HashSet::new();
+    let mut seen_segments: HashSet<(usize, u8)> = HashSet::new();
     // Seed from manifest actions' inputs too.
     for &(ti, ai) in &needed.clone() {
-        push_action_inputs(&mut work, &all[ti].actions[ai]);
+        push_action_inputs(&mut work, &mut seen_segments, &all[ti].actions[ai]);
     }
     while let Some(p) = work.pop() {
         if !seen.insert(p.clone()) {
@@ -3221,7 +3235,7 @@ pub(crate) fn select_actions(
             continue;
         };
         if needed.insert((ti, ai)) {
-            push_action_inputs(&mut work, &all[ti].actions[ai]);
+            push_action_inputs(&mut work, &mut seen_segments, &all[ti].actions[ai]);
             for ta in &all[ti].typed_actions {
                 if ta.outputs.iter().any(|o| o.exec_path.path_string() == p) {
                     for t in &ta.tools {
@@ -3578,7 +3592,7 @@ mod analysis_cache_tests {
             target_type: zel_analysis::SymlinkTargetType::Unspecified,
         };
         let mut work = Vec::new();
-        push_action_inputs(&mut work, &action);
+        push_action_inputs(&mut work, &mut HashSet::new(), &action);
         assert_eq!(
             work,
             vec!["bazel-out/k8-fastbuild/bin/pkg/libpkg.so".to_string()]

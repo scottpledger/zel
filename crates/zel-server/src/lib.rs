@@ -3374,6 +3374,7 @@ impl ServerRuntime {
         let testlogs_dir = self.dirs.bazel_testlogs(cpu, &parsed.compilation_mode);
 
         let mut source_artifacts = Vec::new();
+        let mut seen_segments = std::collections::HashSet::new();
         let configured_targets: Vec<zel_analysis::ConfiguredTarget> = {
             let _prof = obs.profiler.profile(
                 zel_events::profiler::ProfilerTask::INFO,
@@ -3383,11 +3384,11 @@ impl ServerRuntime {
                 analysis.configured.clone();
             for ct in &configured_targets {
                 for act in &ct.actions {
-                    for inp in act.inputs() {
+                    act.visit_inputs_shared(&mut seen_segments, |inp| {
                         if inp.is_source {
                             source_artifacts.push(inp);
                         }
-                    }
+                    });
                 }
                 for a in ct
                     .default_info

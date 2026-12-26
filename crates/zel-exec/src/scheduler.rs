@@ -961,7 +961,7 @@ mod tests {
             env: BTreeMap::new().into(),
             inherited_env: Default::default(),
             unset_env: Default::default(),
-            inputs,
+            inputs: inputs.into(),
             outputs,
             execution_info: BTreeMap::new().into(),
             tools: Vec::new(),
@@ -1963,6 +1963,7 @@ mod tests {
 
 /// Plain-data view of an action for [`zel_events::ActionListener`]s.
 fn action_info(a: &ActionAnalysisMetadata, opts: &ExecOptions) -> zel_events::ActionInfo {
+    let action_inputs = a.inputs();
     let outputs: Vec<String> = a
         .outputs()
         .iter()
@@ -1972,14 +1973,12 @@ fn action_info(a: &ActionAnalysisMetadata, opts: &ExecOptions) -> zel_events::Ac
         id: outputs.first().cloned().unwrap_or_default(),
         owner: a.owner().canonical_form(),
         mnemonic: a.mnemonic().to_string(),
-        inputs: a
-            .inputs()
+        inputs: action_inputs
             .iter()
             .map(|i| (i.exec_path.path_string().to_string(), i.is_source))
             .collect(),
         outputs,
-        unresolved_symlinks: a
-            .inputs()
+        unresolved_symlinks: action_inputs
             .iter()
             .filter(|i| i.is_unresolved_symlink)
             .map(|i| i.exec_path.path_string().to_string())
