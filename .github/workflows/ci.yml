@@ -180,8 +180,11 @@ jobs:
       unix: ${{ steps.m.outputs.unix }}
       tests: ${{ steps.m.outputs.tests }}
       macos: ${{ steps.m.outputs.macos }}
+      winrunner: ${{ steps.m.outputs.winrunner }}
       parity: ${{ steps.p.outputs.parity }}
     env:
+      WINVM: >-
+        ${{ ((github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.WINDOWS_CI_RUNNER == 'self') && 'true' || 'false' }}
       RUN_MACOS: >-
         ${{ (github.event_name != 'pull_request' ||
         github.event.pull_request.draft == false ||
@@ -214,7 +217,17 @@ jobs:
         shell: bash
         run: |
           linux='{"os":"ubuntu-latest","runner":"\"ubuntu-latest\""}'
-          win='{"os":"windows-latest","runner":"\"windows-latest\""}'
+          # Required Windows jobs run on the throwaway Hyper-V VM runners (labels self-hosted, Windows,
+          # zel-windows-vm) when WINDOWS_CI_RUNNER=self and the run is not from a fork; otherwise on
+          # GitHub-hosted windows-latest. Unset the variable to fall back to hosted at any time.
+          if [ "$WINVM" = true ]; then
+            winrunner='["self-hosted","Windows","zel-windows-vm"]'
+            win='{"os":"windows-latest","runner":"[\"self-hosted\",\"Windows\",\"zel-windows-vm\"]"}'
+          else
+            winrunner='"windows-latest"'
+            win='{"os":"windows-latest","runner":"\"windows-latest\""}'
+          fi
+          echo "winrunner=$winrunner" >> "$GITHUB_OUTPUT"
           if [ "$STUDIO" = true ]; then
             mac='{"os":"macos-latest","runner":"[\"self-hosted\",\"macOS\",\"zel-macos\"]"}'
           else
@@ -268,7 +281,7 @@ jobs:
       # deletion) is touched, so a concurrent job on another runner is unaffected.
       - &runner_reset
         name: Reset this runner's state (self-hosted)
-        if: runner.environment == 'self-hosted'
+        if: runner.environment == 'self-hosted' && runner.os != 'Windows'
         shell: bash
         run: |
           # Use the per-user temp root (not /tmp): on macOS /tmp files inherit group `wheel`,
@@ -338,7 +351,7 @@ jobs:
 
       - &runner_cleanup
         name: Clean up daemons and temp state (self-hosted)
-        if: always() && runner.environment == 'self-hosted'
+        if: always() && runner.environment == 'self-hosted' && runner.os != 'Windows'
         shell: bash
         run: |
           # Recompute the private temp dir instead of trusting $TMPDIR, which is the
@@ -421,7 +434,8 @@ jobs:
 
   selfhost-windows:
     name: Self-host build (windows-latest)
-    runs-on: windows-latest
+    needs: plan
+    runs-on: ${{ fromJSON(needs.plan.outputs.winrunner) }}
     timeout-minutes: 60
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
@@ -429,6 +443,13 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      # The self-hosted Windows VM image also ships a full MSYS2 (BAZEL_SH) for the Bazel jobs; this job's
+      # genrules (tr/grep) need the same Git Bash the hosted runner image uses, so pin it here.
+      - name: Use Git Bash for Bazel genrules (self-hosted)
+        if: runner.environment == 'self-hosted'
+        shell: pwsh
+        run: Add-Content -Path $env:GITHUB_ENV -Value 'BAZEL_SH=C:\Program Files\Git\bin\bash.exe'
 
       - name: Install pinned toolchain via mise (Rust, JDK, Python, Go, Bazelisk)
         uses: ./.github/actions/setup-deps
