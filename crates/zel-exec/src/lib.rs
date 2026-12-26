@@ -3470,6 +3470,11 @@ fn expand_tree_dir_via_fs(
                     .unwrap_or(false),
                 zel_vfs::DirentType::File => false,
             };
+            if !is_dir && entry.dirent_type == zel_vfs::DirentType::Symlink {
+                // A dangling link: its target may be a directory known only by digest that is
+                // materialized later, so the listing cannot be kept or shared.
+                DIGEST_DEPS.with(|d| *d.borrow_mut() = None);
+            }
             if is_dir && entry.dirent_type != zel_vfs::DirentType::Directory {
                 // A symlinked directory: its target may live anywhere.
                 match resolve_symlink_path(fs, &child_abs) {
@@ -3534,12 +3539,14 @@ fn list_tree_dir(
             } else {
                 None
             };
+            let tracked = std::cell::Cell::new(false);
             let listing = store.get_or_compute_listing_with_deps(dir, || {
                 let (r, deps) =
                     with_recorded_deps(|| expand_tree_dir_via_fs(fs, execroot, dir, None));
+                tracked.set(deps.is_some());
                 r.map(|l| (l, deps))
             });
-            if let (Some(token), Ok(l)) = (token, &listing) {
+            if let (Some(token), Ok(l), true) = (token, &listing, tracked.get()) {
                 action_verdicts::remember_tree_listing(execroot, dir, token, Arc::clone(l));
             }
             listing.map(|l| l.as_ref().clone())
