@@ -3627,6 +3627,11 @@ pub(crate) fn execute_action_with_rewind(
     // function records it just before that point (`PRE_RUN_RESOLVED`). An action found up to date
     // (or skipped) does not pay for resolving its outputs.
     let saved_pre_run = PRE_RUN_RESOLVED.with(|c| c.borrow_mut().take());
+    // An action without declared outputs has no cache check to record it in.
+    if opts.output_metadata.is_some() && action.outputs().is_empty() {
+        let resolved = store_invalidation_paths(action, execroot, fs, opts);
+        PRE_RUN_RESOLVED.with(|c| *c.borrow_mut() = Some(resolved));
+    }
     let verdict_mark = action_verdicts::mark();
     let result = execute_action_inner(
         action,
