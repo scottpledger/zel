@@ -113,9 +113,19 @@ pub fn summary<'a>(actions: impl Iterator<Item = &'a Action>) -> String {
         StrStat::default(),
     );
     let mut with_action_env = 0usize;
+    // Distinct input lists, and the pointer-sized cost of one copy of each distinct list.
+    let mut lists: std::collections::HashMap<u64, usize> = std::collections::HashMap::new();
     for a in actions {
         n += 1;
         inputs += a.inputs.len();
+        {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            for i in &a.inputs {
+                i.exec_path.hash(&mut h);
+            }
+            lists.insert(h.finish(), a.inputs.len());
+        }
         tools += a.tools.len();
         outputs += a.outputs.len();
         env.add(&a.env);
@@ -139,6 +149,12 @@ pub fn summary<'a>(actions: impl Iterator<Item = &'a Action>) -> String {
         std::mem::size_of::<Action>(),
         (n * std::mem::size_of::<Action>()) as f64 / 1e6,
         (inputs * 8) as f64 / 1e6
+    );
+    let _ = writeln!(
+        out,
+        "  input lists: {} distinct of {n}; one copy of each distinct list ~{:.1} MB of pointers",
+        lists.len(),
+        (lists.values().sum::<usize>() * 8) as f64 / 1e6
     );
     env.line("env", &mut out);
     exec_req.line("execution_requirements", &mut out);
