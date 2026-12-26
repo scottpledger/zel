@@ -219,14 +219,19 @@ struct DirBuilder {
 /// Computes Merkle trees, caching file digests by `(path, size, mtime)`.
 pub struct MerkleTreeComputer {
     pub digest_fn: DigestFn,
-    cache: Mutex<HashMap<(PathBuf, u64, u128), Digest>>,
+    cache: Mutex<HashMap<FileKey, Digest>>,
+    /// Files being hashed right now: concurrent requests for one file wait for the first.
+    in_flight: Mutex<HashMap<FileKey, std::sync::Arc<Mutex<()>>>>,
 }
+
+type FileKey = (PathBuf, u64, u128);
 
 impl MerkleTreeComputer {
     pub fn new(digest_fn: DigestFn) -> Self {
         Self {
             digest_fn,
             cache: Mutex::new(HashMap::new()),
+            in_flight: Mutex::new(HashMap::new()),
         }
     }
 
@@ -242,9 +247,34 @@ impl MerkleTreeComputer {
         if let Some(d) = self.cache.lock().unwrap().get(&key) {
             return Ok(d.clone());
         }
-        let d = self.digest_fn.digest_file(path)?;
-        self.cache.lock().unwrap().insert(key, d.clone());
-        Ok(d)
+        // Actions that share an input (a tool binary, say) are built on many threads at once;
+        // without this each of them hashed the same 150 MB file (38 times in one OpenROAD build,
+        // 16 at a time).
+        let gate = std::sync::Arc::clone(
+            self.in_flight
+                .lock()
+                .unwrap()
+                .entry(key.clone())
+                .or_default(),
+        );
+        let held = gate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let cached = self.cache.lock().unwrap().get(&key).cloned();
+        let result = match cached {
+            Some(d) => Ok(d),
+            None => self.digest_fn.digest_file(path).inspect(|d| {
+                self.cache.lock().unwrap().insert(key.clone(), d.clone());
+            }),
+        };
+        drop(held);
+        let mut flights = self.in_flight.lock().unwrap();
+        // Only the last holder of the gate removes it (the map and this thread hold references).
+        if std::sync::Arc::strong_count(&gate) <= 2 {
+            flights.remove(&key);
+        }
+        drop(flights);
+        result
     }
 
     /// Digests local file inputs on a CPU-sized pool so the (sequential) tree assembly only hits
@@ -1270,6 +1300,25 @@ pub fn tree_from_local_dir_ext(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn concurrent_requests_for_one_file_share_one_digest() {
+        let dir = std::env::temp_dir().join(format!("zel-merkle-flight-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("big");
+        let data = vec![7u8; 3 * 1024 * 1024];
+        std::fs::write(&path, &data).unwrap();
+        let c = MerkleTreeComputer::new(DigestFn::Sha256);
+        let want = DigestFn::Sha256.digest(&data);
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                s.spawn(|| assert_eq!(c.file_digest(&path).unwrap(), want));
+            }
+        });
+        assert!(c.in_flight.lock().unwrap().is_empty());
+        assert_eq!(c.cache.lock().unwrap().len(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn nested_tree_has_sorted_children_omits_empty_blobs_and_has_stable_digest() {
