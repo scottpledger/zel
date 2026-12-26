@@ -3632,6 +3632,11 @@ pub(crate) fn execute_action_with_rewind(
             matches!(&result, Ok(o) if o.succeeded()),
             !matches!(&result, Ok(o) if o.cache_hit),
             &discovered,
+            &action
+                .outputs()
+                .iter()
+                .map(|o| o.exec_path.path_string().to_string())
+                .collect::<Vec<_>>(),
         );
     }
     let _store_span = zel_util::phase_timing::span("exec.invalidate_store");

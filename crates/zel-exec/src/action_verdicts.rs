@@ -110,8 +110,9 @@ struct Unit {
     version: u32,
     /// The entries of a directory, with the versions recorded for them.
     children: Vec<(u32, u32)>,
-    /// The entry differs from `sig`, is too recent to trust `sig`, or was written by an action of
-    /// this build.
+    /// An action ran (or failed) since this entry was recorded, so what it shows may be stale.
+    written: bool,
+    /// The entry differs from `sig`, is too recent to trust `sig`, or was `written`.
     changed: bool,
     /// `changed`, or some entry below this directory is `tree_changed`.
     tree_changed: bool,
@@ -258,7 +259,7 @@ fn ensure_validated(st: &State, fs: &dyn FileSystem, execroot: &PathFragment) {
         .write()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     for (u, c) in t.units.iter_mut().zip(&changed) {
-        u.changed = *c;
+        u.changed = u.written || *c;
     }
     let mut state = vec![0u8; t.units.len()];
     for id in 0..t.units.len() {
@@ -419,6 +420,7 @@ fn note_written(st: &State, outputs: &[String]) {
         loop {
             if let Some(&id) = t.ids.get(path) {
                 let u = &mut t.units[id as usize];
+                u.written = true;
                 u.changed = true;
                 u.tree_changed = true;
             }
@@ -439,6 +441,7 @@ fn note_written(st: &State, outputs: &[String]) {
             .collect();
         for id in ids {
             let u = &mut t.units[id as usize];
+            u.written = true;
             u.changed = true;
             u.tree_changed = true;
         }
@@ -501,6 +504,7 @@ fn ensure_unit(
         u.sig = sig;
         u.children = children;
         u.recorded_ms = now_ms;
+        u.written = false;
         u.changed = racy;
         u.tree_changed = tree_changed;
         Some((id, u.version))
@@ -512,6 +516,7 @@ fn ensure_unit(
             recorded_ms: now_ms,
             version: 0,
             children,
+            written: false,
             changed: racy,
             tree_changed,
         });
@@ -530,10 +535,21 @@ pub fn finish(
     succeeded: bool,
     ran: bool,
     discovered: &[String],
+    outputs: &[String],
 ) {
-    finish_at(mark, fs, execroot, succeeded, ran, discovered, now_ms());
+    finish_at(
+        mark,
+        fs,
+        execroot,
+        succeeded,
+        ran,
+        discovered,
+        outputs,
+        now_ms(),
+    );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn finish_at(
     mark: usize,
     fs: &dyn FileSystem,
@@ -541,12 +557,25 @@ fn finish_at(
     succeeded: bool,
     ran: bool,
     discovered: &[String],
+    outputs: &[String],
     now_ms: u64,
 ) {
     let Some(p) = PENDING.with(|p| {
         let mut p = p.borrow_mut();
         (p.len() > mark).then(|| p.pop()).flatten()
     }) else {
+        // The action stopped before it was checked (an early failure may already have removed
+        // its outputs): whatever was recorded for it is stale.
+        if ran || !succeeded {
+            let st = state(execroot);
+            note_written(&st, outputs);
+            if let Some(primary) = outputs.first() {
+                st.verdicts
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(primary);
+            }
+        }
         return;
     };
     let st = state(execroot);
@@ -680,7 +709,7 @@ mod tests {
             vec![primary.to_string()],
             unconditional,
         );
-        finish_at(mark, &fs(), &frag(r), true, false, &[], now_ms);
+        finish_at(mark, &fs(), &frag(r), true, false, &[], &[], now_ms);
     }
 
     #[test]
@@ -951,6 +980,44 @@ mod tests {
             super::would_skip(&primary, "k", "env", &fs(), &frag(&r), false).unwrap();
         }
         eprintln!("{actions} skip checks: {:?}", t.elapsed());
+        let _ = std::fs::remove_dir_all(&r);
+    }
+
+    #[test]
+    fn an_action_that_stops_before_its_check_forgets_its_verdict() {
+        let r = root("early");
+        write_old(&r.join("in.txt"), "a");
+        write_old(&r.join("out/early/o"), "o");
+        record(&r, "out/early/o", "k", &["in.txt"], false);
+        assert_eq!(
+            would_skip("out/early/o", "k", "env", &fs(), &frag(&r), false),
+            Ok(())
+        );
+        // The action failed before `begin` ran: finish is called without a pending action.
+        finish(
+            mark(),
+            &fs(),
+            &frag(&r),
+            false,
+            false,
+            &[],
+            &["out/early/o".to_string()],
+        );
+        assert!(would_skip("out/early/o", "k", "env", &fs(), &frag(&r), false).is_err());
+        let _ = std::fs::remove_dir_all(&r);
+    }
+
+    #[test]
+    fn marks_of_a_running_build_survive_another_validation_pass() {
+        let r = root("marks");
+        write_old(&r.join("in.txt"), "a");
+        write_old(&r.join("out/marks/o"), "o");
+        record(&r, "out/marks/o", "k", &["in.txt"], false);
+        note_written(&state(&frag(&r)), &["in.txt".to_string()]);
+        // Another root's build starts: this root validates again, but the mark stays.
+        BUILD.fetch_add(1, Ordering::AcqRel);
+        ensure_validated(&state(&frag(&r)), &fs(), &frag(&r));
+        assert!(super::would_skip("out/marks/o", "k", "env", &fs(), &frag(&r), false).is_err());
         let _ = std::fs::remove_dir_all(&r);
     }
 
