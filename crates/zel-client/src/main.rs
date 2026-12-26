@@ -53,12 +53,39 @@ fn canonical_cwd() -> String {
     normalize_canonical_path(&resolved)
 }
 
-#[cfg(any(
-    target_os = "linux",
-    all(target_os = "macos", feature = "heap-profile")
+#[cfg(feature = "alloc-trace")]
+mod alloc_trace;
+
+#[cfg(all(
+    not(feature = "alloc-trace"),
+    any(
+        target_os = "linux",
+        all(target_os = "macos", feature = "heap-profile")
+    )
 ))]
 #[global_allocator]
 static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
+#[cfg(all(
+    feature = "alloc-trace",
+    any(
+        target_os = "linux",
+        all(target_os = "macos", feature = "heap-profile")
+    )
+))]
+#[global_allocator]
+static GLOBAL: alloc_trace::Tracing<tikv_jemallocator::Jemalloc> =
+    alloc_trace::Tracing(tikv_jemallocator::Jemalloc);
+
+#[cfg(all(
+    feature = "alloc-trace",
+    not(any(
+        target_os = "linux",
+        all(target_os = "macos", feature = "heap-profile")
+    ))
+))]
+#[global_allocator]
+static GLOBAL: alloc_trace::Tracing<std::alloc::System> = alloc_trace::Tracing(std::alloc::System);
 
 /// Heap-profiling builds: dump a jemalloc profile whenever `$ZEL_HEAP_DUMP_DIR/request` is
 /// (re)written, so `jeprof` can attribute live memory to allocation call sites at a chosen moment
