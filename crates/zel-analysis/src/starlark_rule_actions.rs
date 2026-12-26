@@ -1860,7 +1860,7 @@ fn run_action(
                 }
                 ctx.call_value(
                     f.clone(),
-                    vec![Value::String(os.to_string()), Value::Int(BigInt::from_i64(inputs.len() as i64))],
+                    vec![Value::String(os.to_string()), Value::Int(BigInt::from_i64(inputs.raw_len() as i64))],
                     BTreeMap::new(),
                 )?
             }

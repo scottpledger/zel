@@ -131,6 +131,21 @@ impl ActionInputs {
         self.to_vec().into_iter()
     }
 
+    /// How many artifacts the segments hold before de-duplication across them (the length of the
+    /// list as it was concatenated).
+    pub fn raw_len(&self) -> usize {
+        self.segments
+            .iter()
+            .map(|s| match s {
+                Segment::Files(v) => v.len(),
+                Segment::Set(d) => d.to_list().iter().filter_map(artifact_of).count(),
+                Segment::Headers(hi, part) => {
+                    header_values(hi, *part).filter_map(artifact_of).count()
+                }
+            })
+            .sum()
+    }
+
     pub fn len(&self) -> usize {
         self.to_vec().len()
     }
