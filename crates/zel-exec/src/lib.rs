@@ -3515,6 +3515,12 @@ fn list_tree_dir(
     remote: Option<&RemoteSpawnRunner>,
     dir: &str,
 ) -> Result<Vec<String>, String> {
+    // The remote runner only adds files known by digest below the directory: without any, listing
+    // the directory is the same as without a runner (and can be shared between actions).
+    let remote = remote.filter(|r| {
+        let norm = dir.replace('\\', "/");
+        r.has_remote_tree_entries(norm.trim_end_matches('/'))
+    });
     match (opts.output_metadata.as_deref(), remote) {
         // Every consumer of a tree artifact expands it; list it once per build.
         (Some(store), None) => {

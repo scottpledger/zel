@@ -1105,17 +1105,23 @@ impl RemoteSpawnRunner {
     /// is known only by digest.
     pub fn has_remote_only_output(&self, path: &str, is_tree: bool) -> bool {
         let lazy = self.lazy.read().unwrap();
+        lazy.contains_key(path) || (is_tree && Self::any_below(&lazy, path))
+    }
+
+    /// Whether some file below the directory `dir` is known only by digest
+    /// (`remote_tree_entries` would return something).
+    pub fn has_remote_tree_entries(&self, dir: &str) -> bool {
+        Self::any_below(&self.lazy.read().unwrap(), dir)
+    }
+
+    fn any_below(lazy: &BTreeMap<String, RemoteOutput>, dir: &str) -> bool {
         if lazy.is_empty() {
             return false;
         }
-        if lazy.contains_key(path) {
-            return true;
-        }
-        if is_tree {
-            let prefix = format!("{path}/");
-            return lazy.keys().any(|k| k.starts_with(&prefix));
-        }
-        false
+        let prefix = format!("{dir}/");
+        lazy.range(prefix.clone()..)
+            .next()
+            .is_some_and(|(k, _)| k.starts_with(&prefix))
     }
 
     /// Number of outputs currently known only by digest (not downloaded).
