@@ -4182,6 +4182,7 @@ fn execute_action_inner(
         // looked at).
         if action_verdicts::skip_enabled()
             && matches!(skip_check, Some(Ok(())))
+            && action_cache.entry_matches_key(primary.exec_path.path_string(), &action_key)
             && !remote_runner.is_some_and(|r| {
                 outputs.iter().any(|o| {
                     r.has_remote_only_output(o.exec_path.path_string(), o.is_tree_artifact)
@@ -4189,6 +4190,7 @@ fn execute_action_inner(
             })
         {
             action_cache.account_hit();
+            action_verdicts::skipped();
             return Ok(ActionExecutionOutcome::ok(true));
         }
         // Remote-only outputs recorded by an earlier server are trusted again while their lease
@@ -8113,13 +8115,19 @@ mod tests {
         assert!(run(&cache).cache_hit);
         std::thread::sleep(action_verdicts::RACY_WINDOW * 2);
         assert!(run(&cache).cache_hit);
-        // From here the verdict holds. A cache that knows nothing of the action would run it, so
-        // a hit proves the check was skipped.
+        // From here the verdict holds. An entry that the full check would reject (its recorded
+        // output digests differ) is still a hit, which shows that the check was skipped.
+        let primary = "bazel-out/k8-fastbuild/bin/pkg/skip.params";
+        let mut entry = cache.get_entry(primary).unwrap();
+        entry.files.clear();
+        cache.put_entry(primary, entry);
+        assert!(run(&cache).cache_hit);
+        // A cache without the entry is checked in full, and the action runs.
         let empty = CompactPersistentActionCache::new();
-        assert!(run(&empty).cache_hit);
+        assert!(!run(&empty).cache_hit);
         // Rewriting the output makes the action run.
         std::fs::write(&out, "tampered").unwrap();
-        assert!(!run(&empty).cache_hit);
+        assert!(!run(&cache).cache_hit);
         action_verdicts::TEST_SKIP.with(|c| c.set(None));
         let _ = std::fs::remove_dir_all(&dir);
     }

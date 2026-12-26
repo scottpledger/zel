@@ -548,6 +548,13 @@ fn ensure_unit(
     }
 }
 
+/// The action noted by the last [`begin`] on this thread was skipped: its verdict stays as it is.
+pub fn skipped() {
+    PENDING.with(|p| {
+        p.borrow_mut().pop();
+    });
+}
+
 /// Records the verdict of the action `begin` was called for since `mark` when it is up to
 /// date or ran successfully; forgets it otherwise. `ran` says whether the action ran (it wrote its
 /// outputs). `discovered` are the inputs discovered by the last run (from the action cache entry).
@@ -620,7 +627,20 @@ fn finish_at(
             continue;
         }
         match ensure_unit(&st, fs, execroot, rel, now_ms, 0) {
-            Some(u) => footprint.push(u),
+            Some(u) => {
+                // An entry that is not on disk (an input or output known only remotely, whose
+                // lease would have to be looked at) is not something to skip over.
+                let absent = st
+                    .table
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .units[u.0 as usize]
+                    .sig
+                    .target
+                    .is_none();
+                unusable |= absent;
+                footprint.push(u);
+            }
             None => unusable = true,
         }
     }
@@ -1041,6 +1061,16 @@ mod tests {
         BUILD.fetch_add(1, Ordering::AcqRel);
         ensure_validated(&state(&frag(&r)), &fs(), &frag(&r));
         assert!(super::would_skip("out/marks/o", "k", "env", &fs(), &frag(&r), false).is_err());
+        let _ = std::fs::remove_dir_all(&r);
+    }
+
+    #[test]
+    fn an_input_that_is_not_on_disk_is_never_skipped_over() {
+        let r = root("absent");
+        write_old(&r.join("out/absent/o"), "o");
+        // An input known only remotely is absent locally.
+        record(&r, "out/absent/o", "k", &["not_downloaded.h"], false);
+        assert!(would_skip("out/absent/o", "k", "env", &fs(), &frag(&r), false).is_err());
         let _ = std::fs::remove_dir_all(&r);
     }
 

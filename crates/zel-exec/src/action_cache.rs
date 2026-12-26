@@ -497,6 +497,15 @@ impl CompactPersistentActionCache {
         self.entries.lock().unwrap().get(primary_output).cloned()
     }
 
+    /// Whether an entry for `primary_output` exists and was recorded with `action_key`.
+    pub fn entry_matches_key(&self, primary_output: &str, action_key: &str) -> bool {
+        self.entries
+            .lock()
+            .unwrap()
+            .get(primary_output)
+            .is_some_and(|e| e.action_key == action_key)
+    }
+
     /// Snapshot of `(primary_output_exec_path -> discovered_inputs)` for `aquery --noinclude_pruned_inputs`.
     pub fn discovered_inputs_by_output(&self) -> BTreeMap<String, Vec<String>> {
         self.entries
