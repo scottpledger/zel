@@ -133,12 +133,20 @@ struct Unit {
     version: u32,
     /// The entries of a directory, with the versions recorded for them.
     children: Vec<(u32, u32)>,
+    /// The files of a tree artifact as `expand_tree_dir_via_fs` listed them, valid for this
+    /// `version` of the directory.
+    listing: Option<std::sync::Arc<Vec<String>>>,
     /// An action ran (or failed) since this entry was recorded, so what it shows may be stale.
     written: bool,
     /// The entry differs from `sig`, is too recent to trust `sig`, or was `written`.
     changed: bool,
     /// `changed`, or some entry below this directory is `tree_changed`.
     tree_changed: bool,
+    /// The build that recorded this entry last.
+    build: u64,
+    /// An action ran (or failed) since the entry was recorded and may have written it, or an entry
+    /// below it. Unlike `tree_changed`, a recent modification time does not set it.
+    touched: bool,
 }
 
 #[derive(Default)]
@@ -158,6 +166,8 @@ struct State {
     verdicts: Mutex<HashMap<String, Verdict>>,
     pass_build: AtomicU64,
     pass_lock: Mutex<()>,
+    /// Counts the calls of `note_written`, to tell whether an action wrote while an entry was read.
+    writes: AtomicU64,
 }
 
 static STATES: LazyLock<RwLock<HashMap<String, std::sync::Arc<State>>>> =
@@ -432,8 +442,58 @@ pub fn compare(
     }
 }
 
+/// The files of the tree artifact `dir` as listed when nothing under it had changed since, if
+/// that listing is still good. Otherwise `Err` holds what [`remember_tree_listing`] needs to
+/// store the listing computed instead (`None`: the directory is not tracked).
+pub fn tree_listing(
+    fs: &dyn FileSystem,
+    execroot: &PathFragment,
+    dir: &str,
+) -> Result<std::sync::Arc<Vec<String>>, Option<(u32, u32)>> {
+    let st = state(execroot);
+    ensure_validated(&st, fs, execroot);
+    let t = st
+        .table
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(&id) = t.ids.get(dir) else {
+        return Err(None);
+    };
+    let u = &t.units[id as usize];
+    if u.tree_changed || u.sig.names.is_none() {
+        return Err(None);
+    }
+    match &u.listing {
+        Some(l) => Ok(std::sync::Arc::clone(l)),
+        None => Err(Some((id, u.version))),
+    }
+}
+
+/// Keeps the listing of `dir` computed after [`tree_listing`] returned `token`, unless the
+/// directory was recorded again or changed since.
+pub fn remember_tree_listing(
+    execroot: &PathFragment,
+    dir: &str,
+    token: (u32, u32),
+    listing: std::sync::Arc<Vec<String>>,
+) {
+    let st = state(execroot);
+    let mut t = st
+        .table
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if t.ids.get(dir) != Some(&token.0) {
+        return;
+    }
+    let u = &mut t.units[token.0 as usize];
+    if u.version == token.1 && !u.tree_changed {
+        u.listing = Some(listing);
+    }
+}
+
 /// Marks the outputs of an action that ran, and the directories above them, as changed.
 fn note_written(st: &State, outputs: &[String]) {
+    st.writes.fetch_add(1, Ordering::AcqRel);
     let mut t = st
         .table
         .write()
@@ -446,6 +506,7 @@ fn note_written(st: &State, outputs: &[String]) {
                 u.written = true;
                 u.changed = true;
                 u.tree_changed = true;
+                u.touched = true;
             }
             match path.rsplit_once('/') {
                 Some((parent, _)) => path = parent,
@@ -467,6 +528,7 @@ fn note_written(st: &State, outputs: &[String]) {
             u.written = true;
             u.changed = true;
             u.tree_changed = true;
+            u.touched = true;
         }
     }
 }
@@ -480,6 +542,8 @@ fn ensure_unit(
     now_ms: u64,
     depth: usize,
 ) -> Option<(u32, u32)> {
+    let cur_build = BUILD.load(Ordering::Acquire);
+    let writes_before = st.writes.load(Ordering::Acquire);
     {
         let t = st
             .table
@@ -487,7 +551,9 @@ fn ensure_unit(
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(&id) = t.ids.get(rel) {
             let u = &t.units[id as usize];
-            if !u.tree_changed {
+            // Within one build nothing but the actions writes the entry: an entry recorded by
+            // this build and not touched since is as recorded however recent its times are.
+            if !u.tree_changed || (u.build == cur_build && !u.touched) {
                 return Some((id, u.version));
             }
         }
@@ -523,6 +589,7 @@ fn ensure_unit(
         let u = &mut t.units[id as usize];
         if u.sig != sig || u.children != children || u.changed || u.tree_changed {
             u.version += 1;
+            u.listing = None;
         }
         u.sig = sig;
         u.children = children;
@@ -530,6 +597,8 @@ fn ensure_unit(
         u.written = false;
         u.changed = racy;
         u.tree_changed = tree_changed;
+        u.build = cur_build;
+        u.touched = st.writes.load(Ordering::Acquire) != writes_before;
         Some((id, u.version))
     } else {
         let id = t.units.len() as u32;
@@ -539,9 +608,12 @@ fn ensure_unit(
             recorded_ms: now_ms,
             version: 0,
             children,
+            listing: None,
             written: false,
             changed: racy,
             tree_changed,
+            build: cur_build,
+            touched: st.writes.load(Ordering::Acquire) != writes_before,
         });
         t.ids.insert(rel.to_string(), id);
         Some((id, 0))
@@ -1071,6 +1143,34 @@ mod tests {
         // An input known only remotely is absent locally.
         record(&r, "out/absent/o", "k", &["not_downloaded.h"], false);
         assert!(would_skip("out/absent/o", "k", "env", &fs(), &frag(&r), false).is_err());
+        let _ = std::fs::remove_dir_all(&r);
+    }
+
+    #[test]
+    fn a_tree_listing_is_kept_until_something_under_the_directory_changes() {
+        let r = root("listing");
+        write_old(&r.join("tree/a"), "a");
+        write_old(&r.join("tree/sub/b"), "b");
+        write_old(&r.join("out/listing/o"), "o");
+        let listing = |r: &std::path::Path| {
+            BUILD.fetch_add(1, Ordering::AcqRel);
+            tree_listing(&fs(), &frag(r), "tree")
+        };
+        // Not tracked before an action depending on it was recorded.
+        assert!(matches!(listing(&r), Err(None)));
+        record(&r, "out/listing/o", "k", &["tree"], false);
+        let Err(Some(token)) = listing(&r) else {
+            panic!("tracked directory without a listing")
+        };
+        let files = std::sync::Arc::new(vec!["tree/a".to_string(), "tree/sub/b".to_string()]);
+        remember_tree_listing(&frag(&r), "tree", token, files);
+        assert_eq!(listing(&r).unwrap().len(), 2);
+        // A nested file edited: the listing is not used.
+        std::fs::write(r.join("tree/sub/b"), "changed").unwrap();
+        assert!(matches!(listing(&r), Err(None)));
+        // Recorded again, the directory gets a new version and no listing.
+        record(&r, "out/listing/o", "k", &["tree"], false);
+        assert!(matches!(listing(&r), Err(Some(_))));
         let _ = std::fs::remove_dir_all(&r);
     }
 
