@@ -10693,6 +10693,44 @@ fn package_invalidation_keeps_the_target_memo_of_unrelated_targets() {
 }
 
 #[test]
+fn forced_package_keeps_data_only_targets_and_their_dependents() {
+    let ws = Ws::new(&[
+        (
+            "p/BUILD",
+            "package(default_visibility = [\"//visibility:public\"])\n\
+             filegroup(name = \"f\", srcs = [\"x.txt\"])\n\
+             genrule(name = \"g\", outs = [\"g.txt\"], cmd = \"echo g > $@\")\n",
+        ),
+        ("p/x.txt", "x"),
+        (
+            "q/BUILD",
+            "genrule(name = \"h\", srcs = [\"//p:f\"], outs = [\"h.txt\"], cmd = \"cat $(SRCS) > $@\")\n\
+             genrule(name = \"i\", srcs = [\"//p:g\"], outs = [\"i.txt\"], cmd = \"cat $(SRCS) > $@\")\n",
+        ),
+    ]);
+    let r = ws.resolver();
+    let cfg = BuildConfigurationKey::target("k8", "fastbuild");
+    for l in ["//q:h", "//q:i"] {
+        r.analyze(&Label::parse_canonical(l).unwrap(), &cfg)
+            .unwrap();
+    }
+    let p = zel_cmdline::PackageIdentifier::create_in_main_repo("p").unwrap();
+    let pkgs: std::collections::HashSet<_> = [p.clone()].into();
+    // `p` loaded an edited `.bzl` and evaluates to the same contents: the filegroup is data
+    // only, the genrule is not (its definition may come from the edited file).
+    let inv = r.invalidate_packages_forced(&pkgs, &pkgs, true).unwrap();
+    let dirtied: Vec<&str> = inv
+        .dirtied_targets
+        .iter()
+        .map(|(l, _)| l.as_str())
+        .collect();
+    assert!(dirtied.iter().any(|l| l.ends_with("//p:g")), "{dirtied:?}");
+    assert!(dirtied.iter().any(|l| l.ends_with("//q:i")), "{dirtied:?}");
+    assert!(!dirtied.iter().any(|l| l.ends_with("//p:f")), "{dirtied:?}");
+    assert!(!dirtied.iter().any(|l| l.ends_with("//q:h")), "{dirtied:?}");
+}
+
+#[test]
 fn scoped_configuration_follows_a_changed_build_setting_scope() {
     let defs = "def _flag(ctx):\n    return []\nstring_flag = rule(implementation = _flag, build_setting = config.string(flag = True), attrs = {\"scope\": attr.string()})\n";
     let build = |scope: &str| {
