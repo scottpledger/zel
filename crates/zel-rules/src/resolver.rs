@@ -2336,6 +2336,18 @@ impl TargetResolver {
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
 
+    /// Drops the per-target memo entries of the targets at these addresses.
+    pub(crate) fn ct_memo_forget(&self, ptrs: &std::collections::HashSet<usize>) {
+        if ptrs.is_empty() {
+            return;
+        }
+        self.ct_memo
+            .lock()
+            .unwrap()
+            .entries
+            .retain(|(_, p), _| !ptrs.contains(p));
+    }
+
     /// Analyzed targets were removed or replaced: forget the per-target memo.
     pub(crate) fn bump_ct_memo_gen(&self) {
         self.ct_memo_gen
