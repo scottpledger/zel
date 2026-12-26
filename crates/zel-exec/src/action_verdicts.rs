@@ -142,6 +142,11 @@ struct Unit {
     changed: bool,
     /// `changed`, or some entry below this directory is `tree_changed`.
     tree_changed: bool,
+    /// The build that recorded this entry last.
+    build: u64,
+    /// An action ran (or failed) since the entry was recorded and may have written it, or an entry
+    /// below it. Unlike `tree_changed`, a recent modification time does not set it.
+    touched: bool,
 }
 
 #[derive(Default)]
@@ -161,6 +166,8 @@ struct State {
     verdicts: Mutex<HashMap<String, Verdict>>,
     pass_build: AtomicU64,
     pass_lock: Mutex<()>,
+    /// Counts the calls of `note_written`, to tell whether an action wrote while an entry was read.
+    writes: AtomicU64,
 }
 
 static STATES: LazyLock<RwLock<HashMap<String, std::sync::Arc<State>>>> =
@@ -486,6 +493,7 @@ pub fn remember_tree_listing(
 
 /// Marks the outputs of an action that ran, and the directories above them, as changed.
 fn note_written(st: &State, outputs: &[String]) {
+    st.writes.fetch_add(1, Ordering::AcqRel);
     let mut t = st
         .table
         .write()
@@ -498,6 +506,7 @@ fn note_written(st: &State, outputs: &[String]) {
                 u.written = true;
                 u.changed = true;
                 u.tree_changed = true;
+                u.touched = true;
             }
             match path.rsplit_once('/') {
                 Some((parent, _)) => path = parent,
@@ -519,6 +528,7 @@ fn note_written(st: &State, outputs: &[String]) {
             u.written = true;
             u.changed = true;
             u.tree_changed = true;
+            u.touched = true;
         }
     }
 }
@@ -532,6 +542,8 @@ fn ensure_unit(
     now_ms: u64,
     depth: usize,
 ) -> Option<(u32, u32)> {
+    let cur_build = BUILD.load(Ordering::Acquire);
+    let writes_before = st.writes.load(Ordering::Acquire);
     {
         let t = st
             .table
@@ -539,7 +551,9 @@ fn ensure_unit(
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(&id) = t.ids.get(rel) {
             let u = &t.units[id as usize];
-            if !u.tree_changed {
+            // Within one build nothing but the actions writes the entry: an entry recorded by
+            // this build and not touched since is as recorded however recent its times are.
+            if !u.tree_changed || (u.build == cur_build && !u.touched) {
                 return Some((id, u.version));
             }
         }
@@ -583,6 +597,8 @@ fn ensure_unit(
         u.written = false;
         u.changed = racy;
         u.tree_changed = tree_changed;
+        u.build = cur_build;
+        u.touched = st.writes.load(Ordering::Acquire) != writes_before;
         Some((id, u.version))
     } else {
         let id = t.units.len() as u32;
@@ -596,6 +612,8 @@ fn ensure_unit(
             written: false,
             changed: racy,
             tree_changed,
+            build: cur_build,
+            touched: st.writes.load(Ordering::Acquire) != writes_before,
         });
         t.ids.insert(rel.to_string(), id);
         Some((id, 0))
