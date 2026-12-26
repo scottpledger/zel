@@ -331,6 +331,7 @@ fn pooled_set(set: NameSet) -> NameSet {
 /// Drops the pooled environments no action refers to any more. Call it once the analysis state
 /// of a finished command has been released, so the pools do not keep it alive.
 pub fn purge_shared_pools() {
+    crate::action_inputs::clear_flatten_memo();
     ENV_MAPS.purge_unused();
     NAME_SETS.purge_unused();
     ACTION_ENVS.purge_unused();

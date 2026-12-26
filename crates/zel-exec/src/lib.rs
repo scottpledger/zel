@@ -3229,10 +3229,18 @@ pub fn action_key_parts_with(
     action: &ActionAnalysisMetadata,
     deferred_key: &dyn Fn(&zel_analysis::args::DeferredArgs) -> String,
 ) -> ActionKeyParts {
+    action_key_parts_with_inputs(action, &action.inputs(), deferred_key)
+}
+
+/// [`action_key_parts_with`] for a caller that has flattened the action's inputs already.
+pub fn action_key_parts_with_inputs(
+    action: &ActionAnalysisMetadata,
+    inputs: &[Artifact],
+    deferred_key: &dyn Fn(&zel_analysis::args::DeferredArgs) -> String,
+) -> ActionKeyParts {
     let mut p = ActionKeyParts {
         mnemonic: action.mnemonic().to_string(),
-        input_paths: action
-            .inputs()
+        input_paths: inputs
             .iter()
             .map(|a| a.exec_path.path_string().to_string())
             .collect(),
@@ -3878,7 +3886,7 @@ fn execute_action_inner(
     // Deferred arguments are keyed by the strings they expand to, as Bazel keys `map_each`; if
     // they cannot be expanded yet (a missing tree) the structural fingerprint stands in.
     let action_inputs_for_key = action.inputs();
-    let mut parts = action_key_parts_with(action, &|deferred| {
+    let mut parts = action_key_parts_with_inputs(action, &action_inputs_for_key, &|deferred| {
         let remote = opts.runtime.as_ref().and_then(|rt| rt.remote.as_deref());
         let list_tree = |dir: &str| list_tree_dir(opts, fs, execroot, remote, dir);
         deferred
@@ -3933,7 +3941,7 @@ fn execute_action_inner(
             }
         }
     }
-    let action_inputs = action.inputs();
+    let action_inputs = &action_inputs_for_key;
     let constant_metadata_paths: std::collections::HashSet<&str> = action_inputs
         .iter()
         .filter(|a| a.is_constant_metadata)

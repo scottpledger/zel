@@ -98,7 +98,13 @@ impl StrStat {
 }
 
 /// A multi-line census of `actions`.
-pub fn summary<'a>(actions: impl Iterator<Item = &'a Action>) -> String {
+pub fn summary<'a>(actions: impl Iterator<Item = &'a Action> + Clone) -> String {
+    let t0 = std::time::Instant::now();
+    let flat_n: usize = actions.clone().map(|a| a.inputs.to_vec().len()).sum();
+    let flat_ms = t0.elapsed().as_secs_f64() * 1e3;
+    let t1 = std::time::Instant::now();
+    let flat_n2: usize = actions.clone().map(|a| a.inputs.to_vec().len()).sum();
+    let flat_ms2 = t1.elapsed().as_secs_f64() * 1e3;
     let (mut n, mut inputs, mut tools, mut outputs) = (0usize, 0usize, 0usize, 0usize);
     let (mut env, mut exec_req, mut exec_props, mut fixed_env) = (
         MapStat::default(),
@@ -169,6 +175,10 @@ pub fn summary<'a>(actions: impl Iterator<Item = &'a Action>) -> String {
         out,
         "  input lists flattened so far: {}",
         crate::action_inputs::FLATTENS.load(std::sync::atomic::Ordering::Relaxed)
+    );
+    let _ = writeln!(
+        out,
+        "  flattening every action: {flat_ms:.0} ms first pass, {flat_ms2:.0} ms second ({flat_n}/{flat_n2} artifacts)"
     );
     env.line("env", &mut out);
     exec_req.line("execution_requirements", &mut out);
