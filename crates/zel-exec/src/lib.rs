@@ -3968,7 +3968,7 @@ fn execute_action_inner(
             mnemonic,
             argv,
             &with_include_extraction_threshold(execution_info, opts.include_extraction_threshold),
-            &action_inputs,
+            action_inputs,
             action_tools,
             execroot,
             fs,
