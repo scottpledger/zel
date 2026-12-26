@@ -2838,7 +2838,7 @@ pub(crate) fn platform_incompatibility(
             .or_insert_with(|| loader.load_package(pid).ok().map(Arc::new))
             .clone()
     };
-    let epoch = resolver.graph_epoch();
+    let epoch = resolver.ct_memo_epoch();
     let has_any_compat = all.iter().any(|ct| {
         if let Some(known) = resolver.ct_memo_get::<bool>("has_target_compatible_with", ct) {
             return *known;
@@ -2872,6 +2872,14 @@ pub(crate) fn platform_incompatibility(
             if let Some((key, info)) = known.as_ref() {
                 incompat.insert(key.clone(), info.clone());
             }
+            continue;
+        }
+        // Compatible when last looked at with no edges recorded: valid until edges appear.
+        if resolver
+            .ct_memo_get::<()>("platform_incompatibility_noedges", ct)
+            .is_some()
+            && !resolver.has_recorded_edges(&ct.label, &ct.configuration)
+        {
             continue;
         }
         let ct_key = (ct.label.canonical_form(), ct.configuration.checksum());
@@ -2997,7 +3005,9 @@ pub(crate) fn platform_incompatibility(
 
         // Indirect incompatibility via direct dependencies
         let mut indirect: Option<((String, String), IncompatInfo)> = None;
-        for (dep_lbl, dep_cfg) in resolver.direct_deps(&ct.label, &ct.configuration) {
+        let known_deps = resolver.direct_deps_known(&ct.label, &ct.configuration);
+        let edges_known = known_deps.is_some();
+        for (dep_lbl, dep_cfg) in known_deps.unwrap_or_default() {
             let dep_key = (dep_lbl.canonical_form(), dep_cfg.checksum());
             if let Some(dep_inc) = incompat.get(&dep_key).cloned() {
                 let mut chain = vec![(ct.label.canonical_form(), ct.configuration.short_hash())];
@@ -3011,7 +3021,12 @@ pub(crate) fn platform_incompatibility(
                 break;
             }
         }
-        resolver.ct_memo_put("platform_incompatibility", ct, epoch, Arc::new(indirect));
+        // Without recorded edges the answer may change once they appear: do not remember it.
+        if edges_known || indirect.is_some() {
+            resolver.ct_memo_put("platform_incompatibility", ct, epoch, Arc::new(indirect));
+        } else {
+            resolver.ct_memo_put("platform_incompatibility_noedges", ct, epoch, Arc::new(()));
+        }
     }
     Ok(incompat)
 }

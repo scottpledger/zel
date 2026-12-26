@@ -621,6 +621,10 @@ pub struct TargetResolver {
     /// Bumped (after the change is visible) whenever `order`, `all_deps` or `aspects` change, so
     /// [`reachable_targets`](Self::reachable_targets) can reuse its last answer.
     reach_epoch: std::sync::atomic::AtomicU64,
+    /// Bumped whenever analyzed targets are removed or replaced (not when the graph only grows):
+    /// per-target memo entries stay valid across growth because an analyzed target and its
+    /// dependencies never change.
+    ct_memo_gen: std::sync::atomic::AtomicU64,
     reach_cache: Mutex<Vec<ReachCache>>,
     graph_memo: Mutex<HashMap<&'static str, GraphMemoEntry>>,
     /// Per configured target derived values (see [`ct_memo_get`](Self::ct_memo_get)), valid for
@@ -1175,6 +1179,7 @@ impl TargetResolver {
             defer_cycle_dedup: std::sync::atomic::AtomicBool::new(false),
             order: Mutex::new(Vec::new()),
             reach_epoch: std::sync::atomic::AtomicU64::new(0),
+            ct_memo_gen: std::sync::atomic::AtomicU64::new(0),
             reach_cache: Mutex::new(Vec::new()),
             graph_memo: Mutex::new(HashMap::new()),
             ct_memo: Mutex::new(CtMemo::default()),
@@ -2134,6 +2139,7 @@ impl TargetResolver {
         self.config.clear_caches();
         self.transition_cache.clear();
         self.reach_cache.lock().unwrap().clear();
+        self.bump_ct_memo_gen();
         // The entries pin configured targets, which keep this resolver alive.
         let mut memo = self.ct_memo.lock().unwrap();
         memo.entries.clear();
@@ -2281,12 +2287,16 @@ impl TargetResolver {
     /// A value derived from one configured target and what it depends on (a pure function of the
     /// unchanged graph), cached under `name` until the graph changes. `ct` must be an instance this
     /// resolver handed out: the key is its address.
+    pub fn ct_memo_epoch(&self) -> u64 {
+        self.ct_memo_gen.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     pub fn ct_memo_get<T: std::any::Any + Send + Sync>(
         &self,
         name: &'static str,
         ct: &Arc<ConfiguredTarget>,
     ) -> Option<Arc<T>> {
-        let epoch = self.graph_epoch();
+        let epoch = self.ct_memo_epoch();
         let memo = self.ct_memo.lock().unwrap();
         if memo.epoch != epoch {
             return None;
@@ -2305,7 +2315,7 @@ impl TargetResolver {
         value: Arc<T>,
     ) {
         let mut memo = self.ct_memo.lock().unwrap();
-        if self.graph_epoch() != epoch_at_start {
+        if self.ct_memo_epoch() != epoch_at_start {
             return;
         }
         // Top-level targets are cloned for every command, so their entries are never found again:
@@ -2323,6 +2333,12 @@ impl TargetResolver {
 
     fn bump_reach_epoch(&self) {
         self.reach_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Analyzed targets were removed or replaced: forget the per-target memo.
+    pub(crate) fn bump_ct_memo_gen(&self) {
+        self.ct_memo_gen
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
 
@@ -2657,6 +2673,7 @@ impl TargetResolver {
             }
         }
         self.bump_reach_epoch();
+        self.bump_ct_memo_gen();
     }
 
     pub fn clear_exec(&self) {
@@ -2692,6 +2709,7 @@ impl TargetResolver {
             .unwrap()
             .retain(|k, _| kept_keys.contains(k));
         self.bump_reach_epoch();
+        self.bump_ct_memo_gen();
     }
 
     pub fn retain_exec_only(&self) {
@@ -2734,6 +2752,7 @@ impl TargetResolver {
         self.warnings.lock().unwrap().clear();
         self.aspects.lock().unwrap().clear();
         self.bump_reach_epoch();
+        self.bump_ct_memo_gen();
     }
 
     pub fn update_for_command(&self, mut config: AnalysisConfig) {
@@ -2762,17 +2781,28 @@ impl TargetResolver {
         label: &Label,
         cfg: &BuildConfigurationKey,
     ) -> Vec<(Label, BuildConfigurationKey)> {
-        self.edges
-            .lock()
-            .unwrap()
-            .get(&key(label, cfg))
-            .map(|e| {
-                e.items
-                    .iter()
-                    .map(|(l, c)| (l.clone(), (**c).clone()))
-                    .collect()
-            })
-            .unwrap_or_default()
+        self.direct_deps_known(label, cfg).unwrap_or_default()
+    }
+
+    /// Whether any edges are recorded for `label` under `cfg`.
+    pub fn has_recorded_edges(&self, label: &Label, cfg: &BuildConfigurationKey) -> bool {
+        self.edges.lock().unwrap().contains_key(&key(label, cfg))
+    }
+
+    /// Like [`direct_deps`](Self::direct_deps), but `None` while no edges are recorded under this
+    /// configuration. A target whose incoming transition changed its configuration has its edges
+    /// recorded under the lookup key until the changed configuration is analyzed itself.
+    pub fn direct_deps_known(
+        &self,
+        label: &Label,
+        cfg: &BuildConfigurationKey,
+    ) -> Option<Vec<(Label, BuildConfigurationKey)>> {
+        self.edges.lock().unwrap().get(&key(label, cfg)).map(|e| {
+            e.items
+                .iter()
+                .map(|(l, c)| (l.clone(), (**c).clone()))
+                .collect()
+        })
     }
 
     /// Aspects applied to `label` recorded in the aspect cache.

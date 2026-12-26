@@ -299,6 +299,7 @@ impl TargetResolver {
             .retain(|_, ct| !nodes.contains(&key(&ct.label, &ct.configuration)));
         // Targets, edges and aspects changed: drop the memoized reachable set and graph memos.
         self.bump_reach_epoch();
+        self.bump_ct_memo_gen();
         // Toolchain pattern / platform / toolchain-type expansion memos.
         self.config.clear_caches();
         self.package_pieces.lock().unwrap().clear();

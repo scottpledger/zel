@@ -10733,6 +10733,29 @@ fn graph_memo_is_dropped_when_the_graph_changes() {
 }
 
 #[test]
+fn target_memo_survives_graph_growth_but_not_removal() {
+    let ws = Ws::new(&[(
+        "BUILD",
+        "genrule(name = \"a\", outs = [\"a.txt\"], cmd = \"echo a > $@\")\n\
+         genrule(name = \"b\", outs = [\"b.txt\"], cmd = \"echo b > $@\")\n",
+    )]);
+    let r = ws.resolver();
+    let cfg = BuildConfigurationKey::target("k8", "fastbuild");
+    let a = r
+        .analyze(&Label::parse_canonical("//:a").unwrap(), &cfg)
+        .unwrap();
+    r.ct_memo_put("t", &a, r.ct_memo_epoch(), Arc::new(5u32));
+    assert_eq!(r.ct_memo_get::<u32>("t", &a).as_deref(), Some(&5));
+    // Analysing another target only grows the graph: what is known about `a` stays valid.
+    r.analyze(&Label::parse_canonical("//:b").unwrap(), &cfg)
+        .unwrap();
+    assert_eq!(r.ct_memo_get::<u32>("t", &a).as_deref(), Some(&5));
+    // Releasing the analysis drops the entry (and the target it pins).
+    r.release_analysis_state();
+    assert!(r.ct_memo_get::<u32>("t", &a).is_none());
+}
+
+#[test]
 fn toolchain_patterns_prefetch_their_packages_together() {
     struct Recording(std::sync::Mutex<Vec<Vec<String>>>);
     impl zel_packages::loader::PackageCache for Recording {
