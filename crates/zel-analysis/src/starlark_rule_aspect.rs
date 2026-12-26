@@ -1189,10 +1189,15 @@ fn record_aspect_step(inputs: &AnalysisInputs, prev: &ConfiguredTarget, next: &C
         .groups
         .iter()
         .filter_map(|(group, files)| {
-            let before = prev.output_groups.groups.get(group);
+            let before: std::collections::HashSet<&Artifact> = prev
+                .output_groups
+                .groups
+                .get(group)
+                .map(|b| b.iter().collect())
+                .unwrap_or_default();
             let added: Vec<Artifact> = files
                 .iter()
-                .filter(|f| !before.is_some_and(|b| b.contains(f)))
+                .filter(|f| !before.contains(f))
                 .cloned()
                 .collect();
             (!added.is_empty()).then(|| (group.clone(), added))
@@ -1211,11 +1216,12 @@ fn record_aspect_step(inputs: &AnalysisInputs, prev: &ConfiguredTarget, next: &C
 /// Merges an aspect's `OutputGroupInfo` into `ct` (union of files per group).
 /// A `DefaultInfo` carrying the files an aspect added to `original`'s files-to-build.
 fn added_default_info(original: &ConfiguredTarget, decorated: &ConfiguredTarget) -> Value {
+    let before: std::collections::HashSet<&Artifact> = original.default_info.files.iter().collect();
     let added: Vec<Artifact> = decorated
         .default_info
         .files
         .iter()
-        .filter(|f| !original.default_info.files.contains(f))
+        .filter(|f| !before.contains(f))
         .cloned()
         .collect();
     provider_instance("DefaultInfo", vec![("files", files_depset(&added))])
