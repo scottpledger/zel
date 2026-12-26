@@ -1528,7 +1528,7 @@ impl EvalContext {
 
     fn set_var(&mut self, name: &str, val: Value) {
         if let Some(frame) = self.thread.current_frame_mut() {
-            frame.locals.lock().unwrap().insert(name.to_string(), val);
+            frame.locals.lock().unwrap().insert(name, val);
         } else {
             if self.top_level_stmt_depth == 0 {
                 self.exported_assignments
@@ -2084,7 +2084,7 @@ impl EvalContext {
         }
         .to_string();
         let scope: Scope = Default::default();
-        scope.lock().unwrap().insert("$recv".to_string(), recv);
+        scope.lock().unwrap().insert("$recv", recv);
         let call = Expr::Call {
             callee: Box::new(Expr::Attr {
                 target: Box::new(Expr::Ident("$recv".to_string(), loc.clone())),
