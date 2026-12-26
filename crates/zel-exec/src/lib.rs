@@ -1583,6 +1583,7 @@ pub fn begin_computed_digest_cache_build() {
             n(4)
         );
     }
+    action_verdicts::new_build();
     BUILD_SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     PLAIN_DIRS_EPOCH.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     COMPUTED_DIGEST_CACHE.begin_build();
@@ -3629,6 +3630,7 @@ pub(crate) fn execute_action_with_rewind(
             fs,
             execroot,
             matches!(&result, Ok(o) if o.succeeded()),
+            !matches!(&result, Ok(o) if o.cache_hit),
             &discovered,
         );
     }
@@ -8110,6 +8112,8 @@ mod tests {
         // Adding a new file to the in-memory tree invalidates the FileWriteAction cache entry.
         fs.write_file(&tree_abs.get_relative_str("a.txt"), b"a")
             .unwrap();
+        // The edit happens between builds.
+        begin_computed_digest_cache_build();
         let res3 =
             execute_action_with(&lowered[0], &execroot, &fs, &cache, &reporter, &opts).unwrap();
         assert!(!res3.cache_hit);

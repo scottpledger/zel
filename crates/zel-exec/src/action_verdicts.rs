@@ -17,13 +17,10 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{LazyLock, Mutex};
+use std::sync::{LazyLock, Mutex, RwLock};
 use std::time::{Duration, SystemTime};
 use zel_vfs::{FileSystem, PathFragment};
 
-/// Largest directory (entries) whose contents a verdict records; bigger ones make the verdict
-/// unusable.
-const MAX_DIR_ENTRIES: usize = 200_000;
 /// An entry changed this recently could change again without its signature changing (coarse
 /// timestamps), so a verdict that depends on one is never used.
 const RACY_WINDOW: Duration = Duration::from_secs(2);
@@ -103,22 +100,186 @@ fn is_racy(sig: &Sig, now_ms: u64) -> bool {
     })
 }
 
+/// A file system entry that actions depend on, shared by every action that reads it. Its
+/// `version` changes whenever a new state of the entry is recorded, so a verdict that recorded an
+/// older one knows it is stale.
+struct Unit {
+    path: String,
+    sig: Sig,
+    recorded_ms: u64,
+    version: u32,
+    /// The entries of a directory, with the versions recorded for them.
+    children: Vec<(u32, u32)>,
+    /// The entry differs from `sig`, is too recent to trust `sig`, or was written by an action of
+    /// this build.
+    changed: bool,
+    /// `changed`, or some entry below this directory is `tree_changed`.
+    tree_changed: bool,
+}
+
+#[derive(Default)]
+struct Table {
+    ids: HashMap<String, u32>,
+    units: Vec<Unit>,
+}
+
+/// Upper bound on [`Table::units`]; past it no more verdicts are recorded.
+const MAX_UNITS: usize = 8_000_000;
+
+/// Everything recorded for one execution root. Verdicts and entries of different roots (several
+/// workspaces in one process) never mix.
+#[derive(Default)]
+struct State {
+    table: RwLock<Table>,
+    verdicts: Mutex<HashMap<String, Verdict>>,
+    pass_build: AtomicU64,
+    pass_lock: Mutex<()>,
+}
+
+static STATES: LazyLock<RwLock<HashMap<String, std::sync::Arc<State>>>> =
+    LazyLock::new(|| RwLock::new(HashMap::new()));
+
+fn state(execroot: &PathFragment) -> std::sync::Arc<State> {
+    let key = execroot.path_string();
+    if let Some(s) = STATES
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(key)
+    {
+        return std::sync::Arc::clone(s);
+    }
+    std::sync::Arc::clone(
+        STATES
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(key.to_string())
+            .or_default(),
+    )
+}
+
 #[derive(Clone, Debug)]
 struct Verdict {
     action_key: String,
     env_digest: String,
-    /// Entries the action depends on, by path relative to the execution root.
-    footprint: Vec<(String, Sig)>,
-    /// The footprint could not be recorded reliably; never skip.
+    /// The units the action depends on and the versions it recorded.
+    footprint: Vec<(u32, u32)>,
+    /// The footprint could not be recorded; never skip.
     unusable: bool,
 }
-
-static VERDICTS: LazyLock<Mutex<HashMap<String, Verdict>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
 
 static AGREE_SKIP: AtomicU64 = AtomicU64::new(0);
 static AGREE_RUN: AtomicU64 = AtomicU64::new(0);
 static CAUTIOUS: AtomicU64 = AtomicU64::new(0);
+static BUILD: AtomicU64 = AtomicU64::new(1);
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
+/// Marks the start of a build: the next action to be checked validates every recorded entry.
+pub fn new_build() {
+    if enabled() {
+        BUILD.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
+/// Logs how the skip rule and the full check agreed since the last report (`ZEL_ACTION_SKIP_CHECK`).
+pub fn report_build() {
+    if !enabled() {
+        return;
+    }
+    let (a, b, c) = (
+        AGREE_SKIP.swap(0, Ordering::Relaxed),
+        AGREE_RUN.swap(0, Ordering::Relaxed),
+        CAUTIOUS.swap(0, Ordering::Relaxed),
+    );
+    if a + b + c > 0 {
+        let units: usize = STATES
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values()
+            .map(|s| {
+                s.table
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .units
+                    .len()
+            })
+            .sum();
+        eprintln!(
+            "[zel-skip-check] build: agreed skippable {a}, agreed must run {b}, skip rule more cautious {c} ({units} entries tracked)"
+        );
+    }
+}
+
+/// Validates every recorded entry once per build (the first time an action asks): one `stat`
+/// (and `readdir` for a directory) per entry, in parallel, however many actions share it.
+fn ensure_validated(st: &State, fs: &dyn FileSystem, execroot: &PathFragment) {
+    let build = BUILD.load(Ordering::Acquire);
+    if st.pass_build.load(Ordering::Acquire) == build {
+        return;
+    }
+    let _guard = st
+        .pass_lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if st.pass_build.load(Ordering::Acquire) == build {
+        return;
+    }
+    let changed: Vec<bool> = {
+        let t = st
+            .table
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let n = t.units.len();
+        let threads = std::thread::available_parallelism()
+            .map_or(4, std::num::NonZero::get)
+            .min(16);
+        let chunk = n.div_ceil(threads).max(1);
+        let mut out = vec![false; n];
+        std::thread::scope(|scope| {
+            for (ci, slice) in out.chunks_mut(chunk).enumerate() {
+                let t = &*t;
+                scope.spawn(move || {
+                    for (i, slot) in slice.iter_mut().enumerate() {
+                        let u = &t.units[ci * chunk + i];
+                        *slot = is_racy(&u.sig, u.recorded_ms)
+                            || sig_of(fs, &execroot.get_relative_str(&u.path)) != u.sig;
+                    }
+                });
+            }
+        });
+        out
+    };
+    let mut t = st
+        .table
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    for (u, c) in t.units.iter_mut().zip(&changed) {
+        u.changed = *c;
+    }
+    let mut state = vec![0u8; t.units.len()];
+    for id in 0..t.units.len() {
+        settle_tree_changed(&mut t.units, &mut state, id);
+    }
+    st.pass_build.store(build, Ordering::Release);
+}
+
+fn settle_tree_changed(units: &mut [Unit], state: &mut [u8], id: usize) -> bool {
+    if state[id] == 1 {
+        return units[id].tree_changed;
+    }
+    state[id] = 1;
+    let mut tc = units[id].changed;
+    let children: Vec<u32> = units[id].children.iter().map(|c| c.0).collect();
+    for c in children {
+        tc |= settle_tree_changed(units, state, c as usize);
+    }
+    units[id].tree_changed = tc;
+    tc
+}
 
 /// What `execute_action_inner` knows about the action it is running, for [`finish`].
 struct Pending {
@@ -161,7 +322,8 @@ pub fn begin(
 }
 
 /// Whether the recorded verdict of `primary` says the action can be skipped now: same key and
-/// environment, and nothing it depends on has a different signature.
+/// environment, and nothing it depends on differs from what was recorded (as validated at the
+/// start of the build, and updated by the actions that ran since).
 pub fn would_skip(
     primary: &str,
     action_key: &str,
@@ -173,8 +335,11 @@ pub fn would_skip(
     if unconditional {
         return Err("runs unconditionally".into());
     }
+    let st = state(execroot);
+    ensure_validated(&st, fs, execroot);
     let verdict = {
-        let m = VERDICTS
+        let m = st
+            .verdicts
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         match m.get(primary) {
@@ -191,9 +356,22 @@ pub fn would_skip(
     if verdict.env_digest != env_digest {
         return Err("environment changed".into());
     }
-    for (rel, sig) in &verdict.footprint {
-        if sig_of(fs, &execroot.get_relative_str(rel)) != *sig {
-            return Err(format!("{rel} changed"));
+    let t = st
+        .table
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    for &(id, version) in &verdict.footprint {
+        let u = &t.units[id as usize];
+        if u.version != version || u.tree_changed {
+            return Err(format!(
+                "{} {}",
+                u.path,
+                if u.version != version {
+                    "was recorded again by another action"
+                } else {
+                    "changed"
+                }
+            ));
         }
     }
     Ok(())
@@ -230,20 +408,130 @@ pub fn compare(
     }
 }
 
+/// Marks the outputs of an action that ran, and the directories above them, as changed.
+fn note_written(st: &State, outputs: &[String]) {
+    let mut t = st
+        .table
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    for out in outputs {
+        let mut path = out.as_str();
+        loop {
+            if let Some(&id) = t.ids.get(path) {
+                let u = &mut t.units[id as usize];
+                u.changed = true;
+                u.tree_changed = true;
+            }
+            match path.rsplit_once('/') {
+                Some((parent, _)) => path = parent,
+                None => break,
+            }
+        }
+    }
+    // Units below an output (a tree artifact) are rewritten with it.
+    for out in outputs {
+        let prefix = format!("{out}/");
+        let ids: Vec<u32> = t
+            .ids
+            .iter()
+            .filter(|(p, _)| p.starts_with(&prefix))
+            .map(|(_, &i)| i)
+            .collect();
+        for id in ids {
+            let u = &mut t.units[id as usize];
+            u.changed = true;
+            u.tree_changed = true;
+        }
+    }
+}
+
+/// The unit for `rel`, recorded as it is now, and its version. `None` when it cannot be tracked.
+fn ensure_unit(
+    st: &State,
+    fs: &dyn FileSystem,
+    execroot: &PathFragment,
+    rel: &str,
+    now_ms: u64,
+    depth: usize,
+) -> Option<(u32, u32)> {
+    {
+        let t = st
+            .table
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(&id) = t.ids.get(rel) {
+            let u = &t.units[id as usize];
+            if !u.tree_changed {
+                return Some((id, u.version));
+            }
+        }
+        if t.units.len() > MAX_UNITS || depth > 200 {
+            return None;
+        }
+    }
+    let abs = execroot.get_relative_str(rel);
+    let sig = sig_of(fs, &abs);
+    let mut children = Vec::new();
+    if let Some(names) = &sig.names {
+        for name in names {
+            children.push(ensure_unit(
+                st,
+                fs,
+                execroot,
+                &format!("{rel}/{name}"),
+                now_ms,
+                depth + 1,
+            )?);
+        }
+    }
+    let racy = is_racy(&sig, now_ms);
+    let mut t = st
+        .table
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let tree_changed = racy
+        || children
+            .iter()
+            .any(|&(c, _)| t.units[c as usize].tree_changed);
+    if let Some(&id) = t.ids.get(rel) {
+        let u = &mut t.units[id as usize];
+        if u.sig != sig || u.children != children || u.changed || u.tree_changed {
+            u.version += 1;
+        }
+        u.sig = sig;
+        u.children = children;
+        u.recorded_ms = now_ms;
+        u.changed = racy;
+        u.tree_changed = tree_changed;
+        Some((id, u.version))
+    } else {
+        let id = t.units.len() as u32;
+        t.units.push(Unit {
+            path: rel.to_string(),
+            sig,
+            recorded_ms: now_ms,
+            version: 0,
+            children,
+            changed: racy,
+            tree_changed,
+        });
+        t.ids.insert(rel.to_string(), id);
+        Some((id, 0))
+    }
+}
+
 /// Records the verdict of the action `begin` was called for since `mark` when it is up to
-/// date or ran successfully; forgets it otherwise. `discovered` are the inputs discovered by the
-/// last run (from the action cache entry).
+/// date or ran successfully; forgets it otherwise. `ran` says whether the action ran (it wrote its
+/// outputs). `discovered` are the inputs discovered by the last run (from the action cache entry).
 pub fn finish(
     mark: usize,
     fs: &dyn FileSystem,
     execroot: &PathFragment,
     succeeded: bool,
+    ran: bool,
     discovered: &[String],
 ) {
-    let now_ms = SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis() as u64);
-    finish_at(mark, fs, execroot, succeeded, discovered, now_ms);
+    finish_at(mark, fs, execroot, succeeded, ran, discovered, now_ms());
 }
 
 fn finish_at(
@@ -251,6 +539,7 @@ fn finish_at(
     fs: &dyn FileSystem,
     execroot: &PathFragment,
     succeeded: bool,
+    ran: bool,
     discovered: &[String],
     now_ms: u64,
 ) {
@@ -260,49 +549,28 @@ fn finish_at(
     }) else {
         return;
     };
-    let mut m = VERDICTS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let st = state(execroot);
+    if ran || !succeeded {
+        note_written(&st, &p.outputs);
+    }
     if !succeeded || p.unconditional {
-        m.remove(&p.primary);
+        st.verdicts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&p.primary);
         return;
     }
-    drop(m);
     let mut unusable = false;
-    let mut footprint: Vec<(String, Sig)> = Vec::new();
+    let mut footprint: Vec<(u32, u32)> = Vec::new();
     let mut seen = std::collections::HashSet::new();
-    let mut stack: Vec<String> = p
-        .declared_inputs
-        .iter()
-        .chain(discovered)
-        .chain(&p.outputs)
-        .cloned()
-        .collect();
-    while let Some(rel) = stack.pop() {
-        if !seen.insert(rel.clone()) {
+    for rel in p.declared_inputs.iter().chain(discovered).chain(&p.outputs) {
+        if !seen.insert(rel.as_str()) {
             continue;
         }
-        if footprint.len() > MAX_DIR_ENTRIES {
-            unusable = true;
-            break;
+        match ensure_unit(&st, fs, execroot, rel, now_ms, 0) {
+            Some(u) => footprint.push(u),
+            None => unusable = true,
         }
-        let abs = execroot.get_relative_str(&rel);
-        let sig = sig_of(fs, &abs);
-        if is_racy(&sig, now_ms) {
-            unusable = true;
-        }
-        if sig.target.as_ref().is_some_and(|t| t.is_dir) {
-            // A directory (a tree artifact): its entries are part of the footprint.
-            match &sig.names {
-                Some(names) => {
-                    for name in names {
-                        stack.push(format!("{rel}/{name}"));
-                    }
-                }
-                None => unusable = true,
-            }
-        }
-        footprint.push((rel, sig));
     }
     let verdict = Verdict {
         action_key: p.action_key,
@@ -310,21 +578,21 @@ fn finish_at(
         footprint,
         unusable,
     };
-    VERDICTS
+    st.verdicts
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .insert(p.primary, verdict);
 }
 
-/// Forgets every verdict (a clean, or a new output base).
+/// Forgets every verdict and entry (a clean, or a new output base).
 pub fn forget_all() {
-    VERDICTS
-        .lock()
+    STATES
+        .write()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clear();
 }
 
-/// `(agreed skippable, agreed must run, skip rule more cautious)` since the process started.
+/// `(agreed skippable, agreed must run, skip rule more cautious)` since the last build began.
 pub fn counts() -> (u64, u64, u64) {
     (
         AGREE_SKIP.load(Ordering::Relaxed),
@@ -336,6 +604,19 @@ pub fn counts() -> (u64, u64, u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `would_skip` as the first action of a new build calls it.
+    fn would_skip(
+        primary: &str,
+        key: &str,
+        env: &str,
+        fs: &dyn FileSystem,
+        root: &PathFragment,
+        unconditional: bool,
+    ) -> Result<(), String> {
+        BUILD.fetch_add(1, Ordering::AcqRel);
+        super::would_skip(primary, key, env, fs, root, unconditional)
+    }
 
     fn fs() -> zel_vfs::LocalFileSystem {
         zel_vfs::LocalFileSystem::new(zel_vfs::DigestHashFunction::Sha256)
@@ -399,7 +680,7 @@ mod tests {
             vec![primary.to_string()],
             unconditional,
         );
-        finish_at(mark, &fs(), &frag(r), true, &[], now_ms);
+        finish_at(mark, &fs(), &frag(r), true, false, &[], now_ms);
     }
 
     #[test]
@@ -583,6 +864,93 @@ mod tests {
             false
         )
         .is_err());
+        let _ = std::fs::remove_dir_all(&r);
+    }
+
+    #[test]
+    fn actions_sharing_a_big_directory_share_its_entries() {
+        let r = root("shared");
+        for i in 0..1500 {
+            write_old(&r.join(format!("sysroot/f{i}.h")), "h");
+        }
+        let before = state(&frag(&r)).table.read().unwrap().units.len();
+        for a in 0..200 {
+            write_old(&r.join(format!("src/{a}.c")), "c");
+            write_old(&r.join(format!("out/shared/{a}.o")), "o");
+            let primary = format!("out/shared/{a}.o");
+            record(
+                &r,
+                &primary,
+                "k",
+                &["sysroot", &format!("src/{a}.c")],
+                false,
+            );
+        }
+        let added = state(&frag(&r)).table.read().unwrap().units.len() - before;
+        // The 1,500 headers are tracked once, not once per action.
+        assert!(added < 1500 + 200 * 4, "{added} entries");
+        for a in 0..200 {
+            let primary = format!("out/shared/{a}.o");
+            let v = state(&frag(&r))
+                .verdicts
+                .lock()
+                .unwrap()
+                .get(&primary)
+                .unwrap()
+                .clone();
+            assert!(v.footprint.len() < 10, "{}", v.footprint.len());
+        }
+        assert_eq!(
+            would_skip("out/shared/7.o", "k", "env", &fs(), &frag(&r), false),
+            Ok(())
+        );
+        // One header edited: every action that reads the directory must be considered changed.
+        std::fs::write(r.join("sysroot/f3.h"), "changed").unwrap();
+        for a in [0, 7, 199] {
+            let primary = format!("out/shared/{a}.o");
+            assert!(would_skip(&primary, "k", "env", &fs(), &frag(&r), false).is_err());
+        }
+        let _ = std::fs::remove_dir_all(&r);
+    }
+
+    /// `cargo test -p zel-exec --release --lib bench_shared -- --ignored --nocapture`
+    #[test]
+    #[ignore = "benchmark"]
+    fn bench_shared_directory() {
+        let r = root("bench");
+        let headers = 17_000;
+        let actions = 3_000;
+        for i in 0..headers {
+            write_old(&r.join(format!("sysroot/d{}/f{i}.h", i % 50)), "h");
+        }
+        let t = std::time::Instant::now();
+        for a in 0..actions {
+            write_old(&r.join(format!("src/{a}.c")), "c");
+            write_old(&r.join(format!("out/bench/{a}.o")), "o");
+            let primary = format!("out/bench/{a}.o");
+            record(
+                &r,
+                &primary,
+                "k",
+                &["sysroot", &format!("src/{a}.c")],
+                false,
+            );
+        }
+        eprintln!("record {actions} actions: {:?}", t.elapsed());
+        let t = std::time::Instant::now();
+        BUILD.fetch_add(1, Ordering::AcqRel);
+        ensure_validated(&state(&frag(&r)), &fs(), &frag(&r));
+        eprintln!(
+            "validation pass over {} entries: {:?}",
+            state(&frag(&r)).table.read().unwrap().units.len(),
+            t.elapsed()
+        );
+        let t = std::time::Instant::now();
+        for a in 0..actions {
+            let primary = format!("out/bench/{a}.o");
+            super::would_skip(&primary, "k", "env", &fs(), &frag(&r), false).unwrap();
+        }
+        eprintln!("{actions} skip checks: {:?}", t.elapsed());
         let _ = std::fs::remove_dir_all(&r);
     }
 
