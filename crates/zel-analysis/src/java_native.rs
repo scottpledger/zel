@@ -944,7 +944,7 @@ fn java_register_compile(
             let paths = |v: &[Artifact]| -> Vec<String> { v.iter().map(jpath).collect() };
             let mut mand = mandatory;
             mand.extend(tools.iter().cloned());
-            a.java_compile = Some(crate::JavaCompileSpec {
+            a.java_compile = Some(Box::new(crate::JavaCompileSpec {
                 classpath_mode: mode.to_string(),
                 classpath_arg_index,
                 classpath_params_path: String::new(),
@@ -953,7 +953,7 @@ fn java_register_compile(
                 dependency_artifacts: paths(&dep_artifacts),
                 mandatory_inputs: paths(&mand),
                 deps_proto: jpath(dp),
-            });
+            }));
         }
     }
     a.tools = dedup(tools);

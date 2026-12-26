@@ -56,7 +56,7 @@ fn py_native(
             );
             action.is_pseudo = true;
             action.inputs = sources.iter().chain(&deps).cloned().collect();
-            action.python_extra_action = Some((sources, deps));
+            action.python_extra_action = Some(Box::new((sources, deps)));
             st.register(action)?;
             Ok(Value::None)
         })(),
