@@ -86,13 +86,38 @@ impl ActionInputs {
             .push(Segment::Headers(hi, HeaderPart::Textual));
     }
 
+    /// Calls `f` for the artifacts of this list, reading each shared segment only the first time
+    /// it is seen across calls that share `seen`. For consumers that collect a set of inputs over
+    /// many actions: thousands of actions of a target hold the same header list, and
+    /// re-reading it per action only repeats what the set already has. Order and
+    /// de-duplication within an action are not preserved.
+    pub fn visit_shared(&self, seen: &mut std::collections::HashSet<(usize, u8)>, mut f: impl FnMut(Artifact)) {
+        for s in &self.segments {
+            match s {
+                Segment::Files(v) => v.iter().cloned().for_each(&mut f),
+                Segment::Set(d) => {
+                    if seen.insert((Arc::as_ptr(d) as usize, 0)) {
+                        d.to_list().iter().filter_map(artifact_of).for_each(&mut f);
+                    }
+                }
+                Segment::Headers(hi, part) => {
+                    if seen.insert((Arc::as_ptr(hi) as usize, 1 + *part as u8)) {
+                        header_values(hi, *part).filter_map(artifact_of).for_each(&mut f);
+                    }
+                }
+            }
+        }
+    }
+
     pub fn clear(&mut self) {
         self.segments.clear();
     }
 
     /// The flat list. Cheap when nothing is shared.
     pub fn to_vec(&self) -> Vec<Artifact> {
-        FLATTENS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if FLATTENS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 97 == 0 && std::env::var_os("ZEL_FLATTEN_TRACE").is_some() {
+            eprintln!("FLATTEN-TRACE {}", std::backtrace::Backtrace::force_capture());
+        }
         if let [Segment::Files(v)] = self.segments.as_slice() {
             return v.clone();
         }

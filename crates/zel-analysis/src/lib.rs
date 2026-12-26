@@ -2757,6 +2757,19 @@ impl ActionAnalysisMetadata {
         }
     }
 
+    /// Like [`Self::inputs`] for consumers that collect a set over many actions: shared input
+    /// segments seen before (tracked in `seen`) are not read again, and duplicates are not removed.
+    pub fn visit_inputs_shared(
+        &self,
+        seen: &mut std::collections::HashSet<(usize, u8)>,
+        mut f: impl FnMut(Artifact),
+    ) {
+        match self {
+            Self::SpawnAction { inputs, .. } => inputs.visit_shared(seen, f),
+            other => other.inputs().into_iter().for_each(&mut f),
+        }
+    }
+
     pub fn inputs(&self) -> Vec<Artifact> {
         match self {
             Self::SpawnAction { inputs, .. } => inputs.to_vec(),

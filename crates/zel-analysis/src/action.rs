@@ -1243,8 +1243,8 @@ impl Action {
                     self.command_line_with_specs()
                 };
                 let mut inputs = self.inputs.clone();
-                let tree_inputs: Vec<Artifact> =
-                    self.inputs.iter().filter(|a| a.is_tree_artifact).collect();
+                // Flattening the inputs is only worth it when a param file lists tree artifacts.
+                let mut tree_inputs: Option<Vec<Artifact>> = None;
                 let mut java_compile = self.java_compile.clone();
                 for (arg_idx, path, body, spec) in params {
                     // The classpath param file of a reduced-classpath Java compile is written by
@@ -1275,7 +1275,11 @@ impl Action {
                         owner_label: self.owner.clone(),
                     });
                     let param_inputs = if spec.has_tree_artifacts() {
-                        tree_inputs.clone()
+                        tree_inputs
+                            .get_or_insert_with(|| {
+                                self.inputs.iter().filter(|a| a.is_tree_artifact).collect()
+                            })
+                            .clone()
                     } else {
                         Vec::new()
                     };

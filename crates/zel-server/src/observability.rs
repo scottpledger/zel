@@ -1722,6 +1722,7 @@ impl BuildObserver {
             let mut outs = HashSet::new();
             let mut top_arts = 0usize;
             let mut top_paths = Vec::new();
+            let mut seen_segments = std::collections::HashSet::new();
             let mut no_aspect_targets = 0i64;
             let mut no_aspect_actions = 0i64;
             for ct in configured {
@@ -1744,11 +1745,11 @@ impl BuildObserver {
                     *st.created_by_mnemonic
                         .entry(act.mnemonic().to_string())
                         .or_insert(0) += 1;
-                    for inp in act.inputs() {
+                    act.visit_inputs_shared(&mut seen_segments, |inp| {
                         if inp.is_source {
                             srcs.insert(inp.exec_path.path_string().to_string());
                         }
-                    }
+                    });
                     for out in act.outputs() {
                         outs.insert(out.exec_path.path_string().to_string());
                     }
