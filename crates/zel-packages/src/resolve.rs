@@ -1161,6 +1161,10 @@ impl PatternResolver {
 
         let mut acc: Vec<Target> = Vec::new();
         let mut filtered: Vec<Target> = Vec::new();
+        // The labels in `acc` and `filtered`, so that a pattern naming thousands of targets does
+        // not compare every new target with every earlier one.
+        let mut acc_labels: HashSet<Label> = HashSet::new();
+        let mut filtered_labels: HashSet<Label> = HashSet::new();
         for (idx, item) in parsed_list.into_iter().enumerate() {
             let Some((raw, mut signed)) = item else {
                 continue;
@@ -1247,8 +1251,8 @@ impl PatternResolver {
                         if !explicit && !matches!(policy, FilteringPolicy::NoFilter) {
                             if let Ok(pkg) = self.package(t.label().package_identifier()) {
                                 if !policy.should_retain(&t, explicit, &pkg) {
-                                    if !acc.iter().any(|x| x.label() == t.label())
-                                        && !filtered.iter().any(|x| x.label() == t.label())
+                                    if !acc_labels.contains(t.label())
+                                        && filtered_labels.insert(t.label().clone())
                                     {
                                         filtered.push(t);
                                     }
@@ -1256,8 +1260,10 @@ impl PatternResolver {
                                 }
                             }
                         }
-                        filtered.retain(|x| x.label() != t.label());
-                        if !acc.iter().any(|x| x.label() == t.label()) {
+                        if filtered_labels.remove(t.label()) {
+                            filtered.retain(|x| x.label() != t.label());
+                        }
+                        if acc_labels.insert(t.label().clone()) {
                             acc.push(t);
                         }
                     }
@@ -1266,6 +1272,8 @@ impl PatternResolver {
                     let remove: HashSet<Label> = ts.iter().map(|t| t.label().clone()).collect();
                     acc.retain(|t| !remove.contains(t.label()));
                     filtered.retain(|t| !remove.contains(t.label()));
+                    acc_labels.retain(|l| !remove.contains(l));
+                    filtered_labels.retain(|l| !remove.contains(l));
                 }
             }
         }

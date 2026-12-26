@@ -202,23 +202,20 @@ impl TargetResolver {
             });
         }
         // 2. Seeds: every recorded node in a changed package.
-        let prefixes: Vec<String> = pkgs
-            .iter()
-            .flat_map(|id| {
-                let c = id.canonical_form();
-                [format!("{c}:"), format!("@@{c}:")]
-            })
-            .collect();
-        let in_changed_package = |label: &str| prefixes.iter().any(|p| label.starts_with(p));
+        let in_changed_package = |n: &NodeKey| pkgs.contains(n.label().package_identifier());
         let mut nodes: HashSet<NodeKey> = HashSet::new();
         let mut seeds: Vec<NodeKey> = Vec::new();
+        // The node key of each cached target's own configuration, computed once: deriving it
+        // hashes the whole configuration.
+        let mut actual_keys: HashMap<usize, NodeKey> = HashMap::new();
         {
             let cache = self.cache.lock().unwrap();
             for (k, ct) in cache.iter() {
-                let actual = key(&ct.label, &ct.configuration);
+                let actual = *actual_keys
+                    .entry(Arc::as_ptr(ct) as usize)
+                    .or_insert_with(|| key(&ct.label, &ct.configuration));
                 for n in [k, &actual] {
-                    if (pkgs.contains(ct.label.package_identifier())
-                        || in_changed_package(&n.label().canonical_form()))
+                    if (pkgs.contains(ct.label.package_identifier()) || in_changed_package(n))
                         && nodes.insert(*n)
                     {
                         seeds.push(*n);
@@ -231,12 +228,11 @@ impl TargetResolver {
         {
             let deps = self.all_deps.lock().unwrap();
             for (consumer, children) in deps.iter() {
-                if in_changed_package(&consumer.label().canonical_form()) && nodes.insert(*consumer)
-                {
+                if in_changed_package(consumer) && nodes.insert(*consumer) {
                     seeds.push(*consumer);
                 }
                 for c in children {
-                    if in_changed_package(&c.label().canonical_form()) && nodes.insert(*c) {
+                    if in_changed_package(c) && nodes.insert(*c) {
                         seeds.push(*c);
                     }
                     reverse.entry(*c).or_default().push(*consumer);
@@ -254,22 +250,35 @@ impl TargetResolver {
         }
         // 4. Forget them everywhere, one lock at a time.
         let mut dirtied: Vec<(String, String)> = Vec::new();
+        let mut forgotten_ptrs: HashSet<usize> = HashSet::new();
         {
             let mut cache = self.cache.lock().unwrap();
             cache.retain(|k, ct| {
-                let actual = key(&ct.label, &ct.configuration);
+                let actual = actual_keys
+                    .get(&(Arc::as_ptr(ct) as usize))
+                    .copied()
+                    .unwrap_or_else(|| key(&ct.label, &ct.configuration));
                 let dirty = nodes.contains(k) || nodes.contains(&actual);
                 if dirty {
                     dirtied.push((ct.label.to_string(), ct.configuration.checksum()));
+                    forgotten_ptrs.insert(Arc::as_ptr(ct) as usize);
                 }
                 !dirty
             });
         }
         self.prune_parked_outputs();
-        self.order
-            .lock()
-            .unwrap()
-            .retain(|ct| !nodes.contains(&key(&ct.label, &ct.configuration)));
+        self.order.lock().unwrap().retain(|ct| {
+            let gone = nodes.contains(
+                &actual_keys
+                    .get(&(Arc::as_ptr(ct) as usize))
+                    .copied()
+                    .unwrap_or_else(|| key(&ct.label, &ct.configuration)),
+            );
+            if gone {
+                forgotten_ptrs.insert(Arc::as_ptr(ct) as usize);
+            }
+            !gone
+        });
         self.edges.lock().unwrap().retain(|k, _| !nodes.contains(k));
         self.constraint_edges
             .lock()
@@ -299,7 +308,9 @@ impl TargetResolver {
             .retain(|_, ct| !nodes.contains(&key(&ct.label, &ct.configuration)));
         // Targets, edges and aspects changed: drop the memoized reachable set and graph memos.
         self.bump_reach_epoch();
-        self.bump_ct_memo_gen();
+        // What the per-target memo knows about a target that stays does not change: everything
+        // that depends on a changed target was forgotten with it.
+        self.ct_memo_forget(&forgotten_ptrs);
         // Toolchain pattern / platform / toolchain-type expansion memos.
         self.config.clear_caches();
         self.package_pieces.lock().unwrap().clear();

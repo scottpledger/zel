@@ -10659,6 +10659,40 @@ fn reachable_targets_cache_is_dropped_by_package_invalidation() {
 }
 
 #[test]
+fn package_invalidation_keeps_the_target_memo_of_unrelated_targets() {
+    let ws = Ws::new(&[
+        (
+            "x/BUILD",
+            "genrule(name = \"a\", outs = [\"a.txt\"], cmd = \"echo a > $@\")\n",
+        ),
+        (
+            "y/BUILD",
+            "genrule(name = \"b\", outs = [\"b.txt\"], cmd = \"echo b > $@\")\n",
+        ),
+    ]);
+    let r = ws.resolver();
+    let cfg = BuildConfigurationKey::target("k8", "fastbuild");
+    let a = r
+        .analyze(&Label::parse_canonical("//x:a").unwrap(), &cfg)
+        .unwrap();
+    let b = r
+        .analyze(&Label::parse_canonical("//y:b").unwrap(), &cfg)
+        .unwrap();
+    for ct in [&a, &b] {
+        r.ct_memo_put("t", ct, r.ct_memo_epoch(), Arc::new(1u32));
+    }
+    ws.write(
+        "x/BUILD",
+        "genrule(name = \"a\", outs = [\"a2.txt\"], cmd = \"echo a > $@\")\n",
+    );
+    let pkgs: std::collections::HashSet<_> =
+        [zel_cmdline::PackageIdentifier::create_in_main_repo("x").unwrap()].into();
+    assert!(r.invalidate_packages(&pkgs).is_some());
+    assert!(r.ct_memo_get::<u32>("t", &a).is_none());
+    assert_eq!(r.ct_memo_get::<u32>("t", &b).as_deref(), Some(&1));
+}
+
+#[test]
 fn scoped_configuration_follows_a_changed_build_setting_scope() {
     let defs = "def _flag(ctx):\n    return []\nstring_flag = rule(implementation = _flag, build_setting = config.string(flag = True), attrs = {\"scope\": attr.string()})\n";
     let build = |scope: &str| {
