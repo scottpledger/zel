@@ -406,19 +406,75 @@ mod tests {
     fn skippable_until_a_dependency_or_the_key_changes() {
         let r = root("basic");
         write_old(&r.join("in.txt"), "a");
-        write_old(&r.join("out/o"), "o");
-        assert!(would_skip("out/o", "k", "env", &fs(), &frag(&r), false).is_err());
-        record(&r, "out/o", "k", &["in.txt"], false);
+        write_old(
+            &r.join("out/skippable_until_a_dependency_or_the_key_changes/o"),
+            "o",
+        );
+        assert!(would_skip(
+            "out/skippable_until_a_dependency_or_the_key_changes/o",
+            "k",
+            "env",
+            &fs(),
+            &frag(&r),
+            false
+        )
+        .is_err());
+        record(
+            &r,
+            "out/skippable_until_a_dependency_or_the_key_changes/o",
+            "k",
+            &["in.txt"],
+            false,
+        );
         assert_eq!(
-            would_skip("out/o", "k", "env", &fs(), &frag(&r), false),
+            would_skip(
+                "out/skippable_until_a_dependency_or_the_key_changes/o",
+                "k",
+                "env",
+                &fs(),
+                &frag(&r),
+                false
+            ),
             Ok(())
         );
-        assert!(would_skip("out/o", "k2", "env", &fs(), &frag(&r), false).is_err());
-        assert!(would_skip("out/o", "k", "env2", &fs(), &frag(&r), false).is_err());
-        assert!(would_skip("out/o", "k", "env", &fs(), &frag(&r), true).is_err());
+        assert!(would_skip(
+            "out/skippable_until_a_dependency_or_the_key_changes/o",
+            "k2",
+            "env",
+            &fs(),
+            &frag(&r),
+            false
+        )
+        .is_err());
+        assert!(would_skip(
+            "out/skippable_until_a_dependency_or_the_key_changes/o",
+            "k",
+            "env2",
+            &fs(),
+            &frag(&r),
+            false
+        )
+        .is_err());
+        assert!(would_skip(
+            "out/skippable_until_a_dependency_or_the_key_changes/o",
+            "k",
+            "env",
+            &fs(),
+            &frag(&r),
+            true
+        )
+        .is_err());
         // A same-size rewrite with the old mtime restored still changes the ctime / inode.
         std::fs::write(r.join("in.txt"), "b").unwrap();
-        assert!(would_skip("out/o", "k", "env", &fs(), &frag(&r), false).is_err());
+        assert!(would_skip(
+            "out/skippable_until_a_dependency_or_the_key_changes/o",
+            "k",
+            "env",
+            &fs(),
+            &frag(&r),
+            false
+        )
+        .is_err());
         let _ = std::fs::remove_dir_all(&r);
     }
 
@@ -426,14 +482,38 @@ mod tests {
     fn a_directory_that_gains_a_file_changes_the_footprint() {
         let r = root("tree");
         write_old(&r.join("tree/a"), "a");
-        write_old(&r.join("out/o"), "o");
-        record(&r, "out/o", "k", &["tree"], false);
+        write_old(
+            &r.join("out/a_directory_that_gains_a_file_changes_the_footprint/o"),
+            "o",
+        );
+        record(
+            &r,
+            "out/a_directory_that_gains_a_file_changes_the_footprint/o",
+            "k",
+            &["tree"],
+            false,
+        );
         assert_eq!(
-            would_skip("out/o", "k", "env", &fs(), &frag(&r), false),
+            would_skip(
+                "out/a_directory_that_gains_a_file_changes_the_footprint/o",
+                "k",
+                "env",
+                &fs(),
+                &frag(&r),
+                false
+            ),
             Ok(())
         );
         write_old(&r.join("tree/b"), "b");
-        assert!(would_skip("out/o", "k", "env", &fs(), &frag(&r), false).is_err());
+        assert!(would_skip(
+            "out/a_directory_that_gains_a_file_changes_the_footprint/o",
+            "k",
+            "env",
+            &fs(),
+            &frag(&r),
+            false
+        )
+        .is_err());
         let _ = std::fs::remove_dir_all(&r);
     }
 
@@ -441,21 +521,68 @@ mod tests {
     fn a_missing_output_and_recent_changes_are_never_skipped() {
         let r = root("racy");
         write_old(&r.join("in.txt"), "a");
-        write_old(&r.join("out/o"), "o");
-        record(&r, "out/o", "k", &["in.txt"], false);
-        std::fs::remove_file(r.join("out/o")).unwrap();
-        assert!(would_skip("out/o", "k", "env", &fs(), &frag(&r), false).is_err());
+        write_old(
+            &r.join("out/a_missing_output_and_recent_changes_are_never_skipped/o"),
+            "o",
+        );
+        record(
+            &r,
+            "out/a_missing_output_and_recent_changes_are_never_skipped/o",
+            "k",
+            &["in.txt"],
+            false,
+        );
+        std::fs::remove_file(r.join("out/a_missing_output_and_recent_changes_are_never_skipped/o"))
+            .unwrap();
+        assert!(would_skip(
+            "out/a_missing_output_and_recent_changes_are_never_skipped/o",
+            "k",
+            "env",
+            &fs(),
+            &frag(&r),
+            false
+        )
+        .is_err());
         // A file written just now is racy: the verdict is unusable.
         std::fs::write(r.join("fresh"), "x").unwrap();
         let now_ms = SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
             .unwrap()
             .as_millis() as u64;
-        record_at(&r, "out/f", "k", &["fresh"], false, now_ms);
-        assert!(would_skip("out/f", "k", "env", &fs(), &frag(&r), false).is_err());
+        record_at(
+            &r,
+            "out/a_missing_output_and_recent_changes_are_never_skipped/f",
+            "k",
+            &["fresh"],
+            false,
+            now_ms,
+        );
+        assert!(would_skip(
+            "out/a_missing_output_and_recent_changes_are_never_skipped/f",
+            "k",
+            "env",
+            &fs(),
+            &frag(&r),
+            false
+        )
+        .is_err());
         // Failed and unconditional actions leave no verdict.
-        record(&r, "out/u", "k", &["in.txt"], true);
-        assert!(would_skip("out/u", "k", "env", &fs(), &frag(&r), false).is_err());
+        record(
+            &r,
+            "out/a_missing_output_and_recent_changes_are_never_skipped/u",
+            "k",
+            &["in.txt"],
+            true,
+        );
+        assert!(would_skip(
+            "out/a_missing_output_and_recent_changes_are_never_skipped/u",
+            "k",
+            "env",
+            &fs(),
+            &frag(&r),
+            false
+        )
+        .is_err());
         let _ = std::fs::remove_dir_all(&r);
     }
 
