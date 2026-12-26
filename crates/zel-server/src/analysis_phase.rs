@@ -2495,6 +2495,18 @@ impl ServerRuntime {
             // selected for execution (so these come from `reachable` and the roots, not from
             // the action-selected `configured`). Applications of one aspect that differ in
             // path or parameters are distinct (Bazel keys AspectValues by the full AspectKey).
+            // Reachable rule targets by label: an output file looks up its generating rule here
+            // instead of scanning every reachable target.
+            let mut rule_targets: HashMap<&Label, Vec<&ConfiguredTarget>> = HashMap::new();
+            for r in reachable
+                .iter()
+                .filter(|r| r.rule_class != "generated file")
+            {
+                rule_targets
+                    .entry(r.actual_target_label())
+                    .or_default()
+                    .push(r);
+            }
             for ct in reachable
                 .iter()
                 .map(|c| &**c)
@@ -2504,15 +2516,14 @@ impl ServerRuntime {
                 // rule's own target (same aspect and configuration) is reachable it is already
                 // counted there. Aspects applied directly to the file (ValidateTarget) still count.
                 if ct.rule_class == "generated file"
-                    && reachable.iter().any(|r| {
-                        r.rule_class != "generated file"
-                            && r.aspect_name == ct.aspect_name
-                            && r.configuration == ct.configuration
-                            && matches!(
-                                zel_analysis::starlark_rule::DepResolver::generating_rule(&*resolver, ct.actual_target_label()),
-                                Ok(Some(l)) if l == *r.actual_target_label()
-                            )
-                    })
+                    && matches!(
+                        // Looked up once per output file, then compared with the cheap label
+                        // test before the configuration test.
+                        zel_analysis::starlark_rule::DepResolver::generating_rule(&*resolver, ct.actual_target_label()),
+                        Ok(Some(l)) if rule_targets.get(&l).is_some_and(|rs| rs.iter().any(|r| {
+                            r.aspect_name == ct.aspect_name && r.configuration == ct.configuration
+                        }))
+                    )
                 {
                     continue;
                 }
