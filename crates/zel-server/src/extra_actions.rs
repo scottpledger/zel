@@ -186,7 +186,7 @@ pub(crate) fn create(
             let mut seen = BTreeSet::new();
             shadow.inputs.retain(|a| seen.insert(a.exec_path.clone()));
             shadow.outputs = generated.clone();
-            shadow.execution_requirements = spec.execution_requirements.clone();
+            shadow.execution_requirements = spec.execution_requirements.clone().into();
             shadow.use_default_shell_env = true;
             shadow.progress_message = Some(format!(
                 "Executing extra_action {} on {}",

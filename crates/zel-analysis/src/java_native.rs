@@ -842,7 +842,7 @@ fn java_register_ext(
     );
     a.progress_message = Some(progress);
     a.env = utf8_env(st).into_iter().collect();
-    a.execution_requirements = info;
+    a.execution_requirements = info.into();
     let mut all_inputs = inputs;
     all_inputs.extend(tools.iter().cloned());
     a.inputs = dedup(all_inputs);
@@ -931,8 +931,8 @@ fn java_register_compile(
         ActionKind::Spawn { executable: exe.clone(), arguments, shell_command: None },
     );
     a.progress_message = Some(progress);
-    a.env = env;
-    a.execution_requirements = exec_requirements;
+    a.env = env.into();
+    a.execution_requirements = exec_requirements.into();
     // `allInputs`: mandatory inputs, tools, the (transitive) classpath and the dependency .jdeps.
     let mut all_inputs = mandatory.clone();
     all_inputs.extend(tools.iter().cloned());
@@ -1417,7 +1417,7 @@ fn java_local_optimization_action(
     inputs.extend(tool_inputs);
     a.inputs = dedup(inputs);
     a.outputs = vec![optimized.clone()];
-    a.env = utf8_env(st);
+    a.env = utf8_env(st).into();
     a.use_default_shell_env = true;
     // `SpawnAction.Builder.setExecGroup(execGroup)`.
     apply_java_rule_tags_and_exec_group(st, &mut a, false)?;
@@ -1662,7 +1662,7 @@ fn java_gen_jar_action(
     inputs.extend(cc_artifacts(jf(&rt, "files").as_ref()));
     a.inputs = dedup(inputs);
     a.outputs = vec![gen_class_jar.clone()];
-    a.env = utf8_env(st);
+    a.env = utf8_env(st).into();
     a.use_default_shell_env = true;
     st.register(a)?;
     Ok(())

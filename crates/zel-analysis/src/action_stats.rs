@@ -1,0 +1,152 @@
+// Copyright 2026 The Bazel Authors. All rights reserved.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//    http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! `ZEL_ACTION_STATS=1`: a census of the typed actions after analysis (how many, how much of
+//! their memory is map and string copies, and how many of those copies are distinct), to size
+//! the sharing of per-action data from real object counts instead of heap-profile stack names.
+
+use crate::action::Action;
+use std::collections::{BTreeMap, HashSet};
+use std::fmt::Write as _;
+
+/// `BTreeMap<String, String>` nodes hold 11 entries (24 + 24 bytes each) plus bookkeeping.
+const MAP_NODE_BYTES: usize = 11 * 48 + 16;
+
+fn map_bytes(m: &BTreeMap<String, String>) -> usize {
+    if m.is_empty() {
+        return 0;
+    }
+    let nodes = m.len().div_ceil(6).max(1);
+    nodes * MAP_NODE_BYTES + m.iter().map(|(k, v)| k.len() + v.len()).sum::<usize>()
+}
+
+#[derive(Default)]
+struct MapStat {
+    non_empty: usize,
+    entries: usize,
+    bytes: usize,
+    distinct: HashSet<u64>,
+    distinct_bytes: usize,
+}
+
+impl MapStat {
+    fn add(&mut self, m: &BTreeMap<String, String>) {
+        if m.is_empty() {
+            return;
+        }
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        m.hash(&mut h);
+        self.non_empty += 1;
+        self.entries += m.len();
+        let b = map_bytes(m);
+        self.bytes += b;
+        if self.distinct.insert(h.finish()) {
+            self.distinct_bytes += b;
+        }
+    }
+
+    fn line(&self, name: &str, out: &mut String) {
+        let _ = writeln!(
+            out,
+            "  {name}: {} non-empty, {} entries, ~{:.1} MB; {} distinct (~{:.1} MB if shared)",
+            self.non_empty,
+            self.entries,
+            self.bytes as f64 / 1e6,
+            self.distinct.len(),
+            self.distinct_bytes as f64 / 1e6
+        );
+    }
+}
+
+#[derive(Default)]
+struct StrStat {
+    count: usize,
+    bytes: usize,
+    distinct: HashSet<String>,
+}
+
+impl StrStat {
+    fn add(&mut self, s: &str) {
+        self.count += 1;
+        self.bytes += s.len() + 24;
+        if self.distinct.len() < 1_000_000 {
+            self.distinct.insert(s.to_string());
+        }
+    }
+
+    fn line(&self, name: &str, out: &mut String) {
+        let _ = writeln!(
+            out,
+            "  {name}: {} strings, ~{:.1} MB (with 24-byte headers); {} distinct",
+            self.count,
+            self.bytes as f64 / 1e6,
+            self.distinct.len()
+        );
+    }
+}
+
+/// A multi-line census of `actions`.
+pub fn summary<'a>(actions: impl Iterator<Item = &'a Action>) -> String {
+    let (mut n, mut inputs, mut tools, mut outputs) = (0usize, 0usize, 0usize, 0usize);
+    let (mut env, mut exec_req, mut exec_props, mut fixed_env) = (
+        MapStat::default(),
+        MapStat::default(),
+        MapStat::default(),
+        MapStat::default(),
+    );
+    let (mut mnemonic, mut owner_kind, mut owner_config, mut progress) = (
+        StrStat::default(),
+        StrStat::default(),
+        StrStat::default(),
+        StrStat::default(),
+    );
+    let mut with_action_env = 0usize;
+    for a in actions {
+        n += 1;
+        inputs += a.inputs.len();
+        tools += a.tools.len();
+        outputs += a.outputs.len();
+        env.add(&a.env);
+        exec_req.add(&a.execution_requirements);
+        exec_props.add(&a.exec_properties);
+        if let Some(e) = &a.action_env {
+            with_action_env += 1;
+            fixed_env.add(e.fixed_env());
+        }
+        mnemonic.add(&a.mnemonic);
+        owner_kind.add(&a.owner_kind);
+        owner_config.add(&a.owner_config);
+        if let Some(p) = &a.progress_message {
+            progress.add(p);
+        }
+    }
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "ZEL_ACTION_STATS: {n} actions (size_of Action = {} bytes, ~{:.1} MB inline); inputs {inputs} ({:.1} MB of pointers), tools {tools}, outputs {outputs}; {with_action_env} with an action environment",
+        std::mem::size_of::<Action>(),
+        (n * std::mem::size_of::<Action>()) as f64 / 1e6,
+        (inputs * 8) as f64 / 1e6
+    );
+    env.line("env", &mut out);
+    exec_req.line("execution_requirements", &mut out);
+    exec_props.line("exec_properties", &mut out);
+    fixed_env.line("action_env.fixed_env", &mut out);
+    mnemonic.line("mnemonic", &mut out);
+    owner_kind.line("owner_kind", &mut out);
+    owner_config.line("owner_config", &mut out);
+    progress.line("progress_message", &mut out);
+    out
+}

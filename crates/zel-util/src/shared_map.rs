@@ -238,6 +238,45 @@ where
     }
 }
 
+/// A pool that hands out one shared copy of each distinct value, so thousands of actions with the
+/// same environment hold one allocation between them. Sharded by content hash so parallel analysis
+/// workers rarely meet on a lock.
+pub struct SharedPool<S> {
+    shards: [std::sync::Mutex<std::collections::HashSet<S>>; SharedPool::<()>::SHARDS],
+}
+
+impl<S> SharedPool<S> {
+    const SHARDS: usize = 16;
+}
+
+impl<S> Default for SharedPool<S> {
+    fn default() -> Self {
+        Self {
+            shards: std::array::from_fn(
+                |_| std::sync::Mutex::new(std::collections::HashSet::new()),
+            ),
+        }
+    }
+}
+
+impl<S: std::hash::Hash + Eq + Clone> SharedPool<S> {
+    /// The pooled copy equal to `value`, adding `value` itself when it is the first of its kind.
+    pub fn intern(&self, value: S) -> S {
+        use std::hash::Hasher;
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        value.hash(&mut h);
+        let shard = (h.finish() as usize) % Self::SHARDS;
+        let mut set = self.shards[shard]
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(found) = set.get(&value) {
+            return found.clone();
+        }
+        set.insert(value.clone());
+        value
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -247,6 +286,20 @@ mod tests {
         let mut s = std::collections::hash_map::DefaultHasher::new();
         v.hash(&mut s);
         s.finish()
+    }
+
+    #[test]
+    fn a_pool_returns_one_copy_per_distinct_value() {
+        let pool: SharedPool<SharedMap<String, String>> = SharedPool::default();
+        let a: SharedMap<String, String> =
+            [("k".to_string(), "v".to_string())].into_iter().collect();
+        let b: SharedMap<String, String> =
+            [("k".to_string(), "v".to_string())].into_iter().collect();
+        let c: SharedMap<String, String> =
+            [("k".to_string(), "w".to_string())].into_iter().collect();
+        let (pa, pb, pc) = (pool.intern(a), pool.intern(b), pool.intern(c));
+        assert!(Arc::ptr_eq(&pa.0, &pb.0));
+        assert!(!Arc::ptr_eq(&pa.0, &pc.0));
     }
 
     #[test]

@@ -1245,7 +1245,7 @@ fn actions_method(
             let mut a = Action::new(st.label.clone(), &mnemonic, ActionKind::FileWrite { content, is_executable: is_exec });
             a.progress_message = Some(format!("{} {}", if is_exec { "Writing script" } else { "Writing file" }, out.root_relative_path));
             if let Some(er) = none_or(arg(pos, kw, 4, "execution_requirements")) {
-                a.execution_requirements = str_dict(er, "execution_requirements")?;
+                a.execution_requirements = str_dict(er, "execution_requirements")?.into();
             }
             a.inputs.extend(write_inputs);
             a.outputs.push(out);
@@ -1904,8 +1904,8 @@ fn run_action(
         ActionKind::Spawn { executable: spawn_exec, arguments: spawn_args, shell_command },
     );
     a.progress_message = progress;
-    a.env = env;
-    a.execution_requirements = exec_req;
+    a.env = env.into();
+    a.execution_requirements = exec_req.into();
     a.inputs = inputs;
     a.tools = dedup(tool_files);
     a.outputs = all_outputs;
@@ -3316,8 +3316,8 @@ fn map_directory_action(
             expander: crate::MapDirectoryExpanderHandle(expander),
         },
     );
-    a.env = env;
-    a.execution_requirements = exec_req;
+    a.env = env.into();
+    a.execution_requirements = exec_req.into();
     a.inputs = all_inputs;
     a.tools = dedup(tool_files);
     a.outputs = outputs_vec;

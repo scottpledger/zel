@@ -877,7 +877,7 @@ fn describe_command(e: &Entry) -> String {
 /// file-write, symlink and runfiles-tree actions override `getExecProperties` to be empty.
 fn effective_execution_info(a: &zel_analysis::action::Action) -> BTreeMap<String, String> {
     let mut m = if matches!(a.kind, ActionKind::Spawn { .. }) {
-        a.exec_properties.clone()
+        (*a.exec_properties).clone()
     } else {
         BTreeMap::new()
     };
@@ -967,7 +967,7 @@ fn write_text(
     }
     let env = match &a.action_env {
         Some(ae) => ae.fixed_env().clone(),
-        None => a.env.clone(),
+        None => (*a.env).clone(),
     };
     if matches!(a.kind, ActionKind::Spawn { .. }) && !env.is_empty() {
         let mut v: Vec<String> = env
@@ -1514,7 +1514,7 @@ fn proto_output(
         }
         let env = match &a.action_env {
             Some(ae) => ae.fixed_env().clone(),
-            None => a.env.clone(),
+            None => (*a.env).clone(),
         };
         if matches!(a.kind, ActionKind::Spawn { .. })
             && !matches!(e.synth, Synth::SymlinkTree | Synth::RunfilesTree)

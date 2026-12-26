@@ -3254,10 +3254,10 @@ pub fn action_key_parts_with(
         } => {
             p.kind = ActionKind::Spawn;
             p.command_line = argv.clone();
-            p.env = env.clone();
+            p.env = (**env).clone();
             p.inherited_env = inherited_env.iter().cloned().collect();
             p.unset_env = unset_env.iter().cloned().collect();
-            p.execution_info = execution_info.clone();
+            p.execution_info = (**execution_info).clone();
             if let Some(u) = unused_inputs_list {
                 let s = u.exec_path.path_string();
                 p.payload.extend_from_slice(b"unused_inputs_list\0");
@@ -5269,7 +5269,7 @@ fn execute_action_inner(
                         .filter(|a| a.is_tree_artifact)
                         .map(|a| a.exec_path.clone())
                         .collect(),
-                    execution_info: spawn_execution_info,
+                    execution_info: (*spawn_execution_info).clone(),
                     kill_delay: opts.runtime.as_ref().and_then(|r| r.kill_delay),
                     tool_inputs,
                     symlink_inputs,
@@ -7747,12 +7747,12 @@ mod tests {
                 "-c".into(),
                 format!("echo hi > {}", out.exec_path.path_string()),
             ],
-            env: BTreeMap::new(),
+            env: BTreeMap::new().into(),
             inherited_env: Default::default(),
             unset_env: Default::default(),
             inputs: Vec::new(),
             outputs: vec![out.clone()],
-            execution_info: BTreeMap::new(),
+            execution_info: BTreeMap::new().into(),
             tools: Vec::new(),
             unused_inputs_list: None,
             java_compile: None,
@@ -7958,12 +7958,12 @@ mod tests {
                 "--target_label".to_string(),
                 "//pkg:lib".to_string(),
             ],
-            env: BTreeMap::new(),
+            env: BTreeMap::new().into(),
             inherited_env: Default::default(),
             unset_env: Default::default(),
             inputs: vec![in_art, tool_art.clone()],
             outputs: vec![out_art.clone()],
-            execution_info: BTreeMap::new(),
+            execution_info: BTreeMap::new().into(),
             tools: vec![tool_art],
             unused_inputs_list: None,
             java_compile: None,
@@ -8393,12 +8393,12 @@ mod tests {
                             "tests::sub_mapper_child_entrypoint".to_string(),
                             "--quiet".to_string(),
                         ],
-                        env,
-                        inherited_env: BTreeSet::new(),
-                        unset_env: BTreeSet::new(),
+                        env: env.into(),
+                        inherited_env: BTreeSet::new().into(),
+                        unset_env: BTreeSet::new().into(),
                         inputs: vec![in_art.clone()],
                         outputs: vec![out_art],
-                        execution_info: BTreeMap::new(),
+                        execution_info: BTreeMap::new().into(),
                         tools: Vec::new(),
                         unused_inputs_list: None,
                         java_compile: None,

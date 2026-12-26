@@ -5089,7 +5089,8 @@ pub(crate) fn run_tests(
                             env: BTreeMap::from([(
                                 "PATH".to_string(),
                                 COVERAGE_ACTION_PATH.to_string(),
-                            )]),
+                            )])
+                            .into(),
                             inherited_env: Default::default(),
                             unset_env: Default::default(),
                             inputs,
@@ -5103,7 +5104,8 @@ pub(crate) fn run_tests(
                                     ("local".to_string(), String::new()),
                                     ("no-remote".to_string(), String::new()),
                                 ])
-                            },
+                            }
+                            .into(),
                             tools,
                             unused_inputs_list: None,
                             java_compile: None,

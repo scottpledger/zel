@@ -957,12 +957,12 @@ mod tests {
             mnemonic: "Genrule".into(),
             progress_message: "Executing genrule //pkg:t".into(),
             argv: vec!["/bin/sh".into(), "-c".into(), script.into()],
-            env: BTreeMap::new(),
+            env: BTreeMap::new().into(),
             inherited_env: Default::default(),
             unset_env: Default::default(),
             inputs,
             outputs,
-            execution_info: BTreeMap::new(),
+            execution_info: BTreeMap::new().into(),
             tools: Vec::new(),
             unused_inputs_list: None,
             java_compile: None,
@@ -1998,7 +1998,7 @@ fn action_info(a: &ActionAnalysisMetadata, opts: &ExecOptions) -> zel_events::Ac
         info.argv = argv.clone();
         info.env = env.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
         info.progress_message = progress_message.clone();
-        info.execution_info = execution_info.clone();
+        info.execution_info = (**execution_info).clone();
         info.tool_inputs = tools
             .iter()
             .map(|t| t.exec_path.path_string().to_string())

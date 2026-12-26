@@ -26,6 +26,7 @@ use zel_vfs::typed_paths::{ExecPath, RootRelativePath};
 use zel_vfs::PathFragment;
 
 pub mod action;
+pub mod action_stats;
 pub mod args;
 pub mod build_options;
 mod build_options_table;
@@ -2645,15 +2646,15 @@ pub enum ActionAnalysisMetadata {
         progress_message: String,
         argv: Vec<String>,
         /// The fixed part of the action's environment (`ActionEnvironment.getFixedEnv`).
-        env: BTreeMap<String, String>,
+        env: zel_util::shared_map::SharedMap<String, String>,
         /// Variables taken from the client environment when the action executes
         /// (`ActionEnvironment.getInheritedEnv`, `Action.getClientEnvironmentVariables`).
-        inherited_env: std::collections::BTreeSet<String>,
+        inherited_env: zel_util::shared_map::Shared<std::collections::BTreeSet<String>>,
         /// Variables removed from the resolved environment (`ActionEnvironment.getUnsetEnv`).
-        unset_env: std::collections::BTreeSet<String>,
+        unset_env: zel_util::shared_map::Shared<std::collections::BTreeSet<String>>,
         inputs: Vec<Artifact>,
         outputs: Vec<Artifact>,
-        execution_info: BTreeMap<String, String>,
+        execution_info: zel_util::shared_map::SharedMap<String, String>,
         /// Tool inputs of the spawn (`Action.getTools` / `Spawn.getToolFiles`).
         tools: Vec<Artifact>,
         /// Optional output file listing unused input exec paths (`StarlarkAction.unusedInputsList`).

@@ -1129,7 +1129,10 @@ fn apply_aspect_path(
         }
         st.validate_artifacts().map_err(wrap)?;
 
-        let typed: Vec<Action> = st.actions.lock().unwrap().clone();
+        let mut typed: Vec<Action> = st.actions.lock().unwrap().clone();
+        for a in &mut typed {
+            a.share_environment();
+        }
         let mut out = (*current_ct).clone();
         out.aspect_name = Some(aspect_id.clone());
         // `ConfiguredAspect.forAlias`: aspects forwarded through an alias drop the real aspect's actions.

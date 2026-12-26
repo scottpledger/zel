@@ -739,7 +739,8 @@ impl CtxState {
                 a.exec_platform.as_deref(),
                 a.exec_group.as_deref(),
             )
-            .map_err(StarlarkError)?;
+            .map_err(StarlarkError)?
+            .into();
         if self.inputs.allow_tags_propagation && matches!(a.kind, ActionKind::Spawn { .. }) {
             crate::action::propagate_rule_tags(&self.rule, &mut a.execution_requirements);
         }
