@@ -267,10 +267,15 @@ impl MerkleTreeComputer {
                 self.cache.lock().unwrap().insert(key.clone(), d.clone());
             }),
         };
-        drop(held);
+        // Releasing our reference under the map's lock makes "nobody else has the gate" exact:
+        // whoever drops last finds only the map's reference and removes the entry.
         let mut flights = self.in_flight.lock().unwrap();
-        // Only the last holder of the gate removes it (the map and this thread hold references).
-        if std::sync::Arc::strong_count(&gate) <= 2 {
+        drop(held);
+        drop(gate);
+        if flights
+            .get(&key)
+            .is_some_and(|g| std::sync::Arc::strong_count(g) == 1)
+        {
             flights.remove(&key);
         }
         drop(flights);
