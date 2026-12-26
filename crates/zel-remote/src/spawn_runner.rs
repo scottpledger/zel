@@ -1260,18 +1260,8 @@ impl RemoteSpawnRunner {
                     expand_dir(&full, &rel, &mut out, &lazy, scrub_rule, &mut ancestors)
                         .map_err(ActionBuildError::Io)?;
                 }
-                Ok(md) => {
-                    #[cfg(unix)]
-                    let exec = {
-                        use std::os::unix::fs::PermissionsExt;
-                        md.permissions().mode() & 0o111 != 0
-                    };
-                    #[cfg(not(unix))]
-                    let exec = {
-                        let _ = md;
-                        false
-                    };
-                    out.push(MerkleInput::file(&rel, full, exec));
+                Ok(_) => {
+                    out.push(MerkleInput::file(&rel, full, INPUT_FILES_ARE_EXECUTABLE));
                 }
                 Err(_) if had_nested => {}
                 Err(_) => missing.push(rel),
@@ -3288,6 +3278,13 @@ enum ActionBuildError {
     Io(io::Error),
 }
 
+/// Bazel's `MerkleTreeComputer.addFile` marks every input file executable, whatever its mode on
+/// disk ("Bazel will `chmod 555` on the output files of an action ... We can't use real
+/// executable bit of the file until this behavior is changed", bazelbuild/bazel#13262). Using the
+/// real mode would give a different input root, and so action digest, than Bazel for the same
+/// action.
+const INPUT_FILES_ARE_EXECUTABLE: bool = true;
+
 fn expand_dir(
     full: &Path,
     rel: &str,
@@ -3321,18 +3318,8 @@ fn expand_dir(
                 ancestors.leave(&id);
                 res?;
             }
-            Ok(md) => {
-                #[cfg(unix)]
-                let exec = {
-                    use std::os::unix::fs::PermissionsExt;
-                    md.permissions().mode() & 0o111 != 0
-                };
-                #[cfg(not(unix))]
-                let exec = {
-                    let _ = md;
-                    false
-                };
-                out.push(MerkleInput::file(&child_rel, p, exec));
+            Ok(_) => {
+                out.push(MerkleInput::file(&child_rel, p, INPUT_FILES_ARE_EXECUTABLE));
             }
             Err(_) => {}
         }
@@ -3501,6 +3488,37 @@ mod expand_dir_cycle_tests {
 
         crate::merkle::remove_existing_entry(&s1).unwrap();
         crate::merkle::remove_existing_entry(&s2).unwrap();
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn expand_dir_marks_every_input_file_executable_like_bazel() {
+        let base = std::env::temp_dir().join(format!("zel-expand-exec-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("src_dir");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("plain.txt"), b"p").unwrap();
+        let mut out = Vec::new();
+        let mut ancestors = crate::merkle::AncestorDirs::for_root(&root).unwrap();
+        expand_dir(
+            &root,
+            "src_dir",
+            &mut out,
+            &BTreeMap::new(),
+            None,
+            &mut ancestors,
+        )
+        .unwrap();
+        let [input] = out.as_slice() else {
+            panic!("expected one input, got {}", out.len());
+        };
+        assert!(matches!(
+            &input.kind,
+            InputKind::File {
+                executable: true,
+                ..
+            }
+        ));
         let _ = std::fs::remove_dir_all(&base);
     }
 }
