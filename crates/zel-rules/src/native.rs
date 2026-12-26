@@ -260,7 +260,7 @@ fn finish(
     for a in &actions {
         ct.actions.extend(a.lower());
     }
-    ct.typed_actions = actions;
+    ct.typed_actions = actions.into();
     ct.testonly = n.rule.testonly;
     ct.is_test = n.rule.is_test_rule() && n.rule.rule_class != "test_suite";
     if ct.is_test {

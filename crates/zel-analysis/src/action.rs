@@ -2034,7 +2034,7 @@ mod tests {
             crate::BuildConfigurationKey::default(),
             "genrule".into(),
         );
-        ct.typed_actions = actions;
+        ct.typed_actions = actions.into();
         std::sync::Arc::new(ct)
     }
 

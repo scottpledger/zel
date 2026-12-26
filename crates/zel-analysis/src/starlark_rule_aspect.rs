@@ -517,8 +517,12 @@ fn apply_aspect_path(
                         return Err(format!("Provider '{key}' provided by the aspect is already provided by the output file"));
                     }
                 }
-                out.actions.extend_from_slice(&decorated.actions[gen.actions.len()..]);
-                out.typed_actions.extend_from_slice(&decorated.typed_actions[gen.typed_actions.len()..]);
+                if decorated.actions.len() > gen.actions.len() {
+                    out.actions.extend_from_slice(&decorated.actions[gen.actions.len()..]);
+                }
+                if decorated.typed_actions.len() > gen.typed_actions.len() {
+                    out.typed_actions.extend_from_slice(&decorated.typed_actions[gen.typed_actions.len()..]);
+                }
                 out.aspect_name = decorated.aspect_name.clone();
                 return Ok(Arc::new(out));
             }
@@ -1129,7 +1133,8 @@ fn apply_aspect_path(
         let mut out = (*current_ct).clone();
         out.aspect_name = Some(aspect_id.clone());
         // `ConfiguredAspect.forAlias`: aspects forwarded through an alias drop the real aspect's actions.
-        if !is_alias {
+        // An aspect that registers no actions leaves the copy sharing the target's action lists.
+        if !is_alias && !typed.is_empty() {
             for a in &typed {
                 out.actions.extend(a.lower());
             }

@@ -2105,8 +2105,8 @@ fn finish_target(
         groups,
         nested: nested_groups,
     };
-    ct.actions = lowered;
-    ct.typed_actions = typed;
+    ct.actions = lowered.into();
+    ct.typed_actions = typed.into();
     ct.providers = providers;
     ct.runfiles_support = runfiles_support;
     ct.run_environment = run_environment;

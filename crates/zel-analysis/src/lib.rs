@@ -3111,10 +3111,10 @@ pub struct ConfiguredTarget {
     pub extra_action_map: BTreeMap<String, Vec<ExtraActionSpec>>,
     pub extra_action_artifacts: Option<Box<ExtraActionArtifactsProvider>>,
     /// Flat actions for the current executor (see [`Action::lower`]).
-    pub actions: Vec<ActionAnalysisMetadata>,
+    pub actions: zel_util::shared_vec::SharedVec<ActionAnalysisMetadata>,
     pub is_test: bool,
     /// Typed actions (richer than `actions`; lowered into it).
-    pub typed_actions: Vec<Action>,
+    pub typed_actions: zel_util::shared_vec::SharedVec<Action>,
     /// All providers by key: bare name for built-ins (`DefaultInfo`), `<bzl label>%<Name>`
     /// for Starlark providers. Values are `Value::ProviderInstance`.
     pub providers: BTreeMap<String, zel_starlark::Value>,
@@ -3322,8 +3322,8 @@ impl ConfiguredTarget {
             exec_group_toolchain_targets: exec_group_toolchain_targets.clone(),
             extra_make_variables: extra_make_variables.clone(),
             top_level_aspects: top_level_aspects.clone(),
-            actions: Vec::new(),
-            typed_actions: Vec::new(),
+            actions: Default::default(),
+            typed_actions: Default::default(),
         }
     }
 
@@ -3338,9 +3338,9 @@ impl ConfiguredTarget {
             extra_action_spec: None,
             extra_action_map: BTreeMap::new(),
             extra_action_artifacts: None,
-            actions: Vec::new(),
+            actions: Default::default(),
             is_test: false,
-            typed_actions: Vec::new(),
+            typed_actions: Default::default(),
             providers: BTreeMap::new(),
             runfiles_support: None,
             collect_cc_coverage: None,

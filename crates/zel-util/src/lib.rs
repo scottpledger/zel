@@ -53,6 +53,7 @@ pub mod resource_converter;
 pub mod scratch;
 pub mod serialization;
 pub mod shared_map;
+pub mod shared_vec;
 pub mod shell_escaper;
 pub mod singlejar;
 pub mod spawn_status;

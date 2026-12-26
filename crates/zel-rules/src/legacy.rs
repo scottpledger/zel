@@ -214,7 +214,7 @@ pub(crate) fn analyze_legacy(
         groups,
         ..Default::default()
     };
-    ct.actions = actions;
+    ct.actions = actions.into();
     ct.is_test = rule.is_test_rule();
     ct.testonly = rule.testonly;
     Ok(ct)

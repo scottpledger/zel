@@ -3645,7 +3645,7 @@ fn starlark_output(
 /// Helpers shared with `starlark_out` and `aquery`.
 #[allow(dead_code)]
 pub(crate) fn typed_actions(ct: &ConfiguredTarget) -> Vec<Action> {
-    ct.typed_actions.clone()
+    ct.typed_actions.to_vec()
 }
 
 #[allow(dead_code)]
