@@ -61,6 +61,13 @@ impl<T: std::hash::Hash> Inner<T> {
 #[derive(Debug)]
 pub struct SharedMap<K, V>(Arc<Inner<BTreeMap<K, V>>>);
 
+impl<K, V> SharedMap<K, V> {
+    /// Whether no other handle shares this value (a pool holding the only copy uses this).
+    pub fn is_unique(&self) -> bool {
+        Arc::strong_count(&self.0) == 1
+    }
+}
+
 impl<K, V> Clone for SharedMap<K, V> {
     fn clone(&self) -> Self {
         Self(Arc::clone(&self.0))
@@ -172,6 +179,11 @@ impl<T> Shared<T> {
     pub fn new(v: T) -> Self {
         Self(Inner::new(v))
     }
+
+    /// Whether no other handle shares this value (a pool holding the only copy uses this).
+    pub fn is_unique(&self) -> bool {
+        Arc::strong_count(&self.0) == 1
+    }
 }
 
 impl<T> std::ops::Deref for Shared<T> {
@@ -259,6 +271,37 @@ impl<S> Default for SharedPool<S> {
     }
 }
 
+impl<S: PoolEntry> SharedPool<S> {
+    /// Drops the pooled values nothing else refers to any more, so a pool does not keep the
+    /// environments of discarded analyses alive.
+    pub fn purge_unused(&self) {
+        for shard in &self.shards {
+            shard
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .retain(|s| !s.is_unique());
+        }
+    }
+}
+
+/// A shared value a [`SharedPool`] can hold.
+pub trait PoolEntry: std::hash::Hash + Eq + Clone {
+    /// Whether the pool holds the only handle.
+    fn is_unique(&self) -> bool;
+}
+
+impl<K: Eq + std::hash::Hash, V: Eq + std::hash::Hash> PoolEntry for SharedMap<K, V> {
+    fn is_unique(&self) -> bool {
+        SharedMap::is_unique(self)
+    }
+}
+
+impl<T: Eq + std::hash::Hash> PoolEntry for Shared<T> {
+    fn is_unique(&self) -> bool {
+        Shared::is_unique(self)
+    }
+}
+
 impl<S: std::hash::Hash + Eq + Clone> SharedPool<S> {
     /// The pooled copy equal to `value`, adding `value` itself when it is the first of its kind.
     pub fn intern(&self, value: S) -> S {
@@ -300,6 +343,13 @@ mod tests {
         let (pa, pb, pc) = (pool.intern(a), pool.intern(b), pool.intern(c));
         assert!(Arc::ptr_eq(&pa.0, &pb.0));
         assert!(!Arc::ptr_eq(&pa.0, &pc.0));
+        // Only the pool still holds `pc`'s value once the handle is gone.
+        drop(pc);
+        drop(pa);
+        pool.purge_unused();
+        let again: SharedMap<String, String> =
+            [("k".to_string(), "v".to_string())].into_iter().collect();
+        assert!(Arc::ptr_eq(&pb.0, &pool.intern(again).0));
     }
 
     #[test]

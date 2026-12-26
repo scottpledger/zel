@@ -308,19 +308,32 @@ impl ActionInstanceId {
     }
 }
 
+type EnvMap = SharedMap<String, String>;
+type NameSet = Shared<std::collections::BTreeSet<String>>;
+type ActionEnv = Shared<zel_util::action_env::ActionEnvironment>;
+
+static ENV_MAPS: std::sync::LazyLock<SharedPool<EnvMap>> =
+    std::sync::LazyLock::new(SharedPool::default);
+static NAME_SETS: std::sync::LazyLock<SharedPool<NameSet>> =
+    std::sync::LazyLock::new(SharedPool::default);
+static ACTION_ENVS: std::sync::LazyLock<SharedPool<ActionEnv>> =
+    std::sync::LazyLock::new(SharedPool::default);
+
 /// The pooled copy of `map`: every action with an equal environment holds the same allocation.
-fn pooled_map(map: SharedMap<String, String>) -> SharedMap<String, String> {
-    static POOL: std::sync::LazyLock<SharedPool<SharedMap<String, String>>> =
-        std::sync::LazyLock::new(SharedPool::default);
-    POOL.intern(map)
+fn pooled_map(map: EnvMap) -> EnvMap {
+    ENV_MAPS.intern(map)
 }
 
-fn pooled_set(
-    set: Shared<std::collections::BTreeSet<String>>,
-) -> Shared<std::collections::BTreeSet<String>> {
-    static POOL: std::sync::LazyLock<SharedPool<Shared<std::collections::BTreeSet<String>>>> =
-        std::sync::LazyLock::new(SharedPool::default);
-    POOL.intern(set)
+fn pooled_set(set: NameSet) -> NameSet {
+    NAME_SETS.intern(set)
+}
+
+/// Drops the pooled environments no action refers to any more. Call it once the analysis state
+/// of a finished command has been released, so the pools do not keep it alive.
+pub fn purge_shared_pools() {
+    ENV_MAPS.purge_unused();
+    NAME_SETS.purge_unused();
+    ACTION_ENVS.purge_unused();
 }
 
 /// A registered action (`ctx.actions.*`). All the common fields live on the struct.
@@ -629,14 +642,11 @@ impl Action {
     /// actions of a build that share one environment hold one allocation between them. Call it
     /// once the action is complete.
     pub fn share_environment(&mut self) {
-        static ACTION_ENV: std::sync::LazyLock<
-            SharedPool<Shared<zel_util::action_env::ActionEnvironment>>,
-        > = std::sync::LazyLock::new(SharedPool::default);
         self.env = pooled_map(std::mem::take(&mut self.env));
         self.execution_requirements = pooled_map(std::mem::take(&mut self.execution_requirements));
         self.exec_properties = pooled_map(std::mem::take(&mut self.exec_properties));
         if let Some(e) = self.action_env.take() {
-            self.action_env = Some(ACTION_ENV.intern(e));
+            self.action_env = Some(ACTION_ENVS.intern(e));
         }
     }
 
