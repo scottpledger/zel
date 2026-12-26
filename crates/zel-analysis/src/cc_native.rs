@@ -782,8 +782,8 @@ fn cc_create_compile_action(st: &Arc<CtxState>, pos: &[Value], kw: &BTreeMap<Str
         },
     );
     a.progress_message = Some(format!("{prefix} {label_name}"));
-    a.env = env;
-    a.execution_requirements = exec_reqs;
+    a.env = env.into();
+    a.execution_requirements = exec_reqs.into();
     inputs.extend(tools.iter().cloned());
     a.inputs = inputs;
     a.tools = dedup(tools);
@@ -885,8 +885,8 @@ fn cc_create_compile_action_template(st: &Arc<CtxState>, pos: &[Value], kw: &BTr
         },
     );
     a.progress_message = Some(format!("Compiling {}", source.exec_path.path_string()));
-    a.env = env;
-    a.execution_requirements = exec_reqs;
+    a.env = env.into();
+    a.execution_requirements = exec_reqs.into();
     inputs.extend(tools.iter().cloned());
     a.inputs = inputs;
     a.tools = dedup(tools);
@@ -998,8 +998,8 @@ fn cc_create_lto_backend_action(st: &Arc<CtxState>, pos: &[Value], kw: &BTreeMap
         },
     );
     a.progress_message = Some(format!("LTO Backend Compile {primary_out}"));
-    a.env = env;
-    a.execution_requirements = exec_reqs;
+    a.env = env.into();
+    a.execution_requirements = exec_reqs.into();
     inputs.extend(tools.iter().cloned());
     a.inputs = dedup(inputs);
     a.tools = dedup(tools);
@@ -1078,8 +1078,8 @@ fn cc_create_lto_backend_action_template(st: &Arc<CtxState>, pos: &[Value], kw: 
         },
     );
     a.progress_message = Some(format!("LTO Backend Compile {}", object_dir.exec_path.path_string()));
-    a.env = env;
-    a.execution_requirements = exec_reqs;
+    a.env = env.into();
+    a.execution_requirements = exec_reqs.into();
     inputs.extend(tools.iter().cloned());
     a.inputs = dedup(inputs);
     a.tools = dedup(tools);

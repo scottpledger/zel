@@ -551,7 +551,8 @@ mod tests {
         a.env = env
             .iter()
             .map(|(k, v)| (k.to_string(), v.to_string()))
-            .collect::<BTreeMap<_, _>>();
+            .collect::<BTreeMap<_, _>>()
+            .into();
         a
     }
 

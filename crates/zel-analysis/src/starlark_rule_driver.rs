@@ -2075,7 +2075,10 @@ fn finish_target(
     }
 
     // Conflict-checked actions → both models.
-    let typed: Vec<Action> = st.actions.lock().unwrap().clone();
+    let mut typed: Vec<Action> = st.actions.lock().unwrap().clone();
+    for a in &mut typed {
+        a.share_environment();
+    }
     let mut lowered = Vec::new();
     for a in &typed {
         lowered.extend(a.lower());

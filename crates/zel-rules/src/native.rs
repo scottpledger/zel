@@ -246,16 +246,20 @@ fn finish(
         if a.exec_platform.is_none() {
             a.exec_platform = Some(n.default_exec_platform()?);
         }
-        a.exec_properties = n.resolver.execution_properties(
-            n.rule,
-            n.cfg,
-            a.exec_platform.as_deref(),
-            a.exec_group.as_deref(),
-        )?;
+        a.exec_properties = n
+            .resolver
+            .execution_properties(
+                n.rule,
+                n.cfg,
+                a.exec_platform.as_deref(),
+                a.exec_group.as_deref(),
+            )?
+            .into();
         if allow_tags && matches!(a.kind, ActionKind::Spawn { .. }) {
             zel_analysis::action::propagate_rule_tags(n.rule, &mut a.execution_requirements);
         }
         a.apply_configuration_env(n.cfg);
+        a.share_environment();
     }
     for a in &actions {
         ct.actions.extend(a.lower());
@@ -1614,7 +1618,7 @@ pub(crate) fn genrule(n: &Nctx) -> Result<ConfiguredTarget, String> {
         message
     };
     action.progress_message = Some(format!("{message} {label}"));
-    action.execution_requirements = exec_info;
+    action.execution_requirements = exec_info.into();
     if needs_bash_setup {
         if let Ok(setup_ct) = n.resolver.configured_target(&setup_label, n.cfg) {
             let _ = n

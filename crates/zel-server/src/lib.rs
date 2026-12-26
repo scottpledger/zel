@@ -414,6 +414,7 @@ thread_local! {
 /// without this, a second analysis on a warm server peaked at about twice the first (746 MB ->
 /// 1366 MB on a 5,000-target graph).
 pub(crate) fn return_freed_memory_to_os() {
+    zel_analysis::action::purge_shared_pools();
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     {
         extern "C" {

@@ -2276,6 +2276,15 @@ impl ServerRuntime {
             .as_deref()
             .map(crate::skymeld::RootAnalysisHook::streamed_actions)
             .unwrap_or_default();
+        if std::env::var_os("ZEL_ACTION_STATS").is_some() {
+            let text = zel_analysis::action_stats::summary(
+                reachable
+                    .iter()
+                    .chain(decorated.iter())
+                    .flat_map(|ct| ct.typed_actions.iter()),
+            );
+            writeln_bytes(stderr, &text);
+        }
         let (first, rest): (Vec<_>, Vec<_>) = reachable
             .iter()
             .chain(decorated.iter())

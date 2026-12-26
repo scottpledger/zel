@@ -22,6 +22,7 @@
 use crate::{ActionAnalysisMetadata, Artifact};
 use std::collections::BTreeMap;
 use zel_cmdline::Label;
+use zel_util::shared_map::{Shared, SharedMap, SharedPool};
 use zel_util::Fingerprint;
 use zel_vfs::typed_paths::{ExecPath, RootRelativePath};
 use zel_vfs::PathFragment;
@@ -307,6 +308,34 @@ impl ActionInstanceId {
     }
 }
 
+type EnvMap = SharedMap<String, String>;
+type NameSet = Shared<std::collections::BTreeSet<String>>;
+type ActionEnv = Shared<zel_util::action_env::ActionEnvironment>;
+
+static ENV_MAPS: std::sync::LazyLock<SharedPool<EnvMap>> =
+    std::sync::LazyLock::new(SharedPool::default);
+static NAME_SETS: std::sync::LazyLock<SharedPool<NameSet>> =
+    std::sync::LazyLock::new(SharedPool::default);
+static ACTION_ENVS: std::sync::LazyLock<SharedPool<ActionEnv>> =
+    std::sync::LazyLock::new(SharedPool::default);
+
+/// The pooled copy of `map`: every action with an equal environment holds the same allocation.
+fn pooled_map(map: EnvMap) -> EnvMap {
+    ENV_MAPS.intern(map)
+}
+
+fn pooled_set(set: NameSet) -> NameSet {
+    NAME_SETS.intern(set)
+}
+
+/// Drops the pooled environments no action refers to any more. Call it once the analysis state
+/// of a finished command has been released, so the pools do not keep it alive.
+pub fn purge_shared_pools() {
+    ENV_MAPS.purge_unused();
+    NAME_SETS.purge_unused();
+    ACTION_ENVS.purge_unused();
+}
+
 /// A registered action (`ctx.actions.*`). All the common fields live on the struct.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Action {
@@ -321,8 +350,8 @@ pub struct Action {
     pub mnemonic: String,
     /// `progress_message` (already `%{label}`/`%{input}`/`%{output}`-substituted).
     pub progress_message: Option<String>,
-    pub env: BTreeMap<String, String>,
-    pub execution_requirements: BTreeMap<String, String>,
+    pub env: SharedMap<String, String>,
+    pub execution_requirements: SharedMap<String, String>,
     /// All inputs, including tools (ordered, de-duplicated by exec path).
     pub inputs: Vec<Artifact>,
     /// Subset of the inputs that are tools (`tools=`/`executable=` of `run`).
@@ -334,13 +363,13 @@ pub struct Action {
     pub use_default_shell_env: bool,
     /// The complete environment of the action (`SpawnAction.createActionEnvironment`) once the
     /// configuration is known (`apply_configuration_env`); `None` means just `env`.
-    pub action_env: Option<Box<zel_util::action_env::ActionEnvironment>>,
+    pub action_env: Option<Shared<zel_util::action_env::ActionEnvironment>>,
     /// `toolchain=` / `exec_group=` selecting the execution platform.
     pub exec_group: Option<String>,
     /// Execution platform label for this action (`ActionOwner.getExecutionPlatform`).
     pub exec_platform: Option<String>,
     /// Execution properties from the execution platform / rule (`ActionOwner.getExecProperties`).
-    pub exec_properties: BTreeMap<String, String>,
+    pub exec_properties: SharedMap<String, String>,
     /// Symlink target type (`SymlinkAction.TargetType` / `UnresolvedSymlinkAction`).
     pub symlink_target_type: SymlinkTargetType,
     /// `use_exec_root_for_source` for `actions.symlink`.
@@ -552,8 +581,8 @@ impl Action {
             owner_is_tool: false,
             mnemonic: mnemonic.to_string(),
             progress_message: None,
-            env: BTreeMap::new(),
-            execution_requirements: BTreeMap::new(),
+            env: BTreeMap::new().into(),
+            execution_requirements: BTreeMap::new().into(),
             inputs: Vec::new(),
             tools: Vec::new(),
             outputs: Vec::new(),
@@ -563,7 +592,7 @@ impl Action {
             action_env: None,
             exec_group: None,
             exec_platform: None,
-            exec_properties: BTreeMap::new(),
+            exec_properties: BTreeMap::new().into(),
             symlink_target_type: SymlinkTargetType::Unspecified,
             use_exec_root_for_source: false,
             is_pseudo: false,
@@ -599,7 +628,7 @@ impl Action {
             .expect("min_param_file_size has a default")
             .parse()
             .expect("min_param_file_size is a validated integer");
-        self.action_env = Some(Box::new(
+        self.action_env = Some(Shared::new(
             zel_util::action_env::create_spawn_action_environment(
                 &cfg.action_environment(),
                 self.use_default_shell_env,
@@ -607,6 +636,18 @@ impl Action {
             ),
         ));
         self.apply_modify_execution_info(cfg);
+    }
+
+    /// Replaces the environment maps with the pooled copy equal to them, so the thousands of
+    /// actions of a build that share one environment hold one allocation between them. Call it
+    /// once the action is complete.
+    pub fn share_environment(&mut self) {
+        self.env = pooled_map(std::mem::take(&mut self.env));
+        self.execution_requirements = pooled_map(std::mem::take(&mut self.execution_requirements));
+        self.exec_properties = pooled_map(std::mem::take(&mut self.exec_properties));
+        if let Some(e) = self.action_env.take() {
+            self.action_env = Some(ACTION_ENVS.intern(e));
+        }
     }
 
     pub fn primary_output(&self) -> Option<&Artifact> {
@@ -1252,12 +1293,18 @@ impl Action {
                     });
                     inputs.push(art);
                 }
-                let mut execution_info = self.execution_requirements.clone();
-                for (k, v) in &self.exec_properties {
-                    execution_info
-                        .entry(format!("exec-property:{k}"))
-                        .or_insert_with(|| v.clone());
-                }
+                let execution_info = if self.exec_properties.is_empty() {
+                    // The common case: nothing to merge, so the pooled map is shared as is.
+                    self.execution_requirements.clone()
+                } else {
+                    let mut merged = (*self.execution_requirements).clone();
+                    for (k, v) in &self.exec_properties {
+                        merged
+                            .entry(format!("exec-property:{k}"))
+                            .or_insert_with(|| v.clone());
+                    }
+                    pooled_map(merged.into())
+                };
                 out.push(ActionAnalysisMetadata::SpawnAction {
                     execution_platform: self.exec_platform.clone(),
                     owner: self.owner.clone(),
@@ -1274,21 +1321,24 @@ impl Action {
                         }
                     }),
                     argv,
-                    env: self
-                        .action_env
-                        .as_ref()
-                        .map(|e| e.fixed_env().clone())
-                        .unwrap_or_else(|| self.env.clone()),
-                    inherited_env: self
-                        .action_env
-                        .as_ref()
-                        .map(|e| e.inherited_env().clone())
-                        .unwrap_or_default(),
-                    unset_env: self
-                        .action_env
-                        .as_ref()
-                        .map(|e| e.unset_env().clone())
-                        .unwrap_or_default(),
+                    env: match &self.action_env {
+                        Some(e) => pooled_map(e.fixed_env().clone().into()),
+                        None => self.env.clone(),
+                    },
+                    inherited_env: pooled_set(
+                        self.action_env
+                            .as_ref()
+                            .map(|e| e.inherited_env().clone())
+                            .unwrap_or_default()
+                            .into(),
+                    ),
+                    unset_env: pooled_set(
+                        self.action_env
+                            .as_ref()
+                            .map(|e| e.unset_env().clone())
+                            .unwrap_or_default()
+                            .into(),
+                    ),
                     inputs,
                     outputs: self.outputs.clone(),
                     execution_info,
@@ -1414,7 +1464,7 @@ impl Action {
                             .action_env
                             .as_ref()
                             .map(|e| e.fixed_env().clone())
-                            .unwrap_or_else(|| self.env.clone()),
+                            .unwrap_or_else(|| (*self.env).clone()),
                         inherited_env: self
                             .action_env
                             .as_ref()
@@ -1425,7 +1475,7 @@ impl Action {
                             .as_ref()
                             .map(|e| e.unset_env().clone())
                             .unwrap_or_default(),
-                        execution_info: self.execution_requirements.clone(),
+                        execution_info: (*self.execution_requirements).clone(),
                         expanded_mnemonic: expanded_mnemonic.clone(),
                         expander: expander.0.clone(),
                     },
