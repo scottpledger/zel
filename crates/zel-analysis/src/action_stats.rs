@@ -122,7 +122,7 @@ pub fn summary<'a>(actions: impl Iterator<Item = &'a Action>) -> String {
             use std::hash::{Hash, Hasher};
             let mut h = std::collections::hash_map::DefaultHasher::new();
             for i in &a.inputs {
-                i.exec_path.hash(&mut h);
+                i.hash(&mut h);
             }
             lists.insert(h.finish(), a.inputs.len());
         }
