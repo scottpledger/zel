@@ -908,6 +908,9 @@ impl LoaderExpander {
             }
         }
         let mut out = Vec::new();
+        // Registered labels already in `out`: a registered pattern such as `@go_toolchains//:all`
+        // names thousands of targets, so a linear scan of `out` per target is quadratic.
+        let mut registered: std::collections::HashSet<Label> = std::collections::HashSet::new();
         for t in outcome.targets {
             let original = t.label().clone();
             if negative {
@@ -950,7 +953,7 @@ impl LoaderExpander {
             }
             match resolved_rule {
                 Some(r) if r.rule_class == rule_class => {
-                    if !out.iter().any(|(l, _, _)| *l == original) {
+                    if registered.insert(original.clone()) {
                         let raw_ty = if rule_class == "toolchain" {
                             match r.attr_or_default("toolchain_type") {
                                 Some(AttrValue::Label(Some(tl))) => Some(tl),
