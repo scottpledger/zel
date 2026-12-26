@@ -145,6 +145,9 @@ struct Unit {
     tree_changed: bool,
     /// The build that recorded this entry last.
     build: u64,
+    /// The entry is a symbolic link, or has one below it: an action may change what it shows by
+    /// writing somewhere else, so only `tree_changed` decides whether it is recorded again.
+    aliased: bool,
     /// An action ran (or failed) since the entry was recorded and may have written it, or an entry
     /// below it. Unlike `tree_changed`, a recent modification time does not set it.
     touched: bool,
@@ -620,7 +623,7 @@ fn ensure_unit(
             let u = &t.units[id as usize];
             // Within one build nothing but the actions writes the entry: an entry recorded by
             // this build and not touched since is as recorded however recent its times are.
-            if !u.tree_changed || (u.build == cur_build && !u.touched) {
+            if !u.tree_changed || (u.build == cur_build && !u.touched && !u.aliased) {
                 REC_REUSED.fetch_add(1, Ordering::Relaxed);
                 return Some((id, u.version));
             }
@@ -660,6 +663,8 @@ fn ensure_unit(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .written_since(writes_before, rel);
+    let aliased =
+        sig.link != sig.target || children.iter().any(|&(c, _)| t.units[c as usize].aliased);
     let tree_changed = racy
         || children
             .iter()
@@ -677,6 +682,7 @@ fn ensure_unit(
         u.changed = racy;
         u.tree_changed = tree_changed;
         u.build = cur_build;
+        u.aliased = aliased;
         u.touched = written;
         Some((id, u.version))
     } else {
@@ -692,6 +698,7 @@ fn ensure_unit(
             changed: racy,
             tree_changed,
             build: cur_build,
+            aliased,
             touched: written,
         });
         t.ids.insert(rel.to_string(), id);
@@ -1250,6 +1257,26 @@ mod tests {
         // Recorded again, the directory gets a new version and no listing.
         record(&r, "out/listing/o", "k", &["tree"], false);
         assert!(matches!(listing(&r), Err(Some(_))));
+        let _ = std::fs::remove_dir_all(&r);
+    }
+
+    /// A link shows what is written to its target, which `note_written` knows by another name.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_an_output_is_recorded_again_after_the_output_is_written() {
+        let r = root("link-to-output");
+        std::fs::write(r.join("out"), "one").unwrap();
+        std::os::unix::fs::symlink(r.join("out"), r.join("link")).unwrap();
+        let (fs, root) = (fs(), frag(&r));
+        let st = state(&root);
+        let first = ensure_unit(&st, &fs, &root, "link", now_ms(), 0).unwrap();
+        std::fs::write(r.join("out"), "second").unwrap();
+        note_written(&st, &["out".to_string()]);
+        let second = ensure_unit(&st, &fs, &root, "link", now_ms(), 0).unwrap();
+        assert_ne!(
+            first.1, second.1,
+            "the link still shows the first state of its target"
+        );
         let _ = std::fs::remove_dir_all(&r);
     }
 
