@@ -36,6 +36,22 @@ const IMPLICIT_CONSUMED_RULE_CLASSES: &[&str] = &[
     "alias",
 ];
 
+/// Rule classes that are plain data: their analysis reads only their own attributes, never a
+/// `.bzl` function. When an edited `.bzl` reloads a package and the evaluated contents compare
+/// equal, targets of these classes are as they were (a changed macro would have changed the
+/// attributes), so what depends on them need not be re-analyzed. Bazel gets the same effect from
+/// Skyframe's change pruning of the configured target value.
+const DATA_ONLY_RULE_CLASSES: &[&str] = &[
+    "platform",
+    "constraint_setting",
+    "constraint_value",
+    "toolchain_type",
+    "config_setting",
+    "filegroup",
+    "alias",
+    "package_group",
+];
+
 /// What [`TargetResolver::invalidate_packages`] forgot.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct PackageInvalidation {
@@ -150,6 +166,7 @@ impl TargetResolver {
         //    every directory enclosing a changed listing, which may not be packages at all: a
         //    load failure is only tolerated for packages this resolver never analyzed.
         let mut pkgs: HashSet<PackageIdentifier> = HashSet::new();
+        let mut unaffected_by_forced: HashMap<PackageIdentifier, HashSet<String>> = HashMap::new();
         let mut unchanged = 0usize;
         if bzl_edited || !forced.is_empty() {
             // Modules validated earlier in the previous command are trusted until the next epoch;
@@ -166,6 +183,51 @@ impl TargetResolver {
                 new.events.clone_from(&old.events);
                 **old == new
             };
+            if let (Some(old), Ok(new)) = (&old, &new) {
+                if forced.contains(id) && same(old, new) {
+                    // Only forced because an edited `.bzl` was loaded: what a data-only rule
+                    // evaluates to cannot have changed.
+                    let data_only: HashSet<String> = new
+                        .targets
+                        .iter()
+                        .filter_map(|(name, t)| match t {
+                            zel_packages::Target::Rule(r)
+                                if DATA_ONLY_RULE_CLASSES.contains(&r.rule_class.as_str())
+                                    && r.attr_or_default("aspects").is_none()
+                                    && r.attr_or_default("cfg").is_none()
+                                    // Matching a Starlark flag converts its value by the type
+                                    // its (edited) rule declares.
+                                    && match r.attr_or_default("flag_values") {
+                                        None => true,
+                                        Some(zel_packages::attr::AttrValue::LabelKeyedStrDict(
+                                            d,
+                                        )) => d.is_empty(),
+                                        Some(zel_packages::attr::AttrValue::StrDict(d)) => {
+                                            d.is_empty()
+                                        }
+                                        Some(_) => false,
+                                    } =>
+                            {
+                                Some(name.clone())
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                    let unaffected: HashSet<String> = new
+                        .targets
+                        .iter()
+                        .filter_map(|(name, t)| match t {
+                            zel_packages::Target::InputFile { .. } => Some(name.clone()),
+                            zel_packages::Target::OutputFile {
+                                generating_rule, ..
+                            } if data_only.contains(generating_rule.name()) => Some(name.clone()),
+                            _ => None,
+                        })
+                        .chain(data_only.iter().cloned())
+                        .collect();
+                    unaffected_by_forced.insert(id.clone(), unaffected);
+                }
+            }
             match (&old, &new) {
                 (Some(old), Ok(new)) if !forced.contains(id) && same(old, new) => {
                     unchanged += 1;
@@ -202,7 +264,14 @@ impl TargetResolver {
             });
         }
         // 2. Seeds: every recorded node in a changed package.
-        let in_changed_package = |n: &NodeKey| pkgs.contains(n.label().package_identifier());
+        let in_changed_package = |n: &NodeKey| {
+            let l = n.label();
+            let id = l.package_identifier();
+            pkgs.contains(id)
+                && !unaffected_by_forced
+                    .get(id)
+                    .is_some_and(|names| names.contains(l.name()))
+        };
         let mut nodes: HashSet<NodeKey> = HashSet::new();
         let mut seeds: Vec<NodeKey> = Vec::new();
         // The node key of each cached target's own configuration, computed once: deriving it
@@ -215,9 +284,7 @@ impl TargetResolver {
                     .entry(Arc::as_ptr(ct) as usize)
                     .or_insert_with(|| key(&ct.label, &ct.configuration));
                 for n in [k, &actual] {
-                    if (pkgs.contains(ct.label.package_identifier()) || in_changed_package(n))
-                        && nodes.insert(*n)
-                    {
+                    if in_changed_package(n) && nodes.insert(*n) {
                         seeds.push(*n);
                     }
                 }
