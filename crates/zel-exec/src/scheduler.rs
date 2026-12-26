@@ -465,6 +465,7 @@ pub fn execute_actions_with_materialization(
             &retained_failures,
         );
         forced.clear();
+        crate::action_verdicts::report_build();
         materialize_requested_outputs(&mut result, execroot, opts, materialize_paths);
         for (index, action) in result.actions.iter_mut().enumerate() {
             if action.state == ActionState::Succeeded {
