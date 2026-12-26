@@ -80,7 +80,7 @@ pub fn record_builtin_sample(thread: &StarlarkThread, name: &str, loc: &crate::L
     let short = name.rsplit(['.', ':']).next().unwrap_or(name);
     record_sample_with_leaf(
         thread,
-        Some((short.to_string(), loc.file.clone(), loc.line as u32)),
+        Some((short.to_string(), loc.file.to_string(), loc.line as u32)),
     );
 }
 
@@ -101,7 +101,7 @@ fn record_sample_with_leaf(thread: &StarlarkThread, leaf: Option<(String, String
     for frame in thread.frames.iter().rev() {
         stack.push((
             frame.function_name.clone(),
-            frame.location.file.clone(),
+            frame.location.file.to_string(),
             frame.location.line as u32,
         ));
     }

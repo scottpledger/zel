@@ -705,7 +705,7 @@ impl ThreadDebugger {
         }
         let (mode, step_depth, repeat) = {
             let mut st = self.state.lock().unwrap();
-            let key = (loc.file.clone(), loc.line, depth);
+            let key = (loc.file.to_string(), loc.line, depth);
             let repeat = st.last_pause.as_ref() == Some(&key);
             if !repeat {
                 st.last_pause = None;
@@ -719,7 +719,7 @@ impl ThreadDebugger {
                 .lock()
                 .unwrap()
                 .iter()
-                .filter(|bp| bp.line == loc.line && bp.file == loc.file)
+                .filter(|bp| bp.line == loc.line && bp.file.as_str() == &*loc.file)
                 .map(|bp| bp.condition.clone())
                 .collect();
             for condition in candidates {
@@ -802,7 +802,7 @@ impl ThreadDebugger {
             let mut st = self.state.lock().unwrap();
             st.mode = resume;
             st.depth = ctx.thread.frames.len();
-            st.last_pause = Some((loc.file.clone(), loc.line, ctx.thread.frames.len()));
+            st.last_pause = Some((loc.file.to_string(), loc.line, ctx.thread.frames.len()));
         }
         let mut continued = Vec::new();
         put_int(&mut continued, 1, self.thread.id);

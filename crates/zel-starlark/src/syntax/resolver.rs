@@ -16,6 +16,7 @@ use crate::syntax::ast::*;
 use crate::types::list::StarlarkError;
 use crate::Location;
 use std::collections::{BTreeMap, HashSet};
+use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScopeKind {
@@ -68,9 +69,9 @@ impl Resolver {
                             && !loc.file.ends_with("BUILD.bazel")
                         {
                             let f_loc = first_non_load_loc
-                                .unwrap_or_else(|| Location::new(&loc.file, 1, 1));
+                                .unwrap_or_else(|| Location::new(loc.file.clone(), 1, 1));
                             let f_loc = if f_loc.file.is_empty() {
-                                Location::new(&loc.file, 1, 1)
+                                Location::new(loc.file.clone(), 1, 1)
                             } else {
                                 f_loc
                             };
@@ -109,15 +110,15 @@ impl Resolver {
                     if !saw_non_load {
                         first_non_load_loc = Some(Location::new(
                             match stmt {
-                                Stmt::Def(f) => &f.location.file,
-                                Stmt::Assign { location, .. } => &location.file,
-                                Stmt::If { location, .. } => &location.file,
-                                Stmt::For { location, .. } => &location.file,
-                                Stmt::Return(_, location) => &location.file,
-                                Stmt::Break(location) => &location.file,
-                                Stmt::Continue(location) => &location.file,
-                                Stmt::Pass(location) => &location.file,
-                                _ => "",
+                                Stmt::Def(f) => f.location.file.clone(),
+                                Stmt::Assign { location, .. } => location.file.clone(),
+                                Stmt::If { location, .. } => location.file.clone(),
+                                Stmt::For { location, .. } => location.file.clone(),
+                                Stmt::Return(_, location) => location.file.clone(),
+                                Stmt::Break(location) => location.file.clone(),
+                                Stmt::Continue(location) => location.file.clone(),
+                                Stmt::Pass(location) => location.file.clone(),
+                                _ => Arc::from(""),
                             },
                             1,
                             1,
