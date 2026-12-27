@@ -1273,17 +1273,16 @@ impl TargetResolver {
             .loader
             .load_package_for_target(label.package_identifier(), label.name());
         report_slow_package_load(label.package_identifier(), started);
-        let package = loaded
-            .map_err(|error| {
-                let mut lines: Vec<String> = error
-                    .events
-                    .iter()
-                    .filter(|event| event.kind == zel_packages::lookup::EventKind::Error)
-                    .map(zel_packages::PackageEvent::render)
-                    .collect();
-                lines.push(error.message);
-                lines.join("\n")
-            })?;
+        let package = loaded.map_err(|error| {
+            let mut lines: Vec<String> = error
+                .events
+                .iter()
+                .filter(|event| event.kind == zel_packages::lookup::EventKind::Error)
+                .map(zel_packages::PackageEvent::render)
+                .collect();
+            lines.push(error.message);
+            lines.join("\n")
+        })?;
         if package.contains_errors {
             let messages: Vec<String> = package
                 .events
