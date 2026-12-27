@@ -793,19 +793,19 @@ fn ensure_unit(
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .len()
     };
-    let _claim = match claim(st, rel) {
-        Claim::Mine(c) => c,
-        Claim::Done => {
-            // Another thread recorded it while this one waited.
-            let t = st
-                .table
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(found) = reusable(&t, rel, cur_build) {
-                return Some((found.0, found.1));
+    let _claim = loop {
+        match claim(st, rel) {
+            Claim::Mine(c) => break c,
+            // Another thread recorded it while this one waited: use that, or try to take it.
+            Claim::Done => {
+                let t = st
+                    .table
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(found) = reusable(&t, rel, cur_build) {
+                    return Some((found.0, found.1));
+                }
             }
-            drop(t);
-            return ensure_unit(st, fs, execroot, rel, now_ms, depth);
         }
     };
     let abs = execroot.get_relative_str(rel);
