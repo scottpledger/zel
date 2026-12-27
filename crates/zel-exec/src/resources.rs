@@ -313,6 +313,8 @@ struct Waiter {
     id: u64,
     priority: ResourcePriority,
     rs: ResourceSet,
+    /// Wakes only this waiter, so a release does not wake every queued request.
+    wake: std::sync::Arc<Condvar>,
 }
 
 struct Used {
@@ -328,6 +330,9 @@ struct Used {
     window_start: Option<std::time::Instant>,
     waiters: Vec<Waiter>,
     next_waiter: u64,
+    /// The waiter that is served next (`ResourceManager.processAllWaitingRequests` picks the
+    /// head of the queue); decided once per change instead of by every waiter on every wake.
+    chosen: Option<u64>,
 }
 
 /// `ResourceManager.MAX_ACTIONS_PER_CPU`.
@@ -407,7 +412,6 @@ pub struct ResourceManager {
     /// `--experimental_cpu_load_scheduling_window_size` (default 5s).
     pub cpu_load_window: std::time::Duration,
     used: Mutex<Used>,
-    cv: Condvar,
 }
 
 pub struct ResourceHandle<'a> {
@@ -464,8 +468,8 @@ impl ResourceManager {
                 window_start: None,
                 waiters: Vec::new(),
                 next_waiter: 0,
+                chosen: None,
             }),
-            cv: Condvar::new(),
         }
     }
 
@@ -582,6 +586,22 @@ impl ResourceManager {
             .map(|w| w.id)
     }
 
+    /// Decides which waiter is served next and wakes just that one.
+    fn reselect(&self, u: &mut Used) {
+        if self.cpu_load_scheduling {
+            // An expired window no longer counts against the CPU budget: roll it before deciding,
+            // as every woken waiter did before.
+            self.roll_window(u);
+        }
+        let next = self.next_waiter(u);
+        u.chosen = next;
+        if let Some(id) = next {
+            if let Some(w) = u.waiters.iter().find(|w| w.id == id) {
+                w.wake.notify_one();
+            }
+        }
+    }
+
     /// Blocks until the resources can be granted (local, first-in-first-out).
     pub fn acquire(&self, rs: &ResourceSet) -> Result<ResourceHandle<'_>, String> {
         self.acquire_with(rs, ResourcePriority::Local)
@@ -598,19 +618,25 @@ impl ResourceManager {
         let mut u = self.used.lock().unwrap();
         let id = u.next_waiter;
         u.next_waiter += 1;
+        let wake = std::sync::Arc::new(Condvar::new());
         u.waiters.push(Waiter {
             id,
             priority,
             rs: rs.clone(),
+            wake: std::sync::Arc::clone(&wake),
         });
-        while self.next_waiter(&u) != Some(id) {
+        self.reselect(&mut u);
+        while u.chosen != Some(id) {
             if self.cpu_load_scheduling {
                 // The host load changes without any release; re-check once per window
                 // (`windowUpdate` -> `processAllWaitingRequests`).
-                u = self.cv.wait_timeout(u, self.cpu_load_window).unwrap().0;
-                self.roll_window(&mut u);
+                let (guard, timeout) = wake.wait_timeout(u, self.cpu_load_window).unwrap();
+                u = guard;
+                if timeout.timed_out() {
+                    self.reselect(&mut u);
+                }
             } else {
-                u = self.cv.wait(u).unwrap();
+                u = wake.wait(u).unwrap();
             }
         }
         u.waiters.retain(|w| w.id != id);
@@ -628,8 +654,9 @@ impl ResourceManager {
         }
         GLOBAL_CPU_MILLI.fetch_add((rs.cpu * 1000.0).round() as i64, Ordering::Relaxed);
         GLOBAL_MEM_MILLI_MB.fetch_add((rs.memory_mb * 1000.0).round() as i64, Ordering::Relaxed);
-        // The queue head changed: let the next waiter re-evaluate.
-        self.cv.notify_all();
+        // The queue head changed: the next waiter may fit as well.
+        u.chosen = None;
+        self.reselect(&mut u);
         Ok(ResourceHandle {
             mgr: self,
             rs: rs.clone(),
@@ -679,7 +706,7 @@ impl ResourceManager {
         }
         GLOBAL_CPU_MILLI.fetch_sub((rs.cpu * 1000.0).round() as i64, Ordering::Relaxed);
         GLOBAL_MEM_MILLI_MB.fetch_sub((rs.memory_mb * 1000.0).round() as i64, Ordering::Relaxed);
-        self.cv.notify_all();
+        self.reselect(&mut u);
     }
 
     pub fn in_use(&self) -> (f64, f64, i32) {
@@ -730,6 +757,7 @@ mod tests {
             window_start: None,
             waiters: Vec::new(),
             next_waiter: 0,
+            chosen: None,
         };
         assert!(m.fits(&u(2, 0.0), &rs));
         // runningActions >= 3 * availableCpu is refused.
@@ -848,6 +876,33 @@ mod tests {
         assert!((d.available_mem_mb - 0.67 * 16384.0).abs() < 1e-6);
         assert!(convert_assignment("cpu", &h).is_err());
         assert!(convert_assignment("=3", &h).is_err());
+    }
+
+    #[test]
+    fn many_waiters_are_all_served_without_lost_wakeups() {
+        let m = ResourceManager::new(2.0, 1e9, BTreeMap::new(), 0);
+        let rs = ResourceSet {
+            cpu: 1.0 / MIN_NECESSARY_CPU_RATIO,
+            ..Default::default()
+        };
+        let running = std::sync::atomic::AtomicUsize::new(0);
+        let peak = std::sync::atomic::AtomicUsize::new(0);
+        let done = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            for _ in 0..64 {
+                s.spawn(|| {
+                    let h = m.acquire(&rs).unwrap();
+                    let now = running.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak.fetch_max(now, Ordering::SeqCst);
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                    running.fetch_sub(1, Ordering::SeqCst);
+                    drop(h);
+                    done.fetch_add(1, Ordering::SeqCst);
+                });
+            }
+        });
+        assert_eq!(done.load(Ordering::SeqCst), 64);
+        assert!(peak.load(Ordering::SeqCst) <= 2);
     }
 
     #[test]
