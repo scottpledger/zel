@@ -4539,10 +4539,13 @@ fn execute_action_inner(
         }
         result
     };
+    let missing_span = zel_util::phase_timing::span("exec.missing_pre");
     let missing = missing_generated_inputs();
+    drop(missing_span);
     if !missing.is_empty() {
         return Ok(lost(missing, Vec::new(), Vec::new(), None));
     }
+    let pre_slot = zel_util::phase_timing::span("exec.pre_slot");
     let _run = zel_util::phase_timing::span(
         if matches!(action, ActionAnalysisMetadata::SpawnAction { .. }) {
             "exec.run_spawn_action"
@@ -5144,6 +5147,7 @@ fn execute_action_inner(
             let builtin_ijar =
                 should_run_builtin_ijar(mnemonic, &argv_expanded, execroot, fs, remote_runner);
             let exe_first = argv_expanded.first().map(String::as_str).unwrap_or("");
+            let exists_span = zel_util::phase_timing::span("exec.pre_slot_exists");
             let mut missing_sources = Vec::new();
             for input in inputs {
                 let rel = input.exec_path.path_string();
@@ -5167,6 +5171,7 @@ fn execute_action_inner(
                     }
                 }
             }
+            drop(exists_span);
             if !missing_sources.is_empty() {
                 missing_sources.push(format!(
                     "ERROR: {loc}: {progress} failed: {} input file(s) do not exist",
@@ -5489,6 +5494,7 @@ fn execute_action_inner(
                 // Resources (`ResourceManager.acquire`) are held for the duration of the spawn.
                 // The action's `resource_set` with its `cpu:*` / `resources:*` execution
                 // requirements and `exec_properties` applied (invalid or untracked requests fail).
+                drop(pre_slot);
                 let slot_wait = zel_util::phase_timing::span("exec.slot_wait");
                 let _held = match opts.runtime.as_ref() {
                     Some(r) => {
@@ -5599,6 +5605,7 @@ fn execute_action_inner(
                     }
                     Err(error) => return Err(error),
                 };
+                let _post_spawn = zel_util::phase_timing::span("exec.post_spawn");
                 let failure = res.status.failure_status(res.catastrophic);
                 spawn_status.set(failure);
                 outcome.spawn_status = failure;
