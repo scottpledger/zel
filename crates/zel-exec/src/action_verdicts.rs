@@ -924,7 +924,9 @@ pub fn not_skipped(primary: &str, reason: &str) {
         return;
     }
     // The path of a changed input is an example, not part of the reason.
-    let (kind, example) = if let Some(path) = reason.strip_suffix(" changed") {
+    let (kind, example) = if matches!(reason, "action key changed" | "environment changed") {
+        (reason, primary.to_string())
+    } else if let Some(path) = reason.strip_suffix(" changed") {
         ("an input changed", format!("{path} (for {primary})"))
     } else if let Some(path) = reason.strip_suffix(" was recorded again by another action") {
         (
