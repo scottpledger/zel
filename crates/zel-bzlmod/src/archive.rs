@@ -204,7 +204,7 @@ pub fn inflate(data: &[u8]) -> Result<(Vec<u8>, usize), String> {
 
 /// Like [`inflate`] but fails if the output would exceed `limit` bytes.
 pub fn inflate_limit(data: &[u8], limit: usize) -> Result<(Vec<u8>, usize), String> {
-    inflate_internal(data, limit, false)
+    inflate_internal(data, limit, false, 0)
 }
 
 /// Inflate a raw Deflate64 stream.
@@ -214,16 +214,22 @@ pub fn inflate64(data: &[u8]) -> Result<(Vec<u8>, usize), String> {
 
 /// Like [`inflate64`] but fails if the output would exceed `limit` bytes.
 pub fn inflate64_limit(data: &[u8], limit: usize) -> Result<(Vec<u8>, usize), String> {
-    inflate_internal(data, limit, true)
+    inflate_internal(data, limit, true, 0)
 }
 
+/// `capacity_hint` is only an allocation hint for the output (0 for none); the output still grows
+/// past it if needed.
 fn inflate_internal(
     data: &[u8],
     limit: usize,
     is_deflate64: bool,
+    capacity_hint: usize,
 ) -> Result<(Vec<u8>, usize), String> {
     let mut br = BitReader::new(data);
     let mut out: Vec<u8> = Vec::new();
+    if capacity_hint > 0 {
+        let _ = out.try_reserve_exact(capacity_hint.min(limit));
+    }
     loop {
         let last = br.bits(1)?;
         let btype = br.bits(2)?;
@@ -418,19 +424,21 @@ fn gunzip_with_metadata(data: &[u8]) -> Result<(Vec<u8>, Option<String>, u32), S
     if data.is_empty() {
         return Err("Not in gzip format".to_string());
     }
-    // The trailer's ISIZE is the uncompressed size (mod 2^32) of the last member: reserving it
-    // up front replaces the doubling growth, whose freed intermediate blocks (up to 256 MB each)
-    // sat at 900 MB at the peak of a cold OpenROAD build. It is only a hint, and an unverified
-    // one: it is used only for data that starts like gzip, it is ignored above deflate's 1032x
-    // maximum expansion, and it never reserves more than 256 MB (larger outputs just grow).
+    // The trailer's ISIZE is the uncompressed size (mod 2^32) of the last member: allocating it
+    // for the first member replaces the doubling growth, whose freed intermediate blocks (up to
+    // 256 MB each) sat at 900 MB at the peak of a cold OpenROAD build. It is only a hint, and an
+    // unverified one: it is used only for data that starts like gzip, it is ignored above
+    // deflate's 1032x maximum expansion, and it never reserves more than 256 MB (larger outputs
+    // just grow).
     const MAX_HINT: usize = 256 << 20;
+    let mut hint = 0;
     if data.len() >= 18 && data[0] == 0x1f && data[1] == 0x8b {
         let isize = u32::from_le_bytes(data[data.len() - 4..].try_into().unwrap()) as usize;
         if isize <= data.len().saturating_mul(1032) {
-            let _ = out.try_reserve_exact(isize.min(MAX_HINT));
+            hint = isize.min(MAX_HINT);
         }
     }
-    match gunzip_into(data, &mut out) {
+    match gunzip_into(data, &mut out, hint) {
         Ok((f, mtime)) => Ok((out, f, mtime)),
         Err(e) => {
             // The reserved hint may not have been filled: do not keep it alive in the stash.
@@ -441,7 +449,11 @@ fn gunzip_with_metadata(data: &[u8]) -> Result<(Vec<u8>, Option<String>, u32), S
     }
 }
 
-fn gunzip_into(data: &[u8], out: &mut Vec<u8>) -> Result<(Option<String>, u32), String> {
+fn gunzip_into(
+    data: &[u8],
+    out: &mut Vec<u8>,
+    capacity_hint: usize,
+) -> Result<(Option<String>, u32), String> {
     let mut pos = 0;
     let mut first = true;
     let mut fname = None;
@@ -512,18 +524,27 @@ fn gunzip_into(data: &[u8], out: &mut Vec<u8>) -> Result<(Option<String>, u32), 
         if p > data.len() {
             return Err(trunc());
         }
-        let (member, used) = inflate(&data[p..])?;
+        // Only the first member can use the whole-file hint (it is the last member's size).
+        let hint = if pos == 0 { capacity_hint } else { 0 };
+        let (member, used) = inflate_internal(&data[p..], usize::MAX, false, hint)?;
         p += used;
         if p + 8 > data.len() {
             return Err("Unexpected end of gzip trailer".to_string());
         }
         let crc = u32::from_le_bytes([data[p], data[p + 1], data[p + 2], data[p + 3]]);
         let isize_ = u32::from_le_bytes([data[p + 4], data[p + 5], data[p + 6], data[p + 7]]);
-        out.extend_from_slice(&member);
-        if crc != crc32(&member) {
+        let crc_ok = crc == crc32(&member);
+        let size_ok = isize_ == (member.len() as u32);
+        // The first member becomes the output without a copy.
+        if out.is_empty() {
+            *out = member;
+        } else {
+            out.extend_from_slice(&member);
+        }
+        if !crc_ok {
             return Err("Gzip CRC32 mismatch".to_string());
         }
-        if isize_ != (member.len() as u32) {
+        if !size_ok {
             return Err("Gzip ISIZE mismatch".to_string());
         }
         pos = p + 8;
