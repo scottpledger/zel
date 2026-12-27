@@ -2484,6 +2484,7 @@ fn directory_listing_state_has_its_own_function_name() {
 
 /// A directory that looks as it did when it was listed, and was old enough then, is not listed
 /// again; creating or removing an entry shows in its timestamps (or its change time).
+#[cfg(unix)]
 #[test]
 fn directory_stamp_holds_until_an_entry_is_added_or_removed() {
     let d = std::env::temp_dir().join(format!("zel-sky-stamp-{}", std::process::id()));

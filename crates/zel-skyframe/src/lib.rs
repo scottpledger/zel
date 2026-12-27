@@ -542,9 +542,11 @@ pub struct DirectoryStamp {
 
 impl DirectoryStamp {
     /// The stamp of `path` as `fs` shows it now; `None` when `fs` has no timestamps to trust
-    /// (anything but the operating system's file system).
+    /// (anything but a Unix operating system's file system).
     fn of(fs: &dyn FileSystem, path: &PathFragment) -> Option<Self> {
-        if !fs.is_os_filesystem() {
+        // The change time of a directory is only a change time on Unix: elsewhere it can stand
+        // in for the modification time, and then it does not show a time that was set back.
+        if !cfg!(unix) || !fs.is_os_filesystem() {
             return None;
         }
         let observed_ms = diff::now_ms();
