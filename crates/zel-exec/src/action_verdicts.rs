@@ -100,7 +100,14 @@ fn entry_sig(st: &zel_vfs::FileStatus) -> EntrySig {
 }
 
 fn sig_of(fs: &dyn FileSystem, path: &PathFragment) -> Sig {
-    let target = fs.stat(path, true).ok();
+    // One `lstat` is enough unless the entry is a link: then the target is another look. A status
+    // without a file id is not the disk's (a file system that answers for outputs known only by
+    // digest does not look at the last component of the path), so it is not trusted.
+    let link_status = fs.stat(path, false).ok();
+    let target = match &link_status {
+        Some(st) if !st.is_symlink && st.node_id != 0 => Some(st.clone()),
+        _ => fs.stat(path, true).ok(),
+    };
     let names = target.as_ref().filter(|t| t.is_directory).map(|_| {
         REC_LISTED.fetch_add(1, Ordering::Relaxed);
         let mut names: Vec<String> = fs
@@ -111,7 +118,7 @@ fn sig_of(fs: &dyn FileSystem, path: &PathFragment) -> Sig {
         names
     });
     Sig {
-        link: fs.stat(path, false).ok().map(|st| entry_sig(&st)),
+        link: link_status.as_ref().map(entry_sig),
         target: target.as_ref().map(entry_sig),
         names,
     }
