@@ -2481,3 +2481,34 @@ fn directory_listing_state_has_its_own_function_name() {
         FunctionHermeticity::NonHermetic
     );
 }
+
+/// A directory that looks as it did when it was listed, and was old enough then, is not listed
+/// again; creating or removing an entry shows in its timestamps (or its change time).
+#[test]
+fn directory_stamp_holds_until_an_entry_is_added_or_removed() {
+    let d = std::env::temp_dir().join(format!("zel-sky-stamp-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    std::fs::write(d.join("a"), "x").unwrap();
+    let fs = LocalFileSystem::new(zel_vfs::DigestHashFunction::Sha256);
+    let path = PathFragment::create(&d.to_string_lossy());
+    let listed = DirectoryListingStateFunction::compute_state(&fs, &path).unwrap();
+    let mut stamp = listed
+        .stamp
+        .expect("the operating system's directory is stamped");
+    // As if the directory had been listed long after its last change.
+    stamp.observed_ms = stamp.mtime_ms.max(stamp.ctime_ms) + 10_000;
+    assert!(stamp.still_holds(&fs, &path));
+    // Too close to the last change to tell: not trusted.
+    let mut racy = stamp;
+    racy.observed_ms = racy.mtime_ms.max(racy.ctime_ms) + 1;
+    assert!(!racy.still_holds(&fs, &path));
+    // The stamp is not part of the value.
+    let mut other = listed.clone();
+    other.stamp = None;
+    assert_eq!(listed, other);
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    std::fs::write(d.join("b"), "y").unwrap();
+    assert!(!stamp.still_holds(&fs, &path), "an added entry shows");
+    let _ = std::fs::remove_dir_all(&d);
+}
