@@ -115,6 +115,14 @@ fn sig_of(fs: &dyn FileSystem, path: &PathFragment) -> Sig {
             .map(|e| e.into_iter().map(|d| d.name).collect())
             .unwrap_or_default();
         names.sort();
+        if mode() == Mode::Verbose {
+            let mut m = LISTED_DIRS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let e = m.entry(path.path_string().to_string()).or_insert((0, 0));
+            e.0 += 1;
+            e.1 = names.len();
+        }
         names
     });
     Sig {
@@ -281,6 +289,12 @@ static REC_AGAIN: AtomicU64 = AtomicU64::new(0);
 static REC_AGAIN_TOUCHED: AtomicU64 = AtomicU64::new(0);
 static REC_REUSED: AtomicU64 = AtomicU64::new(0);
 static REC_LISTED: AtomicU64 = AtomicU64::new(0);
+/// Microseconds, summed over threads, validating entries at the start of a build.
+static VALIDATE_US: AtomicU64 = AtomicU64::new(0);
+/// How often each directory was listed since the last report, and how many entries it had last
+/// (`ZEL_ACTION_SKIP_CHECK=verbose`).
+static LISTED_DIRS: Mutex<std::collections::BTreeMap<String, (u32, usize)>> =
+    Mutex::new(std::collections::BTreeMap::new());
 /// Microseconds spent, summed over threads, in `note_written` and in `finish`.
 static NOTE_US: AtomicU64 = AtomicU64::new(0);
 static FINISH_US: AtomicU64 = AtomicU64::new(0);
@@ -293,8 +307,51 @@ fn now_ms() -> u64 {
 
 /// Marks the start of a build: the next action to be checked validates every recorded entry.
 pub fn new_build() {
+    report_entries();
     if enabled() {
         BUILD.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
+/// Logs how many entries were recorded, reused and listed since the last report, once per build
+/// (`ZEL_ACTION_SKIP_CHECK=verbose`).
+fn report_entries() {
+    if mode() != Mode::Verbose {
+        return;
+    }
+    let n = |c: &AtomicU64| c.swap(0, Ordering::Relaxed);
+    let (new, again, touched, reused, listed) = (
+        n(&REC_NEW),
+        n(&REC_AGAIN),
+        n(&REC_AGAIN_TOUCHED),
+        n(&REC_REUSED),
+        n(&REC_LISTED),
+    );
+    let (finish, note, validate) = (
+        n(&FINISH_US) / 1000,
+        n(&NOTE_US) / 1000,
+        n(&VALIDATE_US) / 1000,
+    );
+    let dirs = std::mem::take(
+        &mut *LISTED_DIRS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+    );
+    if new + again + reused + listed + finish + note + validate == 0 {
+        return;
+    }
+    eprintln!(
+        "[zel-skip-check] entries: recorded first {new}, recorded again {again} (touched by a write {touched}), reused {reused}, directories listed {listed}; time in finish {finish} ms, in note_written {note} ms, validation pass {validate} ms (wall; the other times are summed over threads)"
+    );
+    let mut by_count: Vec<_> = dirs.iter().collect();
+    by_count.sort_by_key(|(_, (c, e))| std::cmp::Reverse((*c, *e)));
+    for (d, (c, e)) in by_count.into_iter().take(6) {
+        eprintln!("[zel-skip-check]   listed {c}x ({e} entries): {d}");
+    }
+    let mut by_size: Vec<_> = dirs.iter().collect();
+    by_size.sort_by_key(|(_, (c, e))| std::cmp::Reverse((*e, *c)));
+    for (d, (c, e)) in by_size.into_iter().take(4) {
+        eprintln!("[zel-skip-check]   largest listed: {e} entries, {c}x: {d}");
     }
 }
 
@@ -308,19 +365,7 @@ pub fn report_build() {
         AGREE_RUN.swap(0, Ordering::Relaxed),
         CAUTIOUS.swap(0, Ordering::Relaxed),
     );
-    if mode() == Mode::Verbose {
-        let n = |c: &AtomicU64| c.swap(0, Ordering::Relaxed);
-        eprintln!(
-            "[zel-skip-check] entries: recorded first {}, recorded again {} (touched by a write {}), reused {}, directories listed {}; time in finish {} ms, in note_written {} ms (summed over threads)",
-            n(&REC_NEW),
-            n(&REC_AGAIN),
-            n(&REC_AGAIN_TOUCHED),
-            n(&REC_REUSED),
-            n(&REC_LISTED),
-            n(&FINISH_US) / 1000,
-            n(&NOTE_US) / 1000
-        );
-    }
+    report_entries();
     if a + b + c > 0 {
         let units: usize = STATES
             .read()
@@ -354,6 +399,7 @@ fn ensure_validated(st: &State, fs: &dyn FileSystem, execroot: &PathFragment) {
     if st.pass_build.load(Ordering::Acquire) == build {
         return;
     }
+    let validate_started = std::time::Instant::now();
     let changed: Vec<bool> = {
         let t = st
             .table
@@ -394,6 +440,10 @@ fn ensure_validated(st: &State, fs: &dyn FileSystem, execroot: &PathFragment) {
         w.base += w.paths.len();
         w.paths.clear();
     }
+    VALIDATE_US.fetch_add(
+        validate_started.elapsed().as_micros() as u64,
+        Ordering::Relaxed,
+    );
     let mut state = vec![0u8; t.units.len()];
     for id in 0..t.units.len() {
         settle_tree_changed(&mut t.units, &mut state, id);
