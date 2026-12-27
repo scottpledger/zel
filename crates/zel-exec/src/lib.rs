@@ -166,7 +166,9 @@ pub fn stage_source_artifacts(
                         let _ = fs.write_file(&exec_file, &bytes);
                     }
                 }
-                // Only this file was staged; what was remembered about other paths still holds.
+                // What exists stays (nothing is removed here), but a path found missing may exist
+                // now: staging made parent directories and wrote through links.
+                present.retain(|_, found| *found);
                 present.insert(
                     exec_file.path_string().to_string(),
                     fs.exists(&exec_file, true),
