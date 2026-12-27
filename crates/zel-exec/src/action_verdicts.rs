@@ -341,10 +341,11 @@ fn report_entries() {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner),
     );
-    let calls = zel_vfs::call_counts::take();
     if new + again + reused + listed + finish + note + validate == 0 {
+        // Nothing to report yet: the calls keep counting towards the report that follows.
         return;
     }
+    let calls = zel_vfs::call_counts::take();
     let calls: Vec<String> = calls
         .iter()
         .filter(|(_, c)| *c > 0)
