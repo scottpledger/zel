@@ -10873,6 +10873,45 @@ fn toolchain_patterns_prefetch_their_packages_together() {
     );
 }
 
+#[test]
+fn execution_platform_patterns_prefetch_with_the_toolchain_patterns() {
+    struct Recording(std::sync::Mutex<Vec<Vec<String>>>);
+    impl zel_packages::loader::PackageCache for Recording {
+        fn load(
+            &self,
+            loader: &Arc<PackageLoader>,
+            id: &zel_cmdline::PackageIdentifier,
+        ) -> Result<zel_packages::Package, zel_packages::loader::PackageLoadError> {
+            loader.load_package_uncached(id)
+        }
+        fn prefetch(&self, _loader: &Arc<PackageLoader>, ids: &[zel_cmdline::PackageIdentifier]) {
+            self.0.lock().unwrap().push(
+                ids.iter()
+                    .map(|i| i.package_fragment().to_string())
+                    .collect(),
+            );
+        }
+    }
+    let ws = Ws::new(&[
+        ("a/BUILD", "toolchain_type(name = 'tt')\n"),
+        ("p/BUILD", "platform(name = 'x')\n"),
+        ("q/BUILD", "platform(name = 'y')\n"),
+    ]);
+    let cache = Arc::new(Recording(Default::default()));
+    let mut lc = LoaderConfig::new(ws.fs.clone(), Arc::new(SimpleRepoResolver::new(ws.root)));
+    lc.package_cache = Some(cache.clone());
+    let mut acfg = AnalysisConfig::new();
+    acfg.toolchain_patterns = vec!["//a:all".into()];
+    acfg.execution_platform_patterns = vec!["//p:all".into(), "//q:all".into()];
+    let r = TargetResolver::new(PackageLoader::new(lc), acfg);
+    r.config.prefetch_toolchain_patterns();
+    // The execution platforms' packages join the toolchains' in one batch.
+    assert_eq!(
+        *cache.0.lock().unwrap(),
+        vec![vec!["a".to_string(), "p".to_string(), "q".to_string()]]
+    );
+}
+
 /// Targets analyzed ahead by a worker report their warnings and join the analysis order when the
 /// analysis thread first looks them up, in the order a serial analysis produces them.
 #[test]

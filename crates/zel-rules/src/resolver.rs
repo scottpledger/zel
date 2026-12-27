@@ -146,15 +146,30 @@ impl AnalysisConfig {
         }
     }
 
-    /// Loads the packages of all registered toolchain patterns together, ahead of expanding them
-    /// one at a time (memoized expansions are skipped).
+    /// Loads the packages of all registered toolchain and execution platform patterns together,
+    /// ahead of expanding them one at a time (memoized expansions are skipped). Registered
+    /// patterns span many repositories; loading their packages in one batch lets those
+    /// repositories be fetched concurrently instead of one after the other.
     pub fn prefetch_toolchain_patterns(&self) {
         let Some(e) = &self.expander else { return };
         let pending: Vec<String> = {
             let cache = self.expansion_cache.lock().unwrap();
+            let platforms_done =
+                cache
+                    .all_exec_platforms
+                    .as_ref()
+                    .is_some_and(|(explicit, patterns, _)| {
+                        *explicit == self.extra_execution_platforms
+                            && *patterns == self.execution_platform_patterns
+                    });
             self.toolchain_patterns
                 .iter()
                 .filter(|p| !cache.toolchain_patterns.contains_key(p.as_str()))
+                .chain(
+                    self.execution_platform_patterns
+                        .iter()
+                        .filter(|_| !platforms_done),
+                )
                 .cloned()
                 .collect()
         };
@@ -339,6 +354,7 @@ impl AnalysisConfig {
         }
         let mut out = self.extra_execution_platforms.clone();
         if let (Some(e), false) = (&self.expander, self.execution_platform_patterns.is_empty()) {
+            self.prefetch_toolchain_patterns();
             for l in e.expand(&self.execution_platform_patterns, "platform")? {
                 if !out.contains(&l) {
                     out.push(l);
