@@ -2489,11 +2489,25 @@ mod tests {
         let out = gunzip(&gz).unwrap();
         assert_eq!(out, data);
         assert_eq!(out.capacity(), data.len());
-        // A trailer claiming far more than deflate can produce is not trusted.
-        let mut bad = gz.clone();
+        // A trailer claiming far more than deflate can produce is not trusted as a size: nothing
+        // is reserved for it, and the (existing) ISIZE check is what rejects the stream.
+        let mut bad = gz;
         let n = bad.len();
         bad[n - 4..].copy_from_slice(&u32::MAX.to_le_bytes());
         assert!(gunzip(&bad).is_err());
+    }
+
+    #[test]
+    fn gunzip_size_trailer_is_only_a_hint_for_multi_member_files() {
+        // The trailer describes the last member only, so the hint is far too small here: the
+        // buffer has to grow past it and the output must still be complete.
+        let first: Vec<u8> = (0..2_000_000u32).map(|i| (i % 253) as u8).collect();
+        let second = b"tail".to_vec();
+        let mut gz = zel_util::deflate::gzip(&first);
+        gz.extend(zel_util::deflate::gzip(&second));
+        let mut want = first;
+        want.extend(second);
+        assert_eq!(gunzip(&gz).unwrap(), want);
     }
 
     fn have(cmd: &str) -> bool {
