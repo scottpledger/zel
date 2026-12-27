@@ -139,10 +139,11 @@ impl ParamFileInfo {
 pub struct CommandLineArgs {
     /// Expanded arguments in order (artifacts have been rendered as exec paths).
     pub args: Vec<String>,
-    /// Present if `use_param_file()` was called on the Args object.
-    pub param_file: Option<ParamFileInfo>,
+    /// Present if `use_param_file()` was called on the Args object. Boxed with `deferred`: most
+    /// command-line parts have neither, and an unboxed pair made each part 200 bytes.
+    pub param_file: Option<Box<ParamFileInfo>>,
     /// Vector arguments evaluated after the action's inputs become available.
-    pub deferred: Option<crate::DeferredArgs>,
+    pub deferred: Option<Box<crate::DeferredArgs>>,
 }
 
 /// Default `--min_param_file_size` (`CoreOptions.minParamFileSize`).
@@ -1992,14 +1993,14 @@ mod tests {
                 arguments: vec![CommandLineArgs {
                     deferred: None,
                     args: vec!["--flag".into()],
-                    param_file: Some(ParamFileInfo {
+                    param_file: Some(Box::new(ParamFileInfo {
                         flag_format: "100%%-%s".into(),
                         format: ParamFileFormat::Shell,
                         use_always: true,
                         leading_args: 0,
                         flag_groups: Vec::new(),
                         explicit_path: None,
-                    }),
+                    })),
                 }],
                 shell_command: None,
             },
@@ -2193,11 +2194,11 @@ mod tests {
                 arguments: vec![CommandLineArgs {
                     deferred: None,
                     args: vec!["--x".into(), "a b".into()],
-                    param_file: Some(ParamFileInfo {
+                    param_file: Some(Box::new(ParamFileInfo {
                         use_always: true,
                         leading_args: 0,
                         ..Default::default()
-                    }),
+                    })),
                 }],
                 shell_command: None,
             },
@@ -2230,7 +2231,7 @@ mod tests {
                     CommandLineArgs {
                         deferred: None,
                         args: vec!["de".into()],
-                        param_file: Some(ParamFileInfo::default()),
+                        param_file: Some(Box::new(ParamFileInfo::default())),
                     },
                 ],
                 shell_command: None,
@@ -2292,7 +2293,7 @@ mod tests {
                     },
                     CommandLineArgs {
                         args: vec![format!("{}\u{1}\u{1}tree", crate::TREE_MARKER)],
-                        param_file: Some(ParamFileInfo::default()),
+                        param_file: Some(Box::new(ParamFileInfo::default())),
                         deferred: None,
                     },
                 ],
@@ -2454,14 +2455,14 @@ mod tests {
                             "--mode".into(),
                             "0644".into(),
                         ],
-                        param_file: Some(ParamFileInfo {
+                        param_file: Some(Box::new(ParamFileInfo {
                             flag_format: "@%s".into(),
                             format: ParamFileFormat::FlagPerLine,
                             use_always: true,
                             leading_args: 0,
                             flag_groups: vec![(0, 2), (2, 3), (3, 5)],
                             explicit_path: None,
-                        }),
+                        })),
                     },
                 ],
                 shell_command: None,
@@ -2523,14 +2524,14 @@ mod tests {
                     arguments: vec![CommandLineArgs {
                         deferred: None,
                         args: vec!["--output".into(), "out.tar".into(), "pos_input".into()],
-                        param_file: Some(ParamFileInfo {
+                        param_file: Some(Box::new(ParamFileInfo {
                             flag_format: "@%s".into(),
                             format,
                             use_always: true,
                             leading_args: 0,
                             flag_groups: groups,
                             explicit_path: None,
-                        }),
+                        })),
                     }],
                     shell_command: None,
                 },
@@ -2623,14 +2624,14 @@ mod tests {
                     arguments: vec![CommandLineArgs {
                         deferred: None,
                         args: vec!["--flag".into(), "v".into()],
-                        param_file: Some(ParamFileInfo {
+                        param_file: Some(Box::new(ParamFileInfo {
                             flag_format: "@%s".into(),
                             use_always: true,
                             format: ParamFileFormat::FlagPerLine,
                             leading_args: 0,
                             flag_groups: groups,
                             explicit_path: None,
-                        }),
+                        })),
                     }],
                     shell_command: None,
                 },
@@ -2728,14 +2729,14 @@ mod tests {
                 arguments: vec![CommandLineArgs {
                     deferred: None,
                     args: ungrouped_args,
-                    param_file: Some(ParamFileInfo {
+                    param_file: Some(Box::new(ParamFileInfo {
                         flag_format: "@%s".into(),
                         use_always: true,
                         format: ParamFileFormat::FlagPerLine,
                         leading_args: 0,
                         flag_groups: Vec::new(),
                         explicit_path: None,
-                    }),
+                    })),
                 }],
                 shell_command: None,
             },
@@ -2826,14 +2827,14 @@ mod tests {
                 arguments: vec![CommandLineArgs {
                     deferred: None,
                     args: grouped_args,
-                    param_file: Some(ParamFileInfo {
+                    param_file: Some(Box::new(ParamFileInfo {
                         flag_format: "@%s".into(),
                         use_always: true,
                         format: ParamFileFormat::FlagPerLine,
                         leading_args: 0,
                         flag_groups: vec![(0, 1), (1, 2), (2, 3), (3, 5)],
                         explicit_path: None,
-                    }),
+                    })),
                 }],
                 shell_command: None,
             },

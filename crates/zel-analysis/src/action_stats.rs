@@ -119,6 +119,12 @@ pub fn summary<'a>(actions: impl Iterator<Item = &'a Action> + Clone) -> String 
         StrStat::default(),
     );
     let mut with_action_env = 0usize;
+    // `ActionKind::Spawn` command lines: the `CommandLineArgs` values (each `size_of` bytes
+    // inline), those carrying a param file or deferred vector, and the argument strings.
+    let (mut spawns, mut cl_args, mut cl_param, mut cl_deferred) = (0usize, 0usize, 0usize, 0usize);
+    let (mut arg_strings, mut arg_bytes) = (0usize, 0usize);
+    let mut distinct_args: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    let mut distinct_bytes = 0usize;
     let (mut direct_files, mut shared_sets) = (0usize, 0usize);
     // Distinct input lists, and the pointer-sized cost of one copy of each distinct list.
     let mut lists: std::collections::HashMap<u64, usize> = std::collections::HashMap::new();
@@ -144,6 +150,21 @@ pub fn summary<'a>(actions: impl Iterator<Item = &'a Action> + Clone) -> String 
         if let Some(e) = &a.action_env {
             with_action_env += 1;
             fixed_env.add(e.fixed_env());
+        }
+        if let crate::action::ActionKind::Spawn { arguments, .. } = &a.kind {
+            spawns += 1;
+            for c in arguments {
+                cl_args += 1;
+                cl_param += usize::from(c.param_file.is_some());
+                cl_deferred += usize::from(c.deferred.is_some());
+                arg_strings += c.args.len();
+                arg_bytes += c.args.iter().map(String::len).sum::<usize>();
+                for x in &c.args {
+                    if distinct_args.insert(x.as_str()) {
+                        distinct_bytes += x.len();
+                    }
+                }
+            }
         }
         mnemonic.add(&a.mnemonic);
         owner_kind.add(&a.owner_kind);
@@ -179,6 +200,16 @@ pub fn summary<'a>(actions: impl Iterator<Item = &'a Action> + Clone) -> String 
     let _ = writeln!(
         out,
         "  flattening every action: {flat_ms:.0} ms first pass, {flat_ms2:.0} ms second ({flat_n}/{flat_n2} artifacts)"
+    );
+    let _ = writeln!(
+        out,
+        "  spawn command lines: {spawns} spawns, {cl_args} CommandLineArgs ({} bytes each, ~{:.1} MB inline; {cl_param} with a param file, {cl_deferred} deferred), {arg_strings} argument strings (~{:.1} MB of text + ~{:.1} MB of String headers); {} distinct (~{:.1} MB of text)",
+        std::mem::size_of::<crate::action::CommandLineArgs>(),
+        (cl_args * std::mem::size_of::<crate::action::CommandLineArgs>()) as f64 / 1e6,
+        arg_bytes as f64 / 1e6,
+        (arg_strings * 24) as f64 / 1e6,
+        distinct_args.len(),
+        distinct_bytes as f64 / 1e6
     );
     env.line("env", &mut out);
     exec_req.line("execution_requirements", &mut out);
