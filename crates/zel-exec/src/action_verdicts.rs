@@ -102,6 +102,7 @@ fn entry_sig(st: &zel_vfs::FileStatus) -> EntrySig {
 fn sig_of(fs: &dyn FileSystem, path: &PathFragment) -> Sig {
     let target = fs.stat(path, true).ok();
     let names = target.as_ref().filter(|t| t.is_directory).map(|_| {
+        REC_LISTED.fetch_add(1, Ordering::Relaxed);
         let mut names: Vec<String> = fs
             .readdir(path)
             .map(|e| e.into_iter().map(|d| d.name).collect())
@@ -144,6 +145,9 @@ struct Unit {
     tree_changed: bool,
     /// The build that recorded this entry last.
     build: u64,
+    /// The entry is a symbolic link, or has one below it: an action may change what it shows by
+    /// writing somewhere else, so only `tree_changed` decides whether it is recorded again.
+    aliased: bool,
     /// An action ran (or failed) since the entry was recorded and may have written it, or an entry
     /// below it. Unlike `tree_changed`, a recent modification time does not set it.
     touched: bool,
@@ -166,8 +170,36 @@ struct State {
     verdicts: Mutex<HashMap<String, Verdict>>,
     pass_build: AtomicU64,
     pass_lock: Mutex<()>,
-    /// Counts the calls of `note_written`, to tell whether an action wrote while an entry was read.
-    writes: AtomicU64,
+    /// The paths `note_written` was called with, to tell whether an action wrote below or above an
+    /// entry while it was being read. Only touched with `table` locked.
+    writes: Mutex<WriteLog>,
+}
+
+/// The outputs of the actions that ran, numbered from `base`.
+#[derive(Default)]
+struct WriteLog {
+    base: usize,
+    paths: Vec<String>,
+}
+
+impl WriteLog {
+    fn len(&self) -> usize {
+        self.base + self.paths.len()
+    }
+
+    /// Whether something at, above or below `rel` was written since the log had `since` entries.
+    fn written_since(&self, since: usize, rel: &str) -> bool {
+        if since < self.base {
+            return true;
+        }
+        self.paths[since - self.base..].iter().any(|w| {
+            w == rel
+                || (w.len() > rel.len() && w.starts_with(rel) && w.as_bytes()[rel.len()] == b'/')
+                || (rel.len() > w.len()
+                    && rel.starts_with(w.as_str())
+                    && rel.as_bytes()[w.len()] == b'/')
+        })
+    }
 }
 
 static STATES: LazyLock<RwLock<HashMap<String, std::sync::Arc<State>>>> =
@@ -205,6 +237,12 @@ static AGREE_SKIP: AtomicU64 = AtomicU64::new(0);
 static AGREE_RUN: AtomicU64 = AtomicU64::new(0);
 static CAUTIOUS: AtomicU64 = AtomicU64::new(0);
 static BUILD: AtomicU64 = AtomicU64::new(1);
+// Entry recording since the last report (`ZEL_ACTION_SKIP_CHECK=verbose`).
+static REC_NEW: AtomicU64 = AtomicU64::new(0);
+static REC_AGAIN: AtomicU64 = AtomicU64::new(0);
+static REC_AGAIN_TOUCHED: AtomicU64 = AtomicU64::new(0);
+static REC_REUSED: AtomicU64 = AtomicU64::new(0);
+static REC_LISTED: AtomicU64 = AtomicU64::new(0);
 
 fn now_ms() -> u64 {
     SystemTime::now()
@@ -229,6 +267,17 @@ pub fn report_build() {
         AGREE_RUN.swap(0, Ordering::Relaxed),
         CAUTIOUS.swap(0, Ordering::Relaxed),
     );
+    if mode() == Mode::Verbose {
+        let n = |c: &AtomicU64| c.swap(0, Ordering::Relaxed);
+        eprintln!(
+            "[zel-skip-check] entries: recorded first {}, recorded again {} (touched by a write {}), reused {}, directories listed {}",
+            n(&REC_NEW),
+            n(&REC_AGAIN),
+            n(&REC_AGAIN_TOUCHED),
+            n(&REC_REUSED),
+            n(&REC_LISTED)
+        );
+    }
     if a + b + c > 0 {
         let units: usize = STATES
             .read()
@@ -293,6 +342,14 @@ fn ensure_validated(st: &State, fs: &dyn FileSystem, execroot: &PathFragment) {
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     for (u, c) in t.units.iter_mut().zip(&changed) {
         u.changed = u.written || *c;
+    }
+    {
+        let mut w = st
+            .writes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        w.base += w.paths.len();
+        w.paths.clear();
     }
     let mut state = vec![0u8; t.units.len()];
     for id in 0..t.units.len() {
@@ -493,11 +550,15 @@ pub fn remember_tree_listing(
 
 /// Marks the outputs of an action that ran, and the directories above them, as changed.
 fn note_written(st: &State, outputs: &[String]) {
-    st.writes.fetch_add(1, Ordering::AcqRel);
     let mut t = st
         .table
         .write()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    st.writes
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .paths
+        .extend(outputs.iter().cloned());
     for out in outputs {
         let mut path = out.as_str();
         loop {
@@ -543,7 +604,16 @@ fn ensure_unit(
     depth: usize,
 ) -> Option<(u32, u32)> {
     let cur_build = BUILD.load(Ordering::Acquire);
-    let writes_before = st.writes.load(Ordering::Acquire);
+    let writes_before = {
+        let _t = st
+            .table
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        st.writes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
+    };
     {
         let t = st
             .table
@@ -553,9 +623,16 @@ fn ensure_unit(
             let u = &t.units[id as usize];
             // Within one build nothing but the actions writes the entry: an entry recorded by
             // this build and not touched since is as recorded however recent its times are.
-            if !u.tree_changed || (u.build == cur_build && !u.touched) {
+            if !u.tree_changed || (u.build == cur_build && !u.touched && !u.aliased) {
+                REC_REUSED.fetch_add(1, Ordering::Relaxed);
                 return Some((id, u.version));
             }
+            REC_AGAIN.fetch_add(1, Ordering::Relaxed);
+            if u.touched {
+                REC_AGAIN_TOUCHED.fetch_add(1, Ordering::Relaxed);
+            }
+        } else {
+            REC_NEW.fetch_add(1, Ordering::Relaxed);
         }
         if t.units.len() > MAX_UNITS || depth > 200 {
             return None;
@@ -581,6 +658,13 @@ fn ensure_unit(
         .table
         .write()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let written = st
+        .writes
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .written_since(writes_before, rel);
+    let aliased =
+        sig.link != sig.target || children.iter().any(|&(c, _)| t.units[c as usize].aliased);
     let tree_changed = racy
         || children
             .iter()
@@ -598,7 +682,8 @@ fn ensure_unit(
         u.changed = racy;
         u.tree_changed = tree_changed;
         u.build = cur_build;
-        u.touched = st.writes.load(Ordering::Acquire) != writes_before;
+        u.aliased = aliased;
+        u.touched = written;
         Some((id, u.version))
     } else {
         let id = t.units.len() as u32;
@@ -613,7 +698,8 @@ fn ensure_unit(
             changed: racy,
             tree_changed,
             build: cur_build,
-            touched: st.writes.load(Ordering::Acquire) != writes_before,
+            aliased,
+            touched: written,
         });
         t.ids.insert(rel.to_string(), id);
         Some((id, 0))
@@ -1171,6 +1257,26 @@ mod tests {
         // Recorded again, the directory gets a new version and no listing.
         record(&r, "out/listing/o", "k", &["tree"], false);
         assert!(matches!(listing(&r), Err(Some(_))));
+        let _ = std::fs::remove_dir_all(&r);
+    }
+
+    /// A link shows what is written to its target, which `note_written` knows by another name.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_an_output_is_recorded_again_after_the_output_is_written() {
+        let r = root("link-to-output");
+        std::fs::write(r.join("out"), "one").unwrap();
+        std::os::unix::fs::symlink(r.join("out"), r.join("link")).unwrap();
+        let (fs, root) = (fs(), frag(&r));
+        let st = state(&root);
+        let first = ensure_unit(&st, &fs, &root, "link", now_ms(), 0).unwrap();
+        std::fs::write(r.join("out"), "second").unwrap();
+        note_written(&st, &["out".to_string()]);
+        let second = ensure_unit(&st, &fs, &root, "link", now_ms(), 0).unwrap();
+        assert_ne!(
+            first.1, second.1,
+            "the link still shows the first state of its target"
+        );
         let _ = std::fs::remove_dir_all(&r);
     }
 

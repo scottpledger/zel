@@ -397,8 +397,38 @@ impl PartialEq for ModuleEnv {
 
 /// A shared, mutable scope of local variables. Frames own one; closures capture them so that inner
 /// functions see (and observe later assignments to) variables of their enclosing functions.
-pub type Scope =
-    Arc<std::sync::Mutex<std::collections::BTreeMap<String, crate::types::value::Value>>>;
+pub type Scope = Arc<std::sync::Mutex<LocalMap>>;
+
+/// The variables of one function activation. A function has few locals, so a short vector
+/// searched linearly beats a tree of strings; `iter` still yields them in name order, as the
+/// ordered map it replaced did.
+#[derive(Debug, Default)]
+pub struct LocalMap(Vec<(String, crate::types::value::Value)>);
+
+impl LocalMap {
+    pub fn get(&self, name: &str) -> Option<&crate::types::value::Value> {
+        self.0.iter().find(|(k, _)| k == name).map(|(_, v)| v)
+    }
+
+    /// Binds `name`, allocating its key only the first time it is bound.
+    pub fn insert(&mut self, name: &str, value: crate::types::value::Value) {
+        match self.0.iter_mut().find(|(k, _)| k == name) {
+            Some((_, slot)) => *slot = value,
+            None => self.0.push((name.to_string(), value)),
+        }
+    }
+
+    pub fn values(&self) -> impl Iterator<Item = &crate::types::value::Value> {
+        self.0.iter().map(|(_, v)| v)
+    }
+
+    /// The bindings in name order.
+    pub fn iter(&self) -> impl Iterator<Item = (&String, &crate::types::value::Value)> {
+        let mut entries: Vec<_> = self.0.iter().map(|(k, v)| (k, v)).collect();
+        entries.sort_by(|a, b| a.0.cmp(b.0));
+        entries.into_iter()
+    }
+}
 
 /// The enclosing function scopes captured by a nested `def`/`lambda`, innermost first.
 #[derive(Clone, Default)]
