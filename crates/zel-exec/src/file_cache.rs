@@ -19,7 +19,7 @@
 
 use std::collections::HashMap;
 use std::io;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, RwLock};
 use zel_analysis::Artifact;
 use zel_vfs::{FileSystem, PathFragment};
 
@@ -73,7 +73,17 @@ pub struct SingleBuildFileCache<'a> {
     fs: FsRef<'a>,
     digest_fn: Option<crate::DigestFunction>,
     computed_digest_cache_limit: usize,
-    cache: Mutex<HashMap<PathFragment, Result<CachedFileMetadata, FileCacheError>>>,
+    /// Split into shards by path: the hundreds of executor threads of a build look up the same
+    /// few thousand inputs and must not queue on one lock.
+    cache: Vec<RwLock<FileMetaMap>>,
+}
+
+type FileMetaMap = HashMap<PathFragment, Result<CachedFileMetadata, FileCacheError>>;
+
+const CACHE_SHARDS: usize = 64;
+
+fn new_shards() -> Vec<RwLock<FileMetaMap>> {
+    (0..CACHE_SHARDS).map(|_| RwLock::default()).collect()
 }
 
 impl std::fmt::Debug for SingleBuildFileCache<'_> {
@@ -101,7 +111,7 @@ impl SingleBuildFileCache<'static> {
             fs: FsRef::Owned(fs),
             digest_fn: Some(digest_fn),
             computed_digest_cache_limit: 0,
-            cache: Mutex::new(HashMap::new()),
+            cache: new_shards(),
         }
     }
 
@@ -125,7 +135,7 @@ impl<'a> SingleBuildFileCache<'a> {
             fs: FsRef::Borrowed(fs),
             digest_fn: None,
             computed_digest_cache_limit: 0,
-            cache: Mutex::new(HashMap::new()),
+            cache: new_shards(),
         }
     }
 
@@ -164,13 +174,20 @@ impl<'a> SingleBuildFileCache<'a> {
         self.lookup_or_stat(exec_path, &disk_path)
     }
 
+    fn shard(&self, exec_path: &PathFragment) -> &RwLock<FileMetaMap> {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        exec_path.hash(&mut h);
+        &self.cache[(h.finish() as usize) % self.cache.len()]
+    }
+
     fn lookup_or_stat(
         &self,
         exec_path: &PathFragment,
         disk_path: &PathFragment,
     ) -> Result<CachedFileMetadata, FileCacheError> {
         {
-            let guard = self.cache.lock().unwrap();
+            let guard = self.shard(exec_path).read().unwrap();
             if let Some(cached) = guard.get(exec_path) {
                 return cached.clone();
             }
@@ -206,7 +223,7 @@ impl<'a> SingleBuildFileCache<'a> {
             }
             Err(e) => Err(FileCacheError::Io(e.to_string())),
         };
-        let mut guard = self.cache.lock().unwrap();
+        let mut guard = self.shard(exec_path).write().unwrap();
         guard
             .entry(exec_path.clone())
             .or_insert_with(|| computed.clone());
@@ -217,6 +234,7 @@ impl<'a> SingleBuildFileCache<'a> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use std::sync::Mutex;
     use zel_cmdline::Label;
     use zel_vfs::LocalFileSystem;
 
