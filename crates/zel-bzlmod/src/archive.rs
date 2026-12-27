@@ -418,19 +418,23 @@ fn gunzip_with_metadata(data: &[u8]) -> Result<(Vec<u8>, Option<String>, u32), S
     if data.is_empty() {
         return Err("Not in gzip format".to_string());
     }
-    // The trailer's ISIZE is the uncompressed size (mod 2^32) of the last member: allocating it
+    // The trailer's ISIZE is the uncompressed size (mod 2^32) of the last member: reserving it
     // up front replaces the doubling growth, whose freed intermediate blocks (up to 256 MB each)
-    // sat at 900 MB at the peak of a cold OpenROAD build. Deflate cannot expand more than 1032x,
-    // so a trailer larger than that is not a size to trust.
-    if data.len() >= 18 {
+    // sat at 900 MB at the peak of a cold OpenROAD build. It is only a hint, and an unverified
+    // one: it is used only for data that starts like gzip, it is ignored above deflate's 1032x
+    // maximum expansion, and it never reserves more than 256 MB (larger outputs just grow).
+    const MAX_HINT: usize = 256 << 20;
+    if data.len() >= 18 && data[0] == 0x1f && data[1] == 0x8b {
         let isize = u32::from_le_bytes(data[data.len() - 4..].try_into().unwrap()) as usize;
         if isize <= data.len().saturating_mul(1032) {
-            let _ = out.try_reserve_exact(isize);
+            let _ = out.try_reserve_exact(isize.min(MAX_HINT));
         }
     }
     match gunzip_into(data, &mut out) {
         Ok((f, mtime)) => Ok((out, f, mtime)),
         Err(e) => {
+            // The reserved hint may not have been filled: do not keep it alive in the stash.
+            out.shrink_to_fit();
             crate::codecs::stash_partial(out);
             Err(e)
         }
