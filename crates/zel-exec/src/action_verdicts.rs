@@ -15,9 +15,9 @@
 //! the full check.
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Condvar, LazyLock, Mutex, RwLock};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, RwLock};
 use std::time::{Duration, SystemTime};
 use zel_vfs::{FileSystem, PathFragment};
 
@@ -219,8 +219,7 @@ struct State {
     /// The paths being recorded right now. A thread that needs one of them waits for the thread
     /// recording it instead of listing and reading it again, which parallel jobs reading the same
     /// sysroot directories did hundreds of times each.
-    recording: Mutex<HashSet<String>>,
-    recorded: Condvar,
+    recording: Mutex<HashMap<String, Arc<Slot>>>,
     /// The paths `note_written` was called with, to tell whether an action wrote below or above an
     /// entry while it was being read. Only touched with `table` locked.
     writes: Mutex<WriteLog>,
@@ -712,10 +711,19 @@ fn reusable(t: &Table, rel: &str, cur_build: u64) -> Option<(u32, u32, bool)> {
 }
 
 /// The unit for `rel`, recorded as it is now, and its version. `None` when it cannot be tracked.
-/// Holds the right to record one path; releases it and wakes the waiting threads when dropped.
+/// One path being recorded: whoever needs it waits on `done` and is woken only when this path is
+/// finished, not when any other path is.
+#[derive(Default)]
+struct Slot {
+    done: Mutex<bool>,
+    finished: Condvar,
+}
+
+/// Holds the right to record one path; releases it and wakes the threads waiting for it when dropped.
 struct Claimed<'a> {
     st: &'a State,
     rel: String,
+    slot: Arc<Slot>,
 }
 
 impl Drop for Claimed<'_> {
@@ -725,7 +733,12 @@ impl Drop for Claimed<'_> {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&self.rel);
-        self.st.recorded.notify_all();
+        *self
+            .slot
+            .done
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+        self.slot.finished.notify_all();
     }
 }
 
@@ -737,20 +750,31 @@ enum Claim<'a> {
 /// Takes the right to record `rel`, or waits until the thread that has it is done. A thread
 /// only waits for paths below the ones it holds, so threads never wait on each other in a circle.
 fn claim<'a>(st: &'a State, rel: &str) -> Claim<'a> {
-    let mut busy = st
-        .recording
+    let slot = {
+        let mut busy = st
+            .recording
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(other) = busy.get(rel) {
+            Arc::clone(other)
+        } else {
+            let slot = Arc::new(Slot::default());
+            busy.insert(rel.to_string(), Arc::clone(&slot));
+            return Claim::Mine(Claimed {
+                st,
+                rel: rel.to_string(),
+                slot,
+            });
+        }
+    };
+    let mut done = slot
+        .done
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if busy.insert(rel.to_string()) {
-        return Claim::Mine(Claimed {
-            st,
-            rel: rel.to_string(),
-        });
-    }
-    while busy.contains(rel) {
-        busy = st
-            .recorded
-            .wait(busy)
+    while !*done {
+        done = slot
+            .finished
+            .wait(done)
             .unwrap_or_else(std::sync::PoisonError::into_inner);
     }
     Claim::Done
