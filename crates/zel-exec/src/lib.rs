@@ -1679,6 +1679,7 @@ pub(crate) fn cached_file_digest_bytes(
     // first and then hit the cache, instead of each reading the whole file at the same time.
     let gate = cacheable.then(|| {
         let mut m = DIGEST_IN_FLIGHT
+            .shard(&key)
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         std::sync::Arc::clone(m.entry(key.clone()).or_default())
@@ -1753,8 +1754,27 @@ pub(crate) fn cached_file_digest_bytes(
 type DigestGates =
     std::collections::HashMap<(DigestFunction, String), std::sync::Arc<std::sync::Mutex<()>>>;
 
-static DIGEST_IN_FLIGHT: std::sync::LazyLock<std::sync::Mutex<DigestGates>> =
-    std::sync::LazyLock::new(Default::default);
+/// The in-flight locks, split by path so the first digests of a build (every action thread
+/// hashing its own inputs) do not queue on one mutex.
+struct ShardedDigestGates {
+    shards: Vec<std::sync::Mutex<DigestGates>>,
+}
+
+impl ShardedDigestGates {
+    fn shard(&self, key: &DigestKey) -> &std::sync::Mutex<DigestGates> {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        key.1.hash(&mut h);
+        &self.shards[(h.finish() as usize) % self.shards.len()]
+    }
+}
+
+static DIGEST_IN_FLIGHT: std::sync::LazyLock<ShardedDigestGates> =
+    std::sync::LazyLock::new(|| ShardedDigestGates {
+        shards: (0..ShardedDigestCache::SHARDS)
+            .map(|_| Default::default())
+            .collect(),
+    });
 
 /// Forgets a path's in-flight lock once no other thread is waiting on it.
 fn release_digest_gate(
@@ -1763,6 +1783,7 @@ fn release_digest_gate(
 ) {
     let Some(gate) = gate else { return };
     let mut m = DIGEST_IN_FLIGHT
+        .shard(key)
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     // The map holds one reference and `gate` another; more means a waiter still needs the lock.
@@ -8799,7 +8820,11 @@ mod dynamic_race_stats_tests {
             }
         });
         let key = (DigestFunction::Sha256, path.path_string().to_string());
-        assert!(!DIGEST_IN_FLIGHT.lock().unwrap().contains_key(&key));
+        assert!(!DIGEST_IN_FLIGHT
+            .shard(&key)
+            .lock()
+            .unwrap()
+            .contains_key(&key));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
