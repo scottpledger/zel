@@ -5267,6 +5267,25 @@ fn execute_action_inner(
                             repo_mapping: spec.repo_mapping.clone(),
                             unresolved_symlink_paths: spec.unresolved_symlink_paths.clone(),
                         };
+                        // Almost always the tree is already what this action needs. The shared
+                        // lock is enough to see that (an update holds it exclusively), and the
+                        // exclusive one would wait for every sandbox being prepared and stall
+                        // the next ones behind it.
+                        let current = {
+                            let _rf_read = zel_sandbox::TOOL_RUNFILES_LOCK
+                                .read()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            crate::runfiles_tree::runfiles_tree_is_current(
+                                er_path,
+                                &exe_abs,
+                                &spec.workspace_name,
+                                &spec.entries,
+                                &rf_opts,
+                            )
+                        };
+                        if current {
+                            continue;
+                        }
                         let _rf_guard = zel_sandbox::TOOL_RUNFILES_LOCK
                             .write()
                             .unwrap_or_else(std::sync::PoisonError::into_inner);

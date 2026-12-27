@@ -249,6 +249,36 @@ pub fn resolve_manifest_entries(
     )
 }
 
+/// Whether [`build_runfiles_tree`] would find nothing to change for `executable`: the source
+/// manifest on disk is byte for byte what the entries resolve to now and the tree's `MANIFEST`
+/// link exists. Callers use it to skip the exclusive lock that guards tree updates.
+pub fn runfiles_tree_is_current(
+    exec_root: &Path,
+    executable: &Path,
+    workspace_name: &str,
+    entries: &BTreeMap<String, String>,
+    opts: &RunfilesTreeOptions,
+) -> bool {
+    if !opts.enable_runfiles {
+        return false;
+    }
+    let mut dir = executable.as_os_str().to_owned();
+    dir.push(".runfiles");
+    let dir = PathBuf::from(dir);
+    let mut manifest_path = executable.as_os_str().to_owned();
+    manifest_path.push(".runfiles_manifest");
+    let resolved_entries = resolve_manifest_entries(
+        exec_root,
+        entries,
+        &opts.unresolved_symlink_paths,
+        workspace_name,
+        opts.legacy_external_runfiles,
+    );
+    let manifest_bytes = encode_source_manifest_iso_8859_1(&resolved_entries);
+    std::fs::read(&manifest_path).is_ok_and(|existing| existing == manifest_bytes)
+        && std::fs::symlink_metadata(dir.join("MANIFEST")).is_ok()
+}
+
 /// Builds the runfiles tree. `entries` maps runfiles-relative paths to execroot-relative (or
 /// absolute) source paths; an empty value creates an empty file. Returns the manifest text written.
 pub fn build_runfiles_tree(
@@ -504,6 +534,49 @@ pub fn spawn_inputs_with_runfiles_tree(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn tree_is_current_only_while_manifest_and_link_match() {
+        let root = std::env::temp_dir().join(format!("zel-rf-cur-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("pkg")).unwrap();
+        std::fs::write(root.join("pkg/data.txt"), "d").unwrap();
+        let exe = root.join("bazel-out/k8-fastbuild/bin/pkg/t");
+        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        let mut entries = BTreeMap::new();
+        entries.insert("_main/pkg/data.txt".to_string(), "pkg/data.txt".to_string());
+        let opts = RunfilesTreeOptions::default();
+        assert!(!runfiles_tree_is_current(
+            &root, &exe, "_main", &entries, &opts
+        ));
+        build_runfiles_tree(&root, &exe, "_main", &entries, &opts).unwrap();
+        assert!(runfiles_tree_is_current(
+            &root, &exe, "_main", &entries, &opts
+        ));
+        // A source manifest rewritten by its own action no longer matches the resolved one.
+        let manifest = PathBuf::from(format!("{}.runfiles_manifest", exe.display()));
+        std::fs::write(&manifest, "_main/pkg/data.txt pkg/data.txt\n").unwrap();
+        assert!(!runfiles_tree_is_current(
+            &root, &exe, "_main", &entries, &opts
+        ));
+        build_runfiles_tree(&root, &exe, "_main", &entries, &opts).unwrap();
+        assert!(runfiles_tree_is_current(
+            &root, &exe, "_main", &entries, &opts
+        ));
+        // A changed entry set and a missing `MANIFEST` link both need an update.
+        entries.insert("_main/pkg/more.txt".to_string(), "pkg/data.txt".to_string());
+        assert!(!runfiles_tree_is_current(
+            &root, &exe, "_main", &entries, &opts
+        ));
+        entries.remove("_main/pkg/more.txt");
+        let link = PathBuf::from(format!("{}.runfiles/MANIFEST", exe.display()));
+        std::fs::remove_file(&link).unwrap();
+        assert!(!runfiles_tree_is_current(
+            &root, &exe, "_main", &entries, &opts
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn builds_tree_prunes_stale_and_writes_manifest() {
