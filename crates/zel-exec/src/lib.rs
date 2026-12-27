@@ -4545,7 +4545,7 @@ fn execute_action_inner(
     if !missing.is_empty() {
         return Ok(lost(missing, Vec::new(), Vec::new(), None));
     }
-    let pre_slot = zel_util::phase_timing::span("exec.pre_slot");
+    let mut pre_slot = Some(zel_util::phase_timing::span("exec.pre_slot"));
     let _run = zel_util::phase_timing::span(
         if matches!(action, ActionAnalysisMetadata::SpawnAction { .. }) {
             "exec.run_spawn_action"
@@ -5494,7 +5494,7 @@ fn execute_action_inner(
                 // Resources (`ResourceManager.acquire`) are held for the duration of the spawn.
                 // The action's `resource_set` with its `cpu:*` / `resources:*` execution
                 // requirements and `exec_properties` applied (invalid or untracked requests fail).
-                drop(pre_slot);
+                drop(pre_slot.take());
                 let slot_wait = zel_util::phase_timing::span("exec.slot_wait");
                 let _held = match opts.runtime.as_ref() {
                     Some(r) => {
