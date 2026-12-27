@@ -5597,6 +5597,10 @@ fn execute_action_inner(
                     }
                     Err(error) => return Err(error),
                 };
+                // `SpawnExecutionContext.close`: the local resources are given back once the spawn
+                // has run; verifying and recording its outputs below must not hold up a queued
+                // spawn.
+                drop(_held);
                 let failure = res.status.failure_status(res.catastrophic);
                 spawn_status.set(failure);
                 outcome.spawn_status = failure;
