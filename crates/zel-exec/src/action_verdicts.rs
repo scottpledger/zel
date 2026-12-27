@@ -160,6 +160,34 @@ struct Table {
     /// The entries recorded directly below each path (recorded or not), to find everything below
     /// a written output without looking at every entry.
     by_parent: HashMap<String, Vec<u32>>,
+    /// The directories that hold entries somewhere below them, by their parent directory.
+    subdirs: HashMap<String, Vec<String>>,
+}
+
+impl Table {
+    /// Makes `dir`, and the directories above it, reachable through `subdirs`.
+    fn register_dir(&mut self, dir: &str) {
+        let mut chain = Vec::new();
+        let mut cur = dir;
+        while !self.subdirs.contains_key(cur) && !chain.contains(&cur) {
+            chain.push(cur);
+            match cur.rsplit_once('/') {
+                Some((parent, _)) => cur = parent,
+                None => break,
+            }
+        }
+        for dir in &chain {
+            self.subdirs.entry((*dir).to_string()).or_default();
+        }
+        for dir in &chain {
+            if let Some((parent, _)) = dir.rsplit_once('/') {
+                self.subdirs
+                    .entry(parent.to_string())
+                    .or_default()
+                    .push((*dir).to_string());
+            }
+        }
+    }
 }
 
 /// Upper bound on [`Table::units`]; past it no more verdicts are recorded.
@@ -593,16 +621,14 @@ fn note_written_inner(st: &State, outputs: &[String]) {
     for out in outputs {
         let mut stack = vec![out.clone()];
         while let Some(dir) = stack.pop() {
-            let Some(ids) = t.by_parent.get(&dir).cloned() else {
-                continue;
-            };
+            stack.extend(t.subdirs.get(&dir).cloned().unwrap_or_default());
+            let ids = t.by_parent.get(&dir).cloned().unwrap_or_default();
             for id in ids {
                 let u = &mut t.units[id as usize];
                 u.written = true;
                 u.changed = true;
                 u.tree_changed = true;
                 u.touched = true;
-                stack.push(u.path.clone());
             }
         }
     }
@@ -718,6 +744,7 @@ fn ensure_unit(
         t.ids.insert(rel.to_string(), id);
         let parent = rel.rsplit_once('/').map_or("", |(p, _)| p);
         t.by_parent.entry(parent.to_string()).or_default().push(id);
+        t.register_dir(parent);
         Some((id, 0))
     }
 }
@@ -1300,14 +1327,17 @@ mod tests {
         let r = root("below-output");
         std::fs::create_dir_all(r.join("tree/sub")).unwrap();
         std::fs::write(r.join("tree/sub/file"), "one").unwrap();
+        std::fs::create_dir_all(r.join("tree/a/b")).unwrap();
+        std::fs::write(r.join("tree/a/b/deep"), "one").unwrap();
         let (fs, root) = (fs(), frag(&r));
         let st = state(&root);
         let now = now_ms() + 10_000;
         ensure_unit(&st, &fs, &root, "tree/sub/file", now, 0).unwrap();
         ensure_unit(&st, &fs, &root, "tree/sub", now, 0).unwrap();
+        ensure_unit(&st, &fs, &root, "tree/a/b/deep", now, 0).unwrap();
         note_written(&st, &["tree".to_string()]);
         let t = st.table.read().unwrap();
-        for p in ["tree/sub/file", "tree/sub"] {
+        for p in ["tree/sub/file", "tree/sub", "tree/a/b/deep"] {
             let u = &t.units[t.ids[p] as usize];
             assert!(u.written && u.touched && u.tree_changed, "{p}");
         }
