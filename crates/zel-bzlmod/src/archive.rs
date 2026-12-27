@@ -418,6 +418,16 @@ fn gunzip_with_metadata(data: &[u8]) -> Result<(Vec<u8>, Option<String>, u32), S
     if data.is_empty() {
         return Err("Not in gzip format".to_string());
     }
+    // The trailer's ISIZE is the uncompressed size (mod 2^32) of the last member: allocating it
+    // up front replaces the doubling growth, whose freed intermediate blocks (up to 256 MB each)
+    // sat at 900 MB at the peak of a cold OpenROAD build. Deflate cannot expand more than 1032x,
+    // so a trailer larger than that is not a size to trust.
+    if data.len() >= 18 {
+        let isize = u32::from_le_bytes(data[data.len() - 4..].try_into().unwrap()) as usize;
+        if isize <= data.len().saturating_mul(1032) {
+            let _ = out.try_reserve_exact(isize);
+        }
+    }
     match gunzip_into(data, &mut out) {
         Ok((f, mtime)) => Ok((out, f, mtime)),
         Err(e) => {
@@ -2470,6 +2480,20 @@ mod tests {
         let _ = fs::remove_dir_all(&p);
         fs::create_dir_all(&p).unwrap();
         p
+    }
+
+    #[test]
+    fn gunzip_allocates_the_trailer_size_once() {
+        let data: Vec<u8> = (0..3_000_000u32).map(|i| (i / 7 % 251) as u8).collect();
+        let gz = zel_util::deflate::gzip(&data);
+        let out = gunzip(&gz).unwrap();
+        assert_eq!(out, data);
+        assert_eq!(out.capacity(), data.len());
+        // A trailer claiming far more than deflate can produce is not trusted.
+        let mut bad = gz.clone();
+        let n = bad.len();
+        bad[n - 4..].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(gunzip(&bad).is_err());
     }
 
     fn have(cmd: &str) -> bool {
