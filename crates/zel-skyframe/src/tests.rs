@@ -2481,3 +2481,82 @@ fn directory_listing_state_has_its_own_function_name() {
         FunctionHermeticity::NonHermetic
     );
 }
+
+/// Resolver for two external repositories whose fetch (`prefetch_repo`) only completes once both
+/// fetches are running at the same time.
+struct ConcurrentFetchResolver {
+    inner: SimpleRepoResolver,
+    fetching: std::sync::atomic::AtomicUsize,
+    fetched_while_both_running: std::sync::atomic::AtomicUsize,
+}
+
+impl zel_packages::lookup::RepoResolver for ConcurrentFetchResolver {
+    fn repo_root(&self, repo: &zel_cmdline::RepositoryName) -> Option<PathFragment> {
+        self.inner.repo_root(repo)
+    }
+
+    fn prefetch_repo(&self, _repo: &zel_cmdline::RepositoryName) {
+        use std::sync::atomic::Ordering::SeqCst;
+        self.fetching.fetch_add(1, SeqCst);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while self.fetching.load(SeqCst) < 2 && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        if self.fetching.load(SeqCst) >= 2 {
+            self.fetched_while_both_running.fetch_add(1, SeqCst);
+        }
+    }
+
+    fn mapping(&self, owner: &zel_cmdline::RepositoryName) -> zel_cmdline::RepositoryMapping {
+        self.inner.mapping(owner)
+    }
+}
+
+#[test]
+fn prefetch_fetches_distinct_repositories_concurrently_before_the_evaluation() {
+    let dir = tmpdir("repo-fetch");
+    let mut inner = SimpleRepoResolver::new(PathFragment::create(dir.to_str().unwrap()));
+    let mut ids = Vec::new();
+    for repo in ["r1", "r2"] {
+        let root = dir.join(repo);
+        std::fs::create_dir_all(root.join("p")).unwrap();
+        std::fs::write(
+            root.join("p").join("BUILD"),
+            "filegroup(name = \"p\", srcs = [])\n",
+        )
+        .unwrap();
+        inner.external.insert(
+            repo.to_string(),
+            PathFragment::create(root.to_str().unwrap()),
+        );
+        ids.push(PackageIdentifier::create_unvalidated(
+            zel_cmdline::RepositoryName::create_unvalidated(repo),
+            PathFragment::create("p"),
+        ));
+    }
+    let resolver = Arc::new(ConcurrentFetchResolver {
+        inner,
+        fetching: Default::default(),
+        fetched_while_both_running: Default::default(),
+    });
+    let slot = zel_packages::lookup::RepoResolverSlot::new();
+    slot.set(Some(resolver.clone()));
+    let ws = PathFragment::create(dir.to_str().unwrap());
+    let raw: Arc<dyn FileSystem> = Arc::new(LocalFileSystem::default());
+    let exec = SkyframeExecutor::with_functions_and_resolver(raw, ws, Vec::new(), slot);
+    exec.sync("opts-v1");
+    let mut cfg = LoaderConfig::new(exec.recording_fs(), resolver.clone());
+    cfg.package_cache = Some(exec.package_cache());
+    let loader = PackageLoader::new(cfg);
+    loader.prefetch_packages(&ids);
+    assert_eq!(
+        resolver
+            .fetched_while_both_running
+            .load(std::sync::atomic::Ordering::SeqCst),
+        2,
+        "both repositories were fetched at the same time"
+    );
+    for id in &ids {
+        assert!(loader.load_package(id).is_ok(), "{id}");
+    }
+}
