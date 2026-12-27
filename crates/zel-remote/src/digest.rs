@@ -80,6 +80,35 @@ impl DigestFn {
         }
     }
 
+    /// Digests a file without holding it in memory when the function can be computed
+    /// incrementally (SHA-256, the default): a build hashes the inputs of many actions at once,
+    /// and reading a 150 MB tool binary whole for each of 16 threads put 2.2 GB on the heap at
+    /// the peak of a cold OpenROAD build. Other functions read the file whole.
+    pub fn digest_file(&self, path: &std::path::Path) -> std::io::Result<Digest> {
+        use std::io::Read;
+        if !matches!(self, Self::Sha256) {
+            return Ok(self.digest(&std::fs::read(path)?));
+        }
+        let mut file = std::fs::File::open(path)?;
+        let mut hasher = sha256::Hasher::new();
+        let mut buf = vec![0u8; 256 * 1024];
+        let mut total = 0i64;
+        loop {
+            let n = match file.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            };
+            hasher.update(&buf[..n]);
+            total += n as i64;
+        }
+        Ok(Digest {
+            hash: hasher.finish_hex(),
+            size_bytes: total,
+        })
+    }
+
     pub fn digest(&self, data: &[u8]) -> Digest {
         Digest {
             hash: self.hash(data),
@@ -257,6 +286,27 @@ impl std::str::FromStr for DigestFn {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn digest_file_matches_digest_of_the_bytes() {
+        let dir = std::env::temp_dir().join(format!("zel-digest-file-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // Empty, shorter than a chunk, and several chunks with a ragged tail.
+        for len in [0usize, 5, 256 * 1024, 700_001] {
+            let data: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+            let path = dir.join(format!("f{len}"));
+            std::fs::write(&path, &data).unwrap();
+            for f in [DigestFn::Sha256, DigestFn::Sha1, DigestFn::Blake3] {
+                assert_eq!(
+                    f.digest_file(&path).unwrap(),
+                    f.digest(&data),
+                    "{f:?} {len}"
+                );
+            }
+        }
+        assert!(DigestFn::Sha256.digest_file(&dir.join("missing")).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn extended_digest_names_and_wire_values() {
