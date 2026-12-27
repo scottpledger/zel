@@ -634,6 +634,21 @@ fn note_written_inner(st: &State, outputs: &[String]) {
     }
 }
 
+/// The id, version and whether it is absent from disk of the entry for `rel` when it can be used
+/// without recording it again: unchanged since the last build, or recorded by this build and not
+/// touched since (within one build nothing but the actions writes an entry). Links, and
+/// directories with one below them, are only used when unchanged since the last build.
+fn reusable(t: &Table, rel: &str, cur_build: u64) -> Option<(u32, u32, bool)> {
+    let &id = t.ids.get(rel)?;
+    let u = &t.units[id as usize];
+    if !u.tree_changed || (u.build == cur_build && !u.touched && !u.aliased) {
+        REC_REUSED.fetch_add(1, Ordering::Relaxed);
+        Some((id, u.version, u.sig.target.is_none()))
+    } else {
+        None
+    }
+}
+
 /// The unit for `rel`, recorded as it is now, and its version. `None` when it cannot be tracked.
 fn ensure_unit(
     st: &State,
@@ -645,39 +660,33 @@ fn ensure_unit(
 ) -> Option<(u32, u32)> {
     let cur_build = BUILD.load(Ordering::Acquire);
     let writes_before = {
-        let _t = st
+        let t = st
             .table
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(found) = reusable(&t, rel, cur_build) {
+            return Some((found.0, found.1));
+        }
+        match t.ids.get(rel) {
+            Some(&id) => {
+                REC_AGAIN.fetch_add(1, Ordering::Relaxed);
+                if t.units[id as usize].touched {
+                    REC_AGAIN_TOUCHED.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            None => {
+                REC_NEW.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        if t.units.len() > MAX_UNITS || depth > 200 {
+            return None;
+        }
+        // Read under the table lock: a write noted after this is found when recording.
         st.writes
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .len()
     };
-    {
-        let t = st
-            .table
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(&id) = t.ids.get(rel) {
-            let u = &t.units[id as usize];
-            // Within one build nothing but the actions writes the entry: an entry recorded by
-            // this build and not touched since is as recorded however recent its times are.
-            if !u.tree_changed || (u.build == cur_build && !u.touched && !u.aliased) {
-                REC_REUSED.fetch_add(1, Ordering::Relaxed);
-                return Some((id, u.version));
-            }
-            REC_AGAIN.fetch_add(1, Ordering::Relaxed);
-            if u.touched {
-                REC_AGAIN_TOUCHED.fetch_add(1, Ordering::Relaxed);
-            }
-        } else {
-            REC_NEW.fetch_add(1, Ordering::Relaxed);
-        }
-        if t.units.len() > MAX_UNITS || depth > 200 {
-            return None;
-        }
-    }
     let abs = execroot.get_relative_str(rel);
     let sig = sig_of(fs, &abs);
     let mut children = Vec::new();
@@ -841,26 +850,47 @@ fn finish_at_inner(
     let mut unusable = false;
     let mut footprint: Vec<(u32, u32)> = Vec::new();
     let mut seen = std::collections::HashSet::new();
-    for rel in p.declared_inputs.iter().chain(discovered).chain(&p.outputs) {
-        if !seen.insert(rel.as_str()) {
-            continue;
-        }
-        match ensure_unit(&st, fs, execroot, rel, now_ms, 0) {
-            Some(u) => {
+    let cur_build = BUILD.load(Ordering::Acquire);
+    let rels: Vec<&String> = p
+        .declared_inputs
+        .iter()
+        .chain(discovered)
+        .chain(&p.outputs)
+        .filter(|rel| seen.insert(rel.as_str()))
+        .collect();
+    // Most entries are shared with other actions and already recorded: one look at the table.
+    let found: Vec<Option<(u32, u32, bool)>> = {
+        let t = st
+            .table
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        rels.iter()
+            .map(|rel| reusable(&t, rel, cur_build))
+            .collect()
+    };
+    for (rel, found) in rels.into_iter().zip(found) {
+        match found {
+            Some((id, version, absent)) => {
                 // An entry that is not on disk (an input or output known only remotely, whose
                 // lease would have to be looked at) is not something to skip over.
-                let absent = st
-                    .table
-                    .read()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .units[u.0 as usize]
-                    .sig
-                    .target
-                    .is_none();
                 unusable |= absent;
-                footprint.push(u);
+                footprint.push((id, version));
             }
-            None => unusable = true,
+            None => match ensure_unit(&st, fs, execroot, rel, now_ms, 0) {
+                Some(u) => {
+                    let absent = st
+                        .table
+                        .read()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .units[u.0 as usize]
+                        .sig
+                        .target
+                        .is_none();
+                    unusable |= absent;
+                    footprint.push(u);
+                }
+                None => unusable = true,
+            },
         }
     }
     let verdict = Verdict {
