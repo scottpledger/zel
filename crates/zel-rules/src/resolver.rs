@@ -1222,10 +1222,12 @@ impl TargetResolver {
         if let Some(p) = zel_util::phase_timing::locked(&self.packages, "lock:packages").get(id) {
             return Ok(p.clone());
         }
+        let started = std::time::Instant::now();
         let load = {
             let _t = zel_util::phase_timing::span("package_load");
             self.loader.load_package(id)
         };
+        report_slow_package_load(id, started);
         let pkg = load.map_err(|e| {
             // The events (with locations and Starlark tracebacks) precede the summary message.
             let mut lines: Vec<String> = e
@@ -1266,9 +1268,12 @@ impl TargetResolver {
         if let Some(package) = self.package_pieces.lock().unwrap().get(&piece_key) {
             return Ok(package.clone());
         }
-        let package = self
+        let started = std::time::Instant::now();
+        let loaded = self
             .loader
-            .load_package_for_target(label.package_identifier(), label.name())
+            .load_package_for_target(label.package_identifier(), label.name());
+        report_slow_package_load(label.package_identifier(), started);
+        let package = loaded
             .map_err(|error| {
                 let mut lines: Vec<String> = error
                     .events
@@ -4644,5 +4649,18 @@ mod reuse_tests {
         let mut c = base.clone();
         c.lazy_macro_expansion_packages.push("*".to_string());
         assert!(!base.matches_for_reuse(&c));
+    }
+}
+
+/// With `ZEL_ANALYSIS_TIMING` set, names packages whose load took over a second, so a long
+/// stall in the `package_load` span can be traced to the package behind it.
+fn report_slow_package_load(id: &PackageIdentifier, started: std::time::Instant) {
+    let elapsed = started.elapsed();
+    if elapsed >= std::time::Duration::from_secs(1) && zel_util::phase_timing::enabled() {
+        eprintln!(
+            "zel: slow package load: {} took {:.1}s",
+            id.package_fragment(),
+            elapsed.as_secs_f64()
+        );
     }
 }
