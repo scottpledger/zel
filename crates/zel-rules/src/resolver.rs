@@ -4652,13 +4652,15 @@ mod reuse_tests {
 }
 
 /// With `ZEL_ANALYSIS_TIMING` set, names packages whose load took over a second, so a long
-/// stall in the `package_load` span can be traced to the package behind it.
+/// stall in the `package_load` span can be traced to the package behind it. The time is the
+/// whole call, so a load that waited on the evaluator while another package was being
+/// evaluated is reported too; the package that held the evaluator is the one with the longest
+/// time.
 fn report_slow_package_load(id: &PackageIdentifier, started: std::time::Instant) {
     let elapsed = started.elapsed();
     if elapsed >= std::time::Duration::from_secs(1) && zel_util::phase_timing::enabled() {
         eprintln!(
-            "zel: slow package load: {} took {:.1}s",
-            id.package_fragment(),
+            "zel: slow package load: {id} took {:.1}s",
             elapsed.as_secs_f64()
         );
     }
