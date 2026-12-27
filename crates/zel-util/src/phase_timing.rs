@@ -79,6 +79,67 @@ struct Entry {
     busy_since: Option<Instant>,
 }
 
+/// Measurement only: `ZEL_EXEC_TIMELINE=<file>` samples, every 100 ms, how many threads are inside
+/// each execution span (`exec.`, `ac.`, `spawn.`), plus gauges set with [`gauge`], so a build's
+/// concurrency over time can be plotted. Needs `ZEL_ANALYSIS_TIMING=1` for the spans to be live.
+static LIVE: Mutex<BTreeMap<&'static str, i64>> = Mutex::new(BTreeMap::new());
+static TIMELINE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+fn timeline_on() -> bool {
+    *TIMELINE.get_or_init(|| {
+        let Some(path) = std::env::var_os("ZEL_EXEC_TIMELINE") else {
+            return false;
+        };
+        let Ok(mut f) = std::fs::File::create(path) else {
+            return false;
+        };
+        std::thread::spawn(move || {
+            use std::io::Write as _;
+            let t0 = Instant::now();
+            let wall0 = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0);
+            let _ = writeln!(f, "# wall0_ms={wall0}");
+            loop {
+                std::thread::sleep(Duration::from_millis(100));
+                let line = {
+                    let l = LIVE
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let mut s = format!("{:.1}", t0.elapsed().as_secs_f64());
+                    for (k, v) in l.iter() {
+                        let _ = write!(s, " {k}={v}");
+                    }
+                    s
+                };
+                let _ = writeln!(f, "{line}");
+                let _ = f.flush();
+            }
+        });
+        true
+    })
+}
+
+/// Sets a named gauge in the timeline (measurement only).
+pub fn gauge(name: &'static str, value: usize) {
+    if timeline_on() {
+        let mut l = LIVE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        l.insert(name, value as i64);
+    }
+}
+
+fn live_add(name: &'static str, d: i64) {
+    if timeline_on() {
+        let mut l = LIVE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *l.entry(name).or_insert(0) += d;
+    }
+}
+
 static TOTALS: Mutex<BTreeMap<&'static str, Entry>> = Mutex::new(BTreeMap::new());
 
 fn totals() -> std::sync::MutexGuard<'static, BTreeMap<&'static str, Entry>> {
@@ -132,6 +193,7 @@ pub fn span(name: &'static str) -> Span {
             cpu_start: Duration::ZERO,
         };
     }
+    live_add(name, 1);
     OPEN.with(|o| o.borrow_mut().push((Duration::ZERO, Duration::ZERO)));
     let cpu_start = thread_cpu_time();
     // The clock is read under the lock, in the same critical section that updates the busy
@@ -154,6 +216,7 @@ pub fn span(name: &'static str) -> Span {
 impl Drop for Span {
     fn drop(&mut self) {
         let Some(start) = self.start else { return };
+        live_add(self.name, -1);
         let mut t = totals();
         let now = Instant::now();
         let inclusive = now.saturating_duration_since(start);

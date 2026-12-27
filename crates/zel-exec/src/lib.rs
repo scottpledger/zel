@@ -5489,6 +5489,7 @@ fn execute_action_inner(
                 // Resources (`ResourceManager.acquire`) are held for the duration of the spawn.
                 // The action's `resource_set` with its `cpu:*` / `resources:*` execution
                 // requirements and `exec_properties` applied (invalid or untracked requests fail).
+                let slot_wait = zel_util::phase_timing::span("exec.slot_wait");
                 let _held = match opts.runtime.as_ref() {
                     Some(r) => {
                         let acquired =
@@ -5511,6 +5512,7 @@ fn execute_action_inner(
                     }
                     None => None,
                 };
+                drop(slot_wait);
                 if builtin_ijar || opts.runtime.is_none() {
                     announce(zel_events::SpawnPhase::Running, "local");
                 }

@@ -661,6 +661,7 @@ where
                             return;
                         }
                         if let Some(i) = st.ready.pop_front() {
+                            zel_util::phase_timing::gauge("ready", st.ready.len());
                             st.running += 1;
                             let act = st.actions[i].clone();
                             let implicit_input = match act.borrow() {
@@ -754,6 +755,7 @@ where
                         st.pending_deps[d] -= 1;
                         if st.pending_deps[d] == 0 {
                             st.ready.push_back(d);
+                            zel_util::phase_timing::gauge("ready", st.ready.len());
                         }
                     }
                 } else {
