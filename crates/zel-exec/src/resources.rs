@@ -588,6 +588,11 @@ impl ResourceManager {
 
     /// Decides which waiter is served next and wakes just that one.
     fn reselect(&self, u: &mut Used) {
+        if self.cpu_load_scheduling {
+            // An expired window no longer counts against the CPU budget: roll it before deciding,
+            // as every woken waiter did before.
+            self.roll_window(u);
+        }
         let next = self.next_waiter(u);
         u.chosen = next;
         if let Some(id) = next {
@@ -628,7 +633,6 @@ impl ResourceManager {
                 let (guard, timeout) = wake.wait_timeout(u, self.cpu_load_window).unwrap();
                 u = guard;
                 if timeout.timed_out() {
-                    self.roll_window(&mut u);
                     self.reselect(&mut u);
                 }
             } else {
