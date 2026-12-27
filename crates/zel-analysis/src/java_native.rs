@@ -827,11 +827,11 @@ fn java_register_ext(
         arguments.push(CommandLineArgs { args: rest.to_vec(), param_file: None, deferred: None });
     }
     for l in param_lines {
-        arguments.push(CommandLineArgs { args: l, param_file: Some(param_info()), deferred: None });
+        arguments.push(CommandLineArgs { args: l, param_file: Some(Box::new(param_info())), deferred: None });
     }
     for mut e in extra_lines {
         if e.param_file.is_none() {
-            e.param_file = Some(param_info());
+            e.param_file = Some(Box::new(param_info()));
         }
         arguments.push(e);
     }
@@ -907,7 +907,7 @@ fn java_register_compile(
     if !rest.is_empty() {
         arguments.push(CommandLineArgs { args: rest.to_vec(), param_file: None, deferred: None });
     }
-    arguments.push(CommandLineArgs { args: flag_line, param_file: Some(param_info()), deferred: None });
+    arguments.push(CommandLineArgs { args: flag_line, param_file: Some(Box::new(param_info())), deferred: None });
     let classpath_arg_index = arguments.len();
     if !classpath.is_empty() || mode != "OFF" {
         let mut cpl = JCmd::default();
@@ -917,11 +917,11 @@ fn java_register_compile(
             cpl.0.push("JAVABUILDER_REDUCED".into());
             cpl.exec_paths("--deps_artifacts", &dep_artifacts);
         }
-        arguments.push(CommandLineArgs { args: cpl.0, param_file: Some(param_info()), deferred: None });
+        arguments.push(CommandLineArgs { args: cpl.0, param_file: Some(Box::new(param_info())), deferred: None });
     }
     for mut e in extra_lines {
         if e.param_file.is_none() {
-            e.param_file = Some(param_info());
+            e.param_file = Some(Box::new(param_info()));
         }
         arguments.push(e);
     }
@@ -1404,7 +1404,7 @@ fn java_local_optimization_action(
     }
     let mut info = param_info();
     info.use_always = false;
-    arguments.push(CommandLineArgs { args, param_file: Some(info), deferred: None });
+    arguments.push(CommandLineArgs { args, param_file: Some(Box::new(info)), deferred: None });
     let mut a = Action::new(
         st.label.clone(),
         &mnemonic,
@@ -1592,14 +1592,14 @@ fn java_resource_jar_action(
             executable: jpath(&exe),
             arguments: vec![CommandLineArgs {
                 args: cmd,
-                param_file: Some(crate::action::ParamFileInfo {
+                param_file: Some(Box::new(crate::action::ParamFileInfo {
                     flag_format: "@%s".to_string(),
                     format: crate::action::ParamFileFormat::Shell,
                     use_always: false,
                     leading_args: 0,
                     flag_groups: Vec::new(),
                     explicit_path: None,
-                }),
+                })),
                 deferred: None,
             }],
             shell_command: None,

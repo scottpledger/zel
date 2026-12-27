@@ -485,7 +485,7 @@ impl ArgsBuilder {
         ArgsBuilder {
             args,
             groups,
-            param_file: ca.param_file.clone(),
+            param_file: ca.param_file.as_deref().cloned(),
             format: ca.param_file.as_ref().map(|p| p.format),
             deferred,
             directory_artifacts,
@@ -503,8 +503,8 @@ impl ArgsBuilder {
         }
         CommandLineArgs {
             args: self.args.clone(),
-            param_file: p,
-            deferred: self.deferred_plan(),
+            param_file: p.map(Box::new),
+            deferred: self.deferred_plan().map(Box::new),
         }
     }
 }

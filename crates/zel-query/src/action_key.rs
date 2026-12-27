@@ -631,14 +631,14 @@ mod tests {
                     arguments: vec![CommandLineArgs {
                         deferred: None,
                         args: vec!["--output".into(), "out.tar".into(), "pos_input".into()],
-                        param_file: Some(zel_analysis::ParamFileInfo {
+                        param_file: Some(Box::new(zel_analysis::ParamFileInfo {
                             flag_format: "@%s".into(),
                             format,
                             use_always: true,
                             leading_args: 0,
                             flag_groups: groups,
                             explicit_path: None,
-                        }),
+                        })),
                     }],
                     shell_command: None,
                 },
@@ -672,14 +672,14 @@ mod tests {
                     arguments: vec![CommandLineArgs {
                         deferred: None,
                         args: vec!["--flag".into(), "v".into()],
-                        param_file: Some(zel_analysis::ParamFileInfo {
+                        param_file: Some(Box::new(zel_analysis::ParamFileInfo {
                             flag_format: "@%s".into(),
                             use_always: true,
                             format: zel_analysis::ParamFileFormat::FlagPerLine,
                             leading_args: 0,
                             flag_groups: groups,
                             explicit_path: None,
-                        }),
+                        })),
                     }],
                     shell_command: None,
                 },

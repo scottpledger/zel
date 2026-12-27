@@ -1873,11 +1873,11 @@ fn hybrid_tree_artifact_digest_matches_materialized_path_digest_and_invalidates_
             executable: "/bin/tool".into(),
             arguments: vec![zel_analysis::CommandLineArgs {
                 args: vec![format!("{}\x01\x01{tree_rel}", zel_analysis::TREE_MARKER)],
-                param_file: Some(zel_analysis::ParamFileInfo {
+                param_file: Some(Box::new(zel_analysis::ParamFileInfo {
                     use_always: true,
                     format: zel_analysis::ParamFileFormat::Multiline,
                     ..Default::default()
-                }),
+                })),
                 deferred: None,
             }],
             shell_command: None,
