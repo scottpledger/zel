@@ -157,6 +157,9 @@ struct Unit {
 struct Table {
     ids: HashMap<String, u32>,
     units: Vec<Unit>,
+    /// The entries recorded directly below each path (recorded or not), to find everything below
+    /// a written output without looking at every entry.
+    by_parent: HashMap<String, Vec<u32>>,
 }
 
 /// Upper bound on [`Table::units`]; past it no more verdicts are recorded.
@@ -243,6 +246,9 @@ static REC_AGAIN: AtomicU64 = AtomicU64::new(0);
 static REC_AGAIN_TOUCHED: AtomicU64 = AtomicU64::new(0);
 static REC_REUSED: AtomicU64 = AtomicU64::new(0);
 static REC_LISTED: AtomicU64 = AtomicU64::new(0);
+/// Microseconds spent, summed over threads, in `note_written` and in `finish`.
+static NOTE_US: AtomicU64 = AtomicU64::new(0);
+static FINISH_US: AtomicU64 = AtomicU64::new(0);
 
 fn now_ms() -> u64 {
     SystemTime::now()
@@ -270,12 +276,14 @@ pub fn report_build() {
     if mode() == Mode::Verbose {
         let n = |c: &AtomicU64| c.swap(0, Ordering::Relaxed);
         eprintln!(
-            "[zel-skip-check] entries: recorded first {}, recorded again {} (touched by a write {}), reused {}, directories listed {}",
+            "[zel-skip-check] entries: recorded first {}, recorded again {} (touched by a write {}), reused {}, directories listed {}; time in finish {} ms, in note_written {} ms (summed over threads)",
             n(&REC_NEW),
             n(&REC_AGAIN),
             n(&REC_AGAIN_TOUCHED),
             n(&REC_REUSED),
-            n(&REC_LISTED)
+            n(&REC_LISTED),
+            n(&FINISH_US) / 1000,
+            n(&NOTE_US) / 1000
         );
     }
     if a + b + c > 0 {
@@ -550,6 +558,12 @@ pub fn remember_tree_listing(
 
 /// Marks the outputs of an action that ran, and the directories above them, as changed.
 fn note_written(st: &State, outputs: &[String]) {
+    let started = std::time::Instant::now();
+    note_written_inner(st, outputs);
+    NOTE_US.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+}
+
+fn note_written_inner(st: &State, outputs: &[String]) {
     let mut t = st
         .table
         .write()
@@ -577,19 +591,19 @@ fn note_written(st: &State, outputs: &[String]) {
     }
     // Units below an output (a tree artifact) are rewritten with it.
     for out in outputs {
-        let prefix = format!("{out}/");
-        let ids: Vec<u32> = t
-            .ids
-            .iter()
-            .filter(|(p, _)| p.starts_with(&prefix))
-            .map(|(_, &i)| i)
-            .collect();
-        for id in ids {
-            let u = &mut t.units[id as usize];
-            u.written = true;
-            u.changed = true;
-            u.tree_changed = true;
-            u.touched = true;
+        let mut stack = vec![out.clone()];
+        while let Some(dir) = stack.pop() {
+            let Some(ids) = t.by_parent.get(&dir).cloned() else {
+                continue;
+            };
+            for id in ids {
+                let u = &mut t.units[id as usize];
+                u.written = true;
+                u.changed = true;
+                u.tree_changed = true;
+                u.touched = true;
+                stack.push(u.path.clone());
+            }
         }
     }
 }
@@ -702,6 +716,8 @@ fn ensure_unit(
             touched: written,
         });
         t.ids.insert(rel.to_string(), id);
+        let parent = rel.rsplit_once('/').map_or("", |(p, _)| p);
+        t.by_parent.entry(parent.to_string()).or_default().push(id);
         Some((id, 0))
     }
 }
@@ -739,6 +755,24 @@ pub fn finish(
 
 #[allow(clippy::too_many_arguments)]
 fn finish_at(
+    mark: usize,
+    fs: &dyn FileSystem,
+    execroot: &PathFragment,
+    succeeded: bool,
+    ran: bool,
+    discovered: &[String],
+    outputs: &[String],
+    now_ms: u64,
+) {
+    let started = std::time::Instant::now();
+    finish_at_inner(
+        mark, fs, execroot, succeeded, ran, discovered, outputs, now_ms,
+    );
+    FINISH_US.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_at_inner(
     mark: usize,
     fs: &dyn FileSystem,
     execroot: &PathFragment,
@@ -1257,6 +1291,27 @@ mod tests {
         // Recorded again, the directory gets a new version and no listing.
         record(&r, "out/listing/o", "k", &["tree"], false);
         assert!(matches!(listing(&r), Err(Some(_))));
+        let _ = std::fs::remove_dir_all(&r);
+    }
+
+    /// An entry below an output is rewritten with it even when nothing above it was recorded.
+    #[test]
+    fn everything_below_a_written_output_is_marked_written() {
+        let r = root("below-output");
+        std::fs::create_dir_all(r.join("tree/sub")).unwrap();
+        std::fs::write(r.join("tree/sub/file"), "one").unwrap();
+        let (fs, root) = (fs(), frag(&r));
+        let st = state(&root);
+        let now = now_ms() + 10_000;
+        ensure_unit(&st, &fs, &root, "tree/sub/file", now, 0).unwrap();
+        ensure_unit(&st, &fs, &root, "tree/sub", now, 0).unwrap();
+        note_written(&st, &["tree".to_string()]);
+        let t = st.table.read().unwrap();
+        for p in ["tree/sub/file", "tree/sub"] {
+            let u = &t.units[t.ids[p] as usize];
+            assert!(u.written && u.touched && u.tree_changed, "{p}");
+        }
+        drop(t);
         let _ = std::fs::remove_dir_all(&r);
     }
 
