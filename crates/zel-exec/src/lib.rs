@@ -130,6 +130,18 @@ pub fn stage_source_artifacts(
     // each (exec path, workspace path) pair once.
     let mut seen: std::collections::HashSet<(&str, &str)> =
         std::collections::HashSet::with_capacity(source_artifacts.len().min(1 << 16));
+    // Different artifacts can name the same file (a toolchain header reached through several
+    // workspace-relative paths): each file is looked at once.
+    let mut present: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
+    fn exists(
+        fs: &dyn FileSystem,
+        present: &mut std::collections::HashMap<String, bool>,
+        path: &PathFragment,
+    ) -> bool {
+        *present
+            .entry(path.path_string().to_string())
+            .or_insert_with(|| fs.exists(path, true))
+    }
     for art in source_artifacts {
         if art.is_source
             && seen.insert((
@@ -143,8 +155,8 @@ pub fn stage_source_artifacts(
                 && package_roots
                     .first()
                     .is_none_or(|root| root == workspace_dir)
-                && !fs.exists(&exec_file, true)
-                && fs.exists(&ws_file, true)
+                && !exists(fs, &mut present, &exec_file)
+                && exists(fs, &mut present, &ws_file)
             {
                 if let Some(parent) = exec_file.parent_directory() {
                     fs.create_directory_and_parents(&parent)?;
@@ -154,6 +166,11 @@ pub fn stage_source_artifacts(
                         let _ = fs.write_file(&exec_file, &bytes);
                     }
                 }
+                // Only this file was staged; what was remembered about other paths still holds.
+                present.insert(
+                    exec_file.path_string().to_string(),
+                    fs.exists(&exec_file, true),
+                );
             }
         }
     }
