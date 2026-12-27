@@ -101,7 +101,24 @@ fn timeline_on() -> bool {
                 .map(|d| d.as_millis())
                 .unwrap_or(0);
             let _ = writeln!(f, "# wall0_ms={wall0}");
+            let _ = T0.set(t0);
+            let mut spans = std::env::var_os("ZEL_EXEC_TIMELINE").and_then(|p| {
+                let mut p = p;
+                p.push(".spans");
+                std::fs::File::create(p).ok()
+            });
             loop {
+                if let Some(sf) = spans.as_mut() {
+                    let lines: Vec<String> = std::mem::take(
+                        &mut *SPAN_LOG
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner),
+                    );
+                    for l in lines {
+                        let _ = writeln!(sf, "{l}");
+                    }
+                    let _ = sf.flush();
+                }
                 std::thread::sleep(Duration::from_millis(100));
                 let line = {
                     let l = LIVE
@@ -119,6 +136,45 @@ fn timeline_on() -> bool {
         });
         true
     })
+}
+
+thread_local! {
+    static ACTION_LABEL: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+static SPAN_LOG: Mutex<Vec<String>> = Mutex::new(Vec::new());
+static T0: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+
+/// Tags the spans this thread opens with an action label until `clear_action_label` (measurement
+/// only; written to `<ZEL_EXEC_TIMELINE>.spans`).
+pub fn set_action_label(label: &str) {
+    if timeline_on() {
+        ACTION_LABEL.with(|l| *l.borrow_mut() = Some(label.replace(['\n', '\t'], " ")));
+    }
+}
+
+pub fn clear_action_label() {
+    if timeline_on() {
+        ACTION_LABEL.with(|l| *l.borrow_mut() = None);
+    }
+}
+
+fn log_span(name: &'static str, start: Instant, dur: Duration) {
+    if !timeline_on() || !name.starts_with(['e', 's', 'a']) {
+        return;
+    }
+    let Some(label) = ACTION_LABEL.with(|l| l.borrow().clone()) else {
+        return;
+    };
+    let t0 = *T0.get_or_init(Instant::now);
+    let line = format!(
+        "{:.3}\t{:.3}\t{name}\t{label}",
+        start.saturating_duration_since(t0).as_secs_f64(),
+        dur.as_secs_f64()
+    );
+    SPAN_LOG
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(line);
 }
 
 /// Sets a named gauge in the timeline (measurement only).
@@ -217,6 +273,7 @@ impl Drop for Span {
     fn drop(&mut self) {
         let Some(start) = self.start else { return };
         live_add(self.name, -1);
+        log_span(self.name, start, start.elapsed());
         let mut t = totals();
         let now = Instant::now();
         let inclusive = now.saturating_duration_since(start);

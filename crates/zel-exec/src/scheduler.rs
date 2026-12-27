@@ -696,6 +696,7 @@ where
                     .outputs()
                     .first()
                     .is_some_and(|o| forced.contains(o.exec_path.path_string()));
+                zel_util::phase_timing::set_action_label(&action_label_for_timeline(action));
                 let action_span = zel_util::phase_timing::span("exec.action");
                 let res = execute_action_with_rewind(
                     action,
@@ -708,6 +709,7 @@ where
                     implicit_input.as_ref(),
                 );
                 drop(action_span);
+                zel_util::phase_timing::clear_action_label();
                 if let Some(i) = &info {
                     reporter.action_finished(i, &action_result_info(&res, start_millis));
                 }
@@ -2072,4 +2074,13 @@ fn action_result_info(
             ..Default::default()
         },
     }
+}
+
+/// Measurement only: `<first output>` of an action, for the span log.
+fn action_label_for_timeline(action: &ActionAnalysisMetadata) -> String {
+    action
+        .outputs()
+        .first()
+        .map(|o| o.exec_path.path_string().to_string())
+        .unwrap_or_default()
 }
