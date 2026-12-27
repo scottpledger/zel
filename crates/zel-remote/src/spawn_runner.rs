@@ -1216,7 +1216,7 @@ impl RemoteSpawnRunner {
                     path: rel,
                     kind: InputKind::Remote {
                         digest: r.digest.clone(),
-                        executable: r.executable,
+                        executable: INPUT_FILES_ARE_EXECUTABLE,
                     },
                     node_properties: None,
                 });
@@ -1234,7 +1234,7 @@ impl RemoteSpawnRunner {
                     path: k.clone(),
                     kind: InputKind::Remote {
                         digest: r.digest.clone(),
-                        executable: r.executable,
+                        executable: INPUT_FILES_ARE_EXECUTABLE,
                     },
                     node_properties: None,
                 });
