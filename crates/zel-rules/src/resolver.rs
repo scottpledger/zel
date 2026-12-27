@@ -612,6 +612,19 @@ pub struct TargetResolver {
     #[allow(clippy::type_complexity)]
     repo_mappings:
         Mutex<HashMap<Vec<(String, String)>, zel_util::shared_map::Shared<Vec<(String, String)>>>>,
+    /// The interned mapping `pkg_meta` last built for each repository, with the repository
+    /// mapping it was built from: an equal mapping (usually the same shared one) is reused
+    /// without listing its entries again.
+    #[allow(clippy::type_complexity)]
+    pkg_meta_mappings: Mutex<
+        HashMap<
+            String,
+            (
+                zel_cmdline::RepositoryMapping,
+                zel_util::shared_map::Shared<Vec<(String, String)>>,
+            ),
+        >,
+    >,
     /// `CyclesReporter`: cycles (as sorted `label (config)` sets) already printed in full.
     reported_cycles: Mutex<std::collections::HashSet<Vec<String>>>,
     /// Post-analysis queries print cycles in key-hash order themselves: report every cycle in full.
@@ -1178,6 +1191,7 @@ impl TargetResolver {
             transition_cache: zel_analysis::transition::TransitionCache::default(),
             pkg_sets: Mutex::new(HashMap::new()),
             repo_mappings: Mutex::new(HashMap::new()),
+            pkg_meta_mappings: Mutex::new(HashMap::new()),
             reported_cycles: Mutex::new(Default::default()),
             defer_cycle_dedup: std::sync::atomic::AtomicBool::new(false),
             order: Mutex::new(Vec::new()),
@@ -2366,6 +2380,7 @@ impl TargetResolver {
         self.package_pieces.lock().unwrap().clear();
         self.aspect_owners.clear_all();
         self.repo_mappings.lock().unwrap().clear();
+        self.pkg_meta_mappings.lock().unwrap().clear();
         self.reported_cycles.lock().unwrap().clear();
         self.clear_parallel_state();
         self.warnings.lock().unwrap().clear();
@@ -2513,17 +2528,40 @@ impl TargetResolver {
         // Recomputed on every call (a repository's mapping can still change while module
         // extensions are being evaluated), but identical mappings are interned so that every
         // package and configured target of a repository shares one copy.
-        let entries = <Self as DepResolver>::repo_mapping_entries(self, &repo);
-        let mapping = {
-            let mut cache = self.repo_mappings.lock().unwrap();
-            match cache.get(&entries) {
-                Some(m) => m.clone(),
-                None => {
-                    let m: zel_util::shared_map::Shared<Vec<(String, String)>> =
-                        entries.clone().into();
-                    cache.insert(entries, m.clone());
-                    m
-                }
+        let owner = if repo.is_empty() {
+            zel_cmdline::RepositoryName::main()
+        } else {
+            zel_cmdline::RepositoryName::create_unvalidated(&repo)
+        };
+        let current = self.loader.config().lookup.resolver.mapping(&owner);
+        let cached = self
+            .pkg_meta_mappings
+            .lock()
+            .unwrap()
+            .get(&repo)
+            .filter(|(from, _)| *from == current)
+            .map(|(_, shared)| shared.clone());
+        let mapping = match cached {
+            Some(shared) => shared,
+            None => {
+                let entries = <Self as DepResolver>::repo_mapping_entries(self, &repo);
+                let shared = {
+                    let mut cache = self.repo_mappings.lock().unwrap();
+                    match cache.get(&entries) {
+                        Some(m) => m.clone(),
+                        None => {
+                            let m: zel_util::shared_map::Shared<Vec<(String, String)>> =
+                                entries.clone().into();
+                            cache.insert(entries, m.clone());
+                            m
+                        }
+                    }
+                };
+                self.pkg_meta_mappings
+                    .lock()
+                    .unwrap()
+                    .insert(repo.clone(), (current, shared.clone()));
+                shared
             }
         };
         zel_analysis::PkgMeta {
