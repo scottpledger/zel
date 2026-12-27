@@ -79,7 +79,6 @@ pub struct SkyframeExecutor {
     package_load_threads: std::sync::atomic::AtomicUsize,
     profiler: ProfilerSlot,
     timestamp_monitor: Arc<crate::timestamp_granularity::TimestampGranularityMonitor>,
-    repo_resolver: zel_packages::lookup::RepoResolverSlot,
 }
 
 impl SkyframeExecutor {
@@ -161,7 +160,7 @@ impl SkyframeExecutor {
                 SkyFunctionName::PACKAGE,
                 Arc::new(PackageFunction::with_resolver(
                     Arc::clone(&cached_fs),
-                    repo_resolver.clone(),
+                    repo_resolver,
                 )),
             )
             .register_function(
@@ -198,7 +197,6 @@ impl SkyframeExecutor {
             package_load_threads: std::sync::atomic::AtomicUsize::new(4),
             profiler,
             timestamp_monitor,
-            repo_resolver,
         })
     }
 
@@ -506,36 +504,6 @@ struct SkyframePackageCache {
     prefetched_fetch_failures: Mutex<HashMap<PackageIdentifier, PackageLoadError>>,
 }
 
-impl SkyframePackageCache {
-    /// Fetches the external repositories of `ids` before the evaluator is entered. A fetch (a
-    /// download of hundreds of MB for a toolchain) inside `evaluate_with` holds the evaluator's
-    /// lock, which stops every other package load, including those of repositories that are
-    /// already fetched or could be fetched at the same time. Fetching first lets distinct
-    /// repositories download concurrently; the package function then finds each one in place.
-    fn fetch_repositories(&self, ids: &[&PackageIdentifier]) {
-        let Some(resolver) = self.exec.repo_resolver.get() else {
-            return;
-        };
-        let mut repos: Vec<&zel_cmdline::RepositoryName> = Vec::new();
-        for id in ids {
-            let repo = id.repository();
-            if !repo.is_main() && !repos.contains(&repo) {
-                repos.push(repo);
-            }
-        }
-        match repos.as_slice() {
-            [] => {}
-            [one] => resolver.prefetch_repo(one),
-            many => std::thread::scope(|scope| {
-                for repo in many {
-                    let resolver = &resolver;
-                    scope.spawn(move || resolver.prefetch_repo(repo));
-                }
-            }),
-        }
-    }
-}
-
 impl PackageCache for SkyframePackageCache {
     fn load(
         &self,
@@ -556,7 +524,6 @@ impl PackageCache for SkyframePackageCache {
                 }
             }
         }
-        self.fetch_repositories(&[id]);
         *self.exec.pkg_ctx.loader.lock().unwrap() = Some(Arc::downgrade(loader));
         let opts = EvaluationOptions {
             keep_going: self.exec.package_load_keep_going.load(Ordering::SeqCst),
@@ -592,7 +559,6 @@ impl PackageCache for SkyframePackageCache {
     }
 
     fn prefetch(&self, loader: &Arc<PackageLoader>, ids: &[PackageIdentifier]) {
-        self.fetch_repositories(&ids.iter().collect::<Vec<_>>());
         *self.exec.pkg_ctx.loader.lock().unwrap() = Some(Arc::downgrade(loader));
         let keys: Vec<SkyKey> = ids.iter().cloned().map(SkyKey::PackageLoad).collect();
         let opts = EvaluationOptions {
@@ -629,7 +595,6 @@ impl PackageCache for SkyframePackageCache {
         id: &PackageIdentifier,
         target_name: &str,
     ) -> Result<Package, PackageLoadError> {
-        self.fetch_repositories(&[id]);
         *self.exec.pkg_ctx.loader.lock().unwrap() = Some(Arc::downgrade(loader));
         let key = SkyKey::PackagePiece(id.clone(), target_name.to_string());
         let opts = EvaluationOptions {

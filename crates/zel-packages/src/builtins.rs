@@ -380,12 +380,6 @@ impl RepoResolver for BuiltinsResolver {
         self.inner.resolve_repo_root(repo)
     }
 
-    fn prefetch_repo(&self, repo: &RepositoryName) {
-        if repo.name() != BUILTINS_REPO {
-            self.inner.prefetch_repo(repo);
-        }
-    }
-
     fn mapping(&self, owner: &RepositoryName) -> RepositoryMapping {
         if owner.name() == BUILTINS_REPO {
             let mut m: HashMap<String, RepositoryName> = BAZEL_TOOLS_DEFAULT_REPOS
