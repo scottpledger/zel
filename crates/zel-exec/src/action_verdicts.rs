@@ -299,6 +299,10 @@ static VALIDATE_US: AtomicU64 = AtomicU64::new(0);
 /// (`ZEL_ACTION_SKIP_CHECK=verbose`).
 static LISTED_DIRS: Mutex<std::collections::BTreeMap<String, (u32, usize)>> =
     Mutex::new(std::collections::BTreeMap::new());
+/// Why actions went through the full check since the last report: the reason, how often, and a
+/// few examples (`ZEL_ACTION_SKIP_CHECK=verbose`).
+static NOT_SKIPPED: Mutex<std::collections::BTreeMap<String, (u64, Vec<String>)>> =
+    Mutex::new(std::collections::BTreeMap::new());
 /// Microseconds spent, summed over threads, in `note_written` and in `finish`.
 static NOTE_US: AtomicU64 = AtomicU64::new(0);
 static FINISH_US: AtomicU64 = AtomicU64::new(0);
@@ -341,12 +345,23 @@ fn report_entries() {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner),
     );
-    if new + again + reused + listed + finish + note + validate == 0 {
+    let not_skipped = std::mem::take(
+        &mut *NOT_SKIPPED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+    );
+    if new + again + reused + listed + finish + note + validate == 0 && not_skipped.is_empty() {
         return;
     }
     eprintln!(
         "[zel-skip-check] entries: recorded first {new}, recorded again {again} (touched by a write {touched}), reused {reused}, directories listed {listed}; time in finish {finish} ms, in note_written {note} ms, validation pass {validate} ms (wall; the other times are summed over threads)"
     );
+    for (reason, (count, examples)) in &not_skipped {
+        eprintln!(
+            "[zel-skip-check]   not skipped {count}x: {reason}; e.g. {}",
+            examples.join("; ")
+        );
+    }
     let mut by_count: Vec<_> = dirs.iter().collect();
     by_count.sort_by_key(|(_, (c, e))| std::cmp::Reverse((*c, *e)));
     for (d, (c, e)) in by_count.into_iter().take(6) {
@@ -900,6 +915,32 @@ fn ensure_unit(
         t.by_parent.entry(parent.to_string()).or_default().push(id);
         t.register_dir(parent);
         Some((id, 0))
+    }
+}
+
+/// Notes that the action with primary output `primary` was not skipped because of `reason`.
+pub fn not_skipped(primary: &str, reason: &str) {
+    if mode() != Mode::Verbose {
+        return;
+    }
+    // The path of a changed input is an example, not part of the reason.
+    let (kind, example) = if let Some(path) = reason.strip_suffix(" changed") {
+        ("an input changed", format!("{path} (for {primary})"))
+    } else if let Some(path) = reason.strip_suffix(" was recorded again by another action") {
+        (
+            "an input was recorded again by another action",
+            format!("{path} (for {primary})"),
+        )
+    } else {
+        (reason, primary.to_string())
+    };
+    let mut m = NOT_SKIPPED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let e = m.entry(kind.to_string()).or_default();
+    e.0 += 1;
+    if e.1.len() < 3 {
+        e.1.push(example);
     }
 }
 

@@ -4253,18 +4253,30 @@ fn execute_action_inner(
         // found up to date or ran, so none of the digests below need to be computed. An action
         // with an output known only remotely goes through the full check (its lease must be
         // looked at).
-        if action_verdicts::skip_enabled()
-            && matches!(skip_check, Some(Ok(())))
-            && action_cache.entry_matches_key(primary.exec_path.path_string(), &action_key)
-            && !remote_runner.is_some_and(|r| {
+        if action_verdicts::skip_enabled() {
+            let remote_only = remote_runner.is_some_and(|r| {
                 outputs.iter().any(|o| {
                     r.has_remote_only_output(o.exec_path.path_string(), o.is_tree_artifact)
                 })
-            })
-        {
-            action_cache.account_hit();
-            action_verdicts::skipped();
-            return Ok(ActionExecutionOutcome::ok(true));
+            });
+            let entry_matches = matches!(skip_check, Some(Ok(())))
+                && action_cache.entry_matches_key(primary.exec_path.path_string(), &action_key);
+            if entry_matches && !remote_only {
+                action_cache.account_hit();
+                action_verdicts::skipped();
+                return Ok(ActionExecutionOutcome::ok(true));
+            }
+            // For `ZEL_ACTION_SKIP_CHECK=verbose`: why this action goes through the full check.
+            action_verdicts::not_skipped(
+                primary.exec_path.path_string(),
+                match &skip_check {
+                    Some(Err(reason)) => reason,
+                    Some(Ok(())) if !entry_matches => {
+                        "the action cache entry does not match the key"
+                    }
+                    _ => "an output is known only remotely",
+                },
+            );
         }
         // Remote-only outputs recorded by an earlier server are trusted again while their lease
         // lasts (`ActionCacheChecker` honoring the expiration time of remote metadata).
