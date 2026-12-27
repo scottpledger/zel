@@ -320,7 +320,7 @@ pub fn execute_actions_streaming<A, R>(
 where
     A: Borrow<ActionAnalysisMetadata> + Clone + Send + Sync,
 {
-    run_core(
+    let result = run_core(
         jobs,
         None,
         keep_going,
@@ -332,7 +332,9 @@ where
         &HashSet::new(),
         &HashMap::new(),
         produce,
-    )
+    );
+    crate::action_verdicts::report_build();
+    result
 }
 
 /// Runs all `actions` with at most `jobs` concurrent workers. Actions are started only after all

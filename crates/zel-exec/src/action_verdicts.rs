@@ -337,7 +337,7 @@ fn report_entries() {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner),
     );
-    if new + again + reused + listed == 0 {
+    if new + again + reused + listed + finish + note + validate == 0 {
         return;
     }
     eprintln!(
