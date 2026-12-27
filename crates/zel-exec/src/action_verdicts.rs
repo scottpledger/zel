@@ -15,9 +15,9 @@
 //! the full check.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{LazyLock, Mutex, RwLock};
+use std::sync::{Condvar, LazyLock, Mutex, RwLock};
 use std::time::{Duration, SystemTime};
 use zel_vfs::{FileSystem, PathFragment};
 
@@ -216,6 +216,11 @@ struct State {
     verdicts: Mutex<HashMap<String, Verdict>>,
     pass_build: AtomicU64,
     pass_lock: Mutex<()>,
+    /// The paths being recorded right now. A thread that needs one of them waits for the thread
+    /// recording it instead of listing and reading it again, which parallel jobs reading the same
+    /// sysroot directories did hundreds of times each.
+    recording: Mutex<HashSet<String>>,
+    recorded: Condvar,
     /// The paths `note_written` was called with, to tell whether an action wrote below or above an
     /// entry while it was being read. Only touched with `table` locked.
     writes: Mutex<WriteLog>,
@@ -707,6 +712,50 @@ fn reusable(t: &Table, rel: &str, cur_build: u64) -> Option<(u32, u32, bool)> {
 }
 
 /// The unit for `rel`, recorded as it is now, and its version. `None` when it cannot be tracked.
+/// Holds the right to record one path; releases it and wakes the waiting threads when dropped.
+struct Claimed<'a> {
+    st: &'a State,
+    rel: String,
+}
+
+impl Drop for Claimed<'_> {
+    fn drop(&mut self) {
+        self.st
+            .recording
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.rel);
+        self.st.recorded.notify_all();
+    }
+}
+
+enum Claim<'a> {
+    Mine(Claimed<'a>),
+    Done,
+}
+
+/// Takes the right to record `rel`, or waits until the thread that has it is done. A thread
+/// only waits for paths below the ones it holds, so threads never wait on each other in a circle.
+fn claim<'a>(st: &'a State, rel: &str) -> Claim<'a> {
+    let mut busy = st
+        .recording
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if busy.insert(rel.to_string()) {
+        return Claim::Mine(Claimed {
+            st,
+            rel: rel.to_string(),
+        });
+    }
+    while busy.contains(rel) {
+        busy = st
+            .recorded
+            .wait(busy)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+    }
+    Claim::Done
+}
+
 fn ensure_unit(
     st: &State,
     fs: &dyn FileSystem,
@@ -743,6 +792,21 @@ fn ensure_unit(
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .len()
+    };
+    let _claim = match claim(st, rel) {
+        Claim::Mine(c) => c,
+        Claim::Done => {
+            // Another thread recorded it while this one waited.
+            let t = st
+                .table
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(found) = reusable(&t, rel, cur_build) {
+                return Some((found.0, found.1));
+            }
+            drop(t);
+            return ensure_unit(st, fs, execroot, rel, now_ms, depth);
+        }
     };
     let abs = execroot.get_relative_str(rel);
     let sig = sig_of(fs, &abs);
@@ -1429,6 +1493,38 @@ mod tests {
             assert!(u.written && u.touched && u.tree_changed, "{p}");
         }
         drop(t);
+        let _ = std::fs::remove_dir_all(&r);
+    }
+
+    /// Threads that need the same directory at once all get the one recording of it.
+    #[test]
+    fn threads_recording_the_same_directory_share_one_recording() {
+        let r = root("same-directory");
+        std::fs::create_dir_all(r.join("d/e")).unwrap();
+        for i in 0..20 {
+            std::fs::write(r.join(format!("d/f{i}")), "x").unwrap();
+            std::fs::write(r.join(format!("d/e/g{i}")), "x").unwrap();
+        }
+        let (fs, root) = (fs(), frag(&r));
+        let st = state(&root);
+        let now = now_ms() + 10_000;
+        let results: Vec<_> = std::thread::scope(|s| {
+            let hs: Vec<_> = (0..8)
+                .map(|i| {
+                    let (st, fs, root) = (&st, &fs, &root);
+                    s.spawn(move || {
+                        let p = if i % 2 == 0 { "d" } else { "d/e" };
+                        (p, ensure_unit(st, fs, root, p, now, 0).unwrap())
+                    })
+                })
+                .collect();
+            hs.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        for (p, got) in &results {
+            assert_eq!(got, &results.iter().find(|(q, _)| q == p).unwrap().1, "{p}");
+        }
+        assert_eq!(st.table.read().unwrap().units.len(), 42);
+        assert!(st.recording.lock().unwrap().is_empty());
         let _ = std::fs::remove_dir_all(&r);
     }
 
