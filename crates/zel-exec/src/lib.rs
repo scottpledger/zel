@@ -323,6 +323,9 @@ pub struct ExecRuntime {
     /// Deferred `--remote_cache`/`--remote_executor` connection failure of *this* command: reported by its first
     /// spawn (per runtime, not process-global, so concurrent commands never see each other's error).
     pub remote_setup_error: Option<String>,
+    /// `RunfilesTreeUpdater`: tools whose `.runfiles` tree this command already built; every later
+    /// action using the tool finds the tree in place instead of rebuilding it.
+    pub tool_runfiles_built: Mutex<std::collections::HashMap<String, Arc<std::sync::OnceLock<()>>>>,
 }
 
 impl std::fmt::Debug for ExecRuntime {
@@ -5267,16 +5270,35 @@ fn execute_action_inner(
                             repo_mapping: spec.repo_mapping.clone(),
                             unresolved_symlink_paths: spec.unresolved_symlink_paths.clone(),
                         };
-                        let _rf_guard = zel_sandbox::TOOL_RUNFILES_LOCK
-                            .write()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        let _ = crate::runfiles_tree::build_runfiles_tree(
-                            er_path,
-                            &exe_abs,
-                            &spec.workspace_name,
-                            &spec.entries,
-                            &rf_opts,
-                        );
+                        let build = || {
+                            let _rf_guard = zel_sandbox::TOOL_RUNFILES_LOCK
+                                .write()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            let _ = crate::runfiles_tree::build_runfiles_tree(
+                                er_path,
+                                &exe_abs,
+                                &spec.workspace_name,
+                                &spec.entries,
+                                &rf_opts,
+                            );
+                        };
+                        match opts.runtime.as_ref() {
+                            // Bazel's `RunfilesTreeUpdater` updates a tree once per build: the
+                            // first action to need it builds it (all its sources are inputs of
+                            // that action) and the others wait for that without holding the
+                            // exclusive lock that stalls every sandbox being prepared.
+                            Some(rt) => {
+                                let cell = rt
+                                    .tool_runfiles_built
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                    .entry(tp.path_string().to_string())
+                                    .or_default()
+                                    .clone();
+                                cell.get_or_init(build);
+                            }
+                            None => build(),
+                        }
                     }
                 }
                 let exe_arg = argv_expanded.first().map(String::as_str).unwrap_or("");

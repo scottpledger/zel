@@ -441,6 +441,7 @@ fn tool_runfiles_unresolved_relative_symlink_executes_in_sandbox() {
         delay_local: Default::default(),
         allowed_local_actions_regex: None,
         remote_setup_error: None,
+        tool_runfiles_built: Default::default(),
     });
     let opts = ExecOptions {
         runtime: Some(runtime),

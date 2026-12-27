@@ -69,6 +69,7 @@ fn runtime(
         delay_local: Default::default(),
         allowed_local_actions_regex: None,
         remote_setup_error: None,
+        tool_runfiles_built: Default::default(),
     })
 }
 

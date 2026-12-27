@@ -1184,6 +1184,7 @@ pub(crate) fn build_runtime(
         delay_local: Default::default(),
         allowed_local_actions_regex: cfg.allowed_local_actions,
         remote_setup_error,
+        tool_runfiles_built: Default::default(),
     }))
 }
 

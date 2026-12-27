@@ -107,6 +107,7 @@ fn runtime(w: &Ws, opts: StrategyOptions, cpu: f64) -> Arc<ExecRuntime> {
         delay_local: Default::default(),
         allowed_local_actions_regex: None,
         remote_setup_error: None,
+        tool_runfiles_built: Default::default(),
     })
 }
 
@@ -569,6 +570,7 @@ fn sandbox_failure_message_and_debug_command() {
             delay_local: Default::default(),
             allowed_local_actions_regex: None,
             remote_setup_error: None,
+            tool_runfiles_built: Default::default(),
         });
         let r = run(
             &a,
