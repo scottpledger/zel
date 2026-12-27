@@ -2072,8 +2072,8 @@ pub struct SandboxRunner {
     #[allow(dead_code)]
     next_id: AtomicU64,
     /// Stashed sandbox directories by mnemonic (`SandboxStash`), used with
-    /// `--reuse_sandbox_directories`.
-    stashes: Mutex<HashMap<String, Vec<PathBuf>>>,
+    /// `--reuse_sandbox_directories`, each with the label of the target whose spawn left it.
+    stashes: Mutex<HashMap<String, Vec<(String, PathBuf)>>>,
     /// `AsynchronousTreeDeleter` (None = `SynchronousTreeDeleter`).
     tree_deleter: Option<Arc<crate::tree_deleter::AsyncTreeDeleter>>,
     /// `VirtualCgroupFactory` of the Linux runner (None when no cgroup limits apply).
@@ -2190,17 +2190,26 @@ impl SandboxRunner {
     }
 
     /// `SandboxStash.takeStashedSandbox`: moves a stashed sandbox for `mnemonic` to `dest`.
-    fn take_stashed_sandbox(&self, mnemonic: &str, dest: &Path) -> bool {
+    fn take_stashed_sandbox(&self, mnemonic: &str, owner: &str, dest: &Path) -> bool {
         if !self.reuse_enabled() {
             return false;
         }
         loop {
-            let Some(stash) = self
+            // Spawns of one target (the compiles of a `cc_library`) share nearly all inputs, so a
+            // sandbox left by the same target needs the fewest links created and removed; any
+            // other sandbox of the mnemonic is the fallback (Bazel takes the most recent one).
+            let Some((_, stash)) = self
                 .stashes
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .get_mut(mnemonic)
-                .and_then(std::vec::Vec::pop)
+                .and_then(|v| {
+                    let i = v
+                        .iter()
+                        .rposition(|(o, _)| o == owner)
+                        .or_else(|| v.len().checked_sub(1))?;
+                    Some(v.remove(i))
+                })
             else {
                 return false;
             };
@@ -2216,7 +2225,12 @@ impl SandboxRunner {
 
     /// `SandboxStash.stashSandbox`: keeps only the execroot tree of the finished sandbox for
     /// the next spawn with the same mnemonic; falls back to deleting it.
-    fn stash_or_delete_sandbox(&self, mnemonic: &str, sandbox_path: &Path) -> io::Result<()> {
+    fn stash_or_delete_sandbox(
+        &self,
+        mnemonic: &str,
+        owner: &str,
+        sandbox_path: &Path,
+    ) -> io::Result<()> {
         if !self.reuse_enabled() {
             return self.delete_sandbox_tree(sandbox_path);
         }
@@ -2247,7 +2261,7 @@ impl SandboxRunner {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .entry(mnemonic.to_string())
                 .or_default()
-                .push(stash);
+                .push((owner.to_string(), stash));
             Ok(())
         } else {
             self.delete_sandbox_tree(sandbox_path)
@@ -2445,7 +2459,7 @@ impl SandboxRunner {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let sandbox_path = self.sandbox_base.join(self.name()).join(id.to_string());
-        let reused = self.take_stashed_sandbox(&spawn.mnemonic, &sandbox_path);
+        let reused = self.take_stashed_sandbox(&spawn.mnemonic, &spawn.owner_label, &sandbox_path);
         io_context(
             std::fs::create_dir_all(&sandbox_path),
             "creating sandbox directory",
@@ -3442,7 +3456,11 @@ impl SandboxRunner {
         if !self.options.debug {
             let _cleanup = zel_util::phase_timing::span("spawn.sandbox_cleanup");
             io_context(
-                self.stash_or_delete_sandbox(&spawn.mnemonic, &layout.sandbox_path),
+                self.stash_or_delete_sandbox(
+                    &spawn.mnemonic,
+                    &spawn.owner_label,
+                    &layout.sandbox_path,
+                ),
                 "deleting sandbox directory",
                 &layout.sandbox_path,
             )?;
@@ -4026,7 +4044,7 @@ mod tests {
             .unwrap()
             .values()
             .flatten()
-            .cloned()
+            .map(|(_, p)| p.clone())
             .collect();
         assert_eq!(stashed.len(), 1, "finished sandbox should be stashed");
         assert!(stashed[0].starts_with(base.join("sandbox_stash")));
@@ -4042,6 +4060,63 @@ mod tests {
         assert!(!stashed[0].exists());
         r.cleanup_sandbox_base().unwrap();
         assert!(!base.join("sandbox_stash").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reuse_prefers_the_sandbox_left_by_the_same_target() {
+        let root = tmp("reuse_owner");
+        let er = root.join("execroot/ws");
+        std::fs::create_dir_all(er.join("pkg")).unwrap();
+        std::fs::write(er.join("pkg/in.txt"), "data").unwrap();
+        let base = root.join("sandbox");
+        let opts = SandboxOptions {
+            reuse_sandbox_directories: true,
+            ..Default::default()
+        };
+        let r = SandboxRunner::new(
+            SandboxKind::ProcessWrapper,
+            &er,
+            &base,
+            opts,
+            BTreeMap::new(),
+            None,
+        );
+        let owned = |owner: &str| {
+            let mut sp = spawn(
+                "sleep 0.3; echo hi > out/o.txt",
+                &["pkg/in.txt"],
+                &["out/o.txt"],
+            );
+            sp.owner_label = owner.to_string();
+            sp
+        };
+        // Run together so that neither finds a stash and both leave one.
+        std::thread::scope(|s| {
+            let a = s.spawn(|| r.exec(&owned("//a:a")).unwrap().is_ok());
+            let b = s.spawn(|| r.exec(&owned("//b:b")).unwrap().is_ok());
+            assert!(a.join().unwrap() && b.join().unwrap());
+        });
+        let stash_of = |owner: &str| {
+            r.stashes
+                .lock()
+                .unwrap()
+                .values()
+                .flatten()
+                .find(|(o, _)| o == owner)
+                .map(|(_, p)| p.clone())
+        };
+        let a = stash_of("//a:a").expect("stash of a");
+        let b = stash_of("//b:b").expect("stash of b");
+        // `//a:a` again takes its own (older) sandbox, not the most recent one.
+        assert!(r.exec(&owned("//a:a")).unwrap().is_ok());
+        assert!(b.exists(), "the other target's sandbox is left alone");
+        assert!(!a.exists(), "the same target's sandbox was taken");
+        // An owner without a stash falls back to the most recent sandbox of the mnemonic, which
+        // is the one `//a:a` has just left, so `//b:b` keeps its own.
+        assert!(r.exec(&owned("//c:c")).unwrap().is_ok());
+        assert!(b.exists());
+        r.cleanup_sandbox_base().unwrap();
     }
 
     #[test]
