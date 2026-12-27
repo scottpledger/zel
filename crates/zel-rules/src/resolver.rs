@@ -1222,10 +1222,12 @@ impl TargetResolver {
         if let Some(p) = zel_util::phase_timing::locked(&self.packages, "lock:packages").get(id) {
             return Ok(p.clone());
         }
+        let started = std::time::Instant::now();
         let load = {
             let _t = zel_util::phase_timing::span("package_load");
             self.loader.load_package(id)
         };
+        report_slow_package_load(id, started);
         let pkg = load.map_err(|e| {
             // The events (with locations and Starlark tracebacks) precede the summary message.
             let mut lines: Vec<String> = e
@@ -1266,19 +1268,21 @@ impl TargetResolver {
         if let Some(package) = self.package_pieces.lock().unwrap().get(&piece_key) {
             return Ok(package.clone());
         }
-        let package = self
+        let started = std::time::Instant::now();
+        let loaded = self
             .loader
-            .load_package_for_target(label.package_identifier(), label.name())
-            .map_err(|error| {
-                let mut lines: Vec<String> = error
-                    .events
-                    .iter()
-                    .filter(|event| event.kind == zel_packages::lookup::EventKind::Error)
-                    .map(zel_packages::PackageEvent::render)
-                    .collect();
-                lines.push(error.message);
-                lines.join("\n")
-            })?;
+            .load_package_for_target(label.package_identifier(), label.name());
+        report_slow_package_load(label.package_identifier(), started);
+        let package = loaded.map_err(|error| {
+            let mut lines: Vec<String> = error
+                .events
+                .iter()
+                .filter(|event| event.kind == zel_packages::lookup::EventKind::Error)
+                .map(zel_packages::PackageEvent::render)
+                .collect();
+            lines.push(error.message);
+            lines.join("\n")
+        })?;
         if package.contains_errors {
             let messages: Vec<String> = package
                 .events
@@ -4644,5 +4648,20 @@ mod reuse_tests {
         let mut c = base.clone();
         c.lazy_macro_expansion_packages.push("*".to_string());
         assert!(!base.matches_for_reuse(&c));
+    }
+}
+
+/// With `ZEL_ANALYSIS_TIMING` set, names packages whose load took over a second, so a long
+/// stall in the `package_load` span can be traced to the package behind it. The time is the
+/// whole call, so a load that waited on the evaluator while another package was being
+/// evaluated is reported too; the package that held the evaluator is the one with the longest
+/// time.
+fn report_slow_package_load(id: &PackageIdentifier, started: std::time::Instant) {
+    let elapsed = started.elapsed();
+    if elapsed >= std::time::Duration::from_secs(1) && zel_util::phase_timing::enabled() {
+        eprintln!(
+            "zel: slow package load: {id} took {:.1}s",
+            elapsed.as_secs_f64()
+        );
     }
 }
