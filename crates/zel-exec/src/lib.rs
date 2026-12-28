@@ -1295,24 +1295,27 @@ impl<V: Clone> SharedMap<V> {
     }
 
     pub fn insert(&self, key: String, value: V) {
-        self.1.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-        self.0
+        let mut map = self
+            .0
             .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(key, value);
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        map.insert(key, value);
+        // Bump after the change, still under the write lock: a reader that sees the old
+        // generation can only read the old state, and one that sees the new one blocks until
+        // this lock is released.
+        self.1.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     }
 
     /// Edits the entry for `key` in place, if present.
     pub fn update(&self, key: &str, f: impl FnOnce(&mut V)) {
-        self.1.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-        if let Some(v) = self
+        let mut map = self
             .0
             .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get_mut(key)
-        {
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(v) = map.get_mut(key) {
             f(v);
         }
+        self.1.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     }
 
     pub fn len(&self) -> usize {
