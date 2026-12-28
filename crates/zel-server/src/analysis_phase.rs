@@ -894,6 +894,14 @@ impl ServerRuntime {
         Ok(mapped)
     }
 
+    /// A [`ToolchainPrefetch`] that loads nothing.
+    pub(crate) fn prefetch_registered_toolchains_none(&self) -> ToolchainPrefetch {
+        ToolchainPrefetch {
+            thread: None,
+            resolver: self.repo_resolver.clone(),
+        }
+    }
+
     /// Starts loading the packages of the registered toolchain and execution platform patterns on
     /// a background thread, so the repositories they live in are fetched while the target patterns
     /// are still being evaluated rather than when the first toolchain is resolved. The returned
@@ -905,10 +913,7 @@ impl ServerRuntime {
         parsed: &ParsedCommandOptions,
         loader: &Arc<PackageLoader>,
     ) -> ToolchainPrefetch {
-        let none = ToolchainPrefetch {
-            thread: None,
-            resolver: self.repo_resolver.clone(),
-        };
+        let none = self.prefetch_registered_toolchains_none();
         if parsed.get_bool("fetch") == Some(false) {
             return none;
         }

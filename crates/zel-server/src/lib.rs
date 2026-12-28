@@ -2454,8 +2454,6 @@ impl ServerRuntime {
 
         let _ = &self.repo_resolver;
         let resolver = self.pattern_resolver(&parsed);
-        let mut toolchain_prefetch =
-            self.prefetch_registered_toolchains(&parsed, resolver.loader());
         let build_manual_tests = exec_phase::opt_bool(&parsed, "build_manual_tests", false);
         let filter_manual = !build_manual_tests;
         let (mut resolved_targets, pattern_errors) = match self.resolve_for_build(
@@ -2871,6 +2869,22 @@ impl ServerRuntime {
 
         // Analysis: dependency-aware configured-target analysis of the requested targets.
         let build_loader = Arc::clone(resolver.loader());
+        // Builds that resolve toolchains load every registered toolchain package at their first
+        // toolchain resolution; start that now, in the background, rather than when analysis gets
+        // there. Builds of rules that never need a toolchain would only load packages they do not
+        // use, so they skip it.
+        let mut toolchain_prefetch = if resolved_targets.iter().any(|t| {
+            matches!(t, zel_packages::Target::Rule(r)
+            if !matches!(
+                r.rule_class.as_str(),
+                "genrule" | "filegroup" | "alias" | "test_suite" | "config_setting"
+                    | "exports_files" | "bind"
+            ))
+        }) {
+            self.prefetch_registered_toolchains(&parsed, &build_loader)
+        } else {
+            self.prefetch_registered_toolchains_none()
+        };
         let mut config = {
             let _prof = obs
                 .profiler
