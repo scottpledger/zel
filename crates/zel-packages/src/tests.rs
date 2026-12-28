@@ -4329,6 +4329,8 @@ fn concurrent_loads_evaluate_a_shared_bzl_once() {
     let single = ws.loader();
     single.load_package(&pid("p0")).unwrap();
     assert_eq!(loader.bzl_evaluations(), single.bzl_evaluations());
+}
+
 /// Package cache that records the batches the resolver asks to prefetch.
 struct BatchRecordingCache {
     batches: std::sync::Mutex<Vec<usize>>,
@@ -4366,4 +4368,50 @@ fn recursive_pattern_prefetches_all_packages_as_one_batch() {
     let targets = outcome.targets;
     assert_eq!(targets.len(), 4);
     assert_eq!(*cache.batches.lock().unwrap(), vec![4]);
+}
+
+#[test]
+fn concurrent_cold_loads_with_builtins_and_shared_bzl_do_not_deadlock() {
+    // Threads racing on builtin initialization and on shared `.bzl` modules must neither hang
+    // (a wait cycle between the two) nor evaluate a package without the builtins.
+    let mut files: Vec<(String, String)> = vec![
+        ("lib/BUILD".into(), String::new()),
+        ("lib/a.bzl".into(), "load(':b.bzl', 'b')\na = b + 1".into()),
+        ("lib/b.bzl".into(), "b = 1".into()),
+    ];
+    for i in 0..24 {
+        files.push((
+            format!("p{i}/BUILD"),
+            "load('//lib:a.bzl', 'a')\nfilegroup(name = 'f')".into(),
+        ));
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let refs: Vec<(&str, &str)> = files
+            .iter()
+            .map(|(a, b)| (a.as_str(), b.as_str()))
+            .collect();
+        for _ in 0..5 {
+            let ws = Ws::new(&refs);
+            let loader = ws.loader_with(|c| {
+                c.semantics.experimental_builtins_bzl_path = "%bundled%".into();
+            });
+            let barrier = Arc::new(std::sync::Barrier::new(8));
+            std::thread::scope(|s| {
+                for t in 0..8 {
+                    let (loader, barrier) = (Arc::clone(&loader), Arc::clone(&barrier));
+                    s.spawn(move || {
+                        barrier.wait();
+                        for i in (t..24).step_by(8) {
+                            let p = loader.load_package(&pid(&format!("p{i}"))).unwrap();
+                            assert!(!p.contains_errors, "{:?}", errors(&p));
+                        }
+                    });
+                }
+            });
+        }
+        let _ = tx.send(());
+    });
+    rx.recv_timeout(std::time::Duration::from_secs(120))
+        .expect("concurrent cold loads hung or panicked");
 }

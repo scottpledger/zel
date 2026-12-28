@@ -456,7 +456,70 @@ impl Drop for BzlFlightGuard<'_> {
     }
 }
 
+/// Key under which the thread initializing the builtins is registered in [`BzlFlights::owners`],
+/// so threads waiting for it take part in the wait-cycle check like `.bzl` waits.
+const BUILTINS_FLIGHT_KEY: &str = "\0builtins";
+
 impl LoaderCaches {
+    /// Whether `me` waiting for `owner` would close a cycle of waiting threads.
+    fn wait_would_cycle(
+        st: &BzlFlights,
+        me: std::thread::ThreadId,
+        owner: std::thread::ThreadId,
+    ) -> bool {
+        let mut t = owner;
+        loop {
+            if t == me {
+                return true;
+            }
+            match st.waiting.get(&t).and_then(|k| st.owners.get(k)) {
+                Some(&next) => t = next,
+                None => return false,
+            }
+        }
+    }
+
+    /// Registers the calling thread as the one initializing the builtins.
+    fn builtins_flight_begin(&self) {
+        self.bzl_flights
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .owners
+            .insert(BUILTINS_FLIGHT_KEY.to_string(), std::thread::current().id());
+    }
+
+    fn builtins_flight_end(&self) {
+        self.bzl_flights
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .owners
+            .remove(BUILTINS_FLIGHT_KEY);
+    }
+
+    /// Notes that the calling thread is about to wait for the builtins `owner` initializes.
+    /// `false` when that wait would close a cycle (the owner waits, directly or not, for this
+    /// thread): the caller must not wait.
+    fn builtins_wait_begin(&self, owner: std::thread::ThreadId) -> bool {
+        let me = std::thread::current().id();
+        let mut st = self
+            .bzl_flights
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if Self::wait_would_cycle(&st, me, owner) {
+            return false;
+        }
+        st.waiting.insert(me, BUILTINS_FLIGHT_KEY.to_string());
+        true
+    }
+
+    fn builtins_wait_end(&self) {
+        self.bzl_flights
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .waiting
+            .remove(&std::thread::current().id());
+    }
+
     /// Single-flight for `.bzl` evaluation: `Ok(guard)` means the caller evaluates the module;
     /// `Err(())` means another thread evaluated it meanwhile and the caller should look at the
     /// cache again. A thread never waits if that would close a wait cycle (two threads loading
@@ -474,16 +537,7 @@ impl LoaderCaches {
                 key: Some(key.to_string()),
             });
         };
-        let mut t = owner;
-        let cycle = loop {
-            if t == me {
-                break true;
-            }
-            match st.waiting.get(&t).and_then(|k| st.owners.get(k)) {
-                Some(&next) => t = next,
-                None => break false,
-            }
-        };
+        let cycle = Self::wait_would_cycle(&st, me, owner);
         if cycle {
             return Ok(BzlFlightGuard {
                 caches: self,
@@ -2653,15 +2707,23 @@ impl PackageLoader {
                     // evaluated before they are ready would be missing them.
                     BuiltinToplevels::Loading(None) => return,
                     BuiltinToplevels::Loading(Some(owner)) if *owner == me => return,
-                    BuiltinToplevels::Loading(Some(_)) => {
+                    BuiltinToplevels::Loading(Some(owner)) => {
+                        // Waiting must not close a cycle with `.bzl` waits (the loading thread
+                        // may be blocked on a module this thread is evaluating); then this
+                        // thread goes on without builtins, as it did before they were awaited.
+                        if !self.caches.builtins_wait_begin(*owner) {
+                            return;
+                        }
                         st = self
                             .caches
                             .builtin_toplevels_cv
                             .wait(st)
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        self.caches.builtins_wait_end();
                     }
                     BuiltinToplevels::Unloaded => {
                         *st = BuiltinToplevels::Loading(Some(me));
+                        self.caches.builtins_flight_begin();
                         break;
                     }
                 }
@@ -2723,6 +2785,7 @@ impl PackageLoader {
             Err(e) => *st = BuiltinToplevels::Failed(e),
         }
         drop(st);
+        self.caches.builtins_flight_end();
         self.caches.builtin_toplevels_cv.notify_all();
     }
 
