@@ -123,6 +123,21 @@ fn thread_cpu_time() -> Duration {
     }
 }
 
+/// Wall-clock time as seconds since the Unix epoch with millisecond resolution, for log lines
+/// that are matched against each other or against another process's clock.
+pub fn epoch_secs() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0.0, |d| d.as_secs_f64())
+}
+
+/// Prints `zel: <label> at <epoch seconds>` when timing is enabled.
+pub fn mark(label: &str) {
+    if enabled() {
+        eprintln!("zel: {label} at {:.3}", epoch_secs());
+    }
+}
+
 /// Starts a named span. Cheap no-op unless [`enabled`].
 pub fn span(name: &'static str) -> Span {
     if !enabled() {

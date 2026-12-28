@@ -2463,6 +2463,7 @@ impl ServerRuntime {
 
         let reporter = &obs.reporter;
         obs.mark_phase(zel_events::profiler::ProfilePhase::TARGET_PATTERN_EVAL);
+        zel_util::phase_timing::mark("evaluate target patterns");
         let working_dir = self.command_cwd(&parsed).to_string_lossy().into_owned();
         let cmdline_args = bep_args.unwrap_or(args);
         obs.begin_build(
@@ -3035,6 +3036,7 @@ impl ServerRuntime {
                 stream_session = Some(session);
             }
         }
+        zel_util::phase_timing::mark("analyze_roots start");
         let analysis = {
             let _prof = obs
                 .profiler
