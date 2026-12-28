@@ -1239,6 +1239,9 @@ fn resolve_toolchains_lazy_impl(
     // dependency registering `@go_toolchains//:all` whose BUILD file fails) therefore fails
     // resolution for every target that needs a toolchain, as in Bazel. Expansions are memoized.
     let has_exclusions = acfg.toolchain_patterns.iter().any(|p| p.starts_with('-'));
+    let _ctx = zel_util::phase_timing::context(|| {
+        format!("toolchain patterns for {}", owner.canonical_form())
+    });
     acfg.prefetch_toolchain_patterns();
     for pat in &acfg.toolchain_patterns {
         if !pat.starts_with('-') {

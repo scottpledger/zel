@@ -3397,9 +3397,10 @@ fn report_slow_repo_fetch(canonical: &str, started: std::time::Instant) {
     if elapsed >= std::time::Duration::from_secs(1) && zel_util::phase_timing::enabled() {
         let end = zel_util::phase_timing::epoch_secs();
         eprintln!(
-            "zel: slow repo fetch: {canonical} took {:.1}s ({:.3} to {end:.3})",
+            "zel: slow repo fetch: {canonical} took {:.1}s ({:.3} to {end:.3}) while loading [{}]",
             elapsed.as_secs_f64(),
-            end - elapsed.as_secs_f64()
+            end - elapsed.as_secs_f64(),
+            zel_util::phase_timing::context_description()
         );
     }
 }

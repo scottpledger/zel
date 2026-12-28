@@ -1066,6 +1066,7 @@ impl PackageLoader {
         id: &PackageIdentifier,
         target_name: Option<&str>,
     ) -> Result<Package, PackageLoadError> {
+        let _ctx = zel_util::phase_timing::context(|| format!("pkg {id}"));
         let lookup = self.cfg.lookup.lookup(id);
         match lookup {
             PackageLookup::Found { build_file } => {
@@ -1984,6 +1985,7 @@ impl PackageLoader {
     /// would otherwise fetch one repository at a time. Failures are left to the load itself.
     fn prefetch_load_repos(&self, labels: &[Label]) {
         let resolver = &self.cfg.lookup.resolver;
+        let context = zel_util::phase_timing::context_snapshot();
         let mut repos: Vec<&RepositoryName> = Vec::new();
         for l in labels {
             let r = l.package_identifier().repository();
@@ -2002,10 +2004,13 @@ impl PackageLoader {
                 let next = std::sync::atomic::AtomicUsize::new(0);
                 std::thread::scope(|scope| {
                     for _ in 0..many.len().min(MAX_CONCURRENT_FETCHES) {
-                        scope.spawn(|| loop {
-                            let i = next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                            let Some(repo) = many.get(i) else { break };
-                            resolver.prefetch_repo(repo);
+                        scope.spawn(|| {
+                            let _ctx = zel_util::phase_timing::adopt_context(&context);
+                            loop {
+                                let i = next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                                let Some(repo) = many.get(i) else { break };
+                                resolver.prefetch_repo(repo);
+                            }
                         });
                     }
                 });
@@ -2382,6 +2387,7 @@ impl PackageLoader {
     }
 
     fn load_bzl_uncached(self: &Arc<Self>, label: &Label, chain: &[String]) -> BzlResult {
+        let _ctx = zel_util::phase_timing::context(|| format!("bzl {}", label.canonical_form()));
         if let Some(h) = &self.cfg.bzl_override {
             if let Some(r) = h(label) {
                 return r
