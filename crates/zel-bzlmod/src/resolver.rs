@@ -64,6 +64,16 @@ impl RepoResolver for BzlmodRepoResolver {
         }
     }
 
+    fn prefetch_repo(&self, repo: &RepositoryName) {
+        if repo.is_visible() && !repo.is_main() && repo.name() != "_main" {
+            let _ = self.rt.fetch_repo_detailed(repo.name());
+        }
+    }
+
+    fn can_prefetch_concurrently(&self) -> bool {
+        !self.rt.current_thread_holds_fetch_claim()
+    }
+
     fn mapping(&self, owner: &RepositoryName) -> RepositoryMapping {
         self.rt.repo_mapping_for_owner(owner)
     }
@@ -312,6 +322,19 @@ impl RepoResolver for LazyBzlmodResolver {
                 ))
             }
         }
+    }
+
+    fn prefetch_repo(&self, repo: &RepositoryName) {
+        if repo.is_visible() && !repo.is_main() && repo.name() != "_main" {
+            if let Some(s) = self.session() {
+                let _ = s.rt.fetch_repo_detailed(repo.name());
+            }
+        }
+    }
+
+    fn can_prefetch_concurrently(&self) -> bool {
+        self.session()
+            .is_none_or(|s| !s.rt.current_thread_holds_fetch_claim())
     }
 
     fn mapping(&self, owner: &RepositoryName) -> RepositoryMapping {

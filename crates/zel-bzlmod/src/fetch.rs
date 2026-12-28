@@ -38,6 +38,19 @@ fn circular_error(chain: &[String], repeated: &str) -> FetchRepoError {
     FetchRepoError::RepoRule(msg)
 }
 
+impl Rt {
+    /// Whether the calling thread has a repository fetch or module extension evaluation in flight.
+    pub fn current_thread_holds_fetch_claim(&self) -> bool {
+        let me = std::thread::current().id();
+        self.state
+            .lock()
+            .unwrap()
+            .fetching
+            .values()
+            .any(|&o| o == me)
+    }
+}
+
 /// Follows what the thread `owner` is waiting for. When that chain reaches something `me` has
 /// claimed, waiting on `owner` would deadlock: returns the claims passed on the way (without the
 /// last) and the claim `me` holds, the point where the cycle closes.
