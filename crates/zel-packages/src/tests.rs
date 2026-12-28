@@ -4329,4 +4329,41 @@ fn concurrent_loads_evaluate_a_shared_bzl_once() {
     let single = ws.loader();
     single.load_package(&pid("p0")).unwrap();
     assert_eq!(loader.bzl_evaluations(), single.bzl_evaluations());
+/// Package cache that records the batches the resolver asks to prefetch.
+struct BatchRecordingCache {
+    batches: std::sync::Mutex<Vec<usize>>,
+}
+
+impl crate::loader::PackageCache for BatchRecordingCache {
+    fn load(
+        &self,
+        loader: &Arc<PackageLoader>,
+        id: &PackageIdentifier,
+    ) -> Result<Package, PackageLoadError> {
+        loader.load_package_uncached(id)
+    }
+
+    fn prefetch(&self, _loader: &Arc<PackageLoader>, ids: &[PackageIdentifier]) {
+        self.batches.lock().unwrap().push(ids.len());
+    }
+}
+
+#[test]
+fn recursive_pattern_prefetches_all_packages_as_one_batch() {
+    let ws = Ws::new(&[
+        ("a/BUILD", "filegroup(name='a')"),
+        ("a/b/BUILD", "filegroup(name='b')"),
+        ("c/BUILD", "filegroup(name='c')"),
+        ("c/d/BUILD", "filegroup(name='d')"),
+    ]);
+    let cache = Arc::new(BatchRecordingCache {
+        batches: Default::default(),
+    });
+    let loader = ws.loader_with(|c| c.package_cache = Some(cache.clone()));
+    let r = PatternResolver::new(loader, PathFragment::empty());
+    let outcome = r.resolve_patterns(&["//...".to_string()]);
+    assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+    let targets = outcome.targets;
+    assert_eq!(targets.len(), 4);
+    assert_eq!(*cache.batches.lock().unwrap(), vec![4]);
 }
