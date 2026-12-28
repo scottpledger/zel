@@ -739,7 +739,10 @@ impl Rt {
             rt: self,
             canonical,
         };
-        self.fetch_repo_inner_detailed(canonical, &dir)?;
+        let started = std::time::Instant::now();
+        let fetched = self.fetch_repo_inner_detailed(canonical, &dir);
+        report_slow_repo_fetch(canonical, started);
+        fetched?;
         // A pinned vendored repository has no marker: it deliberately ignores input staleness.
         let has_marker = self.marker_path(canonical).is_file();
         let recorded_inputs = std::fs::read_to_string(self.marker_path(canonical))
@@ -3371,6 +3374,19 @@ fn is_self_cycle(error: &str, repo: &str) -> bool {
     error
         .lines()
         .any(|l| l.strip_prefix(".-> ") == Some(&format!("@@{repo} [self-edge]")))
+}
+
+/// With `ZEL_ANALYSIS_TIMING` set, names repositories whose fetch took over a second, so a long
+/// stretch of `repo_fetch` can be traced to the repositories behind it. The time includes
+/// fetches of other repositories that the fetch waited for.
+fn report_slow_repo_fetch(canonical: &str, started: std::time::Instant) {
+    let elapsed = started.elapsed();
+    if elapsed >= std::time::Duration::from_secs(1) && zel_util::phase_timing::enabled() {
+        eprintln!(
+            "zel: slow repo fetch: {canonical} took {:.1}s",
+            elapsed.as_secs_f64()
+        );
+    }
 }
 
 #[cfg(test)]
