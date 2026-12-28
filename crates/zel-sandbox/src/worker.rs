@@ -2811,6 +2811,7 @@ pub fn expand_argument_with_cancel(
 /// What identifies a file's contents without reading them: the same stat fields Bazel's
 /// `FileContentsProxy` compares (size, mtime, ctime, inode).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[cfg_attr(not(unix), allow(dead_code))]
 struct FileStamp {
     size: u64,
     mtime_ns: i128,
@@ -2818,31 +2819,25 @@ struct FileStamp {
     ino: u64,
 }
 
+#[cfg_attr(not(unix), allow(dead_code))]
 impl FileStamp {
-    fn of(md: &std::fs::Metadata) -> Self {
+    /// `None` where inode and ctime are unavailable: a same-size, same-mtime replacement could
+    /// not be told apart there, so nothing is cached.
+    fn of(md: &std::fs::Metadata) -> Option<Self> {
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
-            Self {
+            Some(Self {
                 size: md.len(),
                 mtime_ns: i128::from(md.mtime()) * 1_000_000_000 + i128::from(md.mtime_nsec()),
                 ctime_ns: i128::from(md.ctime()) * 1_000_000_000 + i128::from(md.ctime_nsec()),
                 ino: md.ino(),
-            }
+            })
         }
         #[cfg(not(unix))]
         {
-            let m = md
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map_or(0, |d| d.as_nanos() as i128);
-            Self {
-                size: md.len(),
-                mtime_ns: m,
-                ctime_ns: m,
-                ino: 0,
-            }
+            let _ = md;
+            None
         }
     }
 
@@ -2859,6 +2854,7 @@ impl FileStamp {
 /// Per-runner cache of file content digests, so a worker request does not read and hash every
 /// tool and input file again (`WorkerFilesHash` / `WorkRequest.inputs`; Bazel reads these from
 /// its input metadata cache).
+#[cfg_attr(not(unix), allow(dead_code))]
 struct FileDigestCache {
     entries: Mutex<HashMap<PathBuf, (FileStamp, String)>>,
     racy_window_ns: i128,
@@ -2876,20 +2872,22 @@ impl Default for FileDigestCache {
 impl FileDigestCache {
     fn get_or_compute(&self, path: &Path, digest: fn(&[u8]) -> String) -> std::io::Result<String> {
         let before = FileStamp::of(&std::fs::metadata(path)?);
-        if let Some((stamp, hex)) = self.entries.lock().unwrap().get(path) {
-            if *stamp == before {
-                return Ok(hex.clone());
+        if let Some(before) = before {
+            if let Some((stamp, hex)) = self.entries.lock().unwrap().get(path) {
+                if *stamp == before {
+                    return Ok(hex.clone());
+                }
             }
         }
         let hex = digest(&std::fs::read(path)?);
         // Only keep it if the file did not change while it was being read.
-        if let Ok(md) = std::fs::metadata(path) {
+        if let (Some(before), Ok(md)) = (before, std::fs::metadata(path)) {
             let after = FileStamp::of(&md);
-            if after == before && !after.is_racy(self.racy_window_ns) {
+            if after == Some(before) && !before.is_racy(self.racy_window_ns) {
                 self.entries
                     .lock()
                     .unwrap()
-                    .insert(path.to_path_buf(), (after, hex.clone()));
+                    .insert(path.to_path_buf(), (before, hex.clone()));
             }
         }
         Ok(hex)
@@ -3472,10 +3470,19 @@ pub fn wait_until(d: Duration, mut f: impl FnMut() -> bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    static HASH_CALLS: AtomicU64 = AtomicU64::new(0);
-    fn counting_digest(b: &[u8]) -> String {
-        HASH_CALLS.fetch_add(1, Ordering::SeqCst);
+    // One counter per test: unit tests run in parallel.
+    static CACHE_TEST_CALLS: AtomicU64 = AtomicU64::new(0);
+    static RACY_TEST_CALLS: AtomicU64 = AtomicU64::new(0);
+    fn sum_digest(b: &[u8]) -> String {
         format!("{:08x}", b.iter().map(|&x| u32::from(x)).sum::<u32>())
+    }
+    fn counting_digest(b: &[u8]) -> String {
+        CACHE_TEST_CALLS.fetch_add(1, Ordering::SeqCst);
+        sum_digest(b)
+    }
+    fn racy_counting_digest(b: &[u8]) -> String {
+        RACY_TEST_CALLS.fetch_add(1, Ordering::SeqCst);
+        sum_digest(b)
     }
 
     #[test]
@@ -3488,12 +3495,12 @@ mod tests {
             racy_window_ns: 0,
             ..Default::default()
         };
-        let before = HASH_CALLS.load(Ordering::SeqCst);
+        let before = CACHE_TEST_CALLS.load(Ordering::SeqCst);
         let first = cache.get_or_compute(&f, counting_digest).unwrap();
         let second = cache.get_or_compute(&f, counting_digest).unwrap();
         assert_eq!(first, second);
         assert_eq!(
-            HASH_CALLS.load(Ordering::SeqCst) - before,
+            CACHE_TEST_CALLS.load(Ordering::SeqCst) - before,
             1,
             "second call is cached"
         );
@@ -3501,7 +3508,7 @@ mod tests {
         std::fs::write(&f, b"abcd").unwrap();
         let third = cache.get_or_compute(&f, counting_digest).unwrap();
         assert_ne!(first, third);
-        assert_eq!(HASH_CALLS.load(Ordering::SeqCst) - before, 2);
+        assert_eq!(CACHE_TEST_CALLS.load(Ordering::SeqCst) - before, 2);
         // A missing file is an error, not a stale hit.
         std::fs::remove_file(&f).unwrap();
         assert!(cache.get_or_compute(&f, counting_digest).is_err());
@@ -3517,10 +3524,10 @@ mod tests {
         // Default window: a file written just now could change again within the same
         // timestamp tick, so it must be hashed on every call.
         let cache = FileDigestCache::default();
-        let before = HASH_CALLS.load(Ordering::SeqCst);
-        cache.get_or_compute(&f, counting_digest).unwrap();
-        cache.get_or_compute(&f, counting_digest).unwrap();
-        assert_eq!(HASH_CALLS.load(Ordering::SeqCst) - before, 2);
+        let before = RACY_TEST_CALLS.load(Ordering::SeqCst);
+        cache.get_or_compute(&f, racy_counting_digest).unwrap();
+        cache.get_or_compute(&f, racy_counting_digest).unwrap();
+        assert_eq!(RACY_TEST_CALLS.load(Ordering::SeqCst) - before, 2);
         let _ = std::fs::remove_dir_all(&d);
     }
 
