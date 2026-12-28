@@ -121,7 +121,7 @@ fn expand_labels(c: &mut Criterion) {
                 zel_packages::PatternResolver::rules_or_all(black_box(&pkg), false)
                     .iter()
                     .map(|t| t.label().clone())
-                    .count(),
+                    .collect::<Vec<_>>(),
             )
         })
     });
@@ -130,7 +130,7 @@ fn expand_labels(c: &mut Criterion) {
             black_box(
                 zel_packages::PatternResolver::rules_or_all_iter(black_box(&pkg), false)
                     .map(|t| t.label().clone())
-                    .count(),
+                    .collect::<Vec<_>>(),
             )
         })
     });
