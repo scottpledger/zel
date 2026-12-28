@@ -1332,30 +1332,26 @@ impl EvalContext {
         loc: &Location,
     ) -> Result<Option<Value>, StarlarkError> {
         if let Some(frame) = self.thread.current_frame() {
-            if frame.local_names.contains(name) {
-                return match frame.locals.lock().unwrap().get(name) {
-                    Some(val) => Ok(Some(val.clone())),
-                    None => Err(StarlarkError(format!(
-                        "{loc}: local variable '{name}' is referenced before assignment."
-                    ))),
-                };
-            }
+            // A bound name is returned as is whether or not it is in `local_names`, so look it
+            // up first and only consult the (hashed) name sets to word the unbound error.
             if let Some(val) = frame.locals.lock().unwrap().get(name) {
                 return Ok(Some(val.clone()));
             }
+            if frame.local_names.contains(name) {
+                return Err(StarlarkError(format!(
+                    "{loc}: local variable '{name}' is referenced before assignment."
+                )));
+            }
             for (i, p) in frame.parents.iter().enumerate() {
-                if let Some(p_locals) = frame.parent_local_names.get(i) {
-                    if p_locals.contains(name) {
-                        return match p.lock().unwrap().get(name) {
-                            Some(val) => Ok(Some(val.clone())),
-                            None => Err(StarlarkError(format!(
-                                "{loc}: free variable '{name}' is referenced before assignment."
-                            ))),
-                        };
-                    }
-                }
                 if let Some(val) = p.lock().unwrap().get(name) {
                     return Ok(Some(val.clone()));
+                }
+                if let Some(p_locals) = frame.parent_local_names.get(i) {
+                    if p_locals.contains(name) {
+                        return Err(StarlarkError(format!(
+                            "{loc}: free variable '{name}' is referenced before assignment."
+                        )));
+                    }
                 }
             }
             if let Some(module) = &frame.module {
