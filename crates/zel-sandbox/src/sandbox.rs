@@ -2884,7 +2884,7 @@ impl SandboxRunner {
                     "staging runfiles tree",
                     &rf_dest,
                 )?;
-                extra_dirs.push(rf_rel.clone());
+                extra_dirs.push(rf_rel);
             }
             let mf_rel = format!("{ps}.runfiles_manifest");
             let mf_src = self.exec_root.join(&mf_rel);
@@ -2896,7 +2896,7 @@ impl SandboxRunner {
                 if let Some(parent) = PathFragment::create(&mf_rel).parent_directory() {
                     extra_dirs.push(parent.path_string().to_string());
                 }
-                extra_links.push((mf_rel.clone(), mf_src.clone()));
+                extra_links.push((mf_rel, mf_src.clone()));
                 if std::fs::symlink_metadata(&mf_dest).is_err() {
                     #[cfg(unix)]
                     let _ = std::os::unix::fs::symlink(&mf_src, &mf_dest);
