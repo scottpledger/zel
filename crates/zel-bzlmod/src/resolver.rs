@@ -155,10 +155,6 @@ pub struct LazyBzlmodResolver {
     /// session may open lazily on a Skyframe worker, which does not inherit the thread-scoped
     /// value, so it is re-applied around `Session::open`.
     install_base: Option<std::path::PathBuf>,
-    /// Repositories loaded ahead of need (registered toolchain packages): a failed fetch of one is
-    /// returned to the loader but not recorded as a command error, because the targets being built
-    /// may never need it. The load that does need it fetches again and records the failure then.
-    speculative_repos: Mutex<std::collections::HashSet<String>>,
 }
 
 impl LazyBzlmodResolver {
@@ -166,22 +162,6 @@ impl LazyBzlmodResolver {
         *self
             .has_module_file
             .get_or_init(|| self.cfg.workspace.join("MODULE.bazel").exists())
-    }
-
-    /// Marks `repos` (canonical names) as loaded ahead of need, or with an empty list clears the
-    /// mark.
-    pub fn set_speculative_repos(&self, repos: Vec<String>) {
-        *self.speculative_repos.lock().unwrap() = repos.into_iter().collect();
-    }
-
-    fn record_fetch_error(&self, repo: &RepositoryName, e: &str) {
-        if self.speculative_repos.lock().unwrap().contains(repo.name()) {
-            return;
-        }
-        self.errors
-            .lock()
-            .unwrap()
-            .push(zel_packages::lookup::format_repo_fetch_error(e));
     }
 
     pub fn new(cfg: crate::session::BzlmodConfig) -> Self {
@@ -193,7 +173,6 @@ impl LazyBzlmodResolver {
             fail_code: Mutex::new(None),
             has_module_file: std::sync::OnceLock::new(),
             install_base: crate::session::install_base(),
-            speculative_repos: Mutex::new(std::collections::HashSet::new()),
         }
     }
 
@@ -209,7 +188,6 @@ impl LazyBzlmodResolver {
             fail_code: Mutex::new(None),
             has_module_file: std::sync::OnceLock::new(),
             install_base: crate::session::install_base(),
-            speculative_repos: Mutex::new(std::collections::HashSet::new()),
         }
     }
 
@@ -316,13 +294,19 @@ impl RepoResolver for LazyBzlmodResolver {
                 Err(zel_packages::lookup::RepoRootError::NotFound)
             }
             Err(crate::fetch::FetchRepoError::ModuleExtension(e)) => {
-                self.record_fetch_error(repo, &e);
+                self.errors
+                    .lock()
+                    .unwrap()
+                    .push(zel_packages::lookup::format_repo_fetch_error(&e));
                 Err(zel_packages::lookup::RepoRootError::FetchFailed(
                     zel_packages::lookup::RepoFetchError::module_extension(e),
                 ))
             }
             Err(crate::fetch::FetchRepoError::RepoRule(e)) => {
-                self.record_fetch_error(repo, &e);
+                self.errors
+                    .lock()
+                    .unwrap()
+                    .push(zel_packages::lookup::format_repo_fetch_error(&e));
                 Err(zel_packages::lookup::RepoRootError::FetchFailed(
                     zel_packages::lookup::RepoFetchError::repo_rule(e),
                 ))
@@ -636,13 +620,6 @@ impl CommandResolver {
         match r {
             Some(r) => r.open_now(),
             None => Ok(()),
-        }
-    }
-
-    /// See [`LazyBzlmodResolver::set_speculative_repos`].
-    pub fn set_speculative_repos(&self, repos: Vec<String>) {
-        if let Some(r) = self.installed.lock().unwrap().as_ref() {
-            r.set_speculative_repos(repos);
         }
     }
 
