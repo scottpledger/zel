@@ -98,6 +98,11 @@ pub fn delete_tree(path: &Path) -> io::Result<()> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(e),
     };
+    // On Unix the metadata already says whether it is a symlink; the extra lstat of
+    // `is_junction_or_symlink` is one more path walk per deleted entry.
+    #[cfg(unix)]
+    let is_link = md.file_type().is_symlink();
+    #[cfg(not(unix))]
     let is_link = zel_vfs::is_junction_or_symlink(path);
     if is_link || !md.is_dir() {
         let remove = || {
@@ -133,6 +138,17 @@ pub fn delete_tree(path: &Path) -> io::Result<()> {
         };
         for entry in entries {
             let entry = entry?;
+            // The directory listing already tells files and symlinks from directories, so they
+            // are unlinked without a stat of their own (a sandbox is mostly symlinks).
+            #[cfg(unix)]
+            if entry.file_type().is_ok_and(|t| !t.is_dir()) {
+                match std::fs::remove_file(entry.path()) {
+                    Ok(()) => continue,
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                    // Read-only parent or anything unusual: the general path below handles it.
+                    Err(_) => {}
+                }
+            }
             match delete_tree(&entry.path()) {
                 Ok(()) => {}
                 Err(e) if e.kind() == io::ErrorKind::PermissionDenied && make_owner_rwx(path) => {
