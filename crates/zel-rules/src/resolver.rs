@@ -159,6 +159,17 @@ impl AnalysisConfig {
                 .collect()
         };
         if pending.len() > 1 {
+            static REPORTED: std::sync::atomic::AtomicBool =
+                std::sync::atomic::AtomicBool::new(false);
+            if zel_util::phase_timing::enabled()
+                && !REPORTED.swap(true, std::sync::atomic::Ordering::SeqCst)
+            {
+                zel_util::phase_timing::mark(&format!(
+                    "prefetch {} registered toolchain patterns [{}]",
+                    pending.len(),
+                    pending.join(", ")
+                ));
+            }
             e.prefetch_toolchain_patterns(&pending);
         }
     }
@@ -180,7 +191,18 @@ impl AnalysisConfig {
         let Some(e) = &self.expander else {
             return Ok(Vec::new());
         };
-        let expanded = e.expand_toolchain_pattern(pattern)?;
+        let started = std::time::Instant::now();
+        let expanded = e.expand_toolchain_pattern(pattern);
+        let elapsed = started.elapsed();
+        if elapsed >= std::time::Duration::from_secs(1) && zel_util::phase_timing::enabled() {
+            let end = zel_util::phase_timing::epoch_secs();
+            eprintln!(
+                "zel: slow toolchain pattern expansion: {pattern} took {:.1}s ({:.3} to {end:.3})",
+                elapsed.as_secs_f64(),
+                end - elapsed.as_secs_f64()
+            );
+        }
+        let expanded = expanded?;
         self.expansion_cache
             .lock()
             .unwrap()
