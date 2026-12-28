@@ -342,8 +342,23 @@ fn report_entries() {
             .unwrap_or_else(std::sync::PoisonError::into_inner),
     );
     if new + again + reused + listed + finish + note + validate == 0 {
+        // Nothing to report yet: the calls keep counting towards the report that follows.
         return;
     }
+    let calls = zel_vfs::call_counts::take();
+    let calls: Vec<String> = calls
+        .iter()
+        .filter(|(_, c)| *c > 0)
+        .map(|(name, c)| format!("{name} {c}"))
+        .collect();
+    eprintln!(
+        "[zel-skip-check] file system calls since the last report: {}",
+        if calls.is_empty() {
+            "none".to_string()
+        } else {
+            calls.join(", ")
+        }
+    );
     eprintln!(
         "[zel-skip-check] entries: recorded first {new}, recorded again {again} (touched by a write {touched}), reused {reused}, directories listed {listed}; time in finish {finish} ms, in note_written {note} ms, validation pass {validate} ms (wall; the other times are summed over threads)"
     );

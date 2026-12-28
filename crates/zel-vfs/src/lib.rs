@@ -1241,6 +1241,38 @@ fn local_getxattr(path: &str, name: &str, follow_symlinks: bool) -> io::Result<O
     }
 }
 
+/// How often each kind of call reached the operating system through `LocalFileSystem` since the
+/// last `take_call_counts`, for the diagnostics of `ZEL_ACTION_SKIP_CHECK=verbose`.
+pub mod call_counts {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    pub(crate) static STAT: AtomicU64 = AtomicU64::new(0);
+    pub(crate) static LSTAT: AtomicU64 = AtomicU64::new(0);
+    pub(crate) static READDIR: AtomicU64 = AtomicU64::new(0);
+    pub(crate) static READ_FILE: AtomicU64 = AtomicU64::new(0);
+    pub(crate) static DIGEST_STREAM: AtomicU64 = AtomicU64::new(0);
+    pub(crate) static READLINK: AtomicU64 = AtomicU64::new(0);
+    pub(crate) static XATTR: AtomicU64 = AtomicU64::new(0);
+
+    pub(crate) fn bump(c: &AtomicU64) {
+        c.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// The counts since the last call, by name, and starts counting again from zero.
+    pub fn take() -> [(&'static str, u64); 7] {
+        let t = |c: &AtomicU64| c.swap(0, Ordering::Relaxed);
+        [
+            ("stat", t(&STAT)),
+            ("lstat", t(&LSTAT)),
+            ("readdir", t(&READDIR)),
+            ("read_file", t(&READ_FILE)),
+            ("digest_stream", t(&DIGEST_STREAM)),
+            ("readlink", t(&READLINK)),
+            ("getxattr", t(&XATTR)),
+        ]
+    }
+}
+
 /// Host OS filesystem implementation.
 #[derive(Debug, Clone, Default)]
 pub struct LocalFileSystem {
@@ -1273,6 +1305,7 @@ impl FileSystem for LocalFileSystem {
         name: &str,
         follow_symlinks: bool,
     ) -> io::Result<Option<Vec<u8>>> {
+        call_counts::bump(&call_counts::XATTR);
         local_getxattr(path.path_string(), name, follow_symlinks)
     }
 
@@ -1296,6 +1329,7 @@ impl FileSystem for LocalFileSystem {
     /// libraries) times the number of parallel actions.
     fn sha256_streaming(&self, path: &PathFragment) -> io::Result<Option<[u8; 32]>> {
         use std::io::Read;
+        call_counts::bump(&call_counts::DIGEST_STREAM);
         let mut file = fs::File::open(Self::to_std_path(path))?;
         let mut hasher = zel_util::sha256::Hasher::new();
         let mut buf = vec![0u8; 64 * 1024];
@@ -1340,6 +1374,11 @@ impl FileSystem for LocalFileSystem {
     }
 
     fn stat(&self, path: &PathFragment, follow_symlinks: bool) -> io::Result<FileStatus> {
+        call_counts::bump(if follow_symlinks {
+            &call_counts::STAT
+        } else {
+            &call_counts::LSTAT
+        });
         let std_path = Self::to_std_path(path);
         let meta = if follow_symlinks {
             fs::metadata(&std_path)?
@@ -1404,6 +1443,7 @@ impl FileSystem for LocalFileSystem {
     }
 
     fn read_file(&self, path: &PathFragment) -> io::Result<Vec<u8>> {
+        call_counts::bump(&call_counts::READ_FILE);
         fs::read(Self::to_std_path(path))
     }
 
@@ -1442,6 +1482,7 @@ impl FileSystem for LocalFileSystem {
     }
 
     fn readdir(&self, path: &PathFragment) -> io::Result<Vec<Dirent>> {
+        call_counts::bump(&call_counts::READDIR);
         let mut entries = Vec::new();
         for entry in fs::read_dir(Self::to_std_path(path))? {
             let entry = entry?;
@@ -1536,12 +1577,14 @@ impl FileSystem for LocalFileSystem {
     }
 
     fn read_symbolic_link(&self, link_path: &PathFragment) -> io::Result<PathFragment> {
+        call_counts::bump(&call_counts::READLINK);
         let target = fs::read_link(Self::to_std_path(link_path))?;
         let raw = target.to_string_lossy();
         Ok(PathFragment::create(&strip_windows_nt_prefix(&raw)))
     }
 
     fn read_symbolic_link_raw(&self, link_path: &PathFragment) -> io::Result<String> {
+        call_counts::bump(&call_counts::READLINK);
         let target = fs::read_link(Self::to_std_path(link_path))?;
         let raw = target.to_string_lossy();
         Ok(normalize_raw_symlink_target(&raw))
