@@ -600,15 +600,19 @@ mod tests {
     #[test]
     #[ignore]
     fn bench_runfiles_value_large() {
-        let mut r = Runfiles::default();
-        r.artifacts = (0..10_000)
-            .map(|i| {
-                crate::Artifact::source(
-                    zel_vfs::PathFragment::from(format!("pkg/dir{}/file{i}.txt", i % 50).as_str()),
-                    Label::parse_canonical("//pkg:t").unwrap(),
-                )
-            })
-            .collect();
+        let r = Runfiles {
+            artifacts: (0..10_000)
+                .map(|i| {
+                    crate::Artifact::source(
+                        zel_vfs::PathFragment::from(
+                            format!("pkg/dir{}/file{i}.txt", i % 50).as_str(),
+                        ),
+                        Label::parse_canonical("//pkg:t").unwrap(),
+                    )
+                })
+                .collect(),
+            ..Default::default()
+        };
         let t = std::time::Instant::now();
         for _ in 0..20 {
             runfiles_value(r.clone());

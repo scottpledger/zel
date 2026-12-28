@@ -318,7 +318,7 @@ impl Depset {
         if !visited.insert(self.id) {
             return;
         }
-        let mut push_direct = |out: &mut Vec<Value>, seen: &mut HashSet<Value>| {
+        let push_direct = |out: &mut Vec<Value>, seen: &mut HashSet<Value>| {
             for v in &self.direct {
                 if !seen.contains(v) {
                     seen.insert(v.clone());
