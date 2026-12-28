@@ -1785,6 +1785,10 @@ impl TargetResolver {
         // Everything up to the cache lookup runs on every call, including cache hits; its count
         // is the number of dependency lookups and its self time is the cost of the hit path.
         let mut prologue = Some(zel_util::phase_timing::span("analyze_lookup"));
+        // Covers the loads this call makes itself (its package, flag packages) as well as the
+        // analysis proper, for the requester shown with slow repository fetches.
+        let _ctx =
+            zel_util::phase_timing::context(|| format!("analyze {}", label.canonical_form()));
         // The target is only inspected here, so borrow it from the package instead of cloning
         // the `RuleInstance` on every call (this runs for cache hits too).
         let loaded_package = self.package(label.package_identifier()).ok();
@@ -2050,8 +2054,6 @@ impl TargetResolver {
         Self::begin_frame();
         let r = {
             let _t = zel_util::phase_timing::span("analyze_target");
-            let _ctx =
-                zel_util::phase_timing::context(|| format!("analyze {}", label.canonical_form()));
             self.analyze_uncached(label, cfg)
         };
         // A failed analysis must not leave staged warnings for a later analysis of this target.
