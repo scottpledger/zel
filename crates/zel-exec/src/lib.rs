@@ -4228,7 +4228,7 @@ fn execute_action_inner(
         let mut all: Vec<(&str, Option<String>)> =
             Vec::with_capacity(declared_inputs.len() + discovered.len() + tool_rf_entries.len());
         if !has_unused_inputs_list {
-            for p in declared_inputs.iter() {
+            for p in &declared_inputs {
                 if let Some(reachable) = &include_scan_reachable {
                     let frag = PathFragment::create(p);
                     if include_scanning::is_prunable_header(&frag) && !reachable.contains(&frag) {
@@ -4241,7 +4241,7 @@ fn execute_action_inner(
         for p in discovered {
             all.push((p.as_str(), input_digest_with(p, check_ttl)));
         }
-        for (p, d) in tool_rf_entries.iter() {
+        for (p, d) in &tool_rf_entries {
             all.push((p.as_str(), d.clone()));
         }
         let _combine = zel_util::phase_timing::span("ac.md_combine");
