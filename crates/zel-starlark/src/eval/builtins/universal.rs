@@ -251,33 +251,79 @@ where
     if n <= 1 {
         return Ok(());
     }
+    // Sort a permutation of indices (the same top-down split and comparison order as sorting
+    // the values, so the same comparisons run and the same error surfaces first) and move
+    // each value once at the end, rather than cloning values at every merge level.
+    let mut order: Vec<usize> = (0..n).collect();
+    let mut scratch: Vec<usize> = Vec::with_capacity(n);
+    merge_sort_indices(items, &mut order, &mut scratch, cmp)?;
+    let sorted: Vec<T> = order.iter().map(|&i| items[i].clone()).collect();
+    for (slot, v) in items.iter_mut().zip(sorted) {
+        *slot = v;
+    }
+    Ok(())
+}
+
+fn merge_sort_indices<T, F>(
+    items: &[T],
+    order: &mut [usize],
+    scratch: &mut Vec<usize>,
+    cmp: &mut F,
+) -> Result<(), StarlarkError>
+where
+    F: FnMut(&T, &T) -> Result<Ordering, StarlarkError>,
+{
+    let n = order.len();
+    if n <= 1 {
+        return Ok(());
+    }
     let mid = n / 2;
-    fallible_merge_sort(&mut items[..mid], cmp)?;
-    fallible_merge_sort(&mut items[mid..], cmp)?;
-    let left = items[..mid].to_vec();
-    let right = items[mid..].to_vec();
-    let (mut i, mut j, mut k) = (0, 0, 0);
-    while i < left.len() && j < right.len() {
-        if cmp(&left[i], &right[j])? != Ordering::Greater {
-            items[k] = left[i].clone();
+    merge_sort_indices(items, &mut order[..mid], scratch, cmp)?;
+    merge_sort_indices(items, &mut order[mid..], scratch, cmp)?;
+    scratch.clear();
+    scratch.extend_from_slice(&order[..mid]);
+    let (mut i, mut j, mut k) = (0, mid, 0);
+    while i < scratch.len() && j < n {
+        if cmp(&items[scratch[i]], &items[order[j]])? != Ordering::Greater {
+            order[k] = scratch[i];
             i += 1;
         } else {
-            items[k] = right[j].clone();
+            order[k] = order[j];
             j += 1;
         }
         k += 1;
     }
-    while i < left.len() {
-        items[k] = left[i].clone();
+    while i < scratch.len() {
+        order[k] = scratch[i];
         i += 1;
         k += 1;
     }
-    while j < right.len() {
-        items[k] = right[j].clone();
-        j += 1;
-        k += 1;
-    }
     Ok(())
+}
+
+/// Orders strings by UTF-16 code unit, as Java's `String.compareTo` does, without encoding.
+/// Code point order (what `str::cmp` gives) differs only when a supplementary character meets a
+/// BMP character at or above U+E000.
+pub fn cmp_utf16(a: &str, b: &str) -> Ordering {
+    let (ab, bb) = (a.as_bytes(), b.as_bytes());
+    let Some(mut i) = ab.iter().zip(bb).position(|(x, y)| x != y) else {
+        return ab.len().cmp(&bb.len());
+    };
+    while !a.is_char_boundary(i) {
+        i -= 1;
+    }
+    let (Some(c1), Some(c2)) = (a[i..].chars().next(), b[i..].chars().next()) else {
+        return ab.len().cmp(&bb.len());
+    };
+    let unit = |c: char| {
+        let c = c as u32;
+        if c >= 0x1_0000 {
+            0xD800 + ((c - 0x1_0000) >> 10)
+        } else {
+            c
+        }
+    };
+    unit(c1).cmp(&unit(c2)).then(c1.cmp(&c2))
 }
 
 pub fn eval_universal_function(
@@ -1309,18 +1355,12 @@ pub fn compare_values(a: &Value, b: &Value) -> Result<Ordering, StarlarkError> {
         (Value::Float(f), Value::Int(i)) => {
             Ok(crate::bigint::compare_int_and_float(i, *f).reverse())
         }
-        (Value::String(s1), Value::String(s2)) => Ok(s1.encode_utf16().cmp(s2.encode_utf16())),
-        (Value::Label(l1), Value::Label(l2)) => Ok(l1
-            .repository()
-            .name()
-            .encode_utf16()
-            .cmp(l2.repository().name().encode_utf16())
-            .then_with(|| {
-                l1.package_name()
-                    .encode_utf16()
-                    .cmp(l2.package_name().encode_utf16())
-            })
-            .then_with(|| l1.name().encode_utf16().cmp(l2.name().encode_utf16()))),
+        (Value::String(s1), Value::String(s2)) => Ok(cmp_utf16(s1, s2)),
+        (Value::Label(l1), Value::Label(l2)) => {
+            Ok(cmp_utf16(l1.repository().name(), l2.repository().name())
+                .then_with(|| cmp_utf16(l1.package_name(), l2.package_name()))
+                .then_with(|| cmp_utf16(l1.name(), l2.name())))
+        }
         (Value::Bool(b1), Value::Bool(b2)) => Ok(b1.cmp(b2)),
         // Apple `DottedVersion` host objects are comparable.
         (Value::Host(k1, v1), Value::Host(k2, v2))
@@ -1543,4 +1583,63 @@ pub fn merge_sort_keyed(
     out.extend_from_slice(&left[li..]);
     out.extend_from_slice(&right[ri..]);
     Ok(out)
+}
+
+#[cfg(test)]
+mod utf16_order_tests {
+    use super::*;
+
+    #[test]
+    fn cmp_utf16_matches_encoded_comparison() {
+        let samples = [
+            "",
+            "a",
+            "ab",
+            "b",
+            "é",
+            "\u{e000}",
+            "\u{ffff}",
+            "\u{10000}",
+            "\u{1f600}",
+            "a\u{10000}",
+            "a\u{e000}",
+            "\u{d7ff}",
+            "abc",
+            "abd",
+            "\u{10001}",
+        ];
+        for a in samples {
+            for b in samples {
+                assert_eq!(
+                    cmp_utf16(a, b),
+                    a.encode_utf16().cmp(b.encode_utf16()),
+                    "{a:?} vs {b:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn merge_sort_is_stable_and_compares_like_before() {
+        let mut v: Vec<(i32, usize)> = (0..50).map(|i| ((i * 7 % 5) as i32, i)).collect();
+        let mut calls = 0;
+        fallible_merge_sort(&mut v, &mut |a, b| {
+            calls += 1;
+            Ok(a.0.cmp(&b.0))
+        })
+        .unwrap();
+        assert!(v
+            .windows(2)
+            .all(|w| w[0].0 < w[1].0 || (w[0].0 == w[1].0 && w[0].1 < w[1].1)));
+        assert!(calls > 0);
+        let mut w = vec![3, 1, 2];
+        let r = fallible_merge_sort(&mut w, &mut |a, b| {
+            if *a == 2 || *b == 2 {
+                Err(StarlarkError("boom".into()))
+            } else {
+                Ok(a.cmp(b))
+            }
+        });
+        assert!(r.is_err());
+    }
 }
