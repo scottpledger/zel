@@ -386,6 +386,10 @@ impl RepoResolver for BuiltinsResolver {
         }
     }
 
+    fn can_prefetch_concurrently(&self) -> bool {
+        self.inner.can_prefetch_concurrently()
+    }
+
     fn mapping(&self, owner: &RepositoryName) -> RepositoryMapping {
         if owner.name() == BUILTINS_REPO {
             let mut m: HashMap<String, RepositoryName> = BAZEL_TOOLS_DEFAULT_REPOS

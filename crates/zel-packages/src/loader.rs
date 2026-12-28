@@ -1994,6 +1994,9 @@ impl PackageLoader {
         match repos.as_slice() {
             [] => {}
             [one] => resolver.prefetch_repo(one),
+            // The loads fetch these one at a time instead, which reports a cycle rather than
+            // hanging on a worker that waits for this thread's own fetch.
+            _ if !resolver.can_prefetch_concurrently() => {}
             many => {
                 const MAX_CONCURRENT_FETCHES: usize = 16;
                 let next = std::sync::atomic::AtomicUsize::new(0);

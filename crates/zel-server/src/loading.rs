@@ -78,6 +78,12 @@ impl RepoResolver for SlotRepoResolver {
         }
     }
 
+    fn can_prefetch_concurrently(&self) -> bool {
+        self.slot
+            .get()
+            .is_none_or(|r| r.can_prefetch_concurrently())
+    }
+
     fn mapping(&self, owner: &RepositoryName) -> RepositoryMapping {
         if let Some(r) = self.slot.get() {
             return r.mapping(owner);

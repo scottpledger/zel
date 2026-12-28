@@ -4207,11 +4207,16 @@ struct ConcurrentPrefetchResolver {
     inner: crate::lookup::SimpleRepoResolver,
     fetching: std::sync::atomic::AtomicUsize,
     overlapped: std::sync::atomic::AtomicUsize,
+    allow_concurrent: bool,
 }
 
 impl crate::lookup::RepoResolver for ConcurrentPrefetchResolver {
     fn repo_root(&self, repo: &zel_cmdline::RepositoryName) -> Option<PathFragment> {
         self.inner.repo_root(repo)
+    }
+
+    fn can_prefetch_concurrently(&self) -> bool {
+        self.allow_concurrent
     }
 
     fn prefetch_repo(&self, _repo: &zel_cmdline::RepositoryName) {
@@ -4233,6 +4238,15 @@ impl crate::lookup::RepoResolver for ConcurrentPrefetchResolver {
 
 #[test]
 fn loads_from_distinct_repositories_fetch_them_concurrently() {
+    prefetch_load_repos_case(true);
+}
+
+#[test]
+fn loads_do_not_prefetch_concurrently_when_the_resolver_forbids_it() {
+    prefetch_load_repos_case(false);
+}
+
+fn prefetch_load_repos_case(allow_concurrent: bool) {
     let fs = Arc::new(InMemoryFileSystem::default());
     let mut res = SimpleRepoResolver::new(PathFragment::create("/ws"));
     for (p, c) in [
@@ -4260,6 +4274,7 @@ fn loads_from_distinct_repositories_fetch_them_concurrently() {
         inner: res,
         fetching: Default::default(),
         overlapped: Default::default(),
+        allow_concurrent,
     });
     let loader = PackageLoader::new(LoaderConfig::new(fs, resolver.clone()));
     let pkg = loader.load_package(&PackageIdentifier::create_unvalidated(
@@ -4267,11 +4282,15 @@ fn loads_from_distinct_repositories_fetch_them_concurrently() {
         PathFragment::empty(),
     ));
     assert!(pkg.is_ok(), "{:?}", pkg.err().map(|e| e.message));
-    assert_eq!(
-        resolver
-            .overlapped
-            .load(std::sync::atomic::Ordering::SeqCst),
-        2,
-        "both repositories were fetched at the same time"
-    );
+    let overlapped = resolver
+        .overlapped
+        .load(std::sync::atomic::Ordering::SeqCst);
+    if allow_concurrent {
+        assert_eq!(
+            overlapped, 2,
+            "both repositories were fetched at the same time"
+        );
+    } else {
+        assert_eq!(overlapped, 0, "no repository was prefetched");
+    }
 }
