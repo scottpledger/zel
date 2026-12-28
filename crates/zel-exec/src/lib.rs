@@ -5411,16 +5411,39 @@ fn execute_action_inner(
                             repo_mapping: spec.repo_mapping.clone(),
                             unresolved_symlink_paths: spec.unresolved_symlink_paths.clone(),
                         };
+                        let hash = crate::runfiles_tree::spec_hash(
+                            &spec.workspace_name,
+                            &spec.entries,
+                            &rf_opts,
+                        );
+                        if crate::runfiles_tree::tree_built_from(&exe_abs, hash) {
+                            continue;
+                        }
                         let _rf_guard = zel_sandbox::TOOL_RUNFILES_LOCK
                             .write()
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        let _ = crate::runfiles_tree::build_runfiles_tree(
+                        // Another action may have built it while this one waited for the lock.
+                        if crate::runfiles_tree::tree_built_from(&exe_abs, hash) {
+                            continue;
+                        }
+                        let built = crate::runfiles_tree::build_runfiles_tree(
                             er_path,
                             &exe_abs,
                             &spec.workspace_name,
                             &spec.entries,
                             &rf_opts,
                         );
+                        if built.is_ok() {
+                            crate::runfiles_tree::remember_built_tree(
+                                er_path,
+                                &exe_abs,
+                                hash,
+                                &spec.entries,
+                                &spec.unresolved_symlink_paths,
+                            );
+                        } else {
+                            crate::runfiles_tree::forget_built_tree(&exe_abs);
+                        }
                     }
                 }
                 let exe_arg = argv_expanded.first().map(String::as_str).unwrap_or("");
