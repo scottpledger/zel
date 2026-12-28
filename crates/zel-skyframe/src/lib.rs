@@ -1611,9 +1611,41 @@ pub struct PackageLoadContext {
     /// The most recent package ids the loader ran for, in order (diagnostics for tests that assert exact load
     /// counts).
     pub load_log: std::sync::Mutex<Vec<String>>,
+    /// Timing diagnostics: for each package asked for while timing is on, the loads in progress on
+    /// the requesting thread (the evaluator's workers are other threads), reported with slow
+    /// repository fetches. Empty when timing is off.
+    pub requester: std::sync::Mutex<std::collections::HashMap<String, Vec<String>>>,
 }
 
 impl PackageLoadContext {
+    /// Remembers the calling thread's load context for `ids` (only while timing is on).
+    pub fn note_requester<'a>(&self, ids: impl IntoIterator<Item = &'a PackageIdentifier>) {
+        if !zel_util::phase_timing::enabled() {
+            return;
+        }
+        let snapshot = zel_util::phase_timing::context_snapshot();
+        let mut map = self.requester.lock().unwrap();
+        for id in ids {
+            // An empty snapshot clears an earlier chain instead of leaving it to be reported.
+            if snapshot.is_empty() {
+                map.remove(&id.to_string());
+            } else {
+                map.insert(id.to_string(), snapshot.clone());
+            }
+        }
+    }
+
+    fn adopt_requester(&self, id: &PackageIdentifier) -> zel_util::phase_timing::ContextGuard {
+        let snapshot = self
+            .requester
+            .lock()
+            .unwrap()
+            .get(&id.to_string())
+            .cloned()
+            .unwrap_or_default();
+        zel_util::phase_timing::adopt_context(&snapshot)
+    }
+
     /// Most recent package loads kept in `load_log`.
     pub const LOAD_LOG_CAPACITY: usize = 64;
 
@@ -1679,6 +1711,7 @@ impl SkyFunction for PackageLoadFunction {
                 }
                 log.push(format!("{pkg_id:?}"));
             }
+            let _requester = ctx.adopt_requester(pkg_id);
             let value = PackageLoadValue(loader.load_package_uncached(pkg_id));
             // `PackageFunction` only counts packages without errors (`containsErrors`).
             if value.0.as_ref().is_ok_and(|pkg| !pkg.contains_errors) {
@@ -1745,6 +1778,7 @@ impl SkyFunction for PackagePieceFunction {
             self.ctx
                 .loads
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let _requester = self.ctx.adopt_requester(pkg_id);
             PackagePieceValue(loader.load_package_piece_uncached(pkg_id, target_name))
         });
         Ok(out.map(|value| Arc::new(value) as Arc<dyn SkyValue>))

@@ -93,6 +93,67 @@ thread_local! {
     static OPEN: RefCell<Vec<(Duration, Duration)>> = const { RefCell::new(Vec::new()) };
 }
 
+thread_local! {
+    /// What this thread is loading (packages, `.bzl` files), outermost first, so a slow repository
+    /// fetch can say which load asked for it.
+    static CONTEXT: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Pops the entry pushed by [`context`].
+pub struct ContextGuard {
+    pushed: usize,
+}
+
+impl Drop for ContextGuard {
+    fn drop(&mut self) {
+        if self.pushed > 0 {
+            CONTEXT.with(|c| {
+                let mut c = c.borrow_mut();
+                let keep = c.len().saturating_sub(self.pushed);
+                c.truncate(keep);
+            });
+        }
+    }
+}
+
+/// Notes on this thread that `label()` is being loaded until the guard drops. No-op (and `label`
+/// is not called) unless [`enabled`].
+pub fn context(label: impl FnOnce() -> String) -> ContextGuard {
+    if !enabled() {
+        return ContextGuard { pushed: 0 };
+    }
+    CONTEXT.with(|c| c.borrow_mut().push(label()));
+    ContextGuard { pushed: 1 }
+}
+
+/// The loads in progress on this thread, to hand to a helper thread through [`adopt_context`].
+pub fn context_snapshot() -> Vec<String> {
+    if !enabled() {
+        return Vec::new();
+    }
+    CONTEXT.with(|c| c.borrow().clone())
+}
+
+/// Makes this (helper) thread report the same loads in progress as the thread that started it.
+pub fn adopt_context(snapshot: &[String]) -> ContextGuard {
+    if snapshot.is_empty() {
+        return ContextGuard { pushed: 0 };
+    }
+    CONTEXT.with(|c| c.borrow_mut().extend(snapshot.iter().cloned()));
+    ContextGuard {
+        pushed: snapshot.len(),
+    }
+}
+
+/// The loads in progress on this thread as `a > b > c` (the innermost eight).
+pub fn context_description() -> String {
+    CONTEXT.with(|c| {
+        let c = c.borrow();
+        let from = c.len().saturating_sub(8);
+        c[from..].join(" > ")
+    })
+}
+
 /// Guard returned by [`span`]; records on drop.
 pub struct Span {
     name: &'static str,
