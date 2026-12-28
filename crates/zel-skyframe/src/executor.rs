@@ -527,12 +527,22 @@ impl SkyframePackageCache {
         match repos.as_slice() {
             [] => {}
             [one] => resolver.prefetch_repo(one),
-            many => std::thread::scope(|scope| {
-                for repo in many {
-                    let resolver = &resolver;
-                    scope.spawn(move || resolver.prefetch_repo(repo));
-                }
-            }),
+            many => {
+                // Bounded: a wave can name hundreds of repositories, and each fetch downloads,
+                // extracts or runs a repository rule.
+                const MAX_CONCURRENT_FETCHES: usize = 16;
+                let next = std::sync::atomic::AtomicUsize::new(0);
+                let workers = many.len().min(MAX_CONCURRENT_FETCHES);
+                std::thread::scope(|scope| {
+                    for _ in 0..workers {
+                        scope.spawn(|| loop {
+                            let i = next.fetch_add(1, Ordering::SeqCst);
+                            let Some(repo) = many.get(i) else { break };
+                            resolver.prefetch_repo(repo);
+                        });
+                    }
+                });
+            }
         }
     }
 }
@@ -593,7 +603,21 @@ impl PackageCache for SkyframePackageCache {
     }
 
     fn prefetch(&self, loader: &Arc<PackageLoader>, ids: &[PackageIdentifier]) {
-        self.fetch_repositories(&ids.iter().collect::<Vec<_>>());
+        // Like `load`, leave packages that are already loaded alone: their repositories need no
+        // revalidation on a warm command.
+        let pending: Vec<&PackageIdentifier> = ids
+            .iter()
+            .filter(|id| {
+                let loaded = self
+                    .exec
+                    .evaluator
+                    .peek(&SkyKey::PackageLoad((*id).clone()))
+                    .and_then(|v| v.downcast_ref::<PackageLoadValue>().map(|v| v.0.is_ok()))
+                    .unwrap_or(false);
+                !loaded
+            })
+            .collect();
+        self.fetch_repositories(&pending);
         *self.exec.pkg_ctx.loader.lock().unwrap() = Some(Arc::downgrade(loader));
         let keys: Vec<SkyKey> = ids.iter().cloned().map(SkyKey::PackageLoad).collect();
         let opts = EvaluationOptions {
