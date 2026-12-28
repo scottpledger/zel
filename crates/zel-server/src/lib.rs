@@ -2020,20 +2020,26 @@ impl ServerRuntime {
         let testlogs_dir = self.dirs.bazel_testlogs(cpu, &parsed.compilation_mode);
         // The forest links the workspace's top-level entries; the sources each target needs are
         // staged as it is analyzed.
-        plant_symlink_forest(
-            self.fs.as_ref(),
-            &self.dirs.workspace_dir,
-            &execroot,
-            &self.dirs.output_path(),
-            &bin_dir,
-            &testlogs_dir,
-            &[],
-            package_roots,
-            crate::commands::product_name(),
-        )
-        .ok()?;
-        self.write_workspace_status_files(parsed, &self.dirs.output_path())
+        {
+            let _span = zel_util::phase_timing::span("pre_analysis:symlink_forest");
+            plant_symlink_forest(
+                self.fs.as_ref(),
+                &self.dirs.workspace_dir,
+                &execroot,
+                &self.dirs.output_path(),
+                &bin_dir,
+                &testlogs_dir,
+                &[],
+                package_roots,
+                crate::commands::product_name(),
+            )
             .ok()?;
+        }
+        {
+            let _span = zel_util::phase_timing::span("pre_analysis:workspace_status");
+            self.write_workspace_status_files(parsed, &self.dirs.output_path())
+                .ok()?;
+        }
         let bt_dir = std::path::PathBuf::from(
             self.dirs
                 .output_base
@@ -2041,39 +2047,49 @@ impl ServerRuntime {
                 .path_string(),
         );
         if !bt_dir.join("tools/genrule/genrule-setup.sh").exists() {
+            let _span = zel_util::phase_timing::span("pre_analysis:materialize_bazel_tools");
             let _ = zel_bazel_tools::materialize(&bt_dir);
         }
-        zel_exec::layout::plant_external_repo_links_with_layout(
-            &std::path::PathBuf::from(execroot.path_string()),
-            &std::path::PathBuf::from(self.dirs.output_base.path_string()),
-            zel_options::typed::BuildInvocationOptions::from_parsed(parsed)
-                .sibling_repository_layout,
-        )
-        .ok()?;
+        {
+            let _span = zel_util::phase_timing::span("pre_analysis:external_repo_links");
+            zel_exec::layout::plant_external_repo_links_with_layout(
+                &std::path::PathBuf::from(execroot.path_string()),
+                &std::path::PathBuf::from(self.dirs.output_base.path_string()),
+                zel_options::typed::BuildInvocationOptions::from_parsed(parsed)
+                    .sibling_repository_layout,
+            )
+            .ok()?;
+        }
         let mut prep_stderr = Vec::new();
-        let prep = exec_phase::prepare_execution(
-            &[],
-            parsed,
-            &execroot,
-            &self.dirs.workspace_dir,
-            &self.fs,
-            reporter,
-            top_level,
-            &mut prep_stderr,
-            &self.client_env(),
-        )
-        .ok()?;
+        let prep = {
+            let _span = zel_util::phase_timing::span("pre_analysis:prepare_execution");
+            exec_phase::prepare_execution(
+                &[],
+                parsed,
+                &execroot,
+                &self.dirs.workspace_dir,
+                &self.fs,
+                reporter,
+                top_level,
+                &mut prep_stderr,
+                &self.client_env(),
+            )
+            .ok()?
+        };
         reporter.defer_action_events();
-        let executor = skymeld::StreamingExecutor::start(
-            prep.jobs,
-            parsed.keep_going,
-            execroot.clone(),
-            prep.fs.clone(),
-            self.action_cache.clone(),
-            reporter.clone(),
-            prep.opts.clone(),
-        )
-        .ok()?;
+        let executor = {
+            let _span = zel_util::phase_timing::span("pre_analysis:executor_start");
+            skymeld::StreamingExecutor::start(
+                prep.jobs,
+                parsed.keep_going,
+                execroot.clone(),
+                prep.fs.clone(),
+                self.action_cache.clone(),
+                reporter.clone(),
+                prep.opts.clone(),
+            )
+            .ok()?
+        };
         let session = skymeld::StreamingSession::new(
             executor,
             reporter.clone(),
@@ -2909,7 +2925,11 @@ impl ServerRuntime {
                 default_inst_filter_msgs = Some(f);
             }
         }
-        if let Err(code) = self.check_analysis_cache(&parsed, &config, stderr) {
+        let analysis_cache_check = {
+            let _span = zel_util::phase_timing::span("pre_analysis:check_analysis_cache");
+            self.check_analysis_cache(&parsed, &config, stderr)
+        };
+        if let Err(code) = analysis_cache_check {
             writeln_bytes(stderr, "ERROR: Build did NOT complete successfully");
             return code;
         }
