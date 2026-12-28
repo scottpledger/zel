@@ -338,7 +338,7 @@ pub struct ServerRuntime {
     /// recently analyzed top-level configured target per label, for `mobile-install`.
     pub(crate) top_level_output_dirs: Mutex<BTreeMap<String, String>>,
     /// A `--workspace_status_command` run started ahead of the phase that needs its result.
-    early_workspace_status: Mutex<Option<std::thread::JoinHandle<Result<(), String>>>>,
+    early_workspace_status: Mutex<Option<std::thread::JoinHandle<Result<WorkspaceStatus, String>>>>,
     /// Monotonic generation incremented whenever filesystem, loading-option, Bzlmod, or build
     /// configuration state changes. `last_resolver` is only reused by `analyze_roots` when
     /// `last_resolver_gen` matches `state_generation`.
@@ -436,6 +436,12 @@ pub(crate) fn return_freed_memory_to_os() {
         // SAFETY: a null zone means every zone, and a goal of 0 means as much as possible.
         unsafe { malloc_zone_pressure_relief(std::ptr::null_mut(), 0) };
     }
+}
+
+/// The keys the workspace status command reported, plus the built-in ones.
+pub(crate) struct WorkspaceStatus {
+    stable: std::collections::BTreeMap<String, String>,
+    volatile: std::collections::BTreeMap<String, String>,
 }
 
 /// Waits for a workspace status run that nothing claimed, so it never outlives its command.
@@ -5847,20 +5853,24 @@ impl ServerRuntime {
         output_path: &zel_vfs::PathFragment,
     ) -> Result<(), String> {
         let early = self.early_workspace_status.lock().unwrap().take();
-        if let Some(handle) = early {
-            return handle
+        let status = if let Some(handle) = early {
+            handle
                 .join()
-                .unwrap_or_else(|_| Err("workspace status thread panicked".to_string()));
-        }
-        let status_opts = zel_options::typed::WorkspaceStatusOptions::from_parsed(parsed);
-        Self::compute_workspace_status_files(
-            &self.fs,
-            &self.dirs.workspace_dir,
-            &self.client_env(),
-            &status_opts.embed_label,
-            &status_opts.status_command,
-            output_path,
-        )
+                .unwrap_or_else(|_| Err("workspace status thread panicked".to_string()))?
+        } else {
+            let status_opts = zel_options::typed::WorkspaceStatusOptions::from_parsed(parsed);
+            Self::compute_workspace_status(
+                &self.dirs.workspace_dir,
+                &self.client_env(),
+                &status_opts.embed_label,
+                &status_opts.status_command,
+            )?
+        };
+        // The files are written here, where they always were, not by the early run: the
+        // execroot setup between the two may rebuild `bazel-out`, and `--check_up_to_date`
+        // looks for them after analysis.
+        self.write_workspace_status(&status, output_path);
+        Ok(())
     }
 
     /// Starts `--workspace_status_command` on a background thread, so it runs while the loading
@@ -5873,20 +5883,16 @@ impl ServerRuntime {
     ) -> EarlyWorkspaceStatus<'_> {
         let status_opts = zel_options::typed::WorkspaceStatusOptions::from_parsed(parsed);
         if !status_opts.status_command.is_empty() {
-            let fs = Arc::clone(&self.fs);
             let workspace_dir = self.dirs.workspace_dir.clone();
             let client_env = self.client_env();
-            let output_path = self.dirs.output_path();
             let spawned = std::thread::Builder::new()
                 .name("workspace-status".into())
                 .spawn(move || {
-                    Self::compute_workspace_status_files(
-                        &fs,
+                    Self::compute_workspace_status(
                         &workspace_dir,
                         &client_env,
                         &status_opts.embed_label,
                         &status_opts.status_command,
-                        &output_path,
                     )
                 });
             if let Ok(handle) = spawned {
@@ -5896,14 +5902,13 @@ impl ServerRuntime {
         EarlyWorkspaceStatus { rt: self }
     }
 
-    fn compute_workspace_status_files(
-        fs: &Arc<dyn FileSystem>,
+    /// Runs `--workspace_status_command` and collects the stable and volatile status keys.
+    fn compute_workspace_status(
         workspace_dir: &zel_vfs::PathFragment,
         client_env: &BTreeMap<String, String>,
         embed_label: &str,
         status_cmd: &str,
-        output_path: &zel_vfs::PathFragment,
-    ) -> Result<(), String> {
+    ) -> Result<WorkspaceStatus, String> {
         let mut stable_map = std::collections::BTreeMap::new();
         let mut volatile_map = std::collections::BTreeMap::new();
 
@@ -5992,12 +5997,26 @@ impl ServerRuntime {
             }
         }
 
+        Ok(WorkspaceStatus {
+            stable: stable_map,
+            volatile: volatile_map,
+        })
+    }
+
+    fn write_workspace_status(
+        &self,
+        status: &WorkspaceStatus,
+        output_path: &zel_vfs::PathFragment,
+    ) {
+        let fs = &self.fs;
+        let stable_map = &status.stable;
+        let volatile_map = &status.volatile;
         let _ = fs.create_directory_and_parents(output_path);
         let stable_path = output_path.get_relative_str("stable-status.txt");
         let volatile_path = output_path.get_relative_str("volatile-status.txt");
 
         let mut stable_str = String::new();
-        for (k, v) in &stable_map {
+        for (k, v) in stable_map {
             let _ = writeln!(stable_str, "{k} {v}");
         }
         if fs.read_file(&stable_path).ok().as_deref() != Some(stable_str.as_bytes()) {
@@ -6006,12 +6025,11 @@ impl ServerRuntime {
         }
 
         let mut volatile_str = String::new();
-        for (k, v) in &volatile_map {
+        for (k, v) in volatile_map {
             let _ = writeln!(volatile_str, "{k} {v}");
         }
         let _ = fs.write_file(&volatile_path, volatile_str.as_bytes());
         zel_exec::invalidate_computed_digest(volatile_path.path_string());
-        Ok(())
     }
 }
 
