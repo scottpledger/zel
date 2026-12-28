@@ -1190,8 +1190,13 @@ fn files_can_be_written_in_parallel(
     {
         return false;
     }
-    let mut seen: std::collections::HashSet<Vec<String>> =
+    // Paths are compared the way a case-insensitive filesystem would, and archives whose names
+    // a filesystem might alias in other ways (non-ASCII normalization forms, Windows short names,
+    // trailing dots or spaces, stream separators) are written one by one.
+    let mut seen: std::collections::HashSet<String> =
         std::collections::HashSet::with_capacity(entries.len());
+    let mut parents: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut file_keys: Vec<String> = Vec::new();
     for entry in entries {
         let name = opts
             .rename_files
@@ -1201,11 +1206,31 @@ fn files_can_be_written_in_parallel(
         if dp.skip || dp.segs.is_empty() {
             continue;
         }
-        if !seen.insert(dp.segs) {
+        if dp
+            .segs
+            .iter()
+            .any(|s| !s.is_ascii() || s.contains(['~', ':', '\\']) || s.ends_with(['.', ' ']))
+        {
+            return false;
+        }
+        let key = dp.segs.join("/").to_ascii_lowercase();
+        // A file whose path is also a directory on the way to another entry would make the walk
+        // fail at that directory when run in order; deferred writes would not see it.
+        let mut rest = key.as_str();
+        while let Some(i) = rest.rfind('/') {
+            rest = &rest[..i];
+            if !parents.insert(rest.to_string()) {
+                break;
+            }
+        }
+        if matches!(entry.kind, Kind::File) {
+            file_keys.push(key.clone());
+        }
+        if !seen.insert(key) {
             return false;
         }
     }
-    true
+    !file_keys.iter().any(|k| parents.contains(k))
 }
 
 /// Writes one regular file the way `extract_entries` always has: contents, mode, mtime.
@@ -2899,6 +2924,36 @@ mod tests {
         let err =
             extract(&d.join("a.tar"), &d.join("out"), &ExtractOptions::default()).unwrap_err();
         assert!(err.contains("clash"), "{err}");
+    }
+
+    fn entries_for(names: &[&str]) -> Vec<Entry> {
+        names
+            .iter()
+            .map(|n| Entry {
+                name: (*n).to_string(),
+                kind: Kind::File,
+                mode: 0o644,
+                mtime: None,
+                data: Data::None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn parallel_writes_are_refused_when_paths_could_alias_or_nest() {
+        let opts = ExtractOptions::default();
+        let many = |extra: &[&str]| {
+            let mut v: Vec<String> = (0..300).map(|i| format!("f{i}")).collect();
+            v.extend(extra.iter().map(|s| (*s).to_string()));
+            let refs: Vec<&str> = v.iter().map(String::as_str).collect();
+            files_can_be_written_in_parallel(&entries_for(&refs), &[], &opts)
+        };
+        assert!(many(&["d/a", "d/b"]));
+        // Same path modulo case, a file that is another entry's parent, non-ASCII names.
+        assert!(!many(&["F1"]));
+        assert!(!many(&["a", "a/b"]));
+        assert!(!many(&["d/\u{e9}"]));
+        assert!(!many(&["trailing."]));
     }
 
     #[test]
