@@ -413,6 +413,9 @@ pub struct LoaderCaches {
     bzl_validated: Mutex<HashMap<String, u64>>,
     /// What touching a validated module's observed files recorded, per epoch, so later loads in
     /// the epoch replay it instead of stat-ing every file again.
+    /// Bumped whenever a `bzl_cache` entry is replaced or dropped, so a capture that raced with
+    /// that is not stored against the new entry.
+    bzl_generation: std::sync::atomic::AtomicU64,
     bzl_observations: Mutex<HashMap<String, (u64, Arc<zel_vfs::Observations>)>>,
     /// `exported_toplevels` of `@_builtins//:exports.bzl` (computed on first use).
     builtin_toplevels: Mutex<BuiltinToplevels>,
@@ -929,6 +932,9 @@ impl PackageLoader {
     pub fn invalidate_bzl_cache(&self) {
         self.caches.bzl_cache.lock().unwrap().clear();
         self.caches.bzl_validated.lock().unwrap().clear();
+        self.caches
+            .bzl_generation
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.caches.bzl_observations.lock().unwrap().clear();
         self.caches.closure_memo.lock().unwrap().clear();
         self.cfg.lookup.clear_lookup_memo();
@@ -2285,16 +2291,25 @@ impl PackageLoader {
                             Ok(m) => m.observed_files.iter().map(|(p, _)| p).collect(),
                             Err(e) => e.observed_files.iter().map(|(p, _)| p).collect(),
                         };
+                        let generation = self
+                            .caches
+                            .bzl_generation
+                            .load(std::sync::atomic::Ordering::SeqCst);
                         self.fs().begin_observation_capture();
                         for p in paths {
                             let _ = self.fs().stat(p, true);
                         }
                         if let Some(obs) = self.fs().end_observation_capture() {
-                            self.caches
-                                .bzl_observations
-                                .lock()
-                                .unwrap()
-                                .insert(key.clone(), (epoch, Arc::new(obs)));
+                            let mut memo = self.caches.bzl_observations.lock().unwrap();
+                            // Checked under the lock the invalidators take after bumping.
+                            if self
+                                .caches
+                                .bzl_generation
+                                .load(std::sync::atomic::Ordering::SeqCst)
+                                == generation
+                            {
+                                memo.insert(key.clone(), (epoch, Arc::new(obs)));
+                            }
                         }
                     }
                 }
@@ -2329,6 +2344,9 @@ impl PackageLoader {
             // Drop any earlier entry so a stale success is not left cached after a failed reload.
             self.caches.bzl_cache.lock().unwrap().remove(&key);
             self.caches.bzl_validated.lock().unwrap().remove(&key);
+            self.caches
+                .bzl_generation
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             self.caches.bzl_observations.lock().unwrap().remove(&key);
             return result;
         }
@@ -2337,6 +2355,9 @@ impl PackageLoader {
             .lock()
             .unwrap()
             .insert(key.clone(), result.clone());
+        self.caches
+            .bzl_generation
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.caches.bzl_observations.lock().unwrap().remove(&key);
         self.caches.bzl_validated.lock().unwrap().insert(key, epoch);
         // Closure results of other modules may name the module that was just replaced.
