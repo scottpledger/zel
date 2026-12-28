@@ -505,11 +505,17 @@ impl PatternResolver {
     }
 
     pub fn rules_or_all(pkg: &Package, include_files: bool) -> Vec<Target> {
-        pkg.targets
-            .values()
-            .filter(|t| include_files || matches!(t, Target::Rule(_)))
+        Self::rules_or_all_iter(pkg, include_files)
             .cloned()
             .collect()
+    }
+
+    /// [`rules_or_all`](Self::rules_or_all) without copying the targets, for callers that only
+    /// read them (e.g. `//dir/...` in query only needs their labels).
+    pub fn rules_or_all_iter(pkg: &Package, include_files: bool) -> impl Iterator<Item = &Target> {
+        pkg.targets
+            .values()
+            .filter(move |t| include_files || matches!(t, Target::Rule(_)))
     }
 
     /// Expands one parsed pattern to targets.

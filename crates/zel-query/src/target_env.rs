@@ -2348,8 +2348,7 @@ impl<'a> TargetEnv<'a> {
                             });
                         }
                         nodes.extend(
-                            zel_packages::PatternResolver::rules_or_all(&pkg, include_files)
-                                .iter()
+                            zel_packages::PatternResolver::rules_or_all_iter(&pkg, include_files)
                                 .filter(|t| {
                                     !(self.filter_manual_on_wildcards && t.has_tag("manual"))
                                 })
@@ -2407,9 +2406,11 @@ impl<'a> TargetEnv<'a> {
                         ));
                     if let Ok(pkg) = self.resolver.package(&pe.package) {
                         nodes.extend(
-                            zel_packages::PatternResolver::rules_or_all(&pkg, pe.include_files)
-                                .iter()
-                                .map(|t| node(t.label())),
+                            zel_packages::PatternResolver::rules_or_all_iter(
+                                &pkg,
+                                pe.include_files,
+                            )
+                            .map(|t| node(t.label())),
                         );
                     }
                     errors.push(String::new());

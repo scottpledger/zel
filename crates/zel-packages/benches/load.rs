@@ -149,5 +149,40 @@ fn load(c: &mut Criterion) {
     bench_load(c, "package_load/100_macro_calls", &files, "macros");
 }
 
-criterion_group!(benches, load);
+/// What `//dir/...` in query paid per package: copying every target just to read its label.
+fn expand_labels(c: &mut Criterion) {
+    let genrules: String = (0..2000)
+        .map(|i| {
+            format!(
+                "genrule(name = \"g{i}\", srcs = [\"a{i}.txt\", \"b{i}.txt\"], outs = [\"o{i}.txt\"], cmd = \"cp $< $@\")\n"
+            )
+        })
+        .collect();
+    let files = vec![("big/BUILD".to_string(), genrules)];
+    let loader = loader(&files);
+    let pkg = loader
+        .load_package_uncached(&PackageIdentifier::create_in_main_repo("big").unwrap())
+        .unwrap();
+    c.bench_function("expand/2000_rules_labels_clone", |b| {
+        b.iter(|| {
+            black_box(
+                zel_packages::PatternResolver::rules_or_all(black_box(&pkg), false)
+                    .iter()
+                    .map(|t| t.label().clone())
+                    .collect::<Vec<_>>(),
+            )
+        })
+    });
+    c.bench_function("expand/2000_rules_labels_iter", |b| {
+        b.iter(|| {
+            black_box(
+                zel_packages::PatternResolver::rules_or_all_iter(black_box(&pkg), false)
+                    .map(|t| t.label().clone())
+                    .collect::<Vec<_>>(),
+            )
+        })
+    });
+}
+
+criterion_group!(benches, load, expand_labels);
 criterion_main!(benches);
