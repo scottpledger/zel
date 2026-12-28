@@ -138,6 +138,11 @@ impl ParallelAnalysis {
         }
     }
 
+    /// Upper bound on the pool: waiting threads keep theirs, so it is a multiple of the workers.
+    fn max_threads(&self) -> usize {
+        self.workers() * 16
+    }
+
     fn workers(&self) -> usize {
         match self.threads.load(SeqCst) {
             0 | 1 => 0,
@@ -501,7 +506,7 @@ impl TargetResolver {
         pool.running.fetch_sub(1, SeqCst);
         if pool.queued.load(SeqCst) > 0
             && pool.idle.load(SeqCst) == 0
-            && pool.nthreads.load(SeqCst) < self.par.workers() * 8
+            && pool.nthreads.load(SeqCst) < self.par.max_threads()
         {
             self.spawn_worker();
         }
@@ -522,14 +527,30 @@ impl TargetResolver {
         if pool.quiescing.load(SeqCst) {
             return;
         }
+        // The dependencies of a target that is being analyzed now go in front of the work queued
+        // earlier (in their own order): the thread that asked for them is about to need them, and
+        // everything queued behind it may be waiting for that target.
+        let mut fresh: Vec<(Label, BuildConfigurationKey)> = Vec::new();
         for dep in deps {
             let k = key(dep, cfg);
             if seen.insert(k) && !self.cache.lock().unwrap().contains_key(&k) {
                 pool.queued.fetch_add(1, SeqCst);
-                q.push_back((dep.clone(), cfg.clone()));
+                fresh.push((dep.clone(), cfg.clone()));
             }
         }
+        for job in fresh.into_iter().rev() {
+            q.push_front(job);
+        }
         drop(q);
+        // Threads that wait on another thread's analysis give up their running slot but stay in
+        // the pool; when every thread is one of those, nobody is left to take the new work.
+        if pool.queued.load(SeqCst) > 0
+            && pool.idle.load(SeqCst) == 0
+            && pool.running.load(SeqCst) < pool.limit.load(SeqCst)
+            && pool.nthreads.load(SeqCst) < self.par.max_threads()
+        {
+            self.spawn_worker();
+        }
         pool.cv.notify_all();
     }
 }
