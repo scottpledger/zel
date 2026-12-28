@@ -2473,6 +2473,52 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn spawn_works_when_the_parent_has_stdio_descriptors_closed() {
+        // Re-run this test in its own process that then closes fds 0-2, so pipes and redirect
+        // files land on descriptors 0-2 and the file actions must not clobber them.
+        if std::env::var_os("ZEL_PW_CLOSED_STDIO_CHILD").is_none() {
+            let exe = std::env::current_exe().unwrap();
+            let out = std::process::Command::new("/bin/sh")
+                .arg("-c")
+                .arg("exec \"$0\" --exact process_wrapper::tests::spawn_works_when_the_parent_has_stdio_descriptors_closed --test-threads=1 >/dev/null 2>&1")
+                .arg(exe)
+                .env("ZEL_PW_CLOSED_STDIO_CHILD", "1")
+                .status()
+                .unwrap();
+            assert!(out.success(), "child test failed: {out:?}");
+            return;
+        }
+        // Rust re-opens closed standard streams at start-up, so close them now (single test thread).
+        // SAFETY: nothing else in this process uses fds 0-2 after this point.
+        unsafe {
+            libc::close(0);
+            libc::close(1);
+            libc::close(2);
+        }
+        let d = std::env::temp_dir().join(format!("zel-pw-closed-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let f = d.join("o");
+        for stdout_path in [None, Some(f.to_str().unwrap().to_string())] {
+            let o = ProcessWrapperOptions {
+                stdout_path,
+                args: s(&["/bin/sh", "-c", "echo out; echo err >&2"]),
+                close_stdin: true,
+                ..Default::default()
+            };
+            let r = run(&o, None, None).unwrap();
+            assert_eq!(r.termination, Termination::Exited(0));
+            assert_eq!(r.stderr, b"err\n");
+            if o.stdout_path.is_none() {
+                assert_eq!(r.stdout, b"out\n");
+            } else {
+                assert_eq!(std::fs::read_to_string(&f).unwrap(), "out\n");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn empty_and_dash_redirects_dev_null_and_child_sigpipe_default() {
         // `-o "" -o real` accepts the second `-o` because empty string means unset.
         let parsed = parse_args("pw", &s(&["-o", "", "-o", "/dev/null", "--", "true"])).unwrap();

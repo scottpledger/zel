@@ -221,17 +221,32 @@ pub(super) fn spawn_session_leader(
     envp_ptrs.push(std::ptr::null_mut());
 
     // Pipes are created with `O_CLOEXEC`; `dup2` onto 1/2 clears it on the copies only.
+    // Source descriptors must not be 0, 1 or 2 (possible when the daemon was started with a
+    // standard stream closed): `addopen` onto 0 or an earlier `dup2` could close them before
+    // they are duplicated, and `dup2(fd, fd)` keeps `FD_CLOEXEC`. Move such fds to >= 3 first.
     let mut child_ends: Vec<OwnedFd> = Vec::new();
     let mut open_output = |out: Output<'_>| -> std::io::Result<(i32, Option<PipeReader>)> {
-        match out {
+        let (fd, read): (OwnedFd, Option<PipeReader>) = match out {
             Output::Pipe => {
                 let (r, w) = std::io::pipe()?;
-                let fd = w.as_raw_fd();
-                child_ends.push(w.into());
-                Ok((fd, Some(r)))
+                (w.into(), Some(r))
             }
-            Output::File(f) => Ok((f.as_raw_fd(), None)),
-        }
+            Output::File(f) => (f.try_clone()?.into(), None),
+        };
+        let fd = if fd.as_raw_fd() < 3 {
+            // SAFETY: `F_DUPFD_CLOEXEC` returns a new fd >= 3 or -1.
+            let n = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 3) };
+            if n < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            // SAFETY: `n` is a fresh descriptor owned by nothing else.
+            unsafe { std::os::fd::FromRawFd::from_raw_fd(n) }
+        } else {
+            fd
+        };
+        let raw = fd.as_raw_fd();
+        child_ends.push(fd);
+        Ok((raw, read))
     };
     let (out_fd, out_read) = open_output(stdout)?;
     let (err_fd, err_read) = open_output(stderr)?;
