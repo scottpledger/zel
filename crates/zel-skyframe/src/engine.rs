@@ -547,6 +547,9 @@ pub struct InMemoryMemoizingEvaluator {
     core: Mutex<Core>,
     cv: Condvar,
     eval_lock: Mutex<()>,
+    /// Who held `eval_lock` last (load context and acquisition time), kept only for the
+    /// `ZEL_ANALYSIS_TIMING` report of slow lock waits.
+    eval_holder: Mutex<(String, f64)>,
     version: Mutex<Version>,
     pub options: Mutex<EvaluationOptions>,
 }
@@ -578,6 +581,7 @@ impl InMemoryMemoizingEvaluator {
             }),
             cv: Condvar::new(),
             eval_lock: Mutex::new(()),
+            eval_holder: Mutex::new((String::new(), 0.0)),
             version: Mutex::new(0),
             options: Mutex::new(EvaluationOptions::default()),
         }
@@ -1098,8 +1102,44 @@ impl InMemoryMemoizingEvaluator {
         self.evaluate_with(roots, &opts)
     }
 
+    /// Takes the evaluation lock. With `ZEL_ANALYSIS_TIMING` set, a wait of over a second is
+    /// reported with the roots and load context of the waiter and of the evaluation that held
+    /// the lock last, so a stall behind another thread's package load or repository fetch can be
+    /// traced to who ran in front of it.
+    fn lock_evaluation(&self, roots: &[SkyKey]) -> std::sync::MutexGuard<'_, ()> {
+        if !zel_util::phase_timing::enabled() {
+            return self.eval_lock.lock().unwrap();
+        }
+        let started = std::time::Instant::now();
+        let guard = self.eval_lock.lock().unwrap();
+        let acquired = zel_util::phase_timing::epoch_secs();
+        let describe = || {
+            let first = roots.first().map(|k| format!("{k:?}")).unwrap_or_default();
+            let first: String = first.chars().take(160).collect();
+            format!(
+                "{} root(s) {first} from [{}]",
+                roots.len(),
+                zel_util::phase_timing::context_description()
+            )
+        };
+        let mut holder = self.eval_holder.lock().unwrap();
+        let waited = started.elapsed();
+        if waited >= std::time::Duration::from_secs(1) {
+            eprintln!(
+                "zel: slow evaluator lock wait: {:.1}s ({:.3} to {acquired:.3}) for {}; previous holder took the lock at {:.3} for {}",
+                waited.as_secs_f64(),
+                acquired - waited.as_secs_f64(),
+                describe(),
+                holder.1,
+                holder.0
+            );
+        }
+        *holder = (describe(), acquired);
+        guard
+    }
+
     pub fn evaluate_with(&self, roots: &[SkyKey], opts: &EvaluationOptions) -> EvaluationResult {
-        let _serial = self.eval_lock.lock().unwrap();
+        let _serial = self.lock_evaluation(roots);
         let version = {
             let mut v = self.version.lock().unwrap();
             *v += 1;
