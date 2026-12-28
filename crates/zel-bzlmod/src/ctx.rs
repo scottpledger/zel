@@ -3564,6 +3564,19 @@ fn validate_process_args(argv: &[String], timeout_secs: i64) -> Result<(), Starl
     Ok(())
 }
 
+fn spawn_failure(argv: &[String], e: &std::io::Error) -> (i32, Vec<u8>, Vec<u8>) {
+    (
+        1,
+        vec![],
+        format!(
+            "src/main/tools/process-wrapper-legacy.cc:80: \"execvp({}, ...)\": {}\n",
+            argv[0],
+            errno_text(e)
+        )
+        .into_bytes(),
+    )
+}
+
 pub fn run_process(
     argv: &[String],
     wd: &Path,
@@ -3636,23 +3649,37 @@ pub fn run_process(
             });
         }
     }
-    let mut child = match crate::spawn_retry_etxtbsy(&mut cmd) {
-        Ok(c) => c,
-        Err(e) => {
-            return Ok((
-                1,
-                vec![],
-                format!(
-                    "src/main/tools/process-wrapper-legacy.cc:80: \"execvp({}, ...)\": {}\n",
-                    argv[0],
-                    errno_text(&e)
-                )
-                .into_bytes(),
-            ));
+    // Unix: `posix_spawn` with `POSIX_SPAWN_SETSID` (no fork of the daemon's address space); the
+    // `Command` + `pre_exec` path above remains for what it cannot express.
+    #[cfg(unix)]
+    let fast =
+        match crate::netrc::retry_etxtbsy(|| crate::spawn::spawn_in_new_session(argv, wd, env)) {
+            Ok(f) => f,
+            Err(e) => return Ok(spawn_failure(argv, &e)),
+        };
+    #[cfg(not(unix))]
+    let fast: Option<()> = None;
+    let mut child = None;
+    #[cfg(unix)]
+    let mut spawned_pid = None;
+    let (mut so, mut se): (Box<dyn Read + Send>, Box<dyn Read + Send>) = match fast {
+        #[cfg(unix)]
+        Some(sp) => {
+            spawned_pid = Some(sp.pid);
+            (Box::new(sp.stdout), Box::new(sp.stderr))
+        }
+        #[allow(unreachable_patterns)]
+        _ => {
+            let mut c = match crate::spawn_retry_etxtbsy(&mut cmd) {
+                Ok(c) => c,
+                Err(e) => return Ok(spawn_failure(argv, &e)),
+            };
+            let so = c.stdout.take().unwrap();
+            let se = c.stderr.take().unwrap();
+            child = Some(c);
+            (Box::new(so), Box::new(se))
         }
     };
-    let mut so = child.stdout.take().unwrap();
-    let mut se = child.stderr.take().unwrap();
     let t1 = std::thread::spawn(move || {
         let mut b = vec![];
         let _ = so.read_to_end(&mut b);
@@ -3663,9 +3690,16 @@ pub fn run_process(
         let _ = se.read_to_end(&mut b);
         b
     });
+    let try_wait = |child: &mut Option<std::process::Child>| -> std::io::Result<_> {
+        #[cfg(unix)]
+        if let Some(pid) = spawned_pid {
+            return crate::spawn::try_wait(pid);
+        }
+        child.as_mut().expect("spawned child").try_wait()
+    };
     let start = std::time::Instant::now();
     let code = loop {
-        match child.try_wait() {
+        match try_wait(&mut child) {
             Ok(Some(st)) => {
                 #[cfg(unix)]
                 let terminated_by_sigterm = {
@@ -3690,8 +3724,14 @@ pub fn run_process(
             }
             Ok(None) => {
                 if start.elapsed().as_secs() as i64 >= timeout_secs {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    #[cfg(unix)]
+                    if let Some(pid) = spawned_pid {
+                        crate::spawn::kill_and_reap(pid);
+                    }
+                    if let Some(c) = child.as_mut() {
+                        let _ = c.kill();
+                        let _ = c.wait();
+                    }
                     let _ = t1.join();
                     let _ = t2.join();
                     return Ok((256, vec![], b"Timed out".to_vec()));
@@ -4017,6 +4057,79 @@ mod tests {
         assert!(rt.state.lock().unwrap().pending_downloads[0].is_none());
         assert!(rt.state.lock().unwrap().pending_downloads[1].is_some());
         assert!(finish_pending_downloads(&rt, 2).is_err());
+    }
+
+    #[cfg(unix)]
+    fn exec_env() -> BTreeMap<String, String> {
+        let mut env = BTreeMap::new();
+        env.insert("FOO".to_string(), "bar baz".to_string());
+        env.insert("PATH".to_string(), "/usr/bin:/bin".to_string());
+        env
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn execute_runs_in_its_own_session_with_cwd_env_and_null_stdin() {
+        let dir = std::env::temp_dir().join(format!("zel-exec-spawn-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = "pwd -P; echo \"$FOO:${HOME-unset}\"; cat | wc -c; ps -o pid= -o pgid= -p $$";
+        // `/bin/sh` is spawned directly, bare `sh` is found through the child's PATH.
+        for prog in ["/bin/sh", "sh"] {
+            let argv = vec![prog.to_string(), "-c".into(), script.into()];
+            let (code, out, err) = run_process(&argv, &dir, &exec_env(), 20).unwrap();
+            assert_eq!(code, 0, "{prog}: {}", String::from_utf8_lossy(&err));
+            let text = String::from_utf8_lossy(&out).into_owned();
+            let mut lines = text.lines();
+            assert_eq!(
+                lines.next().unwrap(),
+                dir.canonicalize().unwrap().to_str().unwrap()
+            );
+            assert_eq!(lines.next().unwrap(), "bar baz:unset");
+            assert_eq!(lines.next().unwrap().trim(), "0", "stdin is /dev/null");
+            let mut ids = lines.next().unwrap().split_whitespace();
+            let (pid, pgid) = (ids.next().unwrap(), ids.next().unwrap());
+            assert_eq!(pid, pgid, "{prog}: child must lead its own session");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn execute_restores_default_sigpipe_and_reports_failures_like_before() {
+        let dir = std::env::temp_dir();
+        let env = exec_env();
+        let pipe = vec!["/bin/sh".into(), "-c".into(), "kill -PIPE $$".into()];
+        assert_eq!(run_process(&pipe, &dir, &env, 10).unwrap().0, 128 + 13);
+        let missing = vec!["/nonexistent/zel-tool".to_string()];
+        let (code, _, err) = run_process(&missing, &dir, &env, 10).unwrap();
+        assert_eq!(code, 1);
+        let err = String::from_utf8_lossy(&err);
+        assert!(err.contains("execvp(/nonexistent/zel-tool, ...)"), "{err}");
+        assert!(err.contains("No such file or directory"), "{err}");
+        let bare = vec!["zel-no-such-tool".to_string()];
+        assert_eq!(run_process(&bare, &dir, &env, 10).unwrap().0, 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn execute_runs_scripts_without_a_shebang_and_times_out() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("zel-exec-noshebang-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("tool");
+        std::fs::write(&script, "echo ran-via-sh\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // `execvp` (and so `Command`) falls back to `sh` for ENOEXEC; so must the new path.
+        let argv = vec!["./tool".to_string()];
+        let (code, out, err) = run_process(&argv, &dir, &exec_env(), 20).unwrap();
+        assert_eq!(code, 0, "{}", String::from_utf8_lossy(&err));
+        assert_eq!(out, b"ran-via-sh\n");
+        let sleep = vec!["/bin/sh".into(), "-c".into(), "exec sleep 30".into()];
+        let started = std::time::Instant::now();
+        let (code, _, err) = run_process(&sleep, &dir, &exec_env(), 1).unwrap();
+        assert_eq!((code, err.as_slice()), (256, b"Timed out".as_slice()));
+        assert!(started.elapsed().as_secs() < 10);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(unix)]
