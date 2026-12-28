@@ -1090,6 +1090,8 @@ fn run_attempt(
             inputs: &mut Vec<PathFragment>,
             empty: &mut Vec<PathFragment>,
             symlinks: &mut Vec<PathFragment>,
+            seen_inputs: &mut std::collections::HashSet<PathFragment>,
+            seen_symlinks: &mut std::collections::HashSet<PathFragment>,
         ) {
             let Ok(rd) = std::fs::read_dir(d) else { return };
             for e in rd.flatten() {
@@ -1098,17 +1100,17 @@ fn run_attempt(
                     continue;
                 };
                 if md.is_dir() && !md.file_type().is_symlink() {
-                    collect_rf(&p, er, inputs, empty, symlinks);
+                    collect_rf(&p, er, inputs, empty, symlinks, seen_inputs, seen_symlinks);
                 } else if p.file_name().is_some_and(|n| n == "MANIFEST") {
                     continue;
                 } else if let Ok(rel) = p.strip_prefix(er) {
                     let pf = PathFragment::create(&s(rel));
-                    if !inputs.contains(&pf) {
+                    if seen_inputs.insert(pf.clone()) {
                         inputs.push(pf.clone());
                     }
                     if md.file_type().is_symlink() {
                         if std::fs::read_link(&p).is_ok_and(|t| t.is_relative())
-                            && !symlinks.contains(&pf)
+                            && seen_symlinks.insert(pf.clone())
                         {
                             symlinks.push(pf);
                         }
@@ -1118,12 +1120,17 @@ fn run_attempt(
                 }
             }
         }
+        let mut seen_inputs: std::collections::HashSet<PathFragment> =
+            inputs.iter().cloned().collect();
+        let mut seen_symlinks = std::collections::HashSet::new();
         collect_rf(
             &spec.runfiles_dir,
             &spec.exec_root,
             &mut inputs,
             &mut empty_inputs,
             &mut symlink_inputs,
+            &mut seen_inputs,
+            &mut seen_symlinks,
         );
     }
     if let Some(m) = &spec.coverage_manifest {
@@ -1622,192 +1629,229 @@ pub fn run_test_in(spec: &TestSpec, exec: Option<&TestExec>) -> std::io::Result<
         .unwrap_or(0);
     let mut coverage_files: Vec<PathBuf> = Vec::new();
     let mut cancelled_shards = BTreeSet::new();
-    for run in 0..runs {
-        let run_unit = |shard: u32| -> std::io::Result<UnitOutcome> {
-            let mut u_last_exit = 0;
-            let mut u_times: Vec<u64> = Vec::new();
-            let mut u_log: Vec<u8> = Vec::new();
-            let mut u_failed_attempts = 0usize;
-            let mut u_xml_src: Option<PathBuf> = None;
-            let mut u_coverage: Vec<PathBuf> = Vec::new();
-            let mut u_attempts: Vec<AttemptResult> = Vec::new();
-            let base = unit_log_dir(&spec.test_log_dir, run, runs, shard, spec.shard_count);
-            std::fs::create_dir_all(&base)?;
-            for stale_dir in [
-                "test.outputs",
-                "test.outputs_manifest",
-                "test.raw_splitlogs",
-                "test_attempts",
-                "_coverage",
-            ] {
-                let _ = std::fs::remove_dir_all(base.join(stale_dir));
+    let run_unit = |run: u32, shard: u32| -> std::io::Result<UnitOutcome> {
+        let mut u_last_exit = 0;
+        let mut u_times: Vec<u64> = Vec::new();
+        let mut u_log: Vec<u8> = Vec::new();
+        let mut u_failed_attempts = 0usize;
+        let mut u_xml_src: Option<PathBuf> = None;
+        let mut u_coverage: Vec<PathBuf> = Vec::new();
+        let mut u_attempts: Vec<AttemptResult> = Vec::new();
+        let base = unit_log_dir(&spec.test_log_dir, run, runs, shard, spec.shard_count);
+        std::fs::create_dir_all(&base)?;
+        for stale_dir in [
+            "test.outputs",
+            "test.outputs_manifest",
+            "test.raw_splitlogs",
+            "test_attempts",
+            "_coverage",
+        ] {
+            let _ = std::fs::remove_dir_all(base.join(stale_dir));
+        }
+        for stale_file in [
+            "test.log",
+            "test.xml",
+            "test.warnings",
+            "test.unused_runfiles_log",
+            "test.infrastructure_failure",
+            "test.err",
+            "test.exited_prematurely",
+            "test.shard",
+            "coverage.dat",
+            "test.zip",
+        ] {
+            let _ = std::fs::remove_file(base.join(stale_file));
+        }
+        let _ = std::fs::create_dir_all(base.join("test.outputs_manifest"));
+        let _ = std::fs::create_dir_all(base.join("test.raw_splitlogs"));
+        let max_attempts = spec.flaky_attempts.max(1);
+        let mut unit_status = TestStatus::Failed;
+        let mut unit_failed = 0;
+        let mut unit_exit = 0;
+        for attempt in 1..=max_attempts {
+            let adir = if max_attempts > 1 {
+                base.join(format!("test_attempts/attempt_{attempt}.tmp"))
+            } else {
+                base.join("attempt")
+            };
+            let r = run_attempt(spec, &adir, shard, run, attempt, exec)?;
+            u_last_exit = r.exit_code;
+            unit_exit = r.exit_code;
+            u_times.push(r.duration_ms);
+            let pass =
+                r.exit_code == 0 && !r.timed_out && !r.sharding_unsupported && !r.premature_exit;
+            if r.sharding_unsupported {
+                unit_status = TestStatus::NoStatus;
+            } else if pass {
+                unit_status = TestStatus::Passed;
+            } else if r.timed_out {
+                unit_status = TestStatus::Timeout;
+            } else {
+                unit_status = TestStatus::Failed;
             }
-            for stale_file in [
-                "test.log",
-                "test.xml",
-                "test.warnings",
-                "test.unused_runfiles_log",
-                "test.infrastructure_failure",
-                "test.err",
-                "test.exited_prematurely",
-                "test.shard",
-                "coverage.dat",
-                "test.zip",
-            ] {
-                let _ = std::fs::remove_file(base.join(stale_file));
+            u_log.extend_from_slice(&r.log);
+            if !pass {
+                unit_failed += 1;
+                u_failed_attempts += 1;
             }
-            let _ = std::fs::create_dir_all(base.join("test.outputs_manifest"));
-            let _ = std::fs::create_dir_all(base.join("test.raw_splitlogs"));
-            let max_attempts = spec.flaky_attempts.max(1);
-            let mut unit_status = TestStatus::Failed;
-            let mut unit_failed = 0;
-            let mut unit_exit = 0;
-            for attempt in 1..=max_attempts {
-                let adir = if max_attempts > 1 {
-                    base.join(format!("test_attempts/attempt_{attempt}.tmp"))
-                } else {
-                    base.join("attempt")
-                };
-                let r = run_attempt(spec, &adir, shard, run, attempt, exec)?;
-                u_last_exit = r.exit_code;
-                unit_exit = r.exit_code;
-                u_times.push(r.duration_ms);
-                let pass = r.exit_code == 0
-                    && !r.timed_out
-                    && !r.sharding_unsupported
-                    && !r.premature_exit;
-                if r.sharding_unsupported {
-                    unit_status = TestStatus::NoStatus;
-                } else if pass {
-                    unit_status = TestStatus::Passed;
-                } else if r.timed_out {
-                    unit_status = TestStatus::Timeout;
-                } else {
-                    unit_status = TestStatus::Failed;
-                }
-                u_log.extend_from_slice(&r.log);
-                if !pass {
-                    unit_failed += 1;
-                    u_failed_attempts += 1;
-                }
-                let is_final_attempt =
-                    max_attempts == 1 || attempt == max_attempts || pass || r.sharding_unsupported;
-                if !is_final_attempt {
-                    let att_dir = base.join("test_attempts");
-                    std::fs::create_dir_all(&att_dir)?;
-                    write_writable_file(&att_dir.join(format!("attempt_{attempt}.log")), &r.log)?;
-                    // Archive failed attempt outputs (`test.*` -> `attempt_N.*`) into
-                    // `test_attempts/` without polluting `base/` (`StandaloneTestStrategy.renameOutputs`).
-                    if let Ok(rd) = std::fs::read_dir(&adir) {
-                        for entry in rd.flatten() {
-                            let src = entry.path();
-                            let Some(fname) = src.file_name().and_then(|n| n.to_str()) else {
-                                continue;
-                            };
-                            if fname == "test.log" {
-                                continue;
-                            }
-                            if fname.contains("test") {
-                                let mapped =
-                                    fname.replacen("test", &format!("attempt_{attempt}"), 1);
-                                let dst = att_dir.join(mapped);
-                                if src.is_dir() {
-                                    let has_any = std::fs::read_dir(&src)
-                                        .map(|mut d| d.next().is_some())
-                                        .unwrap_or(false);
-                                    if !has_any {
-                                        continue;
-                                    }
-                                    let _ = std::fs::remove_dir_all(&dst);
-                                    if std::fs::rename(&src, &dst).is_err() {
-                                        let _ = copy_dir(&src, &dst);
-                                    }
-                                } else {
-                                    let _ = std::fs::remove_file(&dst);
-                                    if std::fs::rename(&src, &dst).is_err() {
-                                        let _ = std::fs::copy(&src, &dst);
-                                    }
+            let is_final_attempt =
+                max_attempts == 1 || attempt == max_attempts || pass || r.sharding_unsupported;
+            if !is_final_attempt {
+                let att_dir = base.join("test_attempts");
+                std::fs::create_dir_all(&att_dir)?;
+                write_writable_file(&att_dir.join(format!("attempt_{attempt}.log")), &r.log)?;
+                // Archive failed attempt outputs (`test.*` -> `attempt_N.*`) into
+                // `test_attempts/` without polluting `base/` (`StandaloneTestStrategy.renameOutputs`).
+                if let Ok(rd) = std::fs::read_dir(&adir) {
+                    for entry in rd.flatten() {
+                        let src = entry.path();
+                        let Some(fname) = src.file_name().and_then(|n| n.to_str()) else {
+                            continue;
+                        };
+                        if fname == "test.log" {
+                            continue;
+                        }
+                        if fname.contains("test") {
+                            let mapped = fname.replacen("test", &format!("attempt_{attempt}"), 1);
+                            let dst = att_dir.join(mapped);
+                            if src.is_dir() {
+                                let has_any = std::fs::read_dir(&src)
+                                    .map(|mut d| d.next().is_some())
+                                    .unwrap_or(false);
+                                if !has_any {
+                                    continue;
+                                }
+                                let _ = std::fs::remove_dir_all(&dst);
+                                if std::fs::rename(&src, &dst).is_err() {
+                                    let _ = copy_dir(&src, &dst);
+                                }
+                            } else {
+                                let _ = std::fs::remove_file(&dst);
+                                if std::fs::rename(&src, &dst).is_err() {
+                                    let _ = std::fs::copy(&src, &dst);
                                 }
                             }
                         }
                     }
-                } else {
-                    let dst_xml = base.join("test.xml");
-                    let _ = std::fs::remove_file(&dst_xml);
-                    let x = adir.join("test.xml");
-                    if x.exists() && std::fs::copy(&x, &dst_xml).is_ok() {
-                        u_xml_src = Some(dst_xml);
-                    }
-                    let dst_uo = base.join("test.outputs");
-                    let _ = std::fs::remove_dir_all(&dst_uo);
-                    let uo = adir.join("test.outputs");
-                    if uo.is_dir() {
-                        let _ = copy_dir(&uo, &dst_uo);
-                    }
-                    write_writable_file(&base.join("test.log"), &r.log)?;
-                    if spec.coverage && pass {
-                        let cov = adir.join("coverage.dat");
-                        if cov.exists() {
-                            let dst = base.join("coverage.dat");
-                            if std::fs::copy(&cov, &dst).is_ok() {
-                                u_coverage.push(dst);
-                            }
-                        }
-                    }
-                    for extra_dir in ["test.outputs_manifest", "test.raw_splitlogs"] {
-                        let dst_d = base.join(extra_dir);
-                        let _ = std::fs::remove_dir_all(&dst_d);
-                        let _ = std::fs::create_dir_all(&dst_d);
-                        let src_d = adir.join(extra_dir);
-                        if src_d.is_dir() {
-                            let _ = copy_dir(&src_d, &dst_d);
-                        }
-                    }
-                    for extra_file in [
-                        "test.warnings",
-                        "test.unused_runfiles_log",
-                        "test.infrastructure_failure",
-                        "test.err",
-                    ] {
-                        let dst_f = base.join(extra_file);
-                        let _ = std::fs::remove_file(&dst_f);
-                        let src_f = adir.join(extra_file);
-                        if src_f.exists() {
-                            let _ = std::fs::copy(&src_f, &dst_f);
+                }
+            } else {
+                let dst_xml = base.join("test.xml");
+                let _ = std::fs::remove_file(&dst_xml);
+                let x = adir.join("test.xml");
+                if x.exists() && std::fs::copy(&x, &dst_xml).is_ok() {
+                    u_xml_src = Some(dst_xml);
+                }
+                let dst_uo = base.join("test.outputs");
+                let _ = std::fs::remove_dir_all(&dst_uo);
+                let uo = adir.join("test.outputs");
+                if uo.is_dir() {
+                    let _ = copy_dir(&uo, &dst_uo);
+                }
+                write_writable_file(&base.join("test.log"), &r.log)?;
+                if spec.coverage && pass {
+                    let cov = adir.join("coverage.dat");
+                    if cov.exists() {
+                        let dst = base.join("coverage.dat");
+                        if std::fs::copy(&cov, &dst).is_ok() {
+                            u_coverage.push(dst);
                         }
                     }
                 }
-                let stop_unit = pass || r.sharding_unsupported;
-                let _ = std::fs::remove_dir_all(&adir);
-                u_attempts.push(r);
-                if stop_unit {
-                    break;
+                for extra_dir in ["test.outputs_manifest", "test.raw_splitlogs"] {
+                    let dst_d = base.join(extra_dir);
+                    let _ = std::fs::remove_dir_all(&dst_d);
+                    let _ = std::fs::create_dir_all(&dst_d);
+                    let src_d = adir.join(extra_dir);
+                    if src_d.is_dir() {
+                        let _ = copy_dir(&src_d, &dst_d);
+                    }
+                }
+                for extra_file in [
+                    "test.warnings",
+                    "test.unused_runfiles_log",
+                    "test.infrastructure_failure",
+                    "test.err",
+                ] {
+                    let dst_f = base.join(extra_file);
+                    let _ = std::fs::remove_file(&dst_f);
+                    let src_f = adir.join(extra_file);
+                    if src_f.exists() {
+                        let _ = std::fs::copy(&src_f, &dst_f);
+                    }
                 }
             }
-            Ok(UnitOutcome {
-                unit_status,
-                unit_failed,
-                unit_exit,
-                last_exit: u_last_exit,
-                times: u_times,
-                log: u_log,
-                failed_attempts: u_failed_attempts,
-                xml_src: u_xml_src,
-                coverage: u_coverage,
-                attempts: u_attempts,
-            })
-        };
-        // `StandaloneTestStrategy`: every shard is its own action, so the shards of one run
-        // execute concurrently (bounded by the local resource manager) rather than in sequence.
+            let stop_unit = pass || r.sharding_unsupported;
+            let _ = std::fs::remove_dir_all(&adir);
+            u_attempts.push(r);
+            if stop_unit {
+                break;
+            }
+        }
+        Ok(UnitOutcome {
+            unit_status,
+            unit_failed,
+            unit_exit,
+            last_exit: u_last_exit,
+            times: u_times,
+            log: u_log,
+            failed_attempts: u_failed_attempts,
+            xml_src: u_xml_src,
+            coverage: u_coverage,
+            attempts: u_attempts,
+        })
+    };
+    // `StandaloneTestStrategy`: every (run, shard) pair is its own action, so with
+    // `--runs_per_test` the runs execute concurrently too (bounded by the local resource
+    // manager), like Bazel. Concurrent-run cancellation needs the serial order, so it keeps it.
+    let parallel_runs = runs > 1
+        && exec.is_some_and(|e| !e.exclusive)
+        && !(spec.runs_per_test_detects_flakes
+            && spec.cancel_concurrent_tests != CancelConcurrentTests::Never);
+    let mut precomputed: Vec<Vec<(u32, std::io::Result<UnitOutcome>)>> = Vec::new();
+    if parallel_runs {
+        let units: Vec<(u32, u32)> = (0..runs)
+            .flat_map(|r| (0..shards).map(move |s| (r, s)))
+            .collect();
+        let workers = units.len().min(64);
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let slots: Vec<std::sync::Mutex<Option<std::io::Result<UnitOutcome>>>> =
+            units.iter().map(|_| std::sync::Mutex::new(None)).collect();
+        std::thread::scope(|sc| {
+            for _ in 0..workers {
+                sc.spawn(|| loop {
+                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(&(r, s)) = units.get(i) else { break };
+                    let out =
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_unit(r, s)))
+                            .unwrap_or_else(|_| {
+                                Err(std::io::Error::other("test run thread panicked"))
+                            });
+                    *slots[i].lock().unwrap() = Some(out);
+                });
+            }
+        });
+        let mut it = slots.into_iter();
+        for _ in 0..runs {
+            let mut v = Vec::new();
+            for s in 0..shards {
+                let o = it.next().unwrap().into_inner().unwrap().unwrap();
+                v.push((s, o));
+            }
+            precomputed.push(v);
+        }
+    }
+    for run in 0..runs {
         let shard_list: Vec<u32> = (0..shards)
             .filter(|s| !cancelled_shards.contains(s))
             .collect();
         let outcomes: Box<dyn Iterator<Item = (u32, std::io::Result<UnitOutcome>)> + '_> =
-            if exec.is_some_and(|e| !e.exclusive) && shard_list.len() > 1 {
+            if parallel_runs {
+                Box::new(std::mem::take(&mut precomputed[run as usize]).into_iter())
+            } else if exec.is_some_and(|e| !e.exclusive) && shard_list.len() > 1 {
                 let results: Vec<(u32, std::io::Result<UnitOutcome>)> = std::thread::scope(|sc| {
                     let handles: Vec<_> = shard_list
                         .iter()
-                        .map(|&shard| (shard, sc.spawn(move || run_unit(shard))))
+                        .map(|&shard| (shard, sc.spawn(move || run_unit(run, shard))))
                         .collect();
                     handles
                         .into_iter()
@@ -1823,7 +1867,11 @@ pub fn run_test_in(spec: &TestSpec, exec: Option<&TestExec>) -> std::io::Result<
                 });
                 Box::new(results.into_iter())
             } else {
-                Box::new(shard_list.into_iter().map(|shard| (shard, run_unit(shard))))
+                Box::new(
+                    shard_list
+                        .into_iter()
+                        .map(|shard| (shard, run_unit(run, shard))),
+                )
             };
         for (shard, outcome) in outcomes {
             let UnitOutcome {
