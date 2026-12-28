@@ -1251,23 +1251,26 @@ impl CompiledOutputFilter {
 /// runfiles) are registered as each top-level target finishes analysis, before its actions are
 /// submitted.
 #[derive(Debug)]
-pub struct SharedMap<V>(Arc<std::sync::RwLock<BTreeMap<String, V>>>);
+pub struct SharedMap<V>(
+    Arc<std::sync::RwLock<BTreeMap<String, V>>>,
+    Arc<std::sync::atomic::AtomicU64>,
+);
 
 impl<V> Clone for SharedMap<V> {
     fn clone(&self) -> Self {
-        Self(Arc::clone(&self.0))
+        Self(Arc::clone(&self.0), Arc::clone(&self.1))
     }
 }
 
 impl<V> Default for SharedMap<V> {
     fn default() -> Self {
-        Self(Arc::default())
+        Self(Arc::default(), Arc::default())
     }
 }
 
 impl<V> From<BTreeMap<String, V>> for SharedMap<V> {
     fn from(map: BTreeMap<String, V>) -> Self {
-        Self(Arc::new(std::sync::RwLock::new(map)))
+        Self(Arc::new(std::sync::RwLock::new(map)), Arc::default())
     }
 }
 
@@ -1286,7 +1289,13 @@ impl<V: Clone> SharedMap<V> {
             .cloned()
     }
 
+    /// Bumped by every `insert` and `update`, so a memo derived from entries can tell they changed.
+    pub fn generation(&self) -> u64 {
+        self.1.load(std::sync::atomic::Ordering::Acquire)
+    }
+
     pub fn insert(&self, key: String, value: V) {
+        self.1.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         self.0
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1295,6 +1304,7 @@ impl<V: Clone> SharedMap<V> {
 
     /// Edits the entry for `key` in place, if present.
     pub fn update(&self, key: &str, f: impl FnOnce(&mut V)) {
+        self.1.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         if let Some(v) = self
             .0
             .write()
@@ -4228,7 +4238,7 @@ fn execute_action_inner(
         let mut all: Vec<(&str, Option<String>)> =
             Vec::with_capacity(declared_inputs.len() + discovered.len() + tool_rf_entries.len());
         if !has_unused_inputs_list {
-            for p in declared_inputs.iter() {
+            for p in &declared_inputs {
                 if let Some(reachable) = &include_scan_reachable {
                     let frag = PathFragment::create(p);
                     if include_scanning::is_prunable_header(&frag) && !reachable.contains(&frag) {
@@ -4241,7 +4251,7 @@ fn execute_action_inner(
         for p in discovered {
             all.push((p.as_str(), input_digest_with(p, check_ttl)));
         }
-        for (p, d) in tool_rf_entries.iter() {
+        for (p, d) in &tool_rf_entries {
             all.push((p.as_str(), d.clone()));
         }
         let _combine = zel_util::phase_timing::span("ac.md_combine");
@@ -6536,9 +6546,13 @@ fn execute_action_inner(
                     }
                 }
             }
+            // Built once: `declared_inputs` is a Vec, and each discovered header is checked below.
+            let declared_set: std::collections::HashSet<&str> =
+                declared_inputs.iter().map(String::as_str).collect();
             for hdr in &show_includes_headers {
                 if let Some(rel) = normalize_discovered_header(hdr, execroot.path_string()) {
-                    if !declared_inputs.contains(&rel) && !pruned_unused_inputs.contains(&rel) {
+                    if !declared_set.contains(rel.as_str()) && !pruned_unused_inputs.contains(&rel)
+                    {
                         discovered.push(rel);
                     }
                 }
@@ -6559,7 +6573,7 @@ fn execute_action_inner(
                             if let Some(rel) =
                                 normalize_discovered_header(&dep, execroot.path_string())
                             {
-                                if !declared_inputs.contains(&rel)
+                                if !declared_set.contains(rel.as_str())
                                     && !pruned_unused_inputs.contains(&rel)
                                 {
                                     discovered.push(rel);

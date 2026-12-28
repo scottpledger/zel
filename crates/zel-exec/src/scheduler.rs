@@ -2041,12 +2041,20 @@ type RunfilesEntry = (
 /// whole spec, so a hit also avoids that. Only tools with a logged tree are memoized; a spec is
 /// registered before the actions that use it are submitted.
 #[derive(Default)]
-struct RunfilesInfoCache(Mutex<HashMap<String, RunfilesEntry>>);
+struct RunfilesInfoCache(Mutex<(u64, HashMap<String, RunfilesEntry>)>);
 
 impl RunfilesInfoCache {
     fn get(&self, tool: &str, opts: &ExecOptions) -> Option<RunfilesEntry> {
-        if let Some(hit) = self.0.lock().unwrap().get(tool) {
-            return Some(hit.clone());
+        // Skymeld re-registers specs for later roots; drop the memo whenever the map changed.
+        let generation = opts.tool_runfiles.generation();
+        {
+            let mut memo = self.0.lock().unwrap();
+            if memo.0 != generation {
+                *memo = (generation, HashMap::new());
+            }
+            if let Some(hit) = memo.1.get(tool) {
+                return Some(hit.clone());
+            }
         }
         // With `--nobuild_runfile_links` only a minimal directory exists, so no tree to log.
         let spec = opts.tool_runfiles.get(tool).filter(|s| s.enable_runfiles)?;
@@ -2060,10 +2068,11 @@ impl RunfilesInfoCache {
                 .collect(),
         });
         let entry = (tree, Arc::new(spec.unresolved_symlink_paths));
-        self.0
-            .lock()
-            .unwrap()
-            .insert(tool.to_string(), entry.clone());
+        let mut memo = self.0.lock().unwrap();
+        // Only memoize if no registration raced with the build of this tree.
+        if memo.0 == generation {
+            memo.1.insert(tool.to_string(), entry.clone());
+        }
         Some(entry)
     }
 }
