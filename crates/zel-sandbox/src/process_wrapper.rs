@@ -30,6 +30,9 @@ use std::io::Read;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+#[cfg(unix)]
+mod spawn;
+
 /// `SIGINT` / `SIGPIPE` / `SIGALRM` / `SIGTERM` / `SIGKILL` numbers (identical on Linux and macOS).
 pub const SIGINT: i32 = 2;
 pub const SIGKILL: i32 = 9;
@@ -170,7 +173,8 @@ impl DarwinExitWatcher {
         Ok(watcher)
     }
 
-    fn exited(&mut self) -> std::io::Result<bool> {
+    /// Blocks until the child exits or `wait` elapses; `kevent` wakes as soon as it exits.
+    fn exited(&mut self, wait: Duration) -> std::io::Result<bool> {
         if self.exited {
             return Ok(true);
         }
@@ -183,8 +187,8 @@ impl DarwinExitWatcher {
             udata: std::ptr::null_mut(),
         };
         let timeout = Timespec {
-            tv_sec: 0,
-            tv_nsec: 500_000,
+            tv_sec: wait.as_secs() as i64,
+            tv_nsec: i64::from(wait.subsec_nanos()),
         };
         let result = unsafe { kevent(self.fd, std::ptr::null(), 0, &mut event, 1, &timeout) };
         if result < 0 {
@@ -248,12 +252,79 @@ fn darwin_watch_child(pid: i32) -> std::io::Result<DarwinExitWatcher> {
 }
 
 #[cfg(target_os = "macos")]
-fn darwin_child_exited(watcher: &mut DarwinExitWatcher, pid: i32) -> std::io::Result<bool> {
-    watcher.exited().map_err(|error| {
+fn darwin_child_exited(
+    watcher: &mut DarwinExitWatcher,
+    pid: i32,
+    wait: Duration,
+) -> std::io::Result<bool> {
+    watcher.exited(wait).map_err(|error| {
         darwin_kill_pgrp_members(pid, SIGKILL);
         let _ = darwin_reap_group(pid, &mut 0, &mut Rusage::default());
         error
     })
+}
+
+/// Longest the wait loop in [`run`] blocks before it re-checks the cancel flags and signals.
+/// Those are plain atomics set by other threads, so nothing can wake the loop; the child's own
+/// exit does wake it at once (`pidfd` / `kevent`), so this only bounds cancel latency.
+#[cfg(unix)]
+const CANCEL_POLL: Duration = Duration::from_millis(5);
+
+/// How long the wait loop may block: until the next deadline it owns (timeout, SIGKILL after
+/// the kill delay), at most [`CANCEL_POLL`].
+#[cfg(unix)]
+fn wait_slice(
+    started: Instant,
+    timeout: Option<Duration>,
+    timed_out: bool,
+    term_sent: Option<Instant>,
+    kill_delay: Duration,
+    killed: bool,
+) -> Duration {
+    let mut slice = CANCEL_POLL;
+    if let Some(t) = timeout.filter(|_| !timed_out) {
+        slice = slice.min(t.saturating_sub(started.elapsed()));
+    }
+    if let Some(at) = term_sent.filter(|_| !killed) {
+        slice = slice.min(kill_delay.saturating_sub(at.elapsed()));
+    }
+    slice
+}
+
+/// Linux exit watcher: a `pidfd` that becomes readable when the child exits. `None` (kernel
+/// before 5.3, or a sandbox that blocks `pidfd_open`) keeps the old 500 µs polling.
+#[cfg(target_os = "linux")]
+struct PidFd(Option<std::os::fd::OwnedFd>);
+
+#[cfg(target_os = "linux")]
+impl PidFd {
+    fn open(pid: i32) -> Self {
+        use std::os::fd::FromRawFd;
+        // SAFETY: `pidfd_open(pid, 0)` takes plain integers; a non-negative result is a new fd
+        // that nothing else owns.
+        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+        Self((fd >= 0).then(|| unsafe { std::os::fd::OwnedFd::from_raw_fd(fd as i32) }))
+    }
+
+    /// Returns after the child exited, `wait` elapsed or a signal arrived.
+    fn wait(&self, wait: Duration) {
+        use std::os::fd::AsRawFd;
+        let Some(fd) = &self.0 else {
+            std::thread::sleep(Duration::from_micros(500));
+            return;
+        };
+        let mut p = libc::pollfd {
+            fd: fd.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let ts = libc::timespec {
+            tv_sec: wait.as_secs() as libc::time_t,
+            tv_nsec: wait.subsec_nanos() as _,
+        };
+        // SAFETY: one valid `pollfd` and a valid timeout; no signal mask change.
+        unsafe { libc::ppoll(&mut p, 1, &ts, std::ptr::null()) };
+    }
 }
 
 #[cfg(unix)]
@@ -1577,6 +1648,15 @@ pub fn is_start_failure(e: &std::io::Error) -> bool {
     e.get_ref().is_some_and(<dyn std::error::Error + std::marker::Send + std::marker::Sync + 'static>::is::<StartFailure>)
 }
 
+/// Pid, stdout/stderr read ends, and the `Command` child when that path was used.
+#[cfg(unix)]
+type SpawnedChild = (
+    i32,
+    Option<Box<dyn Read + Send>>,
+    Option<Box<dyn Read + Send>>,
+    Option<std::process::Child>,
+);
+
 pub fn run(
     opt: &ProcessWrapperOptions,
     env: Option<&std::collections::BTreeMap<String, String>>,
@@ -1586,82 +1666,124 @@ pub fn run(
         return Err(crate::cancelled_error());
     }
     let started = Instant::now();
-    let mut cmd = build_wrapped_command(&opt.args);
-    if let Some(d) = cwd {
-        cmd.current_dir(d);
-    }
-    if let Some(e) = env {
-        cmd.env_clear().envs(e);
-    }
-    if opt.close_stdin {
-        cmd.stdin(Stdio::null());
-    } else {
-        cmd.stdin(Stdio::inherit());
-    }
     let stdout_redir = effective_redirect_path(opt.stdout_path.as_deref());
     let stderr_redir = effective_redirect_path(opt.stderr_path.as_deref());
     let capture_out = stdout_redir.is_none();
     let capture_err = stderr_redir.is_none();
-    match stdout_redir {
-        Some(p) => {
-            cmd.stdout(Stdio::from(open_redirect(p)?));
-        }
-        None => {
-            cmd.stdout(Stdio::piped());
-        }
-    }
-    match stderr_redir {
-        Some(p) => {
-            cmd.stderr(Stdio::from(open_redirect(p)?));
-        }
-        None => {
-            cmd.stderr(Stdio::piped());
-        }
-    }
+    let stdout_file = stdout_redir.map(open_redirect).transpose()?;
+    let stderr_file = stderr_redir.map(open_redirect).transpose()?;
+
+    // Unix: `posix_spawn` when the child set-up can be expressed as spawn attributes (see
+    // `spawn`); otherwise, and on other platforms, `Command`.
     #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        // SAFETY: reset_child_signals_and_mask, setsid, and umask are async-signal-safe.
-        unsafe {
-            cmd.pre_exec(|| {
-                reset_child_signals_and_mask();
-                if setsid() < 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                umask(0o022);
-                Ok(())
-            });
+    let fast = spawn::spawn_session_leader(
+        &opt.args,
+        env,
+        cwd,
+        opt.close_stdin,
+        stdout_file
+            .as_ref()
+            .map_or(spawn::Output::Pipe, spawn::Output::File),
+        stderr_file
+            .as_ref()
+            .map_or(spawn::Output::Pipe, spawn::Output::File),
+    )
+    .map_err(tag_start_failure)?;
+    #[cfg(not(unix))]
+    let fast: Option<()> = None;
+
+    let mut cmd = build_wrapped_command(&opt.args);
+    if fast.is_none() {
+        if let Some(d) = cwd {
+            cmd.current_dir(d);
+        }
+        if let Some(e) = env {
+            cmd.env_clear().envs(e);
+        }
+        if opt.close_stdin {
+            cmd.stdin(Stdio::null());
+        } else {
+            cmd.stdin(Stdio::inherit());
+        }
+        match stdout_file {
+            Some(f) => {
+                cmd.stdout(Stdio::from(f));
+            }
+            None => {
+                cmd.stdout(Stdio::piped());
+            }
+        }
+        match stderr_file {
+            Some(f) => {
+                cmd.stderr(Stdio::from(f));
+            }
+            None => {
+                cmd.stderr(Stdio::piped());
+            }
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            // SAFETY: reset_child_signals_and_mask, setsid, and umask are async-signal-safe.
+            unsafe {
+                cmd.pre_exec(|| {
+                    reset_child_signals_and_mask();
+                    if setsid() < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    umask(0o022);
+                    Ok(())
+                });
+            }
         }
     }
     #[cfg(windows)]
     let (mut win_job, mut child) = win_job::spawn_in_job(&mut cmd).map_err(tag_start_failure)?;
-    #[cfg(not(windows))]
+    #[cfg(all(unix, not(windows)))]
+    let (pid, mut child_out, mut child_err, _child): SpawnedChild = match fast {
+        Some(sp) => (
+            sp.pid,
+            sp.stdout.map(|p| Box::new(p) as Box<dyn Read + Send>),
+            sp.stderr.map(|p| Box::new(p) as Box<dyn Read + Send>),
+            None,
+        ),
+        None => {
+            let mut c = cmd.spawn().map_err(tag_start_failure)?;
+            (
+                c.id() as i32,
+                c.stdout.take().map(|p| Box::new(p) as Box<dyn Read + Send>),
+                c.stderr.take().map(|p| Box::new(p) as Box<dyn Read + Send>),
+                Some(c),
+            )
+        }
+    };
+    #[cfg(all(not(unix), not(windows)))]
     let mut child = cmd.spawn().map_err(tag_start_failure)?;
+    #[cfg(windows)]
+    let pid = child.id() as i32;
+    #[cfg(all(not(unix), not(windows)))]
     let pid = child.id() as i32;
     #[cfg(target_os = "macos")]
     let mut exit_watcher = darwin_watch_child(pid)?;
+    #[cfg(target_os = "linux")]
+    let pidfd = PidFd::open(pid);
+    #[cfg(unix)]
+    let readers_src = [child_out.take(), child_err.take()];
+    #[cfg(not(unix))]
+    let readers_src = [
+        child
+            .stdout
+            .take()
+            .map(|p| Box::new(p) as Box<dyn Read + Send>),
+        child
+            .stderr
+            .take()
+            .map(|p| Box::new(p) as Box<dyn Read + Send>),
+    ];
     let readers: Vec<std::thread::JoinHandle<Vec<u8>>> = {
         let mut v = Vec::new();
-        if capture_out {
-            let mut p = child.stdout.take().unwrap();
-            let stream_cb = opt.stream_out.clone();
-            v.push(std::thread::spawn(move || {
-                let mut b = Vec::new();
-                let mut chunk = [0u8; 4096];
-                while let Ok(n) = p.read(&mut chunk) {
-                    if n == 0 {
-                        break;
-                    }
-                    b.extend_from_slice(&chunk[..n]);
-                    if let Some(cb) = &stream_cb {
-                        (cb.0)(&chunk[..n]);
-                    }
-                }
-                b
-            }));
-        }
-        if capture_err {
-            let mut p = child.stderr.take().unwrap();
+        for src in readers_src {
+            let Some(mut p) = src else { continue };
             let stream_cb = opt.stream_out.clone();
             v.push(std::thread::spawn(move || {
                 let mut b = Vec::new();
@@ -1695,7 +1817,11 @@ pub fn run(
         let mut ru = Rusage::default();
         loop {
             #[cfg(target_os = "macos")]
-            if darwin_child_exited(&mut exit_watcher, pid)? {
+            if darwin_child_exited(
+                &mut exit_watcher,
+                pid,
+                wait_slice(started, timeout, timed_out, term_sent, kill_delay, killed),
+            )? {
                 break;
             }
             #[cfg(not(target_os = "macos"))]
@@ -1760,7 +1886,11 @@ pub fn run(
                     killed = true;
                 }
             }
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(target_os = "linux")]
+            pidfd.wait(wait_slice(
+                started, timeout, timed_out, term_sent, kill_delay, killed,
+            ));
+            #[cfg(not(any(target_os = "macos", target_os = "linux")))]
             std::thread::sleep(Duration::from_micros(500));
         }
         #[cfg(target_os = "macos")]
@@ -1887,6 +2017,7 @@ pub fn run(
     } else {
         Vec::new()
     };
+    #[cfg(not(unix))]
     drop(child);
 
     Ok(WrapperOutcome {
@@ -2104,6 +2235,240 @@ mod tests {
         };
         let r = run(&o, None, None).unwrap();
         assert_eq!(String::from_utf8_lossy(&r.stdout).trim(), "0022");
+    }
+
+    /// The same command through the `posix_spawn` fast path (absolute program) and through
+    /// `Command` (bare program name, which the fast path declines).
+    #[cfg(unix)]
+    fn both_paths(script: &str) -> [Vec<String>; 2] {
+        [s(&["/bin/sh", "-c", script]), s(&["sh", "-c", script])]
+    }
+
+    #[cfg(unix)]
+    fn run_both(
+        script: &str,
+        tweak: impl Fn(&mut ProcessWrapperOptions),
+        env: Option<&std::collections::BTreeMap<String, String>>,
+        cwd: Option<&str>,
+    ) -> Vec<WrapperOutcome> {
+        both_paths(script)
+            .into_iter()
+            .map(|args| {
+                let mut o = ProcessWrapperOptions {
+                    args,
+                    ..Default::default()
+                };
+                tweak(&mut o);
+                run(&o, env, cwd).unwrap()
+            })
+            .collect()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fast_path_is_taken_for_paths_and_declined_for_bare_names() {
+        let spawn_it = |prog: &str| {
+            let args = s(&[prog, "-c", "exit 0"]);
+            let sp = spawn::spawn_session_leader(
+                &args,
+                None,
+                None,
+                true,
+                spawn::Output::Pipe,
+                spawn::Output::Pipe,
+            )
+            .unwrap();
+            if let Some(sp) = &sp {
+                let mut st = 0;
+                // SAFETY: valid pid and out pointers.
+                unsafe { wait4(sp.pid, &mut st, 0, std::ptr::null_mut()) };
+            }
+            sp.is_some()
+        };
+        assert!(spawn_it("/bin/sh"));
+        assert!(!spawn_it("sh"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn spawn_paths_make_the_child_a_session_leader_with_umask_022() {
+        let outs = run_both("umask; ps -o pid= -o pgid= -p $$", |_| {}, None, None);
+        for r in outs {
+            assert_eq!(r.termination, Termination::Exited(0));
+            let text = String::from_utf8_lossy(&r.stdout).into_owned();
+            let mut lines = text.lines();
+            assert_eq!(lines.next().unwrap().trim(), "0022");
+            let mut f = lines.next().unwrap().split_whitespace();
+            let (pid, pgid) = (f.next().unwrap(), f.next().unwrap());
+            assert_eq!(pid, pgid, "child must lead its own process group/session");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn spawn_paths_restore_default_sighup_and_clear_the_signal_mask() {
+        // The daemon ignores SIGHUP and a worker thread may have signals blocked; neither may leak
+        // into the action. Ignored signals survive `exec`, so this fails unless they are reset.
+        // SAFETY: plain signal/mask calls on this thread; restored below.
+        let (old, mask_old) = unsafe {
+            let old = signal(1, 1);
+            let mut block = std::mem::zeroed::<libc::sigset_t>();
+            libc::sigemptyset(&mut block);
+            libc::sigaddset(&mut block, libc::SIGUSR1);
+            let mut mask_old = std::mem::zeroed::<libc::sigset_t>();
+            libc::pthread_sigmask(libc::SIG_BLOCK, &block, &mut mask_old);
+            (old, mask_old)
+        };
+        let hup = run_both("kill -HUP $$; echo survived", |_| {}, None, None);
+        let usr1 = run_both("kill -USR1 $$; echo survived", |_| {}, None, None);
+        // SAFETY: restores what was saved above.
+        unsafe {
+            signal(1, old);
+            libc::pthread_sigmask(libc::SIG_SETMASK, &mask_old, std::ptr::null_mut());
+        }
+        for r in hup {
+            assert_eq!(r.termination, Termination::Signaled(1));
+        }
+        for r in usr1 {
+            assert_eq!(r.termination, Termination::Signaled(libc::SIGUSR1));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn spawn_paths_close_cloexec_fds_and_honor_stdin_cwd_and_env() {
+        use std::os::fd::AsRawFd;
+        let leaked = std::fs::File::open("/dev/null").unwrap(); // O_CLOEXEC
+        let fd = leaked.as_raw_fd();
+        let dir = std::env::temp_dir().join(format!("zel-pw-cwd-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut env = std::collections::BTreeMap::new();
+        env.insert("FOO".to_string(), "bar baz".to_string());
+        env.insert("PATH".to_string(), "/usr/bin:/bin".to_string());
+        let script = format!(
+            "if (: <&{fd}) 2>/dev/null; then echo leaked; else echo closed; fi; \
+             pwd -P; echo \"$FOO:${{HOME-unset}}\"; cat | wc -c"
+        );
+        let outs = run_both(
+            &script,
+            |o| o.close_stdin = true,
+            Some(&env),
+            Some(dir.to_str().unwrap()),
+        );
+        let want = format!(
+            "closed\n{}\nbar baz:unset\n",
+            dir.canonicalize().unwrap().display()
+        );
+        for r in outs {
+            assert_eq!(r.termination, Termination::Exited(0));
+            let out = String::from_utf8_lossy(&r.stdout).into_owned();
+            assert!(out.starts_with(&want), "{out:?}");
+            assert_eq!(out[want.len()..].trim(), "0", "stdin must be /dev/null");
+        }
+        drop(leaked);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn spawn_paths_redirect_one_stream_and_pipe_the_other() {
+        let d = std::env::temp_dir().join(format!("zel-pw-mix-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        for (i, args) in both_paths("echo out; echo err >&2").into_iter().enumerate() {
+            let f = d.join(format!("o{i}"));
+            let o = ProcessWrapperOptions {
+                stdout_path: Some(f.to_str().unwrap().into()),
+                args,
+                ..Default::default()
+            };
+            let r = run(&o, None, None).unwrap();
+            assert_eq!(std::fs::read_to_string(&f).unwrap(), "out\n");
+            assert!(r.stdout.is_empty());
+            assert_eq!(r.stderr, b"err\n");
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn spawn_paths_report_start_failures_and_kill_the_whole_group_on_timeout() {
+        for prog in ["/nonexistent/zel-no-such-tool", "zel-no-such-tool"] {
+            let o = ProcessWrapperOptions {
+                args: s(&[prog]),
+                ..Default::default()
+            };
+            let e = run(&o, None, None).unwrap_err();
+            assert_eq!(e.kind(), std::io::ErrorKind::NotFound, "{prog}");
+            assert!(is_start_failure(&e), "{prog}");
+        }
+        let d = std::env::temp_dir().join(format!("zel-pw-grp-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        for (i, args) in both_paths(&format!("sleep 30 & echo $! > {}/pid; wait", d.display()))
+            .into_iter()
+            .enumerate()
+        {
+            let _ = std::fs::remove_file(d.join("pid"));
+            let o = ProcessWrapperOptions {
+                timeout_secs: 0.3,
+                kill_delay_secs: 0.1,
+                args,
+                ..Default::default()
+            };
+            let r = run(&o, None, None).unwrap();
+            assert!(r.timed_out, "variant {i}");
+            assert_eq!(r.termination, Termination::Signaled(SIGALRM));
+            let pid: i32 = std::fs::read_to_string(d.join("pid"))
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+            // The grandchild shares the child's process group, so the group kill reached it.
+            let mut gone = false;
+            for _ in 0..100 {
+                // SAFETY: signal 0 only checks for existence.
+                if unsafe { kill(pid, 0) } != 0 {
+                    gone = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert!(gone, "grandchild {pid} survived the timeout");
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn waiting_returns_promptly_on_exit_and_on_cancel() {
+        let o = ProcessWrapperOptions {
+            args: s(&["/bin/sh", "-c", "exit 3"]),
+            ..Default::default()
+        };
+        let t = Instant::now();
+        for _ in 0..50 {
+            assert_eq!(
+                run(&o, None, None).unwrap().termination,
+                Termination::Exited(3)
+            );
+        }
+        assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
+
+        let flag = CancelFlag::new();
+        let f2 = flag.clone();
+        let o = ProcessWrapperOptions {
+            args: s(&["/bin/sh", "-c", "sleep 30"]),
+            cancel: Some(flag),
+            ..Default::default()
+        };
+        let h = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            f2.cancel();
+        });
+        let t = Instant::now();
+        let r = run(&o, None, None).unwrap();
+        h.join().unwrap();
+        assert!(r.cancelled);
+        assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
     }
 
     #[cfg(unix)]
