@@ -3485,6 +3485,7 @@ mod tests {
         sum_digest(b)
     }
 
+    #[cfg(unix)]
     #[test]
     fn file_digest_cache_rereads_only_when_the_stamp_changes() {
         let d = std::env::temp_dir().join(format!("zel-digcache-{}", std::process::id()));
@@ -3512,6 +3513,24 @@ mod tests {
         // A missing file is an error, not a stale hit.
         std::fs::remove_file(&f).unwrap();
         assert!(cache.get_or_compute(&f, counting_digest).is_err());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[cfg(not(unix))]
+    #[test]
+    fn file_digest_cache_never_caches_without_inode_and_ctime() {
+        let d = std::env::temp_dir().join(format!("zel-digcache-nc-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let f = d.join("tool");
+        std::fs::write(&f, b"abc").unwrap();
+        let cache = FileDigestCache {
+            racy_window_ns: 0,
+            ..Default::default()
+        };
+        let before = CACHE_TEST_CALLS.load(Ordering::SeqCst);
+        cache.get_or_compute(&f, counting_digest).unwrap();
+        cache.get_or_compute(&f, counting_digest).unwrap();
+        assert_eq!(CACHE_TEST_CALLS.load(Ordering::SeqCst) - before, 2);
         let _ = std::fs::remove_dir_all(&d);
     }
 
