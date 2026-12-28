@@ -411,6 +411,9 @@ pub struct LoaderCaches {
     /// see [`PackageLoader::begin_validation_epoch`].
     bzl_epoch: std::sync::atomic::AtomicU64,
     bzl_validated: Mutex<HashMap<String, u64>>,
+    /// What touching a validated module's observed files recorded, per epoch, so later loads in
+    /// the epoch replay it instead of stat-ing every file again.
+    bzl_observations: Mutex<HashMap<String, (u64, Arc<zel_vfs::Observations>)>>,
     /// `exported_toplevels` of `@_builtins//:exports.bzl` (computed on first use).
     builtin_toplevels: Mutex<BuiltinToplevels>,
     /// Lazily loaded autoloaded symbol values from external ruleset repositories.
@@ -926,6 +929,7 @@ impl PackageLoader {
     pub fn invalidate_bzl_cache(&self) {
         self.caches.bzl_cache.lock().unwrap().clear();
         self.caches.bzl_validated.lock().unwrap().clear();
+        self.caches.bzl_observations.lock().unwrap().clear();
         self.caches.closure_memo.lock().unwrap().clear();
         self.cfg.lookup.clear_lookup_memo();
     }
@@ -2261,14 +2265,38 @@ impl PackageLoader {
         if let Some(r) = cached {
             let validated = self.caches.bzl_validated.lock().unwrap().get(&key) == Some(&epoch);
             if validated {
-                // Skip the content check but still touch each observed file: a recording file
-                // system turns these stats into dependencies of whatever is being loaded now.
-                let paths: Vec<&PathFragment> = match &r {
-                    Ok(m) => m.observed_files.iter().map(|(p, _)| p).collect(),
-                    Err(e) => e.observed_files.iter().map(|(p, _)| p).collect(),
-                };
-                for p in paths {
-                    let _ = self.fs().stat(p, true);
+                // Skip the content check but still record each observed file as a dependency of
+                // whatever is being loaded now. Without a recording file system the stats would
+                // be discarded; with one, the first touch in an epoch captures what it recorded
+                // (symlink chains included) and later loads replay that.
+                if self.fs().records_dependencies() {
+                    let memo = self
+                        .caches
+                        .bzl_observations
+                        .lock()
+                        .unwrap()
+                        .get(&key)
+                        .filter(|(e, _)| *e == epoch)
+                        .map(|(_, o)| Arc::clone(o));
+                    if let Some(obs) = memo {
+                        self.fs().replay_observations(&obs);
+                    } else {
+                        let paths: Vec<&PathFragment> = match &r {
+                            Ok(m) => m.observed_files.iter().map(|(p, _)| p).collect(),
+                            Err(e) => e.observed_files.iter().map(|(p, _)| p).collect(),
+                        };
+                        self.fs().begin_observation_capture();
+                        for p in paths {
+                            let _ = self.fs().stat(p, true);
+                        }
+                        if let Some(obs) = self.fs().end_observation_capture() {
+                            self.caches
+                                .bzl_observations
+                                .lock()
+                                .unwrap()
+                                .insert(key.clone(), (epoch, Arc::new(obs)));
+                        }
+                    }
                 }
                 // Likewise touch the `BUILD` files that locate the module's package, so every
                 // package that loads it depends on them.
@@ -2301,6 +2329,7 @@ impl PackageLoader {
             // Drop any earlier entry so a stale success is not left cached after a failed reload.
             self.caches.bzl_cache.lock().unwrap().remove(&key);
             self.caches.bzl_validated.lock().unwrap().remove(&key);
+            self.caches.bzl_observations.lock().unwrap().remove(&key);
             return result;
         }
         self.caches
@@ -2308,6 +2337,7 @@ impl PackageLoader {
             .lock()
             .unwrap()
             .insert(key.clone(), result.clone());
+        self.caches.bzl_observations.lock().unwrap().remove(&key);
         self.caches.bzl_validated.lock().unwrap().insert(key, epoch);
         // Closure results of other modules may name the module that was just replaced.
         self.caches.closure_memo.lock().unwrap().clear();

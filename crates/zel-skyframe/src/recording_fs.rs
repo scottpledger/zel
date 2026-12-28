@@ -180,6 +180,16 @@ impl FileSystem for RecordingFileSystem {
         self.inner.is_os_filesystem()
     }
     fn stat(&self, path: &PathFragment, follow_symlinks: bool) -> io::Result<FileStatus> {
+        if follow_symlinks {
+            // One `lstat` serves both the symlink check and the answer unless the path is a
+            // symlink (for anything else, following links changes nothing).
+            if let Ok(st) = self.inner.stat(path, false) {
+                if !st.is_symlink {
+                    record_file(path);
+                    return Ok(st);
+                }
+            }
+        }
         self.record_with_symlinks(path, follow_symlinks);
         self.inner.stat(path, follow_symlinks)
     }
