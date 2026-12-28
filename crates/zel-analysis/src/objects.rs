@@ -293,7 +293,7 @@ pub(crate) fn file_root_value(path: String, root: crate::ArtifactRoot) -> Value 
 pub fn runfiles_value(r: Runfiles) -> Value {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    format!("{r:?}").hash(&mut h);
+    r.hash(&mut h);
     let key = h.finish();
     let mut t = table().lock().unwrap();
     if let Some(slots) = t.runfiles.get(&key) {
@@ -579,5 +579,24 @@ mod tests {
             assert_eq!(runfiles_value(r()), first_r);
         }
         assert_eq!(len(), before);
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_runfiles_value_large() {
+        let mut r = Runfiles::default();
+        r.artifacts = (0..10_000)
+            .map(|i| {
+                crate::Artifact::source(
+                    zel_vfs::PathFragment::from(format!("pkg/dir{}/file{i}.txt", i % 50).as_str()),
+                    Label::parse_canonical("//pkg:t").unwrap(),
+                )
+            })
+            .collect();
+        let t = std::time::Instant::now();
+        for _ in 0..20 {
+            runfiles_value(r.clone());
+        }
+        eprintln!("runfiles_value x20 (10k files): {:?}", t.elapsed());
     }
 }
