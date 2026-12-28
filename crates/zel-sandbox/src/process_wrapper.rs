@@ -2489,12 +2489,26 @@ mod tests {
             return;
         }
         // Rust re-opens closed standard streams at start-up, so close them now (single test thread).
-        // SAFETY: nothing else in this process uses fds 0-2 after this point.
-        unsafe {
+        struct Restore([i32; 3]);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                // SAFETY: puts the saved standard streams back (libtest prints after the test).
+                unsafe {
+                    for (i, saved) in self.0.iter().enumerate() {
+                        libc::dup2(*saved, i as i32);
+                        libc::close(*saved);
+                    }
+                }
+            }
+        }
+        // SAFETY: single test thread; the saved copies keep the original streams alive.
+        let _restore = unsafe {
+            let saved = [0, 1, 2].map(|fd| libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 10));
             libc::close(0);
             libc::close(1);
             libc::close(2);
-        }
+            Restore(saved)
+        };
         let d = std::env::temp_dir().join(format!("zel-pw-closed-{}", std::process::id()));
         std::fs::create_dir_all(&d).unwrap();
         let f = d.join("o");
