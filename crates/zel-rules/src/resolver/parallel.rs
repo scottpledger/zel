@@ -64,6 +64,8 @@ struct Pool {
     queued: AtomicUsize,
     /// Threads that may run at the same time (`--loading_phase_threads`).
     limit: AtomicUsize,
+    /// Threads spawned that have not reached their job loop yet (they will take queued work).
+    starting: AtomicUsize,
     /// Workers running a job (not blocked).
     running: AtomicUsize,
     /// Workers inside a job, blocked or not.
@@ -120,6 +122,7 @@ impl ParallelAnalysis {
                 cv: Condvar::new(),
                 queued: AtomicUsize::new(0),
                 limit: AtomicUsize::new(threads),
+                starting: AtomicUsize::new(0),
                 running: AtomicUsize::new(0),
                 active: AtomicUsize::new(0),
                 idle: AtomicUsize::new(0),
@@ -136,6 +139,11 @@ impl ParallelAnalysis {
             pending: Mutex::new(HashMap::new()),
             pending_len: AtomicUsize::new(0),
         }
+    }
+
+    /// Upper bound on the pool: waiting threads keep theirs, so it is a multiple of the workers.
+    fn max_threads(&self) -> usize {
+        self.workers() * 16
     }
 
     fn workers(&self) -> usize {
@@ -449,12 +457,15 @@ impl TargetResolver {
     fn spawn_worker(&self) {
         let pool = self.par.pool.clone();
         let i = pool.nthreads.fetch_add(1, SeqCst);
+        pool.starting.fetch_add(1, SeqCst);
         let me = self.me.clone();
-        let _ = std::thread::Builder::new()
+        let pool_after = self.par.pool.clone();
+        let spawned = std::thread::Builder::new()
             .name(format!("zel-analysis-{i}"))
             .stack_size(256 << 20)
             .spawn(move || {
                 WORKER.with(|w| w.set(true));
+                pool.starting.fetch_sub(1, SeqCst);
                 loop {
                     // Only the pool is held while idle: the resolver may be dropped meanwhile.
                     let job = {
@@ -492,6 +503,10 @@ impl TargetResolver {
                 }
                 pool.nthreads.fetch_sub(1, SeqCst);
             });
+        if spawned.is_err() {
+            pool_after.starting.fetch_sub(1, SeqCst);
+            pool_after.nthreads.fetch_sub(1, SeqCst);
+        }
     }
 
     /// A worker about to block gives up its running slot; a spare thread takes over when work
@@ -501,7 +516,7 @@ impl TargetResolver {
         pool.running.fetch_sub(1, SeqCst);
         if pool.queued.load(SeqCst) > 0
             && pool.idle.load(SeqCst) == 0
-            && pool.nthreads.load(SeqCst) < self.par.workers() * 8
+            && pool.nthreads.load(SeqCst) < self.par.max_threads()
         {
             self.spawn_worker();
         }
@@ -522,14 +537,30 @@ impl TargetResolver {
         if pool.quiescing.load(SeqCst) {
             return;
         }
+        // The dependencies of a target that is being analyzed now go in front of the work queued
+        // earlier (in their own order): the thread that asked for them is about to need them, and
+        // everything queued behind it may be waiting for that target.
+        let mut fresh: Vec<(Label, BuildConfigurationKey)> = Vec::new();
         for dep in deps {
             let k = key(dep, cfg);
             if seen.insert(k) && !self.cache.lock().unwrap().contains_key(&k) {
                 pool.queued.fetch_add(1, SeqCst);
-                q.push_back((dep.clone(), cfg.clone()));
+                fresh.push((dep.clone(), cfg.clone()));
             }
         }
+        for job in fresh.into_iter().rev() {
+            q.push_front(job);
+        }
         drop(q);
+        // Threads that wait on another thread's analysis give up their running slot but stay in
+        // the pool; when every thread is one of those, nobody is left to take the new work.
+        if pool.queued.load(SeqCst) > pool.starting.load(SeqCst)
+            && pool.idle.load(SeqCst) == 0
+            && pool.running.load(SeqCst) < pool.limit.load(SeqCst)
+            && pool.nthreads.load(SeqCst) < self.par.max_threads()
+        {
+            self.spawn_worker();
+        }
         pool.cv.notify_all();
     }
 }
