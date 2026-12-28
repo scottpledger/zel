@@ -4259,23 +4259,26 @@ fn execute_action_inner(
                     .collect(),
                 is_unconditional,
             );
-            action_verdicts::would_skip(
+            action_verdicts::would_skip_with(
                 primary.exec_path.path_string(),
                 &action_key,
                 &env_digest,
                 fs,
                 execroot,
                 is_unconditional,
+                // An entry known only remotely is good while its lease lasts.
+                &|rel| remote_runner.is_some_and(|r| r.remote_lease_valid(rel)),
             )
         });
         // Skipping (`ZEL_ACTION_SKIP`): nothing the action depends on changed since it was last
         // found up to date or ran, so none of the digests below need to be computed. An action
-        // with an output known only remotely goes through the full check (its lease must be
-        // looked at).
+        // with an output known only remotely whose lease ran out goes through the full check.
         if action_verdicts::skip_enabled() {
             let remote_only = remote_runner.is_some_and(|r| {
                 outputs.iter().any(|o| {
-                    r.has_remote_only_output(o.exec_path.path_string(), o.is_tree_artifact)
+                    let path = o.exec_path.path_string();
+                    r.has_remote_only_output(path, o.is_tree_artifact)
+                        && !r.remote_lease_valid(path)
                 })
             });
             let entry_matches = matches!(skip_check, Some(Ok(())))

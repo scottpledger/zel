@@ -1108,6 +1108,22 @@ impl RemoteSpawnRunner {
         lazy.contains_key(path) || (is_tree && Self::any_below(&lazy, path))
     }
 
+    /// Whether the output at `path` (a file, or a directory whose files are known only by
+    /// digest) is known only by digest and every lease of it is still good.
+    pub fn remote_lease_valid(&self, path: &str) -> bool {
+        let now = Instant::now();
+        let lazy = self.lazy.read().unwrap();
+        if let Some(o) = lazy.get(path) {
+            return now < o.expires_at;
+        }
+        let prefix = format!("{path}/");
+        let mut below = lazy
+            .range(prefix.clone()..)
+            .take_while(|(k, _)| k.starts_with(&prefix))
+            .peekable();
+        below.peek().is_some() && below.all(|(_, o)| now < o.expires_at)
+    }
+
     /// Whether some file below the directory `dir` is known only by digest
     /// (`remote_tree_entries` would return something).
     pub fn has_remote_tree_entries(&self, dir: &str) -> bool {
