@@ -803,12 +803,15 @@ mod tests {
         c.save_to_disk(&fs, &file).unwrap();
         let written = fs.read_file(&file).unwrap();
         assert!(!written.is_empty());
-        // Nothing changed: the file is left alone, and the statistics keep its size.
+        // Nothing changed: the file is left alone, and the size it had is still known (the
+        // process-wide statistics are not read here: other tests reset them).
         fs.write_file(&file, b"left alone").unwrap();
-        reset_statistics();
         c.save_to_disk(&fs, &file).unwrap();
         assert_eq!(fs.read_file(&file).unwrap(), b"left alone");
-        assert_eq!(take_statistics().size_in_bytes, written.len() as u64);
+        assert_eq!(
+            c.persisted.lock().unwrap().as_ref().map(|(_, size)| *size),
+            Some(written.len() as u64)
+        );
         // A changed entry is saved, so is a removed one, and a file that went missing.
         c.put("b.o".into(), "k2".into());
         c.save_to_disk(&fs, &file).unwrap();
