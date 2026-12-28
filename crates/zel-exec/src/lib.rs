@@ -4283,7 +4283,15 @@ fn execute_action_inner(
             });
             let entry_matches = matches!(skip_check, Some(Ok(())))
                 && action_cache.entry_matches_key(primary.exec_path.path_string(), &action_key);
-            if entry_matches && !remote_only {
+            // An input directory with files known only remotely (they are not on disk, so the
+            // recorded footprint does not list them): their leases must still last.
+            let input_lease_expired = remote_runner.is_some_and(|r| {
+                r.any_remote_lease_expired()
+                    && declared_inputs
+                        .iter()
+                        .any(|i| r.remote_lease_expired_below(i))
+            });
+            if entry_matches && !remote_only && !input_lease_expired {
                 action_cache.account_hit();
                 action_verdicts::skipped();
                 return Ok(ActionExecutionOutcome::ok(true));
@@ -4296,6 +4304,7 @@ fn execute_action_inner(
                     Some(Ok(())) if !entry_matches => {
                         "the action cache entry does not match the key"
                     }
+                    _ if input_lease_expired => "the lease of an input known only remotely ran out",
                     _ => "an output is known only remotely",
                 },
             );
