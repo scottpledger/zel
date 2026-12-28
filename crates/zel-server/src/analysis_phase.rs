@@ -29,6 +29,29 @@ use zel_cmdline::{Label, RepositoryName};
 use zel_packages::{PackageLoader, Target as PkgTarget};
 use zel_rules::{AnalysisConfig, TargetResolver};
 
+/// A background load of the registered toolchain packages (see
+/// `prefetch_registered_toolchains`).
+pub(crate) struct ToolchainPrefetch {
+    thread: Option<std::thread::JoinHandle<()>>,
+    resolver: zel_bzlmod::resolver::CommandResolver,
+}
+
+impl ToolchainPrefetch {
+    /// Waits for the load to finish and makes later fetch failures count as command errors again.
+    pub(crate) fn finish(&mut self) {
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+            self.resolver.set_speculative_repos(Vec::new());
+        }
+    }
+}
+
+impl Drop for ToolchainPrefetch {
+    fn drop(&mut self) {
+        self.finish();
+    }
+}
+
 pub(crate) fn aspect_parameters(
     parsed: &ParsedCommandOptions,
 ) -> Result<BTreeMap<String, String>, String> {
@@ -873,14 +896,24 @@ impl ServerRuntime {
 
     /// Starts loading the packages of the registered toolchain and execution platform patterns on
     /// a background thread, so the repositories they live in are fetched while the target patterns
-    /// are still being evaluated rather than when the first toolchain is resolved.
+    /// are still being evaluated rather than when the first toolchain is resolved. The returned
+    /// guard waits for the thread when it is finished or dropped, so it never outlives the
+    /// command. Failed fetches of those repositories are not recorded as command errors: the
+    /// build may never need them, and the load that does need one fetches it again.
     pub(crate) fn prefetch_registered_toolchains(
         &self,
         parsed: &ParsedCommandOptions,
         loader: &Arc<PackageLoader>,
-    ) {
+    ) -> ToolchainPrefetch {
+        let none = ToolchainPrefetch {
+            thread: None,
+            resolver: self.repo_resolver.clone(),
+        };
+        if parsed.get_bool("fetch") == Some(false) {
+            return none;
+        }
         let Some(regs) = self.repo_resolver.registrations() else {
-            return;
+            return none;
         };
         let mut patterns: Vec<String> = Vec::new();
         for pat in opt_list(parsed, "extra_toolchains").into_iter().rev() {
@@ -891,11 +924,24 @@ impl ServerRuntime {
         patterns.extend(regs.toolchains);
         patterns.extend(opt_list(parsed, "extra_execution_platforms"));
         patterns.extend(regs.execution_platforms);
+        // Canonical `@@repo//...` patterns name their repository directly.
+        let repos: Vec<String> = patterns
+            .iter()
+            .filter_map(|p| {
+                let rest = p.strip_prefix("@@")?;
+                Some(rest.split_once("//")?.0.to_string())
+            })
+            .collect();
+        self.repo_resolver.set_speculative_repos(repos);
         let loader = Arc::clone(loader);
-        let spawned = std::thread::Builder::new()
+        let thread = std::thread::Builder::new()
             .name("prefetch-toolchains".into())
-            .spawn(move || zel_rules::resolver::prefetch_registered_patterns(&loader, &patterns));
-        drop(spawned);
+            .spawn(move || zel_rules::resolver::prefetch_registered_patterns(&loader, &patterns))
+            .ok();
+        ToolchainPrefetch {
+            thread,
+            resolver: self.repo_resolver.clone(),
+        }
     }
 
     /// Analysis-wide configuration: registered toolchains / execution platforms from the command
