@@ -19,8 +19,15 @@ fn cc_extend(inputs: &mut crate::action_inputs::ActionInputs, v: Option<&Value>)
     }
 }
 
+#[derive(PartialEq, Eq, Hash)]
+enum ToolKey {
+    Set(u64),
+    File(String),
+    End,
+}
+
 type ToolMemo = std::collections::HashMap<
-    Vec<u64>,
+    Vec<ToolKey>,
     (Vec<Arc<zel_starlark::types::depset::Depset>>, Arc<Vec<Artifact>>),
 >;
 
@@ -43,25 +50,24 @@ pub(crate) fn cc_toolchain_files(tc: Option<&Value>, fields: &[&str]) -> Arc<Vec
         return Arc::new(Vec::new());
     };
     let values: Vec<Option<Value>> = fields.iter().map(|f| field(tc, f)).collect();
-    let sets: Option<Vec<Arc<zel_starlark::types::depset::Depset>>> = values
-        .iter()
-        .filter_map(Option::as_ref)
-        .map(|v| match v {
-            Value::Depset(d) => Some(d.clone()),
-            _ => None,
-        })
-        .collect();
-    let build = || {
-        let all: Vec<Artifact> = values
-            .iter()
-            .flat_map(|v| cc_artifacts(v.as_ref()))
-            .collect();
-        Arc::new(dedup(all))
-    };
-    let Some(sets) = sets else {
-        return build();
-    };
-    let key: Vec<u64> = sets.iter().map(|d| d.id).collect();
+    let mut sets: Vec<Arc<zel_starlark::types::depset::Depset>> = Vec::new();
+    let mut key: Vec<ToolKey> = Vec::new();
+    for v in &values {
+        match v {
+            Some(Value::Depset(d)) => {
+                key.push(ToolKey::Set(d.id));
+                sets.push(d.clone());
+            }
+            // A plain list (the toolchain keeps `_builtin_include_files` as one) is keyed by
+            // the paths in it; such lists are short.
+            other => {
+                for a in cc_artifacts(other.as_ref()) {
+                    key.push(ToolKey::File(a.exec_path.path_string().to_string()));
+                }
+                key.push(ToolKey::End);
+            }
+        }
+    }
     if let Some((_, hit)) = TOOL_LISTS
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -70,7 +76,12 @@ pub(crate) fn cc_toolchain_files(tc: Option<&Value>, fields: &[&str]) -> Arc<Vec
     {
         return hit.clone();
     }
-    let list = build();
+    // Only a miss walks the depsets.
+    let all: Vec<Artifact> = values
+        .iter()
+        .flat_map(|v| cc_artifacts(v.as_ref()))
+        .collect();
+    let list = Arc::new(dedup(all));
     TOOL_LISTS
         .write()
         .unwrap_or_else(std::sync::PoisonError::into_inner)

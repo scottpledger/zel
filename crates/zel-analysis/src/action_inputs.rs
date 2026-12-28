@@ -536,13 +536,23 @@ mod tests {
     fn toolchain_files_are_flattened_once_per_set_of_depsets() {
         let a = set_of(&["x/a", "x/b"]);
         let b = set_of(&["x/b", "x/c"]);
+        let loose = crate::objects::file_value(&art("x/loose"));
         let tc = crate::starlark_rule::mk_struct(vec![
+            (
+                "_builtin_include_files",
+                crate::starlark_rule::mk_list(vec![loose]),
+            ),
             ("compiler_files", Value::Depset(a)),
             ("_all_files", Value::Depset(b)),
         ]);
-        let fields = ["compiler_files", "missing", "_all_files"];
+        let fields = [
+            "compiler_files",
+            "missing",
+            "_all_files",
+            "_builtin_include_files",
+        ];
         let first = crate::starlark_rule::cc_toolchain_files(Some(&tc), &fields);
-        assert_eq!(paths(&first), ["x/a", "x/b", "x/c"]);
+        assert_eq!(paths(&first), ["x/a", "x/b", "x/c", "x/loose"]);
         let second = crate::starlark_rule::cc_toolchain_files(Some(&tc), &fields);
         assert!(Arc::ptr_eq(&first, &second));
         clear_flatten_memo();
