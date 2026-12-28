@@ -3382,9 +3382,11 @@ fn is_self_cycle(error: &str, repo: &str) -> bool {
 fn report_slow_repo_fetch(canonical: &str, started: std::time::Instant) {
     let elapsed = started.elapsed();
     if elapsed >= std::time::Duration::from_secs(1) && zel_util::phase_timing::enabled() {
+        let end = zel_util::phase_timing::epoch_secs();
         eprintln!(
-            "zel: slow repo fetch: {canonical} took {:.1}s",
-            elapsed.as_secs_f64()
+            "zel: slow repo fetch: {canonical} took {:.1}s ({:.3} to {end:.3})",
+            elapsed.as_secs_f64(),
+            end - elapsed.as_secs_f64()
         );
     }
 }

@@ -4659,9 +4659,11 @@ mod reuse_tests {
 fn report_slow_package_load(id: &PackageIdentifier, started: std::time::Instant) {
     let elapsed = started.elapsed();
     if elapsed >= std::time::Duration::from_secs(1) && zel_util::phase_timing::enabled() {
+        let end = zel_util::phase_timing::epoch_secs();
         eprintln!(
-            "zel: slow package load: {id} took {:.1}s",
-            elapsed.as_secs_f64()
+            "zel: slow package load: {id} took {:.1}s ({:.3} to {end:.3})",
+            elapsed.as_secs_f64(),
+            end - elapsed.as_secs_f64()
         );
     }
 }
