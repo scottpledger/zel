@@ -1108,6 +1108,41 @@ impl RemoteSpawnRunner {
         lazy.contains_key(path) || (is_tree && Self::any_below(&lazy, path))
     }
 
+    /// Whether the file at `path` is known only by digest and its lease is still good. A
+    /// directory is never vouched for: files whose lease ran out are forgotten, so what is left
+    /// below it says nothing about them.
+    pub fn remote_lease_valid(&self, path: &str) -> bool {
+        let now = Instant::now();
+        self.lazy
+            .read()
+            .unwrap()
+            .get(path)
+            .is_some_and(|o| now < o.expires_at)
+    }
+
+    /// Whether the lease of some file known only by digest has run out.
+    pub fn any_remote_lease_expired(&self) -> bool {
+        let now = Instant::now();
+        self.lazy
+            .read()
+            .unwrap()
+            .values()
+            .any(|o| now >= o.expires_at)
+    }
+
+    /// Whether the lease of some file known only by digest below the directory `dir` has run out.
+    pub fn remote_lease_expired_below(&self, dir: &str) -> bool {
+        let now = Instant::now();
+        let lazy = self.lazy.read().unwrap();
+        if lazy.is_empty() {
+            return false;
+        }
+        let prefix = format!("{dir}/");
+        lazy.range(prefix.clone()..)
+            .take_while(|(k, _)| k.starts_with(&prefix))
+            .any(|(_, o)| now >= o.expires_at)
+    }
+
     /// Whether some file below the directory `dir` is known only by digest
     /// (`remote_tree_entries` would return something).
     pub fn has_remote_tree_entries(&self, dir: &str) -> bool {

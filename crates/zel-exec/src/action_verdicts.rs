@@ -282,6 +282,10 @@ struct Verdict {
     /// Why the footprint could not be recorded (an entry that is absent from disk or cannot be
     /// tracked, and its path); never skip.
     unusable: Option<String>,
+    /// Entries of the footprint that are not on disk (outputs and inputs known only remotely).
+    /// They stay as they were while nothing recorded them again; whether that is good enough is
+    /// for the caller to say when the action is looked at (see [`would_skip_with`]).
+    absent: Vec<String>,
 }
 
 static AGREE_SKIP: AtomicU64 = AtomicU64::new(0);
@@ -551,6 +555,29 @@ pub fn would_skip(
     execroot: &PathFragment,
     unconditional: bool,
 ) -> Result<(), String> {
+    would_skip_with(
+        primary,
+        action_key,
+        env_digest,
+        fs,
+        execroot,
+        unconditional,
+        &|_| false,
+    )
+}
+
+/// [`would_skip`], where `vouch` says whether an entry of the footprint that is not on disk (known
+/// only remotely) is still good: it is, as long as its lease lasts. Without it the action is
+/// never skipped.
+pub fn would_skip_with(
+    primary: &str,
+    action_key: &str,
+    env_digest: &str,
+    fs: &dyn FileSystem,
+    execroot: &PathFragment,
+    unconditional: bool,
+    vouch: &dyn Fn(&str) -> bool,
+) -> Result<(), String> {
     if unconditional {
         return Err("runs unconditionally".into());
     }
@@ -592,6 +619,10 @@ pub fn would_skip(
                 }
             ));
         }
+    }
+    drop(t);
+    if let Some(rel) = verdict.absent.iter().find(|rel| !vouch(rel)) {
+        return Err(format!("footprint not usable: {rel} is absent from disk"));
     }
     Ok(())
 }
@@ -1068,6 +1099,7 @@ fn finish_at_inner(
         return;
     }
     let mut unusable: Option<String> = None;
+    let mut absent_entries: Vec<String> = Vec::new();
     let mut footprint: Vec<(u32, u32)> = Vec::new();
     let mut seen = std::collections::HashSet::new();
     let cur_build = BUILD.load(Ordering::Acquire);
@@ -1093,8 +1125,8 @@ fn finish_at_inner(
             Some((id, version, absent)) => {
                 // An entry that is not on disk (an input or output known only remotely, whose
                 // lease would have to be looked at) is not something to skip over.
-                if absent && unusable.is_none() {
-                    unusable = Some(format!("{rel} is absent from disk"));
+                if absent {
+                    absent_entries.push(rel.clone());
                 }
                 footprint.push((id, version));
             }
@@ -1108,8 +1140,8 @@ fn finish_at_inner(
                         .sig
                         .target
                         .is_none();
-                    if absent && unusable.is_none() {
-                        unusable = Some(format!("{rel} is absent from disk"));
+                    if absent {
+                        absent_entries.push(rel.clone());
                     }
                     footprint.push(u);
                 }
@@ -1124,6 +1156,7 @@ fn finish_at_inner(
         env_digest: p.env_digest,
         footprint,
         unusable,
+        absent: absent_entries,
     };
     st.verdicts
         .lock()
@@ -1546,6 +1579,27 @@ mod tests {
         // An input known only remotely is absent locally.
         record(&r, "out/absent/o", "k", &["not_downloaded.h"], false);
         assert!(would_skip("out/absent/o", "k", "env", &fs(), &frag(&r), false).is_err());
+        let _ = std::fs::remove_dir_all(&r);
+    }
+
+    #[test]
+    fn an_entry_known_only_remotely_is_skipped_over_while_it_is_vouched_for() {
+        let r = root("vouched");
+        write_old(&r.join("out/vouched/o"), "o");
+        record(&r, "out/vouched/o", "k", &["not_downloaded.h"], false);
+        let with = |vouch: &dyn Fn(&str) -> bool| {
+            BUILD.fetch_add(1, Ordering::AcqRel);
+            super::would_skip_with("out/vouched/o", "k", "env", &fs(), &frag(&r), false, vouch)
+        };
+        assert!(with(&|rel| rel == "not_downloaded.h").is_ok());
+        let why = with(&|_| false).unwrap_err();
+        assert!(
+            why.contains("footprint not usable") && why.contains("not_downloaded.h"),
+            "{why}"
+        );
+        // The entry shows up on disk after all: that is a change, whatever is said about it.
+        write_old(&r.join("not_downloaded.h"), "h");
+        assert!(with(&|_| true).is_err());
         let _ = std::fs::remove_dir_all(&r);
     }
 
