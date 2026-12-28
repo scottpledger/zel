@@ -586,7 +586,7 @@ impl Rt {
                 }
                 None => {
                     if let Some(rt) = me {
-                        if let Ok(r) = rt.eval_extension(&id) {
+                        if let Ok(r) = rt.eval_extension_shared(&id) {
                             if r.generated.iter().any(|(n, _)| n == exported) {
                                 return Some((id, exported));
                             }
@@ -651,7 +651,7 @@ impl Rt {
         // Extension-generated: check matching `{unique}+` prefixes longest-first for actual ownership.
         for (id, exported) in res.extension_candidates_for_canonical(canonical) {
             let result = self
-                .eval_extension(&id)
+                .eval_extension_shared(&id)
                 .map_err(FetchRepoError::ModuleExtension)?;
             if let Some((_, spec)) = result.generated.iter().find(|(n, _)| n == exported) {
                 return Ok(Some(spec.clone()));
@@ -1628,6 +1628,36 @@ impl Rt {
     /// Evaluates (and caches) a module extension.
     pub fn eval_extension(self: &Arc<Self>, id: &ExtensionId) -> Result<ExtensionResult, String> {
         self.eval_extension_opt(id, true)
+    }
+
+    /// [`eval_extension`](Self::eval_extension) for lookups of one repo among many: returns the
+    /// cached result without copying it, and does not repeat the import/override checks for a
+    /// result that already passed them (they walk every generated repo, so a lookup per generated
+    /// repo was quadratic and copied every spec each time).
+    pub(crate) fn eval_extension_shared(
+        self: &Arc<Self>,
+        id: &ExtensionId,
+    ) -> Result<Arc<ExtensionResult>, String> {
+        let before = {
+            let st = self.state.lock().unwrap();
+            let cached = st.ext_results.get(id).cloned();
+            if let (Some(r), Some(v)) = (&cached, st.ext_verified.get(id)) {
+                if Arc::ptr_eq(r, v) {
+                    return Ok(r.clone());
+                }
+            }
+            cached
+        };
+        let result = self.eval_extension(id)?;
+        let mut st = self.state.lock().unwrap();
+        match (before, st.ext_results.get(id).cloned()) {
+            // Checked against exactly this result, which is still the cached one.
+            (Some(b), Some(a)) if Arc::ptr_eq(&b, &a) => {
+                st.ext_verified.insert(id.clone(), a.clone());
+                Ok(a)
+            }
+            _ => Ok(Arc::new(result)),
+        }
     }
 
     /// Evaluates a module extension without failing if imported repos were not generated (used by `mod tidy`).
@@ -6860,6 +6890,71 @@ inspect_repo(name = "via_use_repo_rule")
         let ghost = "+_tool+++iso_ext+ghost";
         assert_eq!(rt.owning_extension_for_canonical(ghost), None);
         assert!(rt.repo_mapping_of(ghost).is_empty());
+    }
+
+    #[test]
+    fn generated_repos_of_one_extension_share_a_mapping_and_a_cached_result() {
+        let base = tmpdir("generated_repo_mapping_shared");
+        let mut res = crate::resolve::Resolution::empty();
+        let id = ExtensionId {
+            bzl_file: "@@host+//:ext.bzl".into(),
+            name: "gen".into(),
+            isolation_key: None,
+        };
+        res.extension_unique_names
+            .insert(id.clone(), "host++gen".into());
+        let rt = Rt::new(
+            ExternalOptions {
+                output_base: base.join("ob_state"),
+                workspace_root: base.join("ws_missing"),
+                ..Default::default()
+            },
+            Arc::new(res),
+        );
+        let spec = RepoSpec::new(
+            "@@host+//:r.bzl",
+            "r",
+            vec![("name".into(), AttrVal::Str("x".into()))],
+        );
+        let generated: Vec<(String, RepoSpec)> = (0..300)
+            .map(|i| (format!("r{i}"), spec.clone()))
+            .chain([("r7".to_string(), spec.clone())])
+            .collect();
+        let result = Arc::new(ExtensionResult {
+            generated,
+            ..Default::default()
+        });
+        rt.state
+            .lock()
+            .unwrap()
+            .ext_results
+            .insert(id.clone(), result.clone());
+
+        let owner =
+            |n: &str| zel_cmdline::RepositoryName::create_unvalidated(format!("host++gen+{n}"));
+        let first = rt.repo_mapping_for_owner(&owner("r1"));
+        let second = rt.repo_mapping_for_owner(&owner("r2"));
+        assert_eq!(
+            first
+                .entries()
+                .find(|(k, _)| k.as_str() == "r7")
+                .map(|(_, v)| v.name()),
+            Some("host++gen+r7")
+        );
+        // 300 distinct generated names (the repeated `r7` collapses) plus the host mapping.
+        assert!(first.entries().any(|(k, _)| k == "r299"));
+        assert_eq!(first.entries().filter(|(k, _)| *k == "r7").count(), 1);
+        assert_eq!(
+            first.entries().collect::<Vec<_>>(),
+            second.entries().collect::<Vec<_>>()
+        );
+        assert_ne!(first, second);
+
+        // The cached result is handed out without a copy, and again on the next lookup.
+        let a = rt.eval_extension_shared(&id).unwrap();
+        let b = rt.eval_extension_shared(&id).unwrap();
+        assert!(Arc::ptr_eq(&a, &b));
+        assert!(Arc::ptr_eq(&a, &result));
     }
 
     #[test]
