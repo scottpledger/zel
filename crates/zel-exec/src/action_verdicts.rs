@@ -279,8 +279,9 @@ struct Verdict {
     env_digest: String,
     /// The units the action depends on and the versions it recorded.
     footprint: Vec<(u32, u32)>,
-    /// The footprint could not be recorded; never skip.
-    unusable: bool,
+    /// Why the footprint could not be recorded (an entry that is absent from disk or cannot be
+    /// tracked, and its path); never skip.
+    unusable: Option<String>,
 }
 
 static AGREE_SKIP: AtomicU64 = AtomicU64::new(0);
@@ -565,8 +566,8 @@ pub fn would_skip(
             None => return Err("no verdict recorded".into()),
         }
     };
-    if verdict.unusable {
-        return Err("footprint not usable".into());
+    if let Some(why) = &verdict.unusable {
+        return Err(format!("footprint not usable: {why}"));
     }
     if verdict.action_key != action_key {
         return Err("action key changed".into());
@@ -948,6 +949,22 @@ pub fn not_skipped(primary: &str, reason: &str) {
             "an input was recorded again by another action",
             format!("{path} (for {primary})"),
         )
+    } else if let Some((kind, why)) = reason
+        .strip_prefix("footprint not usable: ")
+        .and_then(|why| {
+            why.split_once(" is absent from disk")
+                .map(|(path, _)| ("footprint not usable: an entry is absent from disk", path))
+        })
+        .or_else(|| {
+            reason
+                .strip_prefix("footprint not usable: ")
+                .and_then(|why| {
+                    why.strip_suffix(" cannot be tracked")
+                        .map(|path| ("footprint not usable: an entry cannot be tracked", path))
+                })
+        })
+    {
+        (kind, format!("{why} (for {primary})"))
     } else {
         (reason, primary.to_string())
     };
@@ -1050,7 +1067,7 @@ fn finish_at_inner(
             .remove(&p.primary);
         return;
     }
-    let mut unusable = false;
+    let mut unusable: Option<String> = None;
     let mut footprint: Vec<(u32, u32)> = Vec::new();
     let mut seen = std::collections::HashSet::new();
     let cur_build = BUILD.load(Ordering::Acquire);
@@ -1076,7 +1093,9 @@ fn finish_at_inner(
             Some((id, version, absent)) => {
                 // An entry that is not on disk (an input or output known only remotely, whose
                 // lease would have to be looked at) is not something to skip over.
-                unusable |= absent;
+                if absent && unusable.is_none() {
+                    unusable = Some(format!("{rel} is absent from disk"));
+                }
                 footprint.push((id, version));
             }
             None => match ensure_unit(&st, fs, execroot, rel, now_ms, 0) {
@@ -1089,10 +1108,14 @@ fn finish_at_inner(
                         .sig
                         .target
                         .is_none();
-                    unusable |= absent;
+                    if absent && unusable.is_none() {
+                        unusable = Some(format!("{rel} is absent from disk"));
+                    }
                     footprint.push(u);
                 }
-                None => unusable = true,
+                None => {
+                    unusable.get_or_insert_with(|| format!("{rel} cannot be tracked"));
+                }
             },
         }
     }
