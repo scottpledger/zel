@@ -1978,6 +1978,38 @@ impl PackageLoader {
         }));
     }
 
+    /// Fetches the distinct external repositories of `labels` concurrently. Bazel requests every
+    /// `load()` of a file in one batch (`BzlLoadFunction`), so independent repositories download
+    /// and extract at the same time; here the loads are evaluated in order afterwards, which
+    /// would otherwise fetch one repository at a time. Failures are left to the load itself.
+    fn prefetch_load_repos(&self, labels: &[Label]) {
+        let resolver = &self.cfg.lookup.resolver;
+        let mut repos: Vec<&RepositoryName> = Vec::new();
+        for l in labels {
+            let r = l.package_identifier().repository();
+            if !r.is_main() && !repos.contains(&r) {
+                repos.push(r);
+            }
+        }
+        match repos.as_slice() {
+            [] => {}
+            [one] => resolver.prefetch_repo(one),
+            many => {
+                const MAX_CONCURRENT_FETCHES: usize = 16;
+                let next = std::sync::atomic::AtomicUsize::new(0);
+                std::thread::scope(|scope| {
+                    for _ in 0..many.len().min(MAX_CONCURRENT_FETCHES) {
+                        scope.spawn(|| loop {
+                            let i = next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            let Some(repo) = many.get(i) else { break };
+                            resolver.prefetch_repo(repo);
+                        });
+                    }
+                });
+            }
+        }
+    }
+
     /// Validates `.bzl` / `.scl` `load()` statement labels and file extensions before execution.
     fn install_bzl_preload_hook(
         self: &Arc<Self>,
@@ -1999,11 +2031,15 @@ impl PackageLoader {
             let mapping = this.cfg.lookup.resolver.mapping(&repo);
             let mut events = Vec::new();
             let mut canonical = Vec::new();
+            let mut parsed_labels: Vec<Label> = Vec::new();
             for (raw, (line, col)) in loads {
                 let parsed = parse_load_label(raw, &owner_pkg, &mapping)
                     .and_then(|l| this.check_bzl_extension(&l).map(|()| l));
                 match parsed {
-                    Ok(l) => canonical.push(l.canonical_form()),
+                    Ok(l) => {
+                        canonical.push(l.canonical_form());
+                        parsed_labels.push(l);
+                    }
                     Err(e) => {
                         let e = e.strip_prefix("in load statement: ").unwrap_or(&e);
                         events.push(format!("{file}:{line}:{col}: in load statement: {e}"));
@@ -2019,6 +2055,7 @@ impl PackageLoader {
                     ),
                 });
             }
+            this.prefetch_load_repos(&parsed_labels);
             Ok(canonical)
         }));
     }
@@ -2057,6 +2094,7 @@ impl PackageLoader {
                     fatal: "malformed load statements".to_string(),
                 });
             }
+            this.prefetch_load_repos(&labels.iter().map(|(l, _, _)| l.clone()).collect::<Vec<_>>());
             let build_chain = [build_file_chain_entry(&owner_pkg)];
             let mut canonical = Vec::new();
             let mut has_visibility_violation = false;

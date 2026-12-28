@@ -4201,3 +4201,77 @@ fn transitive_closure_walk_is_unchanged_by_batched_loading() {
         "a package outside the closure was loaded"
     );
 }
+
+/// Resolver whose `prefetch_repo` only returns once two fetches are running at the same time.
+struct ConcurrentPrefetchResolver {
+    inner: crate::lookup::SimpleRepoResolver,
+    fetching: std::sync::atomic::AtomicUsize,
+    overlapped: std::sync::atomic::AtomicUsize,
+}
+
+impl crate::lookup::RepoResolver for ConcurrentPrefetchResolver {
+    fn repo_root(&self, repo: &zel_cmdline::RepositoryName) -> Option<PathFragment> {
+        self.inner.repo_root(repo)
+    }
+
+    fn prefetch_repo(&self, _repo: &zel_cmdline::RepositoryName) {
+        use std::sync::atomic::Ordering::SeqCst;
+        self.fetching.fetch_add(1, SeqCst);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while self.fetching.load(SeqCst) < 2 && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        if self.fetching.load(SeqCst) >= 2 {
+            self.overlapped.fetch_add(1, SeqCst);
+        }
+    }
+
+    fn mapping(&self, owner: &zel_cmdline::RepositoryName) -> zel_cmdline::RepositoryMapping {
+        self.inner.mapping(owner)
+    }
+}
+
+#[test]
+fn loads_from_distinct_repositories_fetch_them_concurrently() {
+    let fs = Arc::new(InMemoryFileSystem::default());
+    let mut res = SimpleRepoResolver::new(PathFragment::create("/ws"));
+    for (p, c) in [
+        (
+            "/ws/BUILD",
+            "load('@r1//:a.bzl', 'a')\nload('@r2//:b.bzl', 'b')\nfilegroup(name='m')",
+        ),
+        ("/ob/r1/BUILD", ""),
+        ("/ob/r1/a.bzl", "a = 1"),
+        ("/ob/r2/BUILD", ""),
+        ("/ob/r2/b.bzl", "b = 2"),
+    ] {
+        let path = PathFragment::create(p);
+        fs.create_directory_and_parents(&path.parent_directory().unwrap())
+            .unwrap();
+        fs.write_file(&path, c.as_bytes()).unwrap();
+    }
+    for r in ["r1", "r2"] {
+        res.external
+            .insert(r.into(), PathFragment::create(&format!("/ob/{r}")));
+        res.apparent
+            .insert(r.into(), zel_cmdline::RepositoryName::create(r).unwrap());
+    }
+    let resolver = Arc::new(ConcurrentPrefetchResolver {
+        inner: res,
+        fetching: Default::default(),
+        overlapped: Default::default(),
+    });
+    let loader = PackageLoader::new(LoaderConfig::new(fs, resolver.clone()));
+    let pkg = loader.load_package(&PackageIdentifier::create_unvalidated(
+        zel_cmdline::RepositoryName::main(),
+        PathFragment::empty(),
+    ));
+    assert!(pkg.is_ok(), "{:?}", pkg.err().map(|e| e.message));
+    assert_eq!(
+        resolver
+            .overlapped
+            .load(std::sync::atomic::Ordering::SeqCst),
+        2,
+        "both repositories were fetched at the same time"
+    );
+}
