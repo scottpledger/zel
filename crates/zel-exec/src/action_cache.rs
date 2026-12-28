@@ -35,7 +35,7 @@ use crate::digest::DigestFunction;
 use std::collections::BTreeMap;
 use std::io;
 use std::sync::atomic::Ordering;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use zel_vfs::{FileSystem, PathFragment};
 
 const MAGIC: &[u8; 8] = b"ZELACv2\0";
@@ -177,7 +177,7 @@ impl MustExecuteReason {
 
 #[derive(Debug)]
 pub struct CompactPersistentActionCache {
-    entries: Mutex<BTreeMap<String, ActionCacheEntry>>,
+    entries: Mutex<BTreeMap<String, Arc<ActionCacheEntry>>>,
     digest: DigestFunction,
     /// Set when `load_from_disk` discarded an unusable cache file.
     pub load_warning: Mutex<Option<String>>,
@@ -319,7 +319,7 @@ impl CompactPersistentActionCache {
     fn decode(
         b: &[u8],
         digest: DigestFunction,
-    ) -> Result<BTreeMap<String, ActionCacheEntry>, String> {
+    ) -> Result<BTreeMap<String, Arc<ActionCacheEntry>>, String> {
         let v2 = b.len() >= MAGIC.len() && &b[..MAGIC.len()] == MAGIC;
         if !v2 && (b.len() < MAGIC_V1.len() || &b[..MAGIC_V1.len()] != MAGIC_V1) {
             return Err("bad magic / unsupported action cache version".into());
@@ -391,7 +391,7 @@ impl CompactPersistentActionCache {
                     );
                 }
             }
-            map.insert(key, e);
+            map.insert(key, Arc::new(e));
         }
         // Trailing checksum guards against partial writes.
         let body_end = pos;
@@ -530,7 +530,8 @@ impl CompactPersistentActionCache {
         self.len() == 0
     }
 
-    pub fn get_entry(&self, primary_output: &str) -> Option<ActionCacheEntry> {
+    /// Shared handle to the entry; the lock is held only for the map lookup, with no deep clone.
+    pub fn get_entry(&self, primary_output: &str) -> Option<Arc<ActionCacheEntry>> {
         self.entries.lock().unwrap().get(primary_output).cloned()
     }
 
@@ -557,7 +558,7 @@ impl CompactPersistentActionCache {
         self.entries
             .lock()
             .unwrap()
-            .insert(primary_output.to_string(), entry);
+            .insert(primary_output.to_string(), Arc::new(entry));
         // After the change: a save that clears the flag while this runs still writes it later.
         self.dirty.store(true, Ordering::Release);
     }
@@ -593,11 +594,15 @@ impl CompactPersistentActionCache {
     // -- legacy simple-string API (kept for existing callers) --
 
     pub fn get(&self, output_exec_path: &str) -> Option<String> {
-        self.get_entry(output_exec_path).map(|e| e.action_key)
+        self.get_entry(output_exec_path)
+            .map(|e| e.action_key.clone())
     }
 
     pub fn put(&self, output_exec_path: String, fingerprint: String) {
-        let mut e = self.get_entry(&output_exec_path).unwrap_or_default();
+        let mut e = self
+            .get_entry(&output_exec_path)
+            .map(|e| (*e).clone())
+            .unwrap_or_default();
         e.action_key = fingerprint;
         self.put_entry(&output_exec_path, e);
     }
