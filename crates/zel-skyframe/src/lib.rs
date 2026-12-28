@@ -1611,6 +1611,10 @@ pub struct PackageLoadContext {
     /// The most recent package ids the loader ran for, in order (diagnostics for tests that assert exact load
     /// counts).
     pub load_log: std::sync::Mutex<Vec<String>>,
+    /// Timing diagnostics: the loads in progress on the thread that asked for the evaluation (the
+    /// evaluator's workers are other threads), reported with slow repository fetches. Evaluations
+    /// are serialized, so the most recent request is the one being served.
+    pub requester: std::sync::Mutex<Vec<String>>,
 }
 
 impl PackageLoadContext {
@@ -1679,6 +1683,7 @@ impl SkyFunction for PackageLoadFunction {
                 }
                 log.push(format!("{pkg_id:?}"));
             }
+            let _requester = zel_util::phase_timing::adopt_context(&ctx.requester.lock().unwrap());
             let value = PackageLoadValue(loader.load_package_uncached(pkg_id));
             // `PackageFunction` only counts packages without errors (`containsErrors`).
             if value.0.as_ref().is_ok_and(|pkg| !pkg.contains_errors) {
@@ -1745,6 +1750,8 @@ impl SkyFunction for PackagePieceFunction {
             self.ctx
                 .loads
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let _requester =
+                zel_util::phase_timing::adopt_context(&self.ctx.requester.lock().unwrap());
             PackagePieceValue(loader.load_package_piece_uncached(pkg_id, target_name))
         });
         Ok(out.map(|value| Arc::new(value) as Arc<dyn SkyValue>))
