@@ -462,6 +462,10 @@ impl Drop for BzlFlightGuard<'_> {
 const BUILTINS_FLIGHT_KEY: &str = "\0builtins";
 const AUTOLOAD_FLIGHT_KEY: &str = "\0autoload";
 
+/// How often a package load that skipped a prerequisite is repeated (5 ms apart) before its
+/// result is accepted (tests simulate a cycle that never ends).
+const MAX_SKIP_RETRIES: u32 = if cfg!(test) { 3 } else { 2000 };
+
 thread_local! {
     /// Number of times this thread went on without builtins/autoloads another thread was
     /// initializing, to avoid a wait cycle. Results computed across such a skip are not cached.
@@ -1266,9 +1270,15 @@ impl PackageLoader {
             let before = skipped_prereqs();
             let result = self.load_package_uncached_once(id, target_name);
             attempts += 1;
-            if skipped_prereqs() == before || attempts >= 3 {
+            if skipped_prereqs() == before
+                || zel_util::cancel::global_cancel_requested()
+                || attempts >= MAX_SKIP_RETRIES
+            {
                 return result;
             }
+            // The skip was to avoid a wait cycle with another thread's initialization of the
+            // builtins/autoloads; nothing of ours is in flight now, so that finishes shortly.
+            std::thread::sleep(std::time::Duration::from_millis(5));
         }
     }
 
@@ -2467,6 +2477,7 @@ impl PackageLoader {
             .bzl_epoch
             .load(std::sync::atomic::Ordering::SeqCst);
         let cached = self.caches.bzl_cache.lock().unwrap().get(&key).cloned();
+        let had_cached_entry = cached.is_some();
         if let Some(r) = cached {
             let validated = self.caches.bzl_validated.lock().unwrap().get(&key) == Some(&epoch);
             if validated {
@@ -2505,7 +2516,8 @@ impl PackageLoader {
         };
         // Another thread may have finished this module between our cache check and becoming the
         // evaluator: look again before evaluating.
-        if self.caches.bzl_validated.lock().unwrap().get(&key) == Some(&epoch)
+        if !had_cached_entry
+            && self.caches.bzl_validated.lock().unwrap().get(&key) == Some(&epoch)
             && self.caches.bzl_cache.lock().unwrap().contains_key(&key)
         {
             drop(flight);
@@ -3091,6 +3103,7 @@ impl PackageLoader {
             cv: &self.caches.autoload_values_cv,
             armed: true,
         };
+        let skipped_before = skipped_prereqs();
         let mut loaded: BTreeMap<String, Value> = BTreeMap::new();
         let mut autoload_modules = std::collections::BTreeSet::new();
         let mut err: Option<String> = None;
@@ -3151,6 +3164,16 @@ impl PackageLoader {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let res = match err {
+            // Evaluated while skipping a prerequisite to avoid a wait cycle: the values may be
+            // wrong, so hand them back to this caller but remember nothing.
+            Some(e) if skipped_prereqs() != skipped_before => {
+                *st = AutoloadValues::Unloaded;
+                Err(e)
+            }
+            None if skipped_prereqs() != skipped_before => {
+                *st = AutoloadValues::Unloaded;
+                Ok(loaded)
+            }
             Some(e) => {
                 *st = AutoloadValues::Failed(e.clone());
                 Err(e)
