@@ -224,6 +224,9 @@ impl<A: Borrow<ActionAnalysisMetadata> + Clone> State<A> {
                 }
             }
             if self.pending_deps[i] == 0 && !retained.contains_key(&i) {
+                if zel_util::action_marks::enabled() {
+                    zel_util::action_marks::ready(&mark_label(m));
+                }
                 self.ready.push_back(i);
             }
         }
@@ -696,6 +699,9 @@ where
                     .first()
                     .is_some_and(|o| forced.contains(o.exec_path.path_string()));
                 let action_span = zel_util::phase_timing::span("exec.action");
+                if zel_util::action_marks::enabled() {
+                    zel_util::action_marks::begin(mark_label(action));
+                }
                 let res = execute_action_with_rewind(
                     action,
                     execroot,
@@ -707,6 +713,7 @@ where
                     implicit_input.as_ref(),
                 );
                 drop(action_span);
+                zel_util::action_marks::finish();
                 if let Some(i) = &info {
                     reporter.action_finished(i, &action_result_info(&res, start_millis));
                 }
@@ -753,6 +760,10 @@ where
                     for d in dependents {
                         st.pending_deps[d] -= 1;
                         if st.pending_deps[d] == 0 {
+                            if zel_util::action_marks::enabled() {
+                                let a = st.actions[d].clone();
+                                zel_util::action_marks::ready(&mark_label(a.borrow()));
+                            }
                             st.ready.push_back(d);
                         }
                     }
@@ -2070,4 +2081,17 @@ fn action_result_info(
             ..Default::default()
         },
     }
+}
+
+/// `<mnemonic> <first output>` of an action, the key of its `ZEL_ACTION_MARKS` line.
+fn mark_label(action: &ActionAnalysisMetadata) -> String {
+    format!(
+        "{} {}",
+        action.mnemonic(),
+        action
+            .outputs()
+            .first()
+            .map(|o| o.exec_path.path_string().to_string())
+            .unwrap_or_default()
+    )
 }

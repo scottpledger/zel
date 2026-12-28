@@ -2771,6 +2771,7 @@ impl SandboxRunner {
             &self.sandbox_base.join(self.name()).join(id.to_string()),
         )?;
         drop(prepare_span);
+        zel_util::action_marks::mark("prepared");
         if matches!(parsed_timeout, Some(s) if s < 0) {
             if !self.options.debug {
                 self.delete_sandbox_tree(&layout.sandbox_path)?;
@@ -3248,6 +3249,7 @@ impl SandboxRunner {
         let process_span = zel_util::phase_timing::span("spawn.process");
         let outcome = process_wrapper::run(&opt, Some(run_env), Some(&cwd));
         drop(process_span);
+        zel_util::action_marks::mark("process_done");
         if let (Some(name), Some(docker)) = (&docker_container, &self.options.docker_client) {
             // `--rm` only covers the start phase; a killed `docker run` can leave a created container.
             if let Some(cmd) = crate::docker::cleanup_command(docker, std::slice::from_ref(name)) {

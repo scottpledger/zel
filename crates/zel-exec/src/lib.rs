@@ -5541,11 +5541,13 @@ fn execute_action_inner(
                 // Resources (`ResourceManager.acquire`) are held for the duration of the spawn.
                 // The action's `resource_set` with its `cpu:*` / `resources:*` execution
                 // requirements and `exec_properties` applied (invalid or untracked requests fail).
+                zel_util::action_marks::mark("pre_slot_done");
                 let _held = match opts.runtime.as_ref() {
                     Some(r) => {
                         let acquired =
                             resources::ResourceSet::for_spawn(resource_set, execution_info)
                                 .and_then(|rs| r.resources.acquire(&rs));
+                        zel_util::action_marks::mark("slot");
                         match acquired {
                             Ok(h) => Some(h),
                             // The spawn may run remotely, where local capacity is irrelevant.
