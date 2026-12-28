@@ -1051,6 +1051,15 @@ pub fn spec_hash(
     h.finish()
 }
 
+/// Forgets what was remembered about the tree of `executable` (its rebuild failed, so it may be
+/// half updated).
+pub fn forget_built_tree(executable: &Path) {
+    BUILT_TREES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(executable);
+}
+
 /// Whether the tree of `executable` was built completely from this very spec and is still there.
 pub fn tree_built_from(executable: &Path, spec_hash: u64) -> bool {
     let built = BUILT_TREES
@@ -1071,9 +1080,9 @@ pub fn remember_built_tree(
     entries: &BTreeMap<String, String>,
     unresolved_symlink_paths: &std::collections::BTreeSet<String>,
 ) {
-    let complete = entries.iter().all(|(k, src)| {
+    let complete = entries.values().all(|src| {
         src.is_empty()
-            || unresolved_symlink_paths.contains(k)
+            || unresolved_symlink_paths.contains(src)
             || std::fs::symlink_metadata(exec_root.join(src)).is_ok()
     });
     if !complete {
@@ -1136,6 +1145,31 @@ mod built_tree_tests {
         build_runfiles_tree(&d, &exe, "_main", &missing, &opts).unwrap();
         remember_built_tree(&d, &exe, hm, &missing, &Default::default());
         assert!(!tree_built_from(&exe, hm));
+
+        // A failed rebuild forgets the stamp even if the manifest and tree link look the same.
+        build_runfiles_tree(&d, &exe, "_main", &entries, &opts).unwrap();
+        remember_built_tree(&d, &exe, h, &entries, &Default::default());
+        assert!(tree_built_from(&exe, h));
+        forget_built_tree(&exe);
+        assert!(!tree_built_from(&exe, h));
+
+        // An unresolved-symlink source that is missing on disk is fine; other missing ones are not
+        // (the set holds source paths, not runfiles keys).
+        let mut dangling = entries.clone();
+        dangling.insert("_main/pkg/gone.txt".to_string(), "pkg/gone.txt".to_string());
+        let hd = spec_hash("_main", &dangling, &opts);
+        build_runfiles_tree(&d, &exe, "_main", &dangling, &opts).unwrap();
+        let by_key: std::collections::BTreeSet<String> =
+            ["_main/pkg/gone.txt".to_string()].into_iter().collect();
+        remember_built_tree(&d, &exe, hd, &dangling, &by_key);
+        assert!(
+            !tree_built_from(&exe, hd),
+            "a runfiles key is not a source path"
+        );
+        let by_source: std::collections::BTreeSet<String> =
+            ["pkg/gone.txt".to_string()].into_iter().collect();
+        remember_built_tree(&d, &exe, hd, &dangling, &by_source);
+        assert!(tree_built_from(&exe, hd));
 
         // The tree's MANIFEST disappearing (output tree cleaned) invalidates it too.
         build_runfiles_tree(&d, &exe, "_main", &entries, &opts).unwrap();

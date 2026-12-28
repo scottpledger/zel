@@ -5402,6 +5402,8 @@ fn execute_action_inner(
                                 &spec.entries,
                                 &spec.unresolved_symlink_paths,
                             );
+                        } else {
+                            crate::runfiles_tree::forget_built_tree(&exe_abs);
                         }
                     }
                 }
