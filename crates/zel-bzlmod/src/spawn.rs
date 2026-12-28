@@ -19,7 +19,8 @@
 //! same session without the fork. What the old path did is kept: new session, the signal mask
 //! cleared and `SIGPIPE` back to default (std's own child set-up), cwd, exact environment,
 //! `/dev/null` stdin, piped stdout/stderr. Program lookup follows `execvp` with the child's
-//! `PATH`. Anything this cannot reproduce (no executable found, `ENOEXEC`) returns `Ok(None)`
+//! `PATH`, trying each entry like `execvp`. Anything this cannot reproduce (nothing found on
+//! `PATH`, `ENOEXEC`) returns `Ok(None)`
 //! and the caller uses `Command` unchanged.
 
 use std::collections::BTreeMap;
@@ -64,33 +65,46 @@ fn check(rc: libc::c_int) -> std::io::Result<()> {
     }
 }
 
-fn is_executable_file(path: &Path) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-}
-
-/// The file `execvp(program)` would run in `wd` with this environment, if there is one.
-fn resolve_program(program: &str, wd: &Path, env: &BTreeMap<String, String>) -> Option<PathBuf> {
+/// Every file `execvp(program)` would try, in order. `execvp` keeps going after `EACCES` and a
+/// few other errors, so the caller tries each candidate until one starts. `wd` must be absolute
+/// (relative `PATH` entries are relative to the child's working directory).
+fn program_candidates(program: &str, wd: &Path, env: &BTreeMap<String, String>) -> Vec<PathBuf> {
     if program.contains('/') {
         // Resolved against the child's working directory, after the chdir file action.
-        return Some(PathBuf::from(program));
+        return vec![PathBuf::from(program)];
     }
     let path = env.get("PATH").map_or(DEFAULT_PATH, String::as_str);
-    path.split(':').find_map(|dir| {
-        // An empty entry means the current directory; relative entries are relative to `wd`.
-        let dir = if dir.is_empty() {
-            Path::new(".")
-        } else {
-            Path::new(dir)
-        };
-        let full = if dir.is_absolute() {
-            dir.to_path_buf()
-        } else {
-            wd.join(dir)
-        };
-        let cand = full.join(program);
-        is_executable_file(&cand).then_some(cand)
-    })
+    path.split(':')
+        .map(|dir| {
+            // An empty entry means the current directory.
+            let dir = if dir.is_empty() {
+                Path::new(".")
+            } else {
+                Path::new(dir)
+            };
+            let full = if dir.is_absolute() {
+                dir.to_path_buf()
+            } else {
+                wd.join(dir)
+            };
+            full.join(program)
+        })
+        .filter(|cand| std::fs::symlink_metadata(cand).is_ok())
+        .collect()
+}
+
+/// Errors after which `execvp` tries the next `PATH` entry.
+fn execvp_continues(errno: i32) -> bool {
+    matches!(
+        errno,
+        libc::EACCES
+            | libc::ENOENT
+            | libc::ENOTDIR
+            | libc::ELOOP
+            | libc::ESTALE
+            | libc::ENODEV
+            | libc::ETIMEDOUT
+    )
 }
 
 struct Attr(libc::posix_spawnattr_t);
@@ -147,6 +161,7 @@ fn pipe_clear_of_stdio() -> std::io::Result<(PipeReader, OwnedFd)> {
 
 /// Spawns `argv` in `wd` with exactly `env`, in a new session, stdin from `/dev/null` and
 /// stdout/stderr piped. `Ok(None)`: use the `Command` path instead (nothing was started).
+/// The signal mask is cleared, which is what std's `Command` does in the child as well.
 pub(crate) fn spawn_in_new_session(
     argv: &[String],
     wd: &Path,
@@ -155,10 +170,16 @@ pub(crate) fn spawn_in_new_session(
     let Some(program) = argv.first() else {
         return Ok(None);
     };
-    let Some(exe) = resolve_program(program, wd, env) else {
+    // `chdir` and the relative `PATH` entries must agree on one directory.
+    let wd = std::path::absolute(wd)?;
+    let candidates = program_candidates(program, &wd, env);
+    if candidates.is_empty() {
         return Ok(None);
-    };
-    let exe = cstring(exe.as_os_str().as_bytes())?;
+    }
+    let candidates: Vec<CString> = candidates
+        .iter()
+        .map(|c| cstring(c.as_os_str().as_bytes()))
+        .collect::<std::io::Result<_>>()?;
     let args: Vec<CString> = argv
         .iter()
         .map(|a| cstring(a.as_bytes()))
@@ -218,29 +239,39 @@ pub(crate) fn spawn_in_new_session(
         ))?;
     }
 
-    let mut pid: libc::pid_t = 0;
-    // SAFETY: every pointer is a valid NUL-terminated array that outlives the call.
-    let rc = unsafe {
-        libc::posix_spawn(
-            &mut pid,
-            exe.as_ptr(),
-            &actions.0,
-            &attr.0,
-            argv_ptrs.as_ptr(),
-            envp_ptrs.as_ptr(),
-        )
-    };
-    drop((out_w, err_w));
-    match rc {
-        0 => Ok(Some(Spawned {
-            pid,
-            stdout: out_r,
-            stderr: err_r,
-        })),
-        // `execvp` runs a script without a shebang through `sh`; `Command` keeps doing that.
-        libc::ENOEXEC => Ok(None),
-        rc => Err(std::io::Error::from_raw_os_error(rc)),
+    let mut last_err = None;
+    for exe in &candidates {
+        let mut pid: libc::pid_t = 0;
+        // SAFETY: every pointer is a valid NUL-terminated array that outlives the call.
+        let rc = unsafe {
+            libc::posix_spawn(
+                &mut pid,
+                exe.as_ptr(),
+                &actions.0,
+                &attr.0,
+                argv_ptrs.as_ptr(),
+                envp_ptrs.as_ptr(),
+            )
+        };
+        match rc {
+            0 => {
+                drop((out_w, err_w));
+                return Ok(Some(Spawned {
+                    pid,
+                    stdout: out_r,
+                    stderr: err_r,
+                }));
+            }
+            // `execvp` runs a script without a shebang through `sh`; `Command` keeps doing that.
+            libc::ENOEXEC => return Ok(None),
+            rc if execvp_continues(rc) => last_err = Some(rc),
+            rc => return Err(std::io::Error::from_raw_os_error(rc)),
+        }
     }
+    // Every candidate failed with an error `execvp` would report as its last.
+    Err(std::io::Error::from_raw_os_error(
+        last_err.unwrap_or(libc::ENOENT),
+    ))
 }
 
 /// Non-blocking `waitpid`: `Some(status)` once the child exited.

@@ -4112,6 +4112,84 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn execute_path_search_skips_unusable_entries_and_resolves_relative_entries() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("zel-exec-path-{}", std::process::id()));
+        let (bad, good, rel) = (root.join("bad"), root.join("good"), root.join("rel"));
+        for d in [&bad, &good, &rel] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let script = |dir: &Path, mode: u32, body: &str| {
+            let f = dir.join("zel-tool");
+            std::fs::write(&f, body).unwrap();
+            std::fs::set_permissions(&f, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        // An earlier entry that is not executable must not hide a later one (`execvp` -> EACCES, next).
+        script(&bad, 0o644, "#!/bin/sh\necho bad\n");
+        script(&good, 0o755, "#!/bin/sh\necho good\n");
+        let mut env = exec_env();
+        env.insert(
+            "PATH".into(),
+            format!("{}:{}", bad.display(), good.display()),
+        );
+        let argv = vec!["zel-tool".to_string()];
+        let (code, out, err) = run_process(&argv, &root, &env, 20).unwrap();
+        assert_eq!(
+            (code, out.as_slice()),
+            (0, b"good\n".as_slice()),
+            "{}",
+            String::from_utf8_lossy(&err)
+        );
+        // A relative PATH entry is relative to the (here also relative) working directory.
+        script(&rel, 0o755, "#!/bin/sh\necho rel\n");
+        env.insert("PATH".into(), "rel".into());
+        let cwd = std::env::current_dir().unwrap();
+        let relative_root = root.strip_prefix("/").unwrap();
+        let up = std::path::Path::new("..");
+        let mut to_root = std::path::PathBuf::new();
+        for _ in cwd.components().skip(1) {
+            to_root.push(up);
+        }
+        let relative_wd = to_root.join(relative_root);
+        let (code, out, err) = run_process(&argv, &relative_wd, &env, 20).unwrap();
+        assert_eq!(
+            (code, out.as_slice()),
+            (0, b"rel\n".as_slice()),
+            "{}",
+            String::from_utf8_lossy(&err)
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn execute_clears_a_blocked_signal_mask_like_command_does() {
+        // SAFETY: blocks and restores SIGUSR1 on this thread only.
+        let old = unsafe {
+            let mut set: libc::sigset_t = std::mem::zeroed();
+            libc::sigemptyset(&mut set);
+            libc::sigaddset(&mut set, libc::SIGUSR1);
+            let mut old: libc::sigset_t = std::mem::zeroed();
+            libc::pthread_sigmask(libc::SIG_BLOCK, &set, &mut old);
+            old
+        };
+        let argv = vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            "kill -USR1 $$; echo alive".into(),
+        ];
+        let code = run_process(&argv, &std::env::temp_dir(), &exec_env(), 10).map(|r| r.0);
+        // SAFETY: restores the saved mask.
+        unsafe { libc::pthread_sigmask(libc::SIG_SETMASK, &old, std::ptr::null_mut()) };
+        assert_eq!(
+            code.unwrap(),
+            128 + libc::SIGUSR1,
+            "child must receive SIGUSR1"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn execute_runs_scripts_without_a_shebang_and_times_out() {
         use std::os::unix::fs::PermissionsExt;
         let dir = std::env::temp_dir().join(format!("zel-exec-noshebang-{}", std::process::id()));
