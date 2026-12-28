@@ -3782,6 +3782,52 @@ pub(crate) fn run_tests(
             results.push((skipped_lbl.clone(), TestStatus::NoStatus, None));
         }
     }
+    // Content digests of every test binary and runfile, computed once up front: files shared by
+    // many tests are hashed once, and the reads/hashes run on all cores instead of serially on
+    // the command thread (this happens even when every test result is cached).
+    let file_digests: HashMap<PathBuf, Vec<u8>> = {
+        let mut paths: HashSet<PathBuf> = HashSet::new();
+        for ct in input.configured.iter().filter(|c| c.is_test) {
+            if input
+                .skipped_tests
+                .iter()
+                .any(|s| *s == ct.label.canonical_form())
+            {
+                continue;
+            }
+            if let Some(exe) = &ct.default_info.executable {
+                paths.insert(execroot.join(exe.exec_path.path_string()));
+            }
+            for v in runfiles_entries(ct, input.workspace_name).into_values() {
+                if !v.is_empty() {
+                    paths.insert(execroot.join(&v));
+                }
+            }
+        }
+        let paths: Vec<PathBuf> = paths.into_iter().collect();
+        let workers = std::thread::available_parallelism()
+            .map_or(4, std::num::NonZero::get)
+            .min(paths.len().max(1));
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let digest_fn = server_digest_function();
+        let merged = std::sync::Mutex::new(HashMap::with_capacity(paths.len()));
+        std::thread::scope(|sc| {
+            for _ in 0..workers {
+                sc.spawn(|| {
+                    let mut local = Vec::new();
+                    loop {
+                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(p) = paths.get(i) else { break };
+                        if let Ok(b) = std::fs::read(p) {
+                            local.push((p.clone(), digest_fn.hash(&b)));
+                        }
+                    }
+                    merged.lock().unwrap().extend(local);
+                });
+            }
+        });
+        merged.into_inner().unwrap()
+    };
     for ct in input.configured.iter().filter(|c| c.is_test) {
         let label = ct.label.canonical_form();
         if input.skipped_tests.iter().any(|s| s == &label) {
@@ -4029,8 +4075,8 @@ pub(crate) fn run_tests(
                 base_env.test_env.used_client_env(client_env),
             )
         ));
-        if let Ok(b) = std::fs::read(&exe_abs) {
-            fp.add_bytes(&server_digest_function().hash(&b));
+        if let Some(d) = file_digests.get(&exe_abs) {
+            fp.add_bytes(d);
         }
         let mut entries: Vec<_> = runfiles_entries(ct, input.workspace_name)
             .into_iter()
@@ -4040,8 +4086,8 @@ pub(crate) fn run_tests(
             fp.add_str(&k);
             if !v.is_empty() {
                 let p = execroot.join(&v);
-                if let Ok(b) = std::fs::read(&p) {
-                    fp.add_bytes(&server_digest_function().hash(&b));
+                if let Some(d) = file_digests.get(&p) {
+                    fp.add_bytes(d);
                 } else if let Ok(link_target) = std::fs::read_link(&p) {
                     fp.add_str(&link_target.to_string_lossy());
                 }
