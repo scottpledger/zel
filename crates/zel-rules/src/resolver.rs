@@ -1169,6 +1169,16 @@ impl PatternExpander for LoaderExpander {
     }
 }
 
+/// Loads the packages of registered toolchain and execution platform `patterns` as one batch, the
+/// same batch the first toolchain resolution would load. Called while the target patterns are
+/// still being evaluated so the repositories those packages live in are fetched in the meantime.
+pub fn prefetch_registered_patterns(loader: &Arc<PackageLoader>, patterns: &[String]) {
+    LoaderExpander {
+        loader: loader.clone(),
+    }
+    .prefetch_toolchain_patterns(patterns);
+}
+
 impl TargetResolver {
     pub fn new(loader: Arc<PackageLoader>, mut config: AnalysisConfig) -> Arc<Self> {
         if config.expander.is_none() {

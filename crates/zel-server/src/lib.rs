@@ -2454,6 +2454,7 @@ impl ServerRuntime {
 
         let _ = &self.repo_resolver;
         let resolver = self.pattern_resolver(&parsed);
+        self.prefetch_registered_toolchains(&parsed, resolver.loader());
         let build_manual_tests = exec_phase::opt_bool(&parsed, "build_manual_tests", false);
         let filter_manual = !build_manual_tests;
         let (mut resolved_targets, pattern_errors) = match self.resolve_for_build(

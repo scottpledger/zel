@@ -871,6 +871,33 @@ impl ServerRuntime {
         Ok(mapped)
     }
 
+    /// Starts loading the packages of the registered toolchain and execution platform patterns on
+    /// a background thread, so the repositories they live in are fetched while the target patterns
+    /// are still being evaluated rather than when the first toolchain is resolved.
+    pub(crate) fn prefetch_registered_toolchains(
+        &self,
+        parsed: &ParsedCommandOptions,
+        loader: &Arc<PackageLoader>,
+    ) {
+        let Some(regs) = self.repo_resolver.registrations() else {
+            return;
+        };
+        let mut patterns: Vec<String> = Vec::new();
+        for pat in opt_list(parsed, "extra_toolchains").into_iter().rev() {
+            if !patterns.contains(&pat) {
+                patterns.push(pat);
+            }
+        }
+        patterns.extend(regs.toolchains);
+        patterns.extend(opt_list(parsed, "extra_execution_platforms"));
+        patterns.extend(regs.execution_platforms);
+        let loader = Arc::clone(loader);
+        let spawned = std::thread::Builder::new()
+            .name("prefetch-toolchains".into())
+            .spawn(move || zel_rules::resolver::prefetch_registered_patterns(&loader, &patterns));
+        drop(spawned);
+    }
+
     /// Analysis-wide configuration: registered toolchains / execution platforms from the command
     /// line and the Bzlmod module graph, `--host_platform`, visibility checking.
     pub(crate) fn analysis_config(
