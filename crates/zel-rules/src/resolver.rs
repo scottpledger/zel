@@ -1078,6 +1078,10 @@ impl PatternExpander for LoaderExpander {
             .resolver
             .mapping(&zel_cmdline::RepositoryName::main());
         let mut ids: Vec<PackageIdentifier> = Vec::new();
+        // Every repository a registered pattern names, `/...` ones included: Bazel requests all
+        // the patterns at once (`RegisteredToolchainsFunction`), so their repositories are
+        // fetched together instead of one when its pattern is reached.
+        let mut repos: Vec<zel_cmdline::RepositoryName> = Vec::new();
         for p in patterns {
             let Ok(parsed) = zel_cmdline::SignedTargetPattern::parse_with(
                 p,
@@ -1093,13 +1097,46 @@ impl PatternExpander for LoaderExpander {
             let id = match parsed.pattern {
                 zel_cmdline::TargetPattern::SingleTarget(l) => l.package_identifier().clone(),
                 zel_cmdline::TargetPattern::TargetsInPackage { package, .. } => package,
+                zel_cmdline::TargetPattern::TargetsBelowDirectory { directory, .. } => {
+                    let repo = directory.repository();
+                    if !repo.is_main() && !repos.contains(repo) {
+                        repos.push(repo.clone());
+                    }
+                    continue;
+                }
                 _ => continue,
             };
+            let repo = id.repository();
+            if !repo.is_main() && !repos.contains(repo) {
+                repos.push(repo.clone());
+            }
             if !ids.contains(&id) {
                 ids.push(id);
             }
         }
-        self.loader.prefetch_packages(&ids);
+        let resolver = self.loader.config().lookup.resolver.clone();
+        if repos.len() < 2 || !resolver.can_prefetch_concurrently() {
+            self.loader.prefetch_packages(&ids);
+            return;
+        }
+        // Fetch the repositories on a bounded set of helper threads while this thread loads the
+        // single-package patterns' packages.
+        const MAX_CONCURRENT_FETCHES: usize = 16;
+        let context = zel_util::phase_timing::context_snapshot();
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..repos.len().min(MAX_CONCURRENT_FETCHES) {
+                scope.spawn(|| {
+                    let _ctx = zel_util::phase_timing::adopt_context(&context);
+                    loop {
+                        let i = next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        let Some(repo) = repos.get(i) else { break };
+                        resolver.prefetch_repo(repo);
+                    }
+                });
+            }
+            self.loader.prefetch_packages(&ids);
+        });
     }
 
     fn expand(&self, patterns: &[String], rule_class: &str) -> Result<Vec<Label>, String> {

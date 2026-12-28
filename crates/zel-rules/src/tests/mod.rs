@@ -10873,6 +10873,74 @@ fn toolchain_patterns_prefetch_their_packages_together() {
     );
 }
 
+#[test]
+fn toolchain_patterns_prefetch_the_repositories_of_every_pattern_together() {
+    /// Records the repositories asked to prefetch and only returns once two prefetches overlap.
+    struct Recording {
+        inner: SimpleRepoResolver,
+        seen: std::sync::Mutex<Vec<String>>,
+        running: std::sync::atomic::AtomicUsize,
+    }
+    impl zel_packages::lookup::RepoResolver for Recording {
+        fn repo_root(&self, repo: &zel_cmdline::RepositoryName) -> Option<zel_vfs::PathFragment> {
+            self.inner.repo_root(repo)
+        }
+        fn prefetch_repo(&self, repo: &zel_cmdline::RepositoryName) {
+            use std::sync::atomic::Ordering::SeqCst;
+            self.seen.lock().unwrap().push(repo.name().to_string());
+            self.running.fetch_add(1, SeqCst);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            while self.running.load(SeqCst) < 2 && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+        fn mapping(&self, owner: &zel_cmdline::RepositoryName) -> zel_cmdline::RepositoryMapping {
+            self.inner.mapping(owner)
+        }
+    }
+    struct NoPrefetch;
+    impl zel_packages::loader::PackageCache for NoPrefetch {
+        fn load(
+            &self,
+            loader: &Arc<PackageLoader>,
+            id: &zel_cmdline::PackageIdentifier,
+        ) -> Result<zel_packages::Package, zel_packages::loader::PackageLoadError> {
+            loader.load_package_uncached(id)
+        }
+    }
+    let ws = Ws::new(&[]);
+    let mut inner = SimpleRepoResolver::new(ws.root.clone());
+    for r in ["r1", "r2", "r3"] {
+        inner.external.insert(
+            r.into(),
+            zel_vfs::PathFragment::create(&format!("/ext/{r}")),
+        );
+        inner
+            .apparent
+            .insert(r.into(), zel_cmdline::RepositoryName::create(r).unwrap());
+    }
+    let resolver = Arc::new(Recording {
+        inner,
+        seen: Default::default(),
+        running: Default::default(),
+    });
+    let mut lc = LoaderConfig::new(ws.fs, resolver.clone());
+    lc.package_cache = Some(Arc::new(NoPrefetch));
+    let mut acfg = AnalysisConfig::new();
+    // A recursive pattern, a package pattern and an exclusion: only the positive ones count.
+    acfg.toolchain_patterns = vec![
+        "@r1//...".into(),
+        "@r2//a:all".into(),
+        "@r3//:all".into(),
+        "-@r3//b:all".into(),
+    ];
+    let r = TargetResolver::new(PackageLoader::new(lc), acfg);
+    r.config.prefetch_toolchain_patterns();
+    let mut seen = resolver.seen.lock().unwrap().clone();
+    seen.sort();
+    assert_eq!(seen, ["r1", "r2", "r3"]);
+}
+
 /// Targets analyzed ahead by a worker report their warnings and join the analysis order when the
 /// analysis thread first looks them up, in the order a serial analysis produces them.
 #[test]

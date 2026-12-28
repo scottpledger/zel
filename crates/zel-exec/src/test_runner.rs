@@ -1004,6 +1004,62 @@ fn run_xml_generator_spawn(
     )
 }
 
+/// Collects the runfiles tree's entries as spawn inputs, empty-file markers and relative symlinks.
+/// Membership sets keep the de-duplication O(1) per entry (it was a `Vec::contains` scan, quadratic
+/// in the runfiles tree size); the Vecs keep their insertion order.
+fn collect_runfiles_spawn_inputs(
+    runfiles_dir: &Path,
+    exec_root: &Path,
+    inputs: &mut Vec<PathFragment>,
+    empty: &mut Vec<PathFragment>,
+    symlinks: &mut Vec<PathFragment>,
+) {
+    struct RfSets {
+        inputs: std::collections::HashSet<PathFragment>,
+        symlinks: std::collections::HashSet<PathFragment>,
+    }
+    fn rec(
+        d: &Path,
+        er: &Path,
+        inputs: &mut Vec<PathFragment>,
+        empty: &mut Vec<PathFragment>,
+        symlinks: &mut Vec<PathFragment>,
+        sets: &mut RfSets,
+    ) {
+        let Ok(rd) = std::fs::read_dir(d) else { return };
+        for e in rd.flatten() {
+            let p = e.path();
+            let Ok(md) = std::fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if md.is_dir() && !md.file_type().is_symlink() {
+                rec(&p, er, inputs, empty, symlinks, sets);
+            } else if p.file_name().is_some_and(|n| n == "MANIFEST") {
+                continue;
+            } else if let Ok(rel) = p.strip_prefix(er) {
+                let pf = PathFragment::create(&s(rel));
+                if sets.inputs.insert(pf.clone()) {
+                    inputs.push(pf.clone());
+                }
+                if md.file_type().is_symlink() {
+                    if std::fs::read_link(&p).is_ok_and(|t| t.is_relative())
+                        && sets.symlinks.insert(pf.clone())
+                    {
+                        symlinks.push(pf);
+                    }
+                } else if md.is_file() && md.len() == 0 {
+                    empty.push(pf);
+                }
+            }
+        }
+    }
+    let mut sets = RfSets {
+        inputs: inputs.iter().cloned().collect(),
+        symlinks: symlinks.iter().cloned().collect(),
+    };
+    rec(runfiles_dir, exec_root, inputs, empty, symlinks, &mut sets);
+}
+
 fn run_attempt(
     spec: &TestSpec,
     dir: &Path,
@@ -1084,41 +1140,7 @@ fn run_attempt(
     let mut symlink_inputs: Vec<PathFragment> = Vec::new();
     // Include runfiles tree entries (and empty-file markers) so sandbox/remote test spawns see them.
     if spec.runfiles_dir.starts_with(&spec.exec_root) && spec.runfiles_dir.is_dir() {
-        fn collect_rf(
-            d: &Path,
-            er: &Path,
-            inputs: &mut Vec<PathFragment>,
-            empty: &mut Vec<PathFragment>,
-            symlinks: &mut Vec<PathFragment>,
-        ) {
-            let Ok(rd) = std::fs::read_dir(d) else { return };
-            for e in rd.flatten() {
-                let p = e.path();
-                let Ok(md) = std::fs::symlink_metadata(&p) else {
-                    continue;
-                };
-                if md.is_dir() && !md.file_type().is_symlink() {
-                    collect_rf(&p, er, inputs, empty, symlinks);
-                } else if p.file_name().is_some_and(|n| n == "MANIFEST") {
-                    continue;
-                } else if let Ok(rel) = p.strip_prefix(er) {
-                    let pf = PathFragment::create(&s(rel));
-                    if !inputs.contains(&pf) {
-                        inputs.push(pf.clone());
-                    }
-                    if md.file_type().is_symlink() {
-                        if std::fs::read_link(&p).is_ok_and(|t| t.is_relative())
-                            && !symlinks.contains(&pf)
-                        {
-                            symlinks.push(pf);
-                        }
-                    } else if md.is_file() && md.len() == 0 {
-                        empty.push(pf);
-                    }
-                }
-            }
-        }
-        collect_rf(
+        collect_runfiles_spawn_inputs(
             &spec.runfiles_dir,
             &spec.exec_root,
             &mut inputs,
@@ -2496,6 +2518,43 @@ fn logged_test_inputs(spec: &TestSpec, dir: &Path) -> Vec<(String, bool)> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[test]
+    fn collect_runfiles_spawn_inputs_dedups_against_existing_and_keeps_order() {
+        let root = std::env::temp_dir().join(format!("zel-rfin-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let rf = root.join("t.runfiles/_main/sub");
+        std::fs::create_dir_all(&rf).unwrap();
+        std::fs::write(rf.join("a.txt"), b"a").unwrap();
+        std::fs::write(rf.join("empty"), b"").unwrap();
+        std::fs::write(root.join("t.runfiles/MANIFEST"), b"m").unwrap();
+        std::os::unix::fs::symlink("a.txt", rf.join("rel_link")).unwrap();
+        std::os::unix::fs::symlink("/abs/target", rf.join("abs_link")).unwrap();
+        let pre = PathFragment::create("t.runfiles/_main/sub/a.txt");
+        let mut inputs = vec![pre.clone()];
+        let (mut empty, mut links) = (Vec::new(), Vec::new());
+        collect_runfiles_spawn_inputs(
+            &root.join("t.runfiles"),
+            &root,
+            &mut inputs,
+            &mut empty,
+            &mut links,
+        );
+        let got: std::collections::BTreeSet<String> =
+            inputs.iter().map(|p| p.path_string().to_string()).collect();
+        assert_eq!(inputs.len(), 4, "{inputs:?}");
+        assert_eq!(
+            inputs[0], pre,
+            "pre-existing input stays first, no duplicate"
+        );
+        assert!(got.contains("t.runfiles/_main/sub/abs_link"));
+        assert!(!got.iter().any(|p| p.ends_with("MANIFEST")));
+        assert_eq!(empty.len(), 1);
+        assert_eq!(links.len(), 1);
+        assert!(links[0].path_string().ends_with("rel_link"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn unit_log_dir_layout_matches_bazel() {
         let b = Path::new("/l");
