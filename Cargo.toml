@@ -88,6 +88,13 @@ thiserror = "2"
 miniz_oxide = { version = "0.8", default-features = false, features = ["with-alloc"] }
 percent-encoding = "2.3"
 
+[profile.release]
+# Hot paths cross many small crates (util, starlark, analysis, rules, exec). Without LTO and with
+# 16 codegen units they cannot inline across crates. `panic = "abort"` is not usable: the
+# evaluator relies on `catch_unwind`.
+lto = "fat"
+codegen-units = 1
+
 # Optimize pure-Rust codecs, hashing, Starlark, Bzlmod, package loading, and analysis in dev/test
 # builds while preserving debug assertions and overflow checks from `profile.dev`.
 [profile.dev.package.zel-util]
