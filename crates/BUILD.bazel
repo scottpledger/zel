@@ -394,6 +394,7 @@ rust_library(
         ":zel_vfs",
         "@crates//:thiserror",
         "@crates//:base64",
+        "@crates//:libc",
     ],
 )
 
