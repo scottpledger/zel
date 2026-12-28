@@ -1251,23 +1251,26 @@ impl CompiledOutputFilter {
 /// runfiles) are registered as each top-level target finishes analysis, before its actions are
 /// submitted.
 #[derive(Debug)]
-pub struct SharedMap<V>(Arc<std::sync::RwLock<BTreeMap<String, V>>>);
+pub struct SharedMap<V>(
+    Arc<std::sync::RwLock<BTreeMap<String, V>>>,
+    Arc<std::sync::atomic::AtomicU64>,
+);
 
 impl<V> Clone for SharedMap<V> {
     fn clone(&self) -> Self {
-        Self(Arc::clone(&self.0))
+        Self(Arc::clone(&self.0), Arc::clone(&self.1))
     }
 }
 
 impl<V> Default for SharedMap<V> {
     fn default() -> Self {
-        Self(Arc::default())
+        Self(Arc::default(), Arc::default())
     }
 }
 
 impl<V> From<BTreeMap<String, V>> for SharedMap<V> {
     fn from(map: BTreeMap<String, V>) -> Self {
-        Self(Arc::new(std::sync::RwLock::new(map)))
+        Self(Arc::new(std::sync::RwLock::new(map)), Arc::default())
     }
 }
 
@@ -1286,7 +1289,13 @@ impl<V: Clone> SharedMap<V> {
             .cloned()
     }
 
+    /// Bumped by every `insert` and `update`, so a memo derived from entries can tell they changed.
+    pub fn generation(&self) -> u64 {
+        self.1.load(std::sync::atomic::Ordering::Acquire)
+    }
+
     pub fn insert(&self, key: String, value: V) {
+        self.1.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         self.0
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1295,6 +1304,7 @@ impl<V: Clone> SharedMap<V> {
 
     /// Edits the entry for `key` in place, if present.
     pub fn update(&self, key: &str, f: impl FnOnce(&mut V)) {
+        self.1.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         if let Some(v) = self
             .0
             .write()
