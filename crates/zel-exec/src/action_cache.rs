@@ -34,6 +34,7 @@
 use crate::digest::DigestFunction;
 use std::collections::BTreeMap;
 use std::io;
+use std::sync::atomic::Ordering;
 use std::sync::Mutex;
 use zel_vfs::{FileSystem, PathFragment};
 
@@ -183,6 +184,10 @@ pub struct CompactPersistentActionCache {
     /// Whether hits/misses against this cache feed `ActionCacheStatistics`; false for the
     /// throwaway cache used with `--nouse_action_cache`.
     track_statistics: bool,
+    /// Entries changed since the cache was loaded from or saved to `persisted`.
+    dirty: std::sync::atomic::AtomicBool,
+    /// The file the cache was last loaded from or saved to, and the size it had.
+    persisted: Mutex<Option<(String, u64)>>,
 }
 
 impl Default for CompactPersistentActionCache {
@@ -249,6 +254,8 @@ impl CompactPersistentActionCache {
             digest,
             load_warning: Mutex::new(None),
             track_statistics: true,
+            dirty: std::sync::atomic::AtomicBool::new(true),
+            persisted: Mutex::new(None),
         }
     }
 
@@ -294,7 +301,12 @@ impl CompactPersistentActionCache {
         let decoded = Self::decode(&bytes, digest);
         pending().load_time_in_ms = started.elapsed().as_millis() as u64;
         match decoded {
-            Ok(map) => *cache.entries.lock().unwrap() = map,
+            Ok(map) => {
+                *cache.entries.lock().unwrap() = map;
+                *cache.persisted.lock().unwrap() =
+                    Some((cache_file.path_string().to_string(), bytes.len() as u64));
+                cache.dirty.store(false, Ordering::Release);
+            }
             Err(e) => {
                 *cache.load_warning.lock().unwrap() = Some(format!(
                     "Failed to load action cache: {e}. Cache will be rebuilt (all actions will re-execute)."
@@ -441,12 +453,37 @@ impl CompactPersistentActionCache {
         if let Some(parent) = cache_file.parent_directory() {
             fs.create_directory_and_parents(&parent)?;
         }
+        // Nothing changed since the file was loaded or written (a build in which every action
+        // was up to date): it is still what the cache holds.
+        if !self.dirty.load(Ordering::Acquire) {
+            let kept = self
+                .persisted
+                .lock()
+                .unwrap()
+                .as_ref()
+                .filter(|(path, _)| path == cache_file.path_string())
+                .map(|(_, size)| *size);
+            if let Some(size) = kept.filter(|_| fs.exists(cache_file, false)) {
+                let mut p = pending();
+                p.size_in_bytes = size;
+                p.save_time_in_ms = 0;
+                return Ok(());
+            }
+        }
         let started = std::time::Instant::now();
         let tmp = PathFragment::create(&format!("{}.tmp", cache_file.path_string()));
+        // Changes made while the cache is encoded and written are saved by the next call.
+        self.dirty.store(false, Ordering::Release);
         let bytes = self.encode();
         let result = fs
             .write_file(&tmp, &bytes)
             .and_then(|_| fs.rename(&tmp, cache_file));
+        if result.is_ok() {
+            *self.persisted.lock().unwrap() =
+                Some((cache_file.path_string().to_string(), bytes.len() as u64));
+        } else {
+            self.dirty.store(true, Ordering::Release);
+        }
         let mut p = pending();
         p.size_in_bytes = if result.is_ok() {
             bytes.len() as u64
@@ -521,10 +558,20 @@ impl CompactPersistentActionCache {
             .lock()
             .unwrap()
             .insert(primary_output.to_string(), entry);
+        // After the change: a save that clears the flag while this runs still writes it later.
+        self.dirty.store(true, Ordering::Release);
     }
 
     pub fn remove(&self, output_exec_path: &str) {
-        self.entries.lock().unwrap().remove(output_exec_path);
+        if self
+            .entries
+            .lock()
+            .unwrap()
+            .remove(output_exec_path)
+            .is_some()
+        {
+            self.dirty.store(true, Ordering::Release);
+        }
     }
 
     /// Removes the entries keyed by each of `output_exec_paths` (`ActionCacheChecker` eviction
@@ -532,12 +579,15 @@ impl CompactPersistentActionCache {
     pub fn remove_all<'a>(&self, output_exec_paths: impl IntoIterator<Item = &'a str>) {
         let mut entries = self.entries.lock().unwrap();
         for p in output_exec_paths {
-            entries.remove(p);
+            if entries.remove(p).is_some() {
+                self.dirty.store(true, Ordering::Release);
+            }
         }
     }
 
     pub fn clear(&self) {
         self.entries.lock().unwrap().clear();
+        self.dirty.store(true, Ordering::Release);
     }
 
     // -- legacy simple-string API (kept for existing callers) --
@@ -743,6 +793,46 @@ pub struct ActionKeyParts {
 mod tests {
     use super::*;
     use zel_vfs::InMemoryFileSystem;
+
+    #[test]
+    fn the_cache_is_written_again_only_when_it_changed() {
+        let fs = InMemoryFileSystem::default();
+        let file = PathFragment::create("/ob/action_cache.bin");
+        let c = CompactPersistentActionCache::new();
+        c.put("a.o".into(), "k1".into());
+        c.save_to_disk(&fs, &file).unwrap();
+        let written = fs.read_file(&file).unwrap();
+        assert!(!written.is_empty());
+        // Nothing changed: the file is left alone, and the size it had is still known (the
+        // process-wide statistics are not read here: other tests reset them).
+        fs.write_file(&file, b"left alone").unwrap();
+        c.save_to_disk(&fs, &file).unwrap();
+        assert_eq!(fs.read_file(&file).unwrap(), b"left alone");
+        assert_eq!(
+            c.persisted.lock().unwrap().as_ref().map(|(_, size)| *size),
+            Some(written.len() as u64)
+        );
+        // A changed entry is saved, so is a removed one, and a file that went missing.
+        c.put("b.o".into(), "k2".into());
+        c.save_to_disk(&fs, &file).unwrap();
+        let loaded = CompactPersistentActionCache::load_from_disk(&fs, &file);
+        assert_eq!(loaded.get("b.o").as_deref(), Some("k2"));
+        // A cache loaded from the file does not write it back until it changes.
+        fs.write_file(&file, b"left alone").unwrap();
+        loaded.save_to_disk(&fs, &file).unwrap();
+        assert_eq!(fs.read_file(&file).unwrap(), b"left alone");
+        loaded.remove("a.o");
+        loaded.save_to_disk(&fs, &file).unwrap();
+        let again = CompactPersistentActionCache::load_from_disk(&fs, &file);
+        assert!(again.get("a.o").is_none() && again.get("b.o").is_some());
+        fs.delete(&file).unwrap();
+        again.save_to_disk(&fs, &file).unwrap();
+        assert!(fs.exists(&file, false));
+        // Saving somewhere else writes there.
+        let other = PathFragment::create("/ob2/action_cache.bin");
+        again.save_to_disk(&fs, &other).unwrap();
+        assert!(fs.exists(&other, false));
+    }
 
     #[test]
     fn statistics_count_hits_and_misses_per_reason() {
