@@ -1637,7 +1637,7 @@ impl SandboxHelpers {
                         return Ok(false);
                     }
                     let md = std::fs::symlink_metadata(&path)?;
-                    Ok(change_time(&md).is_some_and(|c| c <= stamp))
+                    Ok(change_time(&md).is_some_and(|c| c <= dir_stamp))
                 };
                 if ft.is_symlink() {
                     if untouched(true)? {
@@ -2871,6 +2871,16 @@ impl SandboxRunner {
         }
         // Stage `<tool>.runfiles` trees (and `.runfiles_manifest`) for tool executables into the sandbox.
         // What this adds beyond the inputs, for the in-memory record of the stash.
+        // Whether the record can describe the sandbox exactly; if not, reuse cleans from disk.
+        let mut record_exact = !matches!(self.kind, SandboxKind::Docker)
+            && !inputs
+                .files
+                .keys()
+                .chain(inputs.symlinks.keys())
+                .any(zel_vfs::PathFragment::contains_uplevel_references)
+            && !created_dirs
+                .iter()
+                .any(zel_vfs::PathFragment::contains_uplevel_references);
         let mut extra_dirs: Vec<String> = Vec::new();
         let mut extra_links: Vec<(String, PathBuf)> = Vec::new();
         for t in &spawn.tool_inputs {
@@ -2884,6 +2894,8 @@ impl SandboxRunner {
                     "staging runfiles tree",
                     &rf_dest,
                 )?;
+                // The files inside a staged runfiles tree are not recorded.
+                record_exact = false;
                 extra_dirs.push(rf_rel);
             }
             let mf_rel = format!("{ps}.runfiles_manifest");
@@ -2918,7 +2930,7 @@ impl SandboxRunner {
                 &sandbox_exec_root,
             )?;
         }
-        let stash_record = record_wanted.then(|| {
+        let stash_record = (record_wanted && record_exact).then(|| {
             let mut contents =
                 SandboxHelpers::create_content_map(&sandbox_exec_root, &inputs, &outputs);
             let ws = sandbox_exec_root
@@ -4367,9 +4379,8 @@ mod tests {
         assert!(stashed[0].starts_with(base.join("sandbox_stash")));
         assert!(r.stash_records.lock().unwrap().contains_key(&stashed[0]));
         let ws = stashed[0].join("execroot/ws");
-        // The update removed what the action added and kept the inputs.
-        assert!(ws.join("pkg/in.txt").exists());
-        assert!(ws.join("pkg/other.txt").exists());
+        // The update removed what the action added. Inputs made within the slack before the
+        // stamp are dropped too (they are recreated on reuse), so they are not asserted.
         assert!(!ws.join("stray.txt").exists());
         assert!(!ws.join("extra").exists());
         assert!(!ws.join("pkg/new.txt").exists());
@@ -4388,6 +4399,54 @@ mod tests {
         assert_eq!(r.stash_records.lock().unwrap().len(), 1);
         r.cleanup_sandbox_base().unwrap();
         assert!(!base.join("sandbox_stash").exists());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn update_content_map_applies_the_slack_to_files_too() {
+        let root = tmp("update-slack");
+        let dir = root.join("execroot");
+        std::fs::create_dir_all(dir.join("ws")).unwrap();
+        std::os::unix::fs::symlink("/src/a", dir.join("ws/a")).unwrap();
+        let mut ws = SandboxContents::default();
+        ws.insert_file(
+            &PathFragment::create("a"),
+            Some(PathFragment::create("/src/a")),
+        );
+        let mut contents = SandboxContents::default();
+        contents.dir_map.insert("ws".to_string(), ws);
+        // A stamp right after the link was made: its change time is within the slack, so it
+        // cannot be trusted and must be dropped like a changed one.
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap();
+        SandboxHelpers::update_content_map(&dir, stamp, &mut contents).unwrap();
+        assert!(std::fs::symlink_metadata(dir.join("ws/a")).is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn tool_runfiles_make_the_stash_fall_back_to_disk_cleaning() {
+        let root = tmp("reuse-mem-runfiles");
+        let (r, _base) = inmemory_runner(&root);
+        let er = root.join("execroot/ws");
+        std::fs::create_dir_all(er.join("tools/t.runfiles/ws")).unwrap();
+        std::fs::write(er.join("tools/t"), "x").unwrap();
+        std::fs::write(er.join("tools/t.runfiles/ws/data"), "d").unwrap();
+        let mut sp = spawn(
+            "echo hi > out/o.txt",
+            &["pkg/in.txt", "tools/t"],
+            &["out/o.txt"],
+        );
+        sp.tool_inputs = vec![PathFragment::create("tools/t")];
+        assert!(r.exec(&sp).unwrap().is_ok());
+        r.wait_for_stash_updates();
+        assert!(
+            r.stash_records.lock().unwrap().is_empty(),
+            "a staged runfiles tree is not described by the record"
+        );
+        r.cleanup_sandbox_base().unwrap();
     }
 
     #[test]
