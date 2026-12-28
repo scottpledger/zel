@@ -4712,11 +4712,10 @@ fn execute_action_inner(
     let pre_exec_inputs: BTreeMap<String, Option<String>> = declared_inputs
         .iter()
         .filter(|p| p.as_str() != "bazel-out/volatile-status.txt")
-        .map(|p| {
-            let abs_in = execroot.get_relative_str(p);
-            invalidate_computed_digest(abs_in.path_string());
-            (p.clone(), input_digest_with(p, false))
-        })
+        // The computed digest cache is validated by (inode, size, mtime, ctime) and skips files
+        // inside the racy window, so a stale entry cannot be returned. Inputs are not changed by
+        // executing the action (only its outputs are), so their entries stay for the next build.
+        .map(|p| (p.clone(), input_digest_with(p, false)))
         .collect();
     let mut pruned_unused_inputs: std::collections::HashSet<String> =
         std::collections::HashSet::new();
@@ -8319,6 +8318,71 @@ mod tests {
         std::fs::write(&out, "tampered").unwrap();
         assert!(!run(&cache).cache_hit);
         action_verdicts::TEST_SKIP.with(|c| c.set(None));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn executing_an_action_keeps_the_computed_digest_of_its_inputs_cached() {
+        let dir =
+            std::env::temp_dir().join(format!("zel-keep-input-digest-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("pkg")).unwrap();
+        let fs = zel_vfs::LocalFileSystem::new(zel_vfs::DigestHashFunction::Sha256);
+        let execroot = PathFragment::create(&dir.to_string_lossy());
+        let lbl = Label::parse_canonical("//pkg:w").unwrap();
+        let in_art = Artifact::source(PathFragment::create("pkg/in.txt"), lbl.clone());
+        let out_art = Artifact::derived(
+            "k8-fastbuild",
+            PathFragment::create("pkg/o.txt"),
+            lbl.clone(),
+        );
+        let in_file = dir.join("pkg/in.txt");
+        std::fs::write(&in_file, "input").unwrap();
+        // Old enough to be outside the racy window, so its digest is cacheable.
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        std::fs::File::options()
+            .write(true)
+            .open(&in_file)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        let in_path = execroot.get_relative(&in_art.exec_path);
+        let key = (DigestFunction::Sha256, in_path.path_string().to_string());
+        // A marker in place of the real digest shows whether the entry is used or recomputed.
+        let marker = vec![0xAB; 32];
+        let cached_digest = || {
+            COMPUTED_DIGEST_CACHE
+                .shard(&key)
+                .read()
+                .unwrap()
+                .peek(&key)
+                .map(|e| e.4.clone())
+        };
+        assert!(path_digest(DigestFunction::Sha256, &fs, &in_path).is_some());
+        {
+            let mut shard = COMPUTED_DIGEST_CACHE.shard(&key).write().unwrap();
+            let mut entry = shard.peek(&key).expect("digest should be cached").clone();
+            entry.4 = marker.clone();
+            shard.insert(key.clone(), entry);
+        }
+        let act = ActionAnalysisMetadata::FileWriteAction {
+            owner: lbl,
+            output: out_art,
+            content: b"x".to_vec(),
+            is_executable: false,
+            inputs: vec![in_art],
+            param_file_spec: None,
+        };
+        let cache = CompactPersistentActionCache::new();
+        let reporter = Reporter::new();
+        let res = execute_action(&act, &execroot, &fs, &cache, &reporter, false).unwrap();
+        assert!(res.succeeded(), "{:?}", res.failure);
+        assert!(!res.cache_hit);
+        assert_eq!(
+            cached_digest(),
+            Some(marker),
+            "executing the action must neither evict nor rehash its input"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
