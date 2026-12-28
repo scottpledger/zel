@@ -996,8 +996,12 @@ pub(crate) fn build_runtime(
             &sandbox_base.join(zel_sandbox::tree_deleter::MOVED_TRASH_DIR),
         )
     });
-    sandbox::initialize_sandbox_base_with(&sandbox_base, tree_deleter.as_deref())
-        .map_err(|e| RuntimeError::LocalEnv(format!("Failed to initialize sandbox: {e}")))?;
+    {
+        let _span = zel_util::phase_timing::span("build_runtime:initialize_sandbox_base");
+        sandbox::initialize_sandbox_base_with(&sandbox_base, tree_deleter.as_deref())
+            .map_err(|e| RuntimeError::LocalEnv(format!("Failed to initialize sandbox: {e}")))?;
+    }
+    let sandbox_runners_span = zel_util::phase_timing::span("build_runtime:sandbox_runners");
     let mut runners = Vec::new();
     if sandbox::process_wrapper_supported() {
         runners.push(SandboxRunner::new(
@@ -1055,7 +1059,11 @@ pub(crate) fn build_runtime(
             Some(cfg.kill_delay),
         ));
     }
-    let host = HostResources::detect();
+    drop(sandbox_runners_span);
+    let host = {
+        let _span = zel_util::phase_timing::span("build_runtime:detect_host_resources");
+        HostResources::detect()
+    };
     let resources = ResourceManager::from_options(&cfg.local_resources, cfg.local_test_jobs, &host)
         .map_err(RuntimeError::Config)?;
 
@@ -1072,6 +1080,7 @@ pub(crate) fn build_runtime(
     }
     let sig = format!("{}|{}", cfg.worker.pool_signature(), exec_root.display());
     let pool = {
+        let _span = zel_util::phase_timing::span("build_runtime:worker_pool");
         let mut pools = WORKER_POOLS.lock().unwrap();
         let key = output_base.to_string_lossy().into_owned();
         match pools.get(&key) {
@@ -1113,18 +1122,26 @@ pub(crate) fn build_runtime(
         } else {
             invocation_id
         };
-        match RemoteSpawnRunner::from_options(
-            cfg.remote.clone(),
-            effective_invocation_id,
-            Arc::new(LocalSpawnRunner),
-        ) {
+        let created = {
+            let _span = zel_util::phase_timing::span("build_runtime:remote_from_options");
+            RemoteSpawnRunner::from_options(
+                cfg.remote.clone(),
+                effective_invocation_id,
+                Arc::new(LocalSpawnRunner),
+            )
+        };
+        match created {
             Ok(runner) => {
-                if let Err(msg) = runner.start_output_service(
-                    Path::new(execroot.path_string()),
-                    effective_invocation_id,
-                ) {
-                    return Err(RuntimeError::Remote(msg));
+                {
+                    let _span = zel_util::phase_timing::span("build_runtime:start_output_service");
+                    if let Err(msg) = runner.start_output_service(
+                        Path::new(execroot.path_string()),
+                        effective_invocation_id,
+                    ) {
+                        return Err(RuntimeError::Remote(msg));
+                    }
                 }
+                let _span = zel_util::phase_timing::span("build_runtime:adopt_carried_outputs");
                 // The remote-only outputs the previous build of this server ended with are
                 // still known (Bazel keeps them in the Skyframe graph), so actions need not
                 // re-learn them from the persisted action cache one by one.
@@ -1556,6 +1573,7 @@ pub(crate) fn prepare_execution(
                     ),
                 );
             }
+            let _span = zel_util::phase_timing::span("prepare_execution:build_runtime");
             build_runtime(cfg, execroot, client_env, &invocation_id).map(|rt| (jobs, rt, quit))
         }) {
         Ok((j, rt, q)) => (j, Some(rt), q),
