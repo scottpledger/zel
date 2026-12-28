@@ -513,6 +513,7 @@ impl SkyframePackageCache {
     /// already fetched or could be fetched at the same time. Fetching first lets distinct
     /// repositories download concurrently; the package function then finds each one in place.
     fn fetch_repositories(&self, ids: &[&PackageIdentifier]) {
+        let _span = zel_util::phase_timing::span("fetch_repositories");
         let Some(resolver) = self.exec.repo_resolver.get() else {
             return;
         };

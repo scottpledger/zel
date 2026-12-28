@@ -2512,6 +2512,7 @@ fn directory_stamp_holds_until_an_entry_is_added_or_removed() {
     std::fs::write(d.join("b"), "y").unwrap();
     assert!(!stamp.still_holds(&fs, &path), "an added entry shows");
     let _ = std::fs::remove_dir_all(&d);
+}
 
 /// Resolver for two external repositories whose fetch (`prefetch_repo`) only completes once both
 /// fetches are running at the same time.
