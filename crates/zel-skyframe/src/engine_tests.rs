@@ -1081,3 +1081,459 @@ fn mark_dirty_and_rewind_semantics() {
     assert_eq!(val(&r2, "top"), 10);
     assert_eq!(w.calls_for("top"), 1);
 }
+
+// ---------------------------------------------------------------------------------------
+// Concurrent evaluations
+
+/// Upper bound for waits that only time out when the engine is broken.
+const HANG: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// A flag threads can wait for.
+#[derive(Default)]
+struct Latch(Mutex<bool>, std::sync::Condvar);
+
+impl Latch {
+    fn open(&self) {
+        *self.0.lock().unwrap() = true;
+        self.1.notify_all();
+    }
+    fn is_open(&self) -> bool {
+        *self.0.lock().unwrap()
+    }
+    /// Waits until the latch is open; panics (failing the waiting node or test) if it never is.
+    fn wait(&self) {
+        let (open, _) = self
+            .1
+            .wait_timeout_while(self.0.lock().unwrap(), HANG, |open| !*open)
+            .unwrap();
+        assert!(*open, "timed out waiting for a latch");
+    }
+}
+
+/// `TestFn` with hooks that run at the start of the named nodes' computations.
+struct HookedFn {
+    inner: TestFn,
+    hooks: HashMap<&'static str, Box<dyn Fn() + Send + Sync>>,
+}
+
+impl SkyFunction for HookedFn {
+    fn compute(
+        &self,
+        k: &SkyKey,
+        env: &mut Environment<'_>,
+    ) -> Result<Option<Arc<dyn SkyValue>>, SkyFunctionError> {
+        if let Some(h) = self.hooks.get(name_of(k).as_str()) {
+            h();
+        }
+        self.inner.compute(k, env)
+    }
+}
+
+type Hook = (&'static str, Box<dyn Fn() + Send + Sync>);
+
+fn hooked(w: &Arc<World>, hooks: Vec<Hook>) -> InMemoryMemoizingEvaluator {
+    let mut e = InMemoryMemoizingEvaluator::new();
+    e.register_function(
+        T,
+        Arc::new(HookedFn {
+            inner: TestFn(Arc::clone(w)),
+            hooks: hooks.into_iter().collect(),
+        }),
+    );
+    e
+}
+
+fn opts(keep_going: bool, threads: usize) -> EvaluationOptions {
+    EvaluationOptions {
+        keep_going,
+        threads,
+        cancel: None,
+    }
+}
+
+/// Opens `mine`, then waits for `other`.
+fn rendezvous(mine: &Arc<Latch>, other: &Arc<Latch>) -> Box<dyn Fn() + Send + Sync> {
+    let (mine, other) = (Arc::clone(mine), Arc::clone(other));
+    Box::new(move || {
+        mine.open();
+        other.wait();
+    })
+}
+
+#[test]
+fn independent_evaluations_overlap() {
+    let w = World::new(vec![("a", Def::Leaf(1)), ("b", Def::Leaf(2))]);
+    let (la, lb) = (Arc::new(Latch::default()), Arc::new(Latch::default()));
+    // Each function returns only once the other one has started.
+    let e = hooked(
+        &w,
+        vec![("a", rendezvous(&la, &lb)), ("b", rendezvous(&lb, &la))],
+    );
+    std::thread::scope(|s| {
+        let a = s.spawn(|| e.evaluate_with(&[key("a")], &opts(false, 1)));
+        let b = s.spawn(|| e.evaluate_with(&[key("b")], &opts(false, 1)));
+        assert_eq!(val(&a.join().unwrap(), "a"), 1);
+        assert_eq!(val(&b.join().unwrap(), "b"), 2);
+    });
+    // Overlapping evaluations share a graph version; the next one gets a new version.
+    assert_eq!(e.version(), 1);
+    assert_eq!(e.evaluate(&[key("a")]).version, 2);
+}
+
+#[test]
+fn a_node_needed_by_several_evaluations_is_evaluated_once() {
+    let w = World::new(vec![
+        ("shared", Def::Leaf(7)),
+        ("a", Def::Sum(vec!["shared"])),
+        ("b", Def::Sum(vec!["shared"])),
+    ]);
+    let (started, release) = (Arc::new(Latch::default()), Arc::new(Latch::default()));
+    let b_started = Arc::new(Latch::default());
+    let b_hook = Arc::clone(&b_started);
+    let e = hooked(
+        &w,
+        vec![
+            ("shared", rendezvous(&started, &release)),
+            ("b", Box::new(move || b_hook.open())),
+        ],
+    );
+    std::thread::scope(|s| {
+        let a = s.spawn(|| e.evaluate_with(&[key("a")], &opts(true, 1)));
+        started.wait();
+        // `b` needs the node as a dependency, `root` as a root.
+        let b = s.spawn(|| e.evaluate_with(&[key("b")], &opts(true, 1)));
+        let root = s.spawn(|| e.evaluate_with(&[key("shared")], &opts(false, 1)));
+        b_started.wait();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert!(!b.is_finished() && !root.is_finished());
+        release.open();
+        let (a, b, root) = (a.join().unwrap(), b.join().unwrap(), root.join().unwrap());
+        assert_eq!(
+            (val(&a, "a"), val(&b, "b"), val(&root, "shared")),
+            (7, 7, 7)
+        );
+        // Statistics count the node for the evaluation that evaluated it.
+        assert_eq!(names(&a.stats.evaluated), ["a", "shared"]);
+        assert_eq!(names(&b.stats.evaluated), ["b"]);
+        assert!(root.stats.evaluated.is_empty());
+    });
+    assert_eq!(w.calls_for("shared"), 1);
+    assert_eq!(e.change_log().changed.len(), 3);
+}
+
+#[test]
+fn an_error_aborts_only_its_own_evaluation() {
+    let w = World::new(vec![
+        ("bad", Def::Fail("boom")),
+        ("queued", Def::Leaf(5)),
+        ("slow", Def::Leaf(1)),
+        ("b", Def::Sum(vec!["slow", "queued"])),
+        ("tolerant", Def::Tolerant(vec!["bad", "queued"])),
+        ("strict", Def::Sum(vec!["bad"])),
+    ]);
+    let (bad_started, slow_started) = (Arc::new(Latch::default()), Arc::new(Latch::default()));
+    let a_done = Arc::new(Latch::default());
+    let e = hooked(
+        &w,
+        vec![
+            ("bad", rendezvous(&bad_started, &slow_started)),
+            ("slow", rendezvous(&slow_started, &a_done)),
+        ],
+    );
+    std::thread::scope(|s| {
+        // One worker: `queued` is owned by this evaluation but never started, because `bad`
+        // fails first.
+        let a = s.spawn(|| e.evaluate_with(&[key("bad"), key("queued")], &opts(false, 1)));
+        bad_started.wait();
+        // Wait for nodes of the evaluation that is about to abort, without keep_going.
+        let tolerant = s.spawn(|| e.evaluate_with(&[key("tolerant")], &opts(false, 1)));
+        let strict = s.spawn(|| e.evaluate_with(&[key("strict")], &opts(false, 1)));
+        while w.calls_for("tolerant") == 0 || w.calls_for("strict") == 0 {
+            std::thread::yield_now();
+        }
+        let b = s.spawn(|| e.evaluate_with(&[key("b")], &opts(false, 1)));
+        let a = a.join().unwrap();
+        // (`queued` may have a value here if another evaluation has finished it by now.)
+        assert!(a.aborted && !a.values.contains_key(&key("bad")));
+        assert_eq!(a.errors[&key("bad")].message, "boom");
+        assert!(!b.is_finished());
+        a_done.open();
+        let b = b.join().unwrap();
+        assert!(!b.aborted && !b.has_error(), "{:?}", b.errors);
+        assert_eq!(val(&b, "b"), 6);
+        // The failed node is a cached error for the others: handled here, fatal there.
+        let tolerant = tolerant.join().unwrap();
+        assert!(!tolerant.aborted);
+        assert_eq!(val(&tolerant, "tolerant"), 4);
+        let strict = strict.join().unwrap();
+        assert!(strict.aborted);
+        assert_eq!(strict.errors[&key("strict")].message, "boom");
+    });
+    assert_eq!(w.calls_for("bad"), 1);
+    assert_eq!(w.calls_for("queued"), 1);
+}
+
+#[test]
+fn graph_mutations_wait_for_running_evaluations() {
+    type Mutation = fn(&InMemoryMemoizingEvaluator);
+    let mutations: [Mutation; 5] = [
+        |e| assert_eq!(e.invalidate(&[key("a")]), 2),
+        |e| assert_eq!(e.focus(|k| *k == key("a")).working_set.len(), 2),
+        |e| assert_eq!(e.delete_functions(&[T]), 2),
+        InMemoryMemoizingEvaluator::reset_change_log,
+        InMemoryMemoizingEvaluator::clear,
+    ];
+    for mutate in mutations {
+        let w = World::new(vec![
+            ("a", Def::Leaf(1)),
+            ("top", Def::Sum(vec!["a"])),
+            ("late", Def::Leaf(3)),
+        ]);
+        let (started, release) = (Arc::new(Latch::default()), Arc::new(Latch::default()));
+        let e = hooked(&w, vec![("a", rendezvous(&started, &release))]);
+        let mutated = Latch::default();
+        std::thread::scope(|s| {
+            let eval = s.spawn(|| e.evaluate_with(&[key("top")], &opts(true, 2)));
+            started.wait();
+            let m = s.spawn(|| {
+                mutate(&e);
+                mutated.open();
+            });
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            assert!(!mutated.is_open(), "mutation ran during an evaluation");
+            // An evaluation that starts later runs after the waiting mutation.
+            let late = s.spawn(|| e.evaluate_with(&[key("late")], &opts(true, 1)));
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            assert_eq!(w.calls_for("late"), 0);
+            release.open();
+            assert_eq!(val(&eval.join().unwrap(), "top"), 1);
+            m.join().unwrap();
+            let late = late.join().unwrap();
+            assert_eq!((val(&late, "late"), late.version), (3, 2));
+        });
+    }
+}
+
+#[test]
+fn a_transient_error_is_retried_without_disturbing_running_evaluations() {
+    let w = World::new(vec![
+        ("flaky", Def::TransientFail("net")),
+        ("slow", Def::Leaf(1)),
+        ("a", Def::SeqSum(vec!["slow"])),
+    ]);
+    let (started, release) = (Arc::new(Latch::default()), Arc::new(Latch::default()));
+    let e = hooked(&w, vec![("slow", rendezvous(&started, &release))]);
+    std::thread::scope(|s| {
+        let a = s.spawn(|| e.evaluate_with(&[key("flaky"), key("a")], &opts(true, 1)));
+        started.wait();
+        // `flaky` failed in the running evaluation: a later one waits for that and retries.
+        let again = s.spawn(|| e.evaluate_with(&[key("flaky")], &opts(true, 1)));
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert!(!again.is_finished());
+        w.set("flaky", Def::Leaf(9));
+        release.open();
+        let a = a.join().unwrap();
+        assert_eq!(a.errors[&key("flaky")].message, "net");
+        assert_eq!(val(&a, "a"), 1);
+        assert_eq!(val(&again.join().unwrap(), "flaky"), 9);
+    });
+}
+
+#[test]
+fn a_cycle_across_evaluations_is_reported_by_each() {
+    for (kg_x, kg_y) in [(true, true), (true, false), (false, true), (false, false)] {
+        let w = World::new(vec![
+            ("above_x", Def::Sum(vec!["x"])),
+            ("x", Def::Sum(vec!["y"])),
+            ("y", Def::Sum(vec!["x"])),
+            ("above_y", Def::Sum(vec!["y"])),
+        ]);
+        let (lx, ly) = (Arc::new(Latch::default()), Arc::new(Latch::default()));
+        // Both halves of the cycle are owned by different evaluations.
+        let e = hooked(
+            &w,
+            vec![("x", rendezvous(&lx, &ly)), ("y", rendezvous(&ly, &lx))],
+        );
+        std::thread::scope(|s| {
+            let x = s.spawn(|| e.evaluate_with(&[key("above_x")], &opts(kg_x, 2)));
+            let y = s.spawn(|| e.evaluate_with(&[key("above_y")], &opts(kg_y, 2)));
+            for (r, root) in [(x, "above_x"), (y, "above_y")] {
+                let r = r.join().unwrap();
+                assert!(r.values.is_empty());
+                let (_, c) = r
+                    .root_cycles
+                    .iter()
+                    .find(|(k, _)| *k == key(root))
+                    .unwrap_or_else(|| panic!("{kg_x} {kg_y} {root}: {:?}", r.error_infos));
+                assert_eq!(names(&c.cycle), ["x", "y"]);
+                assert_eq!(c.path_to_cycle, [key(root)]);
+            }
+        });
+    }
+}
+
+#[test]
+fn cancelling_does_not_wait_for_nodes_of_other_evaluations() {
+    let w = World::new(vec![
+        ("shared", Def::Leaf(7)),
+        ("a", Def::Sum(vec!["shared"])),
+        ("b", Def::Sum(vec!["shared"])),
+    ]);
+    let (started, release) = (Arc::new(Latch::default()), Arc::new(Latch::default()));
+    let e = hooked(&w, vec![("shared", rendezvous(&started, &release))]);
+    let cancel = Arc::new(AtomicBool::new(false));
+    std::thread::scope(|s| {
+        let a = s.spawn(|| e.evaluate_with(&[key("a")], &opts(true, 1)));
+        started.wait();
+        let b = s.spawn(|| {
+            e.evaluate_with(
+                &[key("b")],
+                &EvaluationOptions {
+                    keep_going: true,
+                    threads: 2,
+                    cancel: Some(Arc::clone(&cancel)),
+                },
+            )
+        });
+        while w.calls_for("b") == 0 {
+            std::thread::yield_now();
+        }
+        cancel.store(true, Ordering::SeqCst);
+        assert!(b.join().unwrap().aborted);
+        assert!(!a.is_finished());
+        release.open();
+        assert_eq!(val(&a.join().unwrap(), "a"), 7);
+    });
+}
+
+#[test]
+fn concurrent_evaluations_share_the_worker_budget() {
+    const EVALUATIONS: usize = 6;
+    const THREADS: usize = 4;
+    struct Busy(AtomicUsize, AtomicUsize);
+    impl SkyFunction for Busy {
+        fn compute(
+            &self,
+            _: &SkyKey,
+            _: &mut Environment<'_>,
+        ) -> Result<Option<Arc<dyn SkyValue>>, SkyFunctionError> {
+            let now = self.0.fetch_add(1, Ordering::SeqCst) + 1;
+            self.1.fetch_max(now, Ordering::SeqCst);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            self.0.fetch_sub(1, Ordering::SeqCst);
+            Ok(Some(Arc::new(Num(1))))
+        }
+    }
+    let busy = Arc::new(Busy(AtomicUsize::new(0), AtomicUsize::new(0)));
+    let mut e = InMemoryMemoizingEvaluator::new();
+    e.register_function(T, Arc::clone(&busy) as Arc<dyn SkyFunction>);
+    let roots = |i: usize| -> Vec<SkyKey> { (0..40).map(|n| key(&format!("{i}.{n}"))).collect() };
+    // Alone, an evaluation uses all its threads and no more.
+    assert_eq!(
+        e.evaluate_with(&roots(99), &opts(true, THREADS))
+            .values
+            .len(),
+        40
+    );
+    assert_eq!(busy.1.swap(0, Ordering::SeqCst), THREADS);
+    std::thread::scope(|s| {
+        for i in 0..EVALUATIONS {
+            let (e, roots) = (&e, &roots);
+            s.spawn(move || {
+                let r = e.evaluate_with(&roots(i), &opts(true, THREADS));
+                assert_eq!(r.values.len(), 40);
+            });
+        }
+    });
+    let peak = busy.1.load(Ordering::SeqCst);
+    assert!(peak < EVALUATIONS + THREADS, "{peak} functions at once");
+}
+
+/// Random graphs with failures and cycles, evaluated by many threads with different options, give
+/// the same values and failures as one evaluation at a time.
+#[test]
+fn concurrent_evaluations_agree_with_a_serial_one() {
+    let name: Vec<&'static str> = (0..70)
+        .map(|i| &*Box::leak(format!("n{i}").into_boxed_str()))
+        .collect();
+    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+    let mut rand = move |n: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed % n as u64) as usize
+    };
+    for round in 0..150 {
+        // Incremental rounds have no failure-tolerant nodes, whose value after an invalidation
+        // depends on how their dependencies were re-checked.
+        let incremental = round % 2 == 1;
+        let mut defs: Vec<(&'static str, Def)> = Vec::new();
+        for (i, n) in name.iter().enumerate() {
+            // The first nodes may form cycles; the others only depend on earlier nodes.
+            let limit = if i < 20 { 20 } else { i };
+            let deps: Vec<&'static str> = (0..1 + rand(3)).map(|_| name[rand(limit)]).collect();
+            let def = match rand(20) {
+                _ if i % 20 < 8 => Def::Leaf(i as i64),
+                0 => Def::Fail("boom"),
+                1..=5 if i >= 20 && !incremental => Def::Tolerant(deps),
+                6..=10 => Def::SeqSum(deps),
+                _ => Def::Sum(deps),
+            };
+            defs.push((n, def));
+        }
+        let w = World::new(defs);
+        let e = evaluator(&w);
+        for step in 0..if incremental { 4 } else { 1 } {
+            if step > 0 {
+                let leaf = name[[0, 1, 21, 22, 41][rand(5)]];
+                w.set(leaf, Def::Leaf(1000 + step));
+                e.invalidate(&[key(leaf)]);
+            }
+            let expected = evaluator(&w).evaluate_with(
+                &name.iter().map(|n| key(n)).collect::<Vec<_>>(),
+                &opts(true, 1),
+            );
+            let jobs: Vec<(Vec<SkyKey>, EvaluationOptions)> = (0..8)
+                .map(|_| {
+                    let roots = (0..1 + rand(4)).map(|_| key(name[rand(70)])).collect();
+                    (roots, opts(rand(3) > 0, 1 + rand(3)))
+                })
+                .collect();
+            w.clear_calls();
+            std::thread::scope(|s| {
+                for (roots, o) in &jobs {
+                    let (e, expected) = (&e, &expected);
+                    s.spawn(move || {
+                        let r = e.evaluate_with(roots, o);
+                        let mut failing = false;
+                        for k in roots {
+                            let want = expected.get::<Num>(k);
+                            failing |= want.is_none();
+                            if o.keep_going || r.values.contains_key(k) {
+                                assert_eq!(r.get::<Num>(k), want, "{k}");
+                                assert_eq!(r.errors.contains_key(k), want.is_none(), "{k}");
+                            }
+                        }
+                        if o.keep_going {
+                            assert!(!r.aborted);
+                        } else if r.aborted {
+                            assert!(r.has_error());
+                        } else {
+                            assert!(!failing);
+                            assert!(roots.iter().all(|k| r.values.contains_key(k)));
+                        }
+                    });
+                }
+            });
+            // Nothing is left behind: a serial evaluation of everything still agrees.
+            let after = e.evaluate_with(
+                &name.iter().map(|n| key(n)).collect::<Vec<_>>(),
+                &opts(true, 1),
+            );
+            for n in &name {
+                let k = key(n);
+                assert_eq!(after.get::<Num>(&k), expected.get::<Num>(&k), "{k}");
+            }
+        }
+    }
+}

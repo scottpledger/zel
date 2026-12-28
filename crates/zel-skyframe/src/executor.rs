@@ -514,9 +514,8 @@ impl PackageCache for SkyframePackageCache {
             return Err(e);
         }
         let key = SkyKey::PackageLoad(id.clone());
-        // A package that is already loaded needs no evaluation. `evaluate_with` runs one
-        // evaluation at a time, so waiting for it would hold this thread behind another
-        // thread's repository fetch.
+        // A package that is already loaded needs no evaluation, which would have to wait for a
+        // pending invalidation (and that for running evaluations, e.g. a repository fetch).
         if let Some(v) = self.exec.evaluator.peek(&key) {
             if let Some(v) = v.downcast_ref::<PackageLoadValue>() {
                 if v.0.is_ok() {

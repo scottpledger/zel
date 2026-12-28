@@ -457,7 +457,7 @@ enum BuiltinToplevels {
     Unloaded,
     /// Being evaluated by that thread (`None`: never waited for, see `cached_embedded_builtins`).
     Loading(Option<std::thread::ThreadId>),
-    Ready(BTreeMap<String, Value>),
+    Ready(Arc<BTreeMap<String, Value>>),
     Failed(String),
 }
 
@@ -2569,15 +2569,12 @@ impl PackageLoader {
             *self.caches.builtin_toplevels.lock().unwrap() = BuiltinToplevels::Failed(e.clone());
             return;
         }
-        {
+        let ready = {
             let me = std::thread::current().id();
             let mut st = self.caches.builtin_toplevels.lock().unwrap();
             loop {
                 match &*st {
-                    BuiltinToplevels::Ready(m) => {
-                        self.apply_builtin_map(ctx, m, is_build);
-                        return;
-                    }
+                    BuiltinToplevels::Ready(m) => break Some(Arc::clone(m)),
                     BuiltinToplevels::Failed(_) => return,
                     // The evaluating thread itself (the builtins' own `.bzl` files) runs
                     // without builtins; any other thread waits for them, since a package
@@ -2593,10 +2590,15 @@ impl PackageLoader {
                     }
                     BuiltinToplevels::Unloaded => {
                         *st = BuiltinToplevels::Loading(Some(me));
-                        break;
+                        break None;
                     }
                 }
             }
+        };
+        // Copying the builtins into the context needs no lock, so parallel loads do not queue on it.
+        if let Some(m) = ready {
+            self.apply_builtin_map(ctx, &m, is_build);
+            return;
         }
         // If evaluating the builtins unwinds, put the state back so waiting threads (and later
         // loads) are woken and can try again instead of blocking on `Loading` forever.
@@ -2656,7 +2658,7 @@ impl PackageLoader {
         match result {
             Ok(m) => {
                 self.apply_builtin_map(ctx, &m, is_build);
-                *st = BuiltinToplevels::Ready(m);
+                *st = BuiltinToplevels::Ready(Arc::new(m));
             }
             Err(e) => *st = BuiltinToplevels::Failed(e),
         }
@@ -2777,7 +2779,7 @@ impl PackageLoader {
             names.insert(rc.clone());
         }
         if let BuiltinToplevels::Ready(m) = &*self.caches.builtin_toplevels.lock().unwrap() {
-            for (k, v) in m {
+            for (k, v) in m.iter() {
                 if k == EXPORTED_RULES_KEY {
                     if let Value::Dict(d) = v {
                         for (rk, rv) in &d.lock().unwrap().entries {
