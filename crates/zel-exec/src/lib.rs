@@ -142,6 +142,47 @@ pub fn stage_source_artifacts(
             .entry(path.path_string().to_string())
             .or_insert_with(|| fs.exists(path, true))
     }
+    // Almost every file is staged already (the symlink forest links it): look at the exec paths
+    // on several threads first, then go through the artifacts in order and stage what is missing.
+    if package_roots.len() <= 1
+        && package_roots
+            .first()
+            .is_none_or(|root| root == workspace_dir)
+    {
+        let mut distinct = std::collections::HashSet::new();
+        let paths: Vec<PathFragment> = source_artifacts
+            .iter()
+            .filter(|art| art.is_source && distinct.insert(art.exec_path.path_string()))
+            .map(|art| execroot.get_relative(&art.exec_path))
+            .collect();
+        const PARALLEL_FROM: usize = 2048;
+        if paths.len() >= PARALLEL_FROM {
+            let threads = std::thread::available_parallelism()
+                .map_or(4, std::num::NonZero::get)
+                .min(16);
+            let chunk = paths.len().div_ceil(threads);
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = paths
+                    .chunks(chunk)
+                    .map(|part| {
+                        scope.spawn(move || {
+                            part.iter()
+                                .map(|path| fs.exists(path, true))
+                                .collect::<Vec<bool>>()
+                        })
+                    })
+                    .collect();
+                for (part, handle) in paths.chunks(chunk).zip(handles) {
+                    // A chunk that could not be looked at is looked at one by one below.
+                    if let Ok(found) = handle.join() {
+                        for (path, found) in part.iter().zip(found) {
+                            present.insert(path.path_string().to_string(), found);
+                        }
+                    }
+                }
+            });
+        }
+    }
     for art in source_artifacts {
         if art.is_source
             && seen.insert((
@@ -7831,6 +7872,39 @@ mod tests {
         reader.update("k", |v| v.push('!'));
         assert_eq!(map.get("k").as_deref(), Some("v2!"));
         assert_eq!(map.len(), 1);
+    }
+
+    #[test]
+    fn staging_links_exactly_the_missing_source_files_of_a_large_build() {
+        let fs = InMemoryFileSystem::default();
+        let (ws, er) = (PathFragment::create("/ws"), PathFragment::create("/er"));
+        fs.create_directory_and_parents(&ws).unwrap();
+        fs.create_directory_and_parents(&er).unwrap();
+        let owner = Label::parse_canonical("//pkg:compile").unwrap();
+        let mut arts = Vec::new();
+        for i in 0..3000 {
+            let name = format!("pkg/f{i}.h");
+            if i % 3 != 2 {
+                // A file that is not in the workspace is never staged.
+                fs.create_directory_and_parents(&ws.get_relative_str("pkg"))
+                    .unwrap();
+                fs.write_file(&ws.get_relative_str(&name), b"h").unwrap();
+            }
+            if i % 3 == 0 {
+                // Staged by an earlier build (or by the symlink forest).
+                fs.create_directory_and_parents(&er.get_relative_str("pkg"))
+                    .unwrap();
+                fs.write_file(&er.get_relative_str(&name), b"h").unwrap();
+            }
+            let art = Artifact::source(PathFragment::create(&name), owner.clone());
+            arts.push(art.clone());
+            arts.push(art);
+        }
+        stage_source_artifacts(&fs, &ws, &er, &arts, std::slice::from_ref(&ws)).unwrap();
+        for i in 0..3000 {
+            let found = fs.exists(&er.get_relative_str(&format!("pkg/f{i}.h")), true);
+            assert_eq!(found, i % 3 != 2, "f{i}.h");
+        }
     }
 
     #[test]
