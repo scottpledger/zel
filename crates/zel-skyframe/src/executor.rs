@@ -525,7 +525,7 @@ impl PackageCache for SkyframePackageCache {
             }
         }
         *self.exec.pkg_ctx.loader.lock().unwrap() = Some(Arc::downgrade(loader));
-        *self.exec.pkg_ctx.requester.lock().unwrap() = zel_util::phase_timing::context_snapshot();
+        self.exec.pkg_ctx.note_requester([id]);
         let opts = EvaluationOptions {
             keep_going: self.exec.package_load_keep_going.load(Ordering::SeqCst),
             threads: self.exec.package_load_threads.load(Ordering::SeqCst),
@@ -561,7 +561,7 @@ impl PackageCache for SkyframePackageCache {
 
     fn prefetch(&self, loader: &Arc<PackageLoader>, ids: &[PackageIdentifier]) {
         *self.exec.pkg_ctx.loader.lock().unwrap() = Some(Arc::downgrade(loader));
-        *self.exec.pkg_ctx.requester.lock().unwrap() = zel_util::phase_timing::context_snapshot();
+        self.exec.pkg_ctx.note_requester(ids);
         let keys: Vec<SkyKey> = ids.iter().cloned().map(SkyKey::PackageLoad).collect();
         let opts = EvaluationOptions {
             // Errors surface later, from the `load` of the package that is actually needed.
@@ -598,7 +598,7 @@ impl PackageCache for SkyframePackageCache {
         target_name: &str,
     ) -> Result<Package, PackageLoadError> {
         *self.exec.pkg_ctx.loader.lock().unwrap() = Some(Arc::downgrade(loader));
-        *self.exec.pkg_ctx.requester.lock().unwrap() = zel_util::phase_timing::context_snapshot();
+        self.exec.pkg_ctx.note_requester([id]);
         let key = SkyKey::PackagePiece(id.clone(), target_name.to_string());
         let opts = EvaluationOptions {
             keep_going: self.exec.package_load_keep_going.load(Ordering::SeqCst),
