@@ -239,7 +239,12 @@ pub(crate) fn is_dirty(key: &SkyKey, value: &dyn crate::SkyValue, fs: &dyn FileS
             let Some(old) = value.downcast_ref::<DirectoryListingStateValue>() else {
                 return true;
             };
-            match DirectoryListingStateFunction::compute_state(fs, &rp.as_path()) {
+            let path = rp.as_path();
+            // The directory looks as it did when it was listed: nothing was added or removed.
+            if old.exists && old.stamp.is_some_and(|stamp| stamp.still_holds(fs, &path)) {
+                return false;
+            }
+            match DirectoryListingStateFunction::compute_state(fs, &path) {
                 Ok(now) => now != *old,
                 Err(_) => true,
             }

@@ -296,6 +296,7 @@ fn directory_listing_fingerprint_ignores_order_but_not_content() {
             ("a".into(), EntryKind::File),
             ("b".into(), EntryKind::Directory),
         ],
+        stamp: None,
     };
     let reordered = DirectoryListingStateValue {
         exists: true,
@@ -303,10 +304,12 @@ fn directory_listing_fingerprint_ignores_order_but_not_content() {
             ("b".into(), EntryKind::Directory),
             ("a".into(), EntryKind::File),
         ],
+        stamp: None,
     };
     let changed = DirectoryListingStateValue {
         exists: true,
         entries: vec![("a".into(), EntryKind::File)],
+        stamp: None,
     };
     assert_eq!(
         directory_listing_fingerprint(&a),

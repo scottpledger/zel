@@ -528,12 +528,74 @@ pub enum EntryKind {
     Unknown,
 }
 
+/// What the directory itself looked like just before it was listed. While it looks the same and
+/// was not modified too close to that moment (the same rule as for racy files), its entries are
+/// the ones listed: creating, removing or renaming an entry changes the modification time, and
+/// setting a time back by hand changes the change time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DirectoryStamp {
+    pub node_id: u64,
+    pub mtime_ms: u64,
+    pub ctime_ms: u64,
+    pub observed_ms: u64,
+}
+
+impl DirectoryStamp {
+    /// The stamp of `path` as `fs` shows it now; `None` when `fs` has no timestamps to trust
+    /// (anything but a Unix operating system's file system).
+    fn of(fs: &dyn FileSystem, path: &PathFragment) -> Option<Self> {
+        // The change time of a directory is only a change time on Unix: elsewhere it can stand
+        // in for the modification time, and then it does not show a time that was set back.
+        if !cfg!(unix) || !fs.is_os_filesystem() {
+            return None;
+        }
+        let observed_ms = diff::now_ms();
+        let st = fs.stat(path, true).ok()?;
+        (st.is_directory
+            && st.node_id != 0
+            && st.last_modified_time_ms != 0
+            && st.last_change_time_ms != 0)
+            .then_some(Self {
+                node_id: st.node_id,
+                mtime_ms: st.last_modified_time_ms,
+                ctime_ms: st.last_change_time_ms,
+                observed_ms,
+            })
+    }
+
+    /// Whether `path` still looks the way it did when the stamp was taken, and was already old
+    /// enough then for a later change to show in its timestamps.
+    pub(crate) fn still_holds(&self, fs: &dyn FileSystem, path: &PathFragment) -> bool {
+        let newest = self.mtime_ms.max(self.ctime_ms);
+        if self.observed_ms.saturating_sub(newest) < diff::RACY_WINDOW_MS {
+            return false;
+        }
+        fs.stat(path, true).is_ok_and(|st| {
+            st.is_directory
+                && st.node_id == self.node_id
+                && st.last_modified_time_ms == self.mtime_ms
+                && st.last_change_time_ms == self.ctime_ms
+        })
+    }
+}
+
 /// `DirectoryListingStateValue`: sorted names and kinds of a directory's entries.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct DirectoryListingStateValue {
     pub exists: bool,
     pub entries: Vec<(String, EntryKind)>,
+    /// How the directory looked when it was listed. Not part of the value: two listings with the
+    /// same entries are the same value, whatever the directory's timestamps were.
+    pub stamp: Option<DirectoryStamp>,
 }
+
+impl PartialEq for DirectoryListingStateValue {
+    fn eq(&self, other: &Self) -> bool {
+        self.exists == other.exists && self.entries == other.entries
+    }
+}
+
+impl Eq for DirectoryListingStateValue {}
 
 impl SkyValue for DirectoryListingStateValue {
     fn eq_value(&self, other: &dyn SkyValue) -> bool {
@@ -1126,6 +1188,8 @@ impl DirectoryListingStateFunction {
         fs: &dyn FileSystem,
         path: &PathFragment,
     ) -> Result<DirectoryListingStateValue, SkyFunctionError> {
+        // Looked at before the listing: an entry added in between shows in the next look.
+        let stamp = DirectoryStamp::of(fs, path);
         match fs.readdir(path) {
             Ok(entries) => {
                 let mut v: Vec<(String, EntryKind)> = entries
@@ -1146,6 +1210,7 @@ impl DirectoryListingStateFunction {
                 Ok(DirectoryListingStateValue {
                     exists: true,
                     entries: v,
+                    stamp,
                 })
             }
             Err(e)
@@ -1155,6 +1220,7 @@ impl DirectoryListingStateFunction {
                 Ok(DirectoryListingStateValue {
                     exists: false,
                     entries: vec![],
+                    stamp: None,
                 })
             }
             Err(e) => Err(SkyFunctionError::transient(e.to_string())),
