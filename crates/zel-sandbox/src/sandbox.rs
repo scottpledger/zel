@@ -70,6 +70,9 @@ pub struct SandboxOptions {
     /// `--reuse_sandbox_directories`: stash finished sandboxes (per mnemonic) and incrementally
     /// update them for the next spawn instead of deleting and rebuilding the tree.
     pub reuse_sandbox_directories: bool,
+    /// `--experimental_inmemory_sandbox_stashes`: track the contents of stashed sandboxes in memory
+    /// so reusing one needs no directory scan (default false, as in Bazel).
+    pub inmemory_sandbox_stashes: bool,
     pub process_wrapper_graceful_sigterm: bool,
     /// Optional path to `process-wrapper` binary (`BinTools.getEmbeddedPath("process-wrapper")`).
     pub process_wrapper_path: Option<String>,
@@ -110,6 +113,7 @@ impl Default for SandboxOptions {
             explicit_pseudoterminal: false,
             use_hermetic_linux_sandbox: false,
             reuse_sandbox_directories: false,
+            inmemory_sandbox_stashes: false,
             process_wrapper_graceful_sigterm: false,
             process_wrapper_path: None,
             linux_sandbox_path: None,
@@ -1096,6 +1100,56 @@ pub struct SandboxContents {
     pub dir_map: BTreeMap<String, SandboxContents>,
 }
 
+impl SandboxContents {
+    /// Records the file or symlink `path` (`None` = empty file, `Some(target)` = symlink).
+    fn insert_file(&mut self, path: &PathFragment, val: Option<PathFragment>) {
+        let mut cur = self;
+        if let Some(parent) = path.parent_directory() {
+            for seg in parent.segments() {
+                cur = cur.dir_map.entry(seg.to_string()).or_default();
+            }
+        }
+        cur.file_map.insert(path.base_name().to_string(), val);
+    }
+
+    /// Records the directory `path`.
+    fn insert_dir(&mut self, path: &PathFragment) {
+        let mut cur = self;
+        for seg in path.segments() {
+            cur = cur.dir_map.entry(seg.to_string()).or_default();
+        }
+    }
+}
+
+/// What the runner knows about the tree of a sandbox without listing it
+/// (`--experimental_inmemory_sandbox_stashes`): `contents` is what the tree held once its setup
+/// finished, `stamp` (time since the epoch) is when that was, so a directory whose change time
+/// is not newer than `stamp` still holds exactly that.
+#[derive(Debug, Clone)]
+pub struct StashRecord {
+    contents: SandboxContents,
+    stamp: Duration,
+}
+
+/// The change time of `md` as a time since the epoch (`None` where the platform has none).
+fn change_time(md: &std::fs::Metadata) -> Option<Duration> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let secs = u64::try_from(md.ctime()).ok()?;
+        Some(Duration::new(secs, u32::try_from(md.ctime_nsec()).ok()?))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = md;
+        None
+    }
+}
+
+/// Slack for directory change times: the kernel stamps changes with a clock that can lag the
+/// real time by a few milliseconds, so a change right after a stamp could look older than it.
+const STASH_DIR_STAMP_SLACK: Duration = Duration::from_millis(50);
+
 pub struct SandboxHelpers;
 
 impl SandboxHelpers {
@@ -1448,7 +1502,18 @@ impl SandboxHelpers {
             }
             let abs_path = root.join(name);
             let rel = Self::path_relative_to_work_dir(&abs_path, work_dir, execroot);
-            if dirs_to_create.contains(&rel) || prefix_dirs.contains(&rel) {
+            if abs_path == work_dir {
+                Self::clean_recursively_in_memory(
+                    &abs_path,
+                    inputs,
+                    inputs_to_create,
+                    dirs_to_create,
+                    work_dir,
+                    prefix_dirs,
+                    sub,
+                    cancel,
+                )?;
+            } else if dirs_to_create.contains(&rel) || prefix_dirs.contains(&rel) {
                 Self::clean_recursively_in_memory(
                     &abs_path,
                     inputs,
@@ -1542,31 +1607,80 @@ impl SandboxHelpers {
         Ok(())
     }
 
+    /// `SandboxHelpers.updateContentMap`: brings `contents` (what the tree under `root` held at
+    /// `stamp`) up to date after the action ran, deleting from disk whatever the action added and
+    /// the setup did not create. Only directories whose change time is newer than `stamp` are
+    /// listed; the others still hold what `contents` says.
+    pub fn update_content_map(
+        root: &Path,
+        stamp: Duration,
+        contents: &mut SandboxContents,
+    ) -> io::Result<()> {
+        let md = std::fs::symlink_metadata(root)?;
+        let dir_stamp = stamp.saturating_sub(STASH_DIR_STAMP_SLACK);
+        // Without a change time (non-Unix) every directory is listed.
+        if change_time(&md).is_none_or(|c| c > dir_stamp) {
+            let mut dirs_to_keep = std::collections::HashSet::new();
+            let mut files_to_keep = std::collections::HashSet::new();
+            for entry in std::fs::read_dir(root)? {
+                let entry = entry?;
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let path = entry.path();
+                let ft = entry.file_type()?;
+                let untouched = |expect_link: bool| -> io::Result<bool> {
+                    let known = match contents.file_map.get(&name) {
+                        Some(Some(_)) => expect_link,
+                        Some(None) => !expect_link,
+                        None => false,
+                    };
+                    if !known {
+                        return Ok(false);
+                    }
+                    let md = std::fs::symlink_metadata(&path)?;
+                    Ok(change_time(&md).is_some_and(|c| c <= stamp))
+                };
+                if ft.is_symlink() {
+                    if untouched(true)? {
+                        files_to_keep.insert(name);
+                    } else {
+                        delete_tree(&path)?;
+                    }
+                } else if ft.is_dir() {
+                    if let Some(sub) = contents.dir_map.get_mut(&name) {
+                        dirs_to_keep.insert(name);
+                        Self::update_content_map(&path, stamp, sub)?;
+                    } else {
+                        delete_tree(&path)?;
+                    }
+                } else if ft.is_file() {
+                    if untouched(false)? {
+                        files_to_keep.insert(name);
+                    } else {
+                        delete_tree(&path)?;
+                    }
+                } else {
+                    delete_tree(&path)?;
+                }
+            }
+            contents.dir_map.retain(|k, _| dirs_to_keep.contains(k));
+            contents.file_map.retain(|k, _| files_to_keep.contains(k));
+        } else {
+            for (name, sub) in &mut contents.dir_map {
+                Self::update_content_map(&root.join(name), stamp, sub)?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn create_content_map(
         work_dir: &Path,
         inputs: &SandboxInputs,
         outputs: &SandboxOutputs,
     ) -> SandboxContents {
-        fn insert_file(root: &mut SandboxContents, path: &PathFragment, val: Option<PathFragment>) {
-            let mut cur = root;
-            if let Some(parent) = path.parent_directory() {
-                for seg in parent.segments() {
-                    cur = cur.dir_map.entry(seg.to_string()).or_default();
-                }
-            }
-            cur.file_map.insert(path.base_name().to_string(), val);
-        }
-        fn insert_dir(root: &mut SandboxContents, path: &PathFragment) {
-            let mut cur = root;
-            for seg in path.segments() {
-                cur = cur.dir_map.entry(seg.to_string()).or_default();
-            }
-        }
         let mut ws = SandboxContents::default();
         for (k, v) in &inputs.files {
             if !k.contains_uplevel_references() {
-                insert_file(
-                    &mut ws,
+                ws.insert_file(
                     k,
                     v.as_ref()
                         .map(|p| PathFragment::create(&p.to_string_lossy())),
@@ -1575,19 +1689,19 @@ impl SandboxHelpers {
         }
         for (k, v) in &inputs.symlinks {
             if !k.contains_uplevel_references() {
-                insert_file(&mut ws, k, Some(v.clone()));
+                ws.insert_file(k, Some(v.clone()));
             }
         }
         for f in outputs.files.values() {
             if let Some(p) = f.parent_directory() {
                 if !p.is_empty() && !p.contains_uplevel_references() {
-                    insert_dir(&mut ws, &p);
+                    ws.insert_dir(&p);
                 }
             }
         }
         for d in outputs.dirs.values() {
             if !d.is_empty() && !d.contains_uplevel_references() {
-                insert_dir(&mut ws, d);
+                ws.insert_dir(d);
             }
         }
         let mut root = SandboxContents::default();
@@ -1777,6 +1891,9 @@ pub struct SandboxLayout {
     pub writable_dirs: BTreeSet<String>,
     pub outputs: SandboxOutputs,
     pub hermetic_file_snapshots: Vec<HermeticInputSnapshot>,
+    /// With `--experimental_inmemory_sandbox_stashes`: what the sandbox tree held when its setup
+    /// finished, handed to the stash when the spawn is done.
+    pub stash_record: Arc<Mutex<Option<StashRecord>>>,
 }
 
 static INITIALIZED_SANDBOX_BASES: OnceLock<Mutex<std::collections::HashSet<PathBuf>>> =
@@ -2065,7 +2182,14 @@ pub struct SandboxRunner {
     next_id: AtomicU64,
     /// Stashed sandbox directories by mnemonic (`SandboxStash`), used with
     /// `--reuse_sandbox_directories`.
-    stashes: Mutex<HashMap<String, Vec<PathBuf>>>,
+    stashes: Arc<Mutex<HashMap<String, Vec<PathBuf>>>>,
+    /// In-memory records of the stashed sandboxes that have one, by stash path.
+    stash_records: Arc<Mutex<HashMap<PathBuf, StashRecord>>>,
+    /// Background updates of stash records still running (the stash is offered for reuse once its
+    /// record is up to date).
+    stash_updates: Arc<(Mutex<usize>, std::sync::Condvar)>,
+    /// Worker threads that bring the records of finished sandboxes up to date.
+    stash_updater: OnceLock<std::sync::mpsc::Sender<Box<dyn FnOnce() + Send>>>,
     /// `AsynchronousTreeDeleter` (None = `SynchronousTreeDeleter`).
     tree_deleter: Option<Arc<crate::tree_deleter::AsyncTreeDeleter>>,
     /// `VirtualCgroupFactory` of the Linux runner (None when no cgroup limits apply).
@@ -2147,7 +2271,10 @@ impl SandboxRunner {
             inaccessible_helper_dir,
             init_warning,
             next_id: AtomicU64::new(1),
-            stashes: Mutex::new(HashMap::new()),
+            stashes: Arc::new(Mutex::new(HashMap::new())),
+            stash_records: Arc::new(Mutex::new(HashMap::new())),
+            stash_updates: Arc::new((Mutex::new(0), std::sync::Condvar::new())),
+            stash_updater: OnceLock::new(),
             tree_deleter,
             cgroup_factory,
             enforce_resources,
@@ -2182,9 +2309,9 @@ impl SandboxRunner {
     }
 
     /// `SandboxStash.takeStashedSandbox`: moves a stashed sandbox for `mnemonic` to `dest`.
-    fn take_stashed_sandbox(&self, mnemonic: &str, dest: &Path) -> bool {
+    fn take_stashed_sandbox(&self, mnemonic: &str, dest: &Path) -> (bool, Option<StashRecord>) {
         if !self.reuse_enabled() {
-            return false;
+            return (false, None);
         }
         loop {
             let Some(stash) = self
@@ -2194,13 +2321,18 @@ impl SandboxRunner {
                 .get_mut(mnemonic)
                 .and_then(std::vec::Vec::pop)
             else {
-                return false;
+                return (false, None);
             };
+            let record = self
+                .stash_records
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&stash);
             if let Some(parent) = dest.parent() {
                 let _ = std::fs::create_dir_all(parent);
             }
             if std::fs::rename(&stash, dest).is_ok() {
-                return true;
+                return (true, record);
             }
             let _ = self.delete_sandbox_tree(&stash);
         }
@@ -2208,7 +2340,12 @@ impl SandboxRunner {
 
     /// `SandboxStash.stashSandbox`: keeps only the execroot tree of the finished sandbox for
     /// the next spawn with the same mnemonic; falls back to deleting it.
-    fn stash_or_delete_sandbox(&self, mnemonic: &str, sandbox_path: &Path) -> io::Result<()> {
+    fn stash_or_delete_sandbox(
+        &self,
+        mnemonic: &str,
+        sandbox_path: &Path,
+        record: Option<StashRecord>,
+    ) -> io::Result<()> {
         if !self.reuse_enabled() {
             return self.delete_sandbox_tree(sandbox_path);
         }
@@ -2234,15 +2371,98 @@ impl SandboxRunner {
             .unwrap_or(false)
             && std::fs::rename(sandbox_path, &stash).is_ok();
         if moved {
-            self.stashes
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .entry(mnemonic.to_string())
-                .or_default()
-                .push(stash);
+            match record {
+                // The record is brought up to date (and the stash offered for reuse) off this
+                // spawn's path, like Bazel's stash file listing pool.
+                Some(mut record) if self.options.inmemory_sandbox_stashes => {
+                    let stashes = Arc::clone(&self.stashes);
+                    let records = Arc::clone(&self.stash_records);
+                    let pending = Arc::clone(&self.stash_updates);
+                    let mnemonic = mnemonic.to_string();
+                    *pending
+                        .0
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) += 1;
+                    self.run_stash_update(Box::new(move || {
+                        let updated = SandboxHelpers::update_content_map(
+                            &stash.join("execroot"),
+                            record.stamp,
+                            &mut record.contents,
+                        );
+                        match updated {
+                            Ok(()) => {
+                                records
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                    .insert(stash.clone(), record);
+                                stashes
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                    .entry(mnemonic)
+                                    .or_default()
+                                    .push(stash);
+                            }
+                            // Not trustworthy: the next spawn builds its sandbox from scratch.
+                            Err(_) => {
+                                let _ = delete_tree(&stash);
+                            }
+                        }
+                        let (count, cv) = &*pending;
+                        *count
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner) -= 1;
+                        cv.notify_all();
+                    }));
+                }
+                _ => self
+                    .stashes
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .entry(mnemonic.to_string())
+                    .or_default()
+                    .push(stash),
+            }
             Ok(())
         } else {
             self.delete_sandbox_tree(sandbox_path)
+        }
+    }
+
+    /// Runs `job` on one of a few background threads.
+    fn run_stash_update(&self, job: Box<dyn FnOnce() + Send>) {
+        let tx = self.stash_updater.get_or_init(|| {
+            let (tx, rx) = std::sync::mpsc::channel::<Box<dyn FnOnce() + Send>>();
+            let rx = Arc::new(Mutex::new(rx));
+            for i in 0..4 {
+                let rx = Arc::clone(&rx);
+                let _ = std::thread::Builder::new()
+                    .name(format!("zel-stash-update-{i}"))
+                    .spawn(move || loop {
+                        let job = rx
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .recv();
+                        match job {
+                            Ok(job) => job(),
+                            Err(_) => return,
+                        }
+                    });
+            }
+            tx
+        });
+        let _ = tx.send(job);
+    }
+
+    /// Blocks until every background stash update has finished.
+    pub fn wait_for_stash_updates(&self) {
+        let (count, cv) = &*self.stash_updates;
+        let mut n = count
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while *n > 0 {
+            n = cv
+                .wait(n)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
         }
     }
 
@@ -2437,7 +2657,7 @@ impl SandboxRunner {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let sandbox_path = self.sandbox_base.join(self.name()).join(id.to_string());
-        let reused = self.take_stashed_sandbox(&spawn.mnemonic, &sandbox_path);
+        let (reused, stash_contents) = self.take_stashed_sandbox(&spawn.mnemonic, &sandbox_path);
         io_context(
             std::fs::create_dir_all(&sandbox_path),
             "creating sandbox directory",
@@ -2502,8 +2722,17 @@ impl SandboxRunner {
                 dirs_to_create.insert(d);
             }
         }
+        let record_wanted = self.options.inmemory_sandbox_stashes && self.reuse_enabled();
+        // The directories the setup creates, for the record kept for the next reuse.
+        let created_dirs: BTreeSet<PathFragment> = if record_wanted {
+            dirs_to_create.clone()
+        } else {
+            BTreeSet::new()
+        };
         if reused {
-            // `cleanExisting`: keep still-valid entries of the stashed tree, drop the rest.
+            // `cleanExisting`: keep still-valid entries of the stashed tree, drop the rest. With
+            // an in-memory record of the stash the tree is not listed: the record says what is
+            // in it (see `SandboxHelpers::update_content_map`).
             if let Some(root) = sandbox_exec_root.parent() {
                 io_context(
                     SandboxHelpers::clean_existing(
@@ -2512,7 +2741,7 @@ impl SandboxRunner {
                         &mut inputs_to_create,
                         &mut dirs_to_create,
                         &sandbox_exec_root,
-                        None,
+                        stash_contents.as_ref().map(|r| &r.contents),
                         hooks.cancel.as_ref(),
                     ),
                     "reusing stashed sandbox under",
@@ -2641,6 +2870,9 @@ impl SandboxRunner {
             }
         }
         // Stage `<tool>.runfiles` trees (and `.runfiles_manifest`) for tool executables into the sandbox.
+        // What this adds beyond the inputs, for the in-memory record of the stash.
+        let mut extra_dirs: Vec<String> = Vec::new();
+        let mut extra_links: Vec<(String, PathBuf)> = Vec::new();
         for t in &spawn.tool_inputs {
             let ps = t.path_string();
             let rf_rel = format!("{ps}.runfiles");
@@ -2652,6 +2884,7 @@ impl SandboxRunner {
                     "staging runfiles tree",
                     &rf_dest,
                 )?;
+                extra_dirs.push(rf_rel.clone());
             }
             let mf_rel = format!("{ps}.runfiles_manifest");
             let mf_src = self.exec_root.join(&mf_rel);
@@ -2660,6 +2893,10 @@ impl SandboxRunner {
                 if let Some(p) = mf_dest.parent() {
                     std::fs::create_dir_all(p)?;
                 }
+                if let Some(parent) = PathFragment::create(&mf_rel).parent_directory() {
+                    extra_dirs.push(parent.path_string().to_string());
+                }
+                extra_links.push((mf_rel.clone(), mf_src.clone()));
                 if std::fs::symlink_metadata(&mf_dest).is_err() {
                     #[cfg(unix)]
                     let _ = std::os::unix::fs::symlink(&mf_src, &mf_dest);
@@ -2681,6 +2918,40 @@ impl SandboxRunner {
                 &sandbox_exec_root,
             )?;
         }
+        let stash_record = record_wanted.then(|| {
+            let mut contents =
+                SandboxHelpers::create_content_map(&sandbox_exec_root, &inputs, &outputs);
+            let ws = sandbox_exec_root
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("_main")
+                .to_string();
+            if let Some(root) = contents.dir_map.get_mut(&ws) {
+                for d in &created_dirs {
+                    if !d.is_empty() && !d.contains_uplevel_references() {
+                        root.insert_dir(d);
+                    }
+                }
+                for d in &extra_dirs {
+                    if !d.is_empty() {
+                        root.insert_dir(&PathFragment::create(d));
+                    }
+                }
+                for (link, target) in &extra_links {
+                    root.insert_file(
+                        &PathFragment::create(link),
+                        Some(PathFragment::create(&target.to_string_lossy())),
+                    );
+                }
+            }
+            StashRecord {
+                contents,
+                // Taken after the setup, as the change times of what it created are older.
+                stamp: std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default(),
+            }
+        });
         Ok((
             SandboxLayout {
                 sandbox_path,
@@ -2688,6 +2959,7 @@ impl SandboxRunner {
                 writable_dirs: writable,
                 outputs,
                 hermetic_file_snapshots,
+                stash_record: Arc::new(Mutex::new(stash_record)),
             },
             env,
         ))
@@ -3434,7 +3706,15 @@ impl SandboxRunner {
         if !self.options.debug {
             let _cleanup = zel_util::phase_timing::span("spawn.sandbox_cleanup");
             io_context(
-                self.stash_or_delete_sandbox(&spawn.mnemonic, &layout.sandbox_path),
+                self.stash_or_delete_sandbox(
+                    &spawn.mnemonic,
+                    &layout.sandbox_path,
+                    layout
+                        .stash_record
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .take(),
+                ),
                 "deleting sandbox directory",
                 &layout.sandbox_path,
             )?;
@@ -3452,7 +3732,12 @@ impl SandboxRunner {
             }
             let _ = std::fs::remove_dir(&root);
         }
+        self.wait_for_stash_updates();
         self.stashes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+        self.stash_records
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clear();
@@ -4034,6 +4319,173 @@ mod tests {
         assert!(!stashed[0].exists());
         r.cleanup_sandbox_base().unwrap();
         assert!(!base.join("sandbox_stash").exists());
+    }
+
+    fn inmemory_runner(root: &Path) -> (SandboxRunner, PathBuf) {
+        let er = root.join("execroot/ws");
+        std::fs::create_dir_all(er.join("pkg")).unwrap();
+        std::fs::write(er.join("pkg/in.txt"), "data").unwrap();
+        std::fs::write(er.join("pkg/other.txt"), "other").unwrap();
+        let base = root.join("sandbox");
+        let opts = SandboxOptions {
+            reuse_sandbox_directories: true,
+            inmemory_sandbox_stashes: true,
+            ..Default::default()
+        };
+        let r = SandboxRunner::new(
+            SandboxKind::ProcessWrapper,
+            &er,
+            &base,
+            opts,
+            BTreeMap::new(),
+            None,
+        );
+        (r, base)
+    }
+
+    #[test]
+    fn inmemory_stash_is_published_after_its_update_and_reused_without_a_scan() {
+        let root = tmp("reuse-mem");
+        let (r, base) = inmemory_runner(&root);
+        let sp = spawn(
+            "echo hi > out/o.txt; echo stray > stray.txt; mkdir extra; echo x > extra/f; \
+             echo y > pkg/new.txt",
+            &["pkg/in.txt", "pkg/other.txt"],
+            &["out/o.txt"],
+        );
+        assert!(r.exec(&sp).unwrap().is_ok());
+        r.wait_for_stash_updates();
+        let stashed: Vec<PathBuf> = r
+            .stashes
+            .lock()
+            .unwrap()
+            .values()
+            .flatten()
+            .cloned()
+            .collect();
+        assert_eq!(stashed.len(), 1, "finished sandbox should be stashed");
+        assert!(stashed[0].starts_with(base.join("sandbox_stash")));
+        assert!(r.stash_records.lock().unwrap().contains_key(&stashed[0]));
+        let ws = stashed[0].join("execroot/ws");
+        // The update removed what the action added and kept the inputs.
+        assert!(ws.join("pkg/in.txt").exists());
+        assert!(ws.join("pkg/other.txt").exists());
+        assert!(!ws.join("stray.txt").exists());
+        assert!(!ws.join("extra").exists());
+        assert!(!ws.join("pkg/new.txt").exists());
+        // The second spawn needs only one of the two inputs: the other link goes, no stray file
+        // is there, and the record is consumed with the stash.
+        let sp2 = spawn(
+            "test ! -e stray.txt && test ! -e extra && test ! -e pkg/new.txt \
+             && test ! -e pkg/other.txt && test -e pkg/in.txt && echo hi > out/o.txt",
+            &["pkg/in.txt"],
+            &["out/o.txt"],
+        );
+        let res = r.exec(&sp2).unwrap();
+        assert!(res.is_ok(), "{:?}", String::from_utf8_lossy(&res.stderr));
+        assert!(!stashed[0].exists());
+        r.wait_for_stash_updates();
+        assert_eq!(r.stash_records.lock().unwrap().len(), 1);
+        r.cleanup_sandbox_base().unwrap();
+        assert!(!base.join("sandbox_stash").exists());
+    }
+
+    #[test]
+    fn inmemory_stash_without_a_record_is_cleaned_from_disk() {
+        let root = tmp("reuse-mem-fallback");
+        let (r, _base) = inmemory_runner(&root);
+        let sp = spawn(
+            "echo hi > out/o.txt",
+            &["pkg/in.txt", "pkg/other.txt"],
+            &["out/o.txt"],
+        );
+        assert!(r.exec(&sp).unwrap().is_ok());
+        r.wait_for_stash_updates();
+        let stash = r
+            .stashes
+            .lock()
+            .unwrap()
+            .values()
+            .flatten()
+            .next()
+            .cloned()
+            .expect("stash");
+        // Something appeared in the stash that no record knows about, and the record is gone.
+        std::fs::write(stash.join("execroot/ws/late.txt"), "late").unwrap();
+        r.stash_records.lock().unwrap().clear();
+        let sp2 = spawn(
+            "test ! -e late.txt && test ! -e pkg/other.txt && echo hi > out/o.txt",
+            &["pkg/in.txt"],
+            &["out/o.txt"],
+        );
+        let res = r.exec(&sp2).unwrap();
+        assert!(res.is_ok(), "{:?}", String::from_utf8_lossy(&res.stderr));
+        r.cleanup_sandbox_base().unwrap();
+    }
+
+    #[test]
+    fn update_content_map_keeps_untouched_entries_and_drops_changed_ones() {
+        let root = tmp("update-contents");
+        let dir = root.join("execroot");
+        std::fs::create_dir_all(dir.join("ws/pkg")).unwrap();
+        std::fs::create_dir_all(dir.join("ws/quiet")).unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("/src/a", dir.join("ws/pkg/a")).unwrap();
+            std::os::unix::fs::symlink("/src/b", dir.join("ws/pkg/b")).unwrap();
+            std::os::unix::fs::symlink("/src/q", dir.join("ws/quiet/q")).unwrap();
+        }
+        let mut contents = SandboxContents::default();
+        let mut ws = SandboxContents::default();
+        ws.insert_file(
+            &PathFragment::create("pkg/a"),
+            Some(PathFragment::create("/src/a")),
+        );
+        ws.insert_file(
+            &PathFragment::create("pkg/b"),
+            Some(PathFragment::create("/src/b")),
+        );
+        ws.insert_file(
+            &PathFragment::create("quiet/q"),
+            Some(PathFragment::create("/src/q")),
+        );
+        contents.dir_map.insert("ws".to_string(), ws);
+        std::thread::sleep(Duration::from_millis(200));
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        // After the stamp: a link is replaced, a file and a directory are added in `pkg`.
+        #[cfg(unix)]
+        {
+            std::fs::remove_file(dir.join("ws/pkg/a")).unwrap();
+            std::os::unix::fs::symlink("/elsewhere", dir.join("ws/pkg/a")).unwrap();
+        }
+        std::fs::write(dir.join("ws/pkg/stray.txt"), "s").unwrap();
+        std::fs::create_dir_all(dir.join("ws/pkg/newdir")).unwrap();
+        SandboxHelpers::update_content_map(&dir, stamp, &mut contents).unwrap();
+        #[cfg(unix)]
+        {
+            assert!(
+                std::fs::symlink_metadata(dir.join("ws/pkg/a")).is_err(),
+                "replaced link"
+            );
+            assert!(
+                std::fs::symlink_metadata(dir.join("ws/pkg/b")).is_ok(),
+                "untouched link"
+            );
+            assert!(
+                std::fs::symlink_metadata(dir.join("ws/quiet/q")).is_ok(),
+                "untouched dir"
+            );
+        }
+        assert!(!dir.join("ws/pkg/stray.txt").exists());
+        assert!(!dir.join("ws/pkg/newdir").exists());
+        let pkg = &contents.dir_map["ws"].dir_map["pkg"];
+        assert!(!pkg.file_map.contains_key("a"));
+        #[cfg(unix)]
+        assert!(pkg.file_map.contains_key("b"));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
