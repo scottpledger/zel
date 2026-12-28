@@ -526,11 +526,66 @@ impl TargetResolver {
             let k = key(dep, cfg);
             if seen.insert(k) && !self.cache.lock().unwrap().contains_key(&k) {
                 pool.queued.fetch_add(1, SeqCst);
+                trace_label(dep, "queued");
                 q.push_back((dep.clone(), cfg.clone()));
             }
         }
         drop(q);
         pool.cv.notify_all();
+    }
+}
+
+/// With `ZEL_ANALYSIS_TIMING` and `ZEL_TRACE_LABELS=a,b` set, prints a line with the epoch time
+/// and the load context whenever a label that contains one of the fragments is queued for the
+/// workers or its analysis begins or ends, to see when and from where a dependency is discovered.
+pub(super) fn trace_label(label: &Label, event: &str) {
+    if traced(label) {
+        let name = label.canonical_form();
+        eprintln!(
+            "zel: trace {event} {name} at {:.3} on {:?} [{}]",
+            zel_util::phase_timing::epoch_secs(),
+            std::thread::current().id(),
+            zel_util::phase_timing::context_description()
+        );
+    }
+}
+
+fn traced(label: &Label) -> bool {
+    static FILTERS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    if !zel_util::phase_timing::enabled() {
+        return false;
+    }
+    let filters = FILTERS.get_or_init(|| {
+        std::env::var("ZEL_TRACE_LABELS")
+            .map(|v| {
+                v.split(',')
+                    .filter(|f| !f.is_empty())
+                    .map(String::from)
+                    .collect()
+            })
+            .unwrap_or_default()
+    });
+    if filters.is_empty() {
+        return false;
+    }
+    let name = label.canonical_form();
+    filters.iter().any(|f| name.contains(f.as_str()))
+}
+
+/// Reports the end of an analysis for [`trace_label`]; holds a label only while tracing one.
+pub(super) struct TraceEnd(Option<Label>);
+
+impl TraceEnd {
+    pub(super) fn new(label: &Label) -> Self {
+        Self(traced(label).then(|| label.clone()))
+    }
+}
+
+impl Drop for TraceEnd {
+    fn drop(&mut self) {
+        if let Some(label) = &self.0 {
+            trace_label(label, "analyze end");
+        }
     }
 }
 
