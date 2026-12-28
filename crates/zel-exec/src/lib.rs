@@ -3963,6 +3963,7 @@ fn execute_action_inner(
         return Ok(outcome);
     }
     drop(deferred_span);
+    zel_util::action_marks::mark("q_deferred");
     let ac_check = zel_util::phase_timing::span("exec.cache_check");
     let abs = |p: &PathFragment| execroot.get_relative(p);
 
@@ -3994,6 +3995,7 @@ fn execute_action_inner(
     }
     let action_key = action_cache.compute_action_key(&parts);
     drop(key_span);
+    zel_util::action_marks::mark("q_key");
     // `ActionCacheChecker.computeEffectiveEnvironment`: the values of the inherited variables
     // that exist in the client environment.
     let used_client_env: BTreeMap<String, String> = match action {
@@ -4061,6 +4063,7 @@ fn execute_action_inner(
         _ => None,
     };
     drop(scan_span);
+    zel_util::action_marks::mark("q_scan");
     let remote_runner = opts.runtime.as_ref().and_then(|rt| rt.remote.as_deref());
     let builtin_ijar_exe = match action {
         ActionAnalysisMetadata::SpawnAction { argv, mnemonic, .. }
@@ -4341,6 +4344,7 @@ fn execute_action_inner(
             &current,
         );
         drop(must_exec_span);
+        zel_util::action_marks::mark("q_mustexec");
         if let (Some(skip), false) = (&skip_check, action_verdicts::skip_enabled()) {
             let up_to_date = !is_unconditional
                 && missing_generated_inputs().is_empty()
