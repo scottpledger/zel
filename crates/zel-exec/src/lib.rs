@@ -2210,26 +2210,15 @@ where
                 format!("{apparent_rel}/{clean_name}")
             };
             let child_abs = cur_abs.get_relative_str(&e.name);
-            // The dirent type from `readdir` is `lstat`-accurate (NOFOLLOW), so regular files and
-            // plain directories need no extra `lstat`; only `Unknown` entries (special files, or a
-            // type the directory listing could not tell) are stat'ed to see whether they are links.
-            let (lst_is_symlink, lst_is_special, lst_is_file, lst_is_dir) =
-                if e.dirent_type == zel_vfs::DirentType::Unknown {
-                    let st = fs.stat(&child_abs, false)?;
-                    (
-                        st.is_symlink,
-                        st.is_special_file,
-                        st.is_file,
-                        st.is_directory,
-                    )
-                } else {
-                    (
-                        false,
-                        false,
-                        e.dirent_type == zel_vfs::DirentType::File,
-                        e.dirent_type == zel_vfs::DirentType::Directory,
-                    )
-                };
+            // Keep the `lstat`: `readdir` names are lossy for non-UTF-8 entries, so the stat is also
+            // the existence check for `child_abs`.
+            let lst = fs.stat(&child_abs, false)?;
+            let (lst_is_symlink, lst_is_special, lst_is_file, lst_is_dir) = (
+                lst.is_symlink,
+                lst.is_special_file,
+                lst.is_file,
+                lst.is_directory,
+            );
             if e.dirent_type == zel_vfs::DirentType::Symlink || lst_is_symlink {
                 let real_target = resolve_symlink_path(fs, &child_abs)?;
                 record_dep(&real_target);
