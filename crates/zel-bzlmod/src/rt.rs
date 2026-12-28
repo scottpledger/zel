@@ -901,13 +901,19 @@ impl Rt {
         // Every repo an extension generates has the same mapping apart from its owner, so it is
         // built once per extension result (it holds an entry per generated repo).
         if let Some(id) = &ext_id {
-            let st = self.state.lock().unwrap();
-            if let (Some(r), Some((built_from, base))) =
-                (st.ext_results.get(id), st.ext_mapping.get(id))
-            {
-                if Arc::ptr_eq(r, built_from) {
-                    return base.with_owner(owner.clone());
+            let mut st = self.state.lock().unwrap();
+            let shared = match (st.ext_results.get(id), st.ext_mapping.get(id)) {
+                (Some(r), Some((built_from, base))) if Arc::ptr_eq(r, built_from) => {
+                    Some(base.with_owner(owner.clone()))
                 }
+                _ => None,
+            };
+            if let Some(m) = shared {
+                // Remembered per owner too, so the next lookup skips finding the extension.
+                if st.mapping_epoch == epoch {
+                    st.mapping_cache.insert(canonical.to_string(), m.clone());
+                }
+                return m;
             }
         }
         let entries: Vec<(String, zel_cmdline::RepositoryName)> = self
