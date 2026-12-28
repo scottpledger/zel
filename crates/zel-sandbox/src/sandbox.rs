@@ -2436,8 +2436,10 @@ impl SandboxRunner {
         let _rf_guard = crate::TOOL_RUNFILES_LOCK
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        zel_util::action_marks::mark("p_lock");
         let sandbox_path = self.sandbox_base.join(self.name()).join(id.to_string());
         let reused = self.take_stashed_sandbox(&spawn.mnemonic, &sandbox_path);
+        zel_util::action_marks::mark("p_stash");
         io_context(
             std::fs::create_dir_all(&sandbox_path),
             "creating sandbox directory",
@@ -2477,6 +2479,7 @@ impl SandboxRunner {
             "processing sandbox inputs under",
             &self.exec_root,
         )?;
+        zel_util::action_marks::mark("p_inputs");
         let outputs = SandboxHelpers::get_outputs(spawn);
 
         let mut writable_sandbox_dirs: BTreeSet<PathFragment> = BTreeSet::new();
@@ -2520,6 +2523,7 @@ impl SandboxRunner {
                 )?;
             }
         }
+        zel_util::action_marks::mark("p_clean");
         io_context(
             SandboxHelpers::create_directories(
                 &dirs_to_create,
@@ -2530,6 +2534,7 @@ impl SandboxRunner {
             "creating sandbox input/output directories under",
             &sandbox_exec_root,
         )?;
+        zel_util::action_marks::mark("p_dirs");
         let use_hardlinks =
             self.kind == SandboxKind::Linux && self.options.use_hermetic_linux_sandbox;
         let mut hermetic_file_snapshots = Vec::new();
@@ -2640,6 +2645,7 @@ impl SandboxRunner {
                 let _ = symlink_dest;
             }
         }
+        zel_util::action_marks::mark("p_links");
         // Stage `<tool>.runfiles` trees (and `.runfiles_manifest`) for tool executables into the sandbox.
         for t in &spawn.tool_inputs {
             let ps = t.path_string();
