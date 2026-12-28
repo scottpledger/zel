@@ -456,9 +456,21 @@ impl Drop for BzlFlightGuard<'_> {
     }
 }
 
-/// Key under which the thread initializing the builtins is registered in [`BzlFlights::owners`],
-/// so threads waiting for it take part in the wait-cycle check like `.bzl` waits.
+/// Keys under which the thread initializing the builtins / the autoload values is registered in
+/// [`BzlFlights::owners`], so threads waiting for them take part in the wait-cycle check like
+/// `.bzl` waits.
 const BUILTINS_FLIGHT_KEY: &str = "\0builtins";
+const AUTOLOAD_FLIGHT_KEY: &str = "\0autoload";
+
+thread_local! {
+    /// Number of times this thread went on without builtins/autoloads another thread was
+    /// initializing, to avoid a wait cycle. Results computed across such a skip are not cached.
+    static SKIPPED_PREREQS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+fn skipped_prereqs() -> u64 {
+    SKIPPED_PREREQS.with(std::cell::Cell::get)
+}
 
 impl LoaderCaches {
     /// Whether `me` waiting for `owner` would close a cycle of waiting threads.
@@ -479,40 +491,41 @@ impl LoaderCaches {
         }
     }
 
-    /// Registers the calling thread as the one initializing the builtins.
-    fn builtins_flight_begin(&self) {
+    /// Registers the calling thread as the one initializing `key`'s prerequisite.
+    fn named_flight_begin(&self, key: &str) {
         self.bzl_flights
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .owners
-            .insert(BUILTINS_FLIGHT_KEY.to_string(), std::thread::current().id());
+            .insert(key.to_string(), std::thread::current().id());
     }
 
-    fn builtins_flight_end(&self) {
+    fn named_flight_end(&self, key: &str) {
         self.bzl_flights
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .owners
-            .remove(BUILTINS_FLIGHT_KEY);
+            .remove(key);
     }
 
-    /// Notes that the calling thread is about to wait for the builtins `owner` initializes.
+    /// Notes that the calling thread is about to wait for `key`, initialized by `owner`.
     /// `false` when that wait would close a cycle (the owner waits, directly or not, for this
-    /// thread): the caller must not wait.
-    fn builtins_wait_begin(&self, owner: std::thread::ThreadId) -> bool {
+    /// thread): the caller must not wait, and the skip is recorded.
+    fn named_wait_begin(&self, key: &str, owner: std::thread::ThreadId) -> bool {
         let me = std::thread::current().id();
         let mut st = self
             .bzl_flights
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if Self::wait_would_cycle(&st, me, owner) {
+            SKIPPED_PREREQS.with(|c| c.set(c.get() + 1));
             return false;
         }
-        st.waiting.insert(me, BUILTINS_FLIGHT_KEY.to_string());
+        st.waiting.insert(me, key.to_string());
         true
     }
 
-    fn builtins_wait_end(&self) {
+    fn named_wait_end(&self) {
         self.bzl_flights
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -579,6 +592,7 @@ impl Drop for BuiltinsLoadGuard<'_> {
             *st = BuiltinToplevels::Unloaded;
         }
         drop(st);
+        self.caches.named_flight_end(BUILTINS_FLIGHT_KEY);
         self.caches.builtin_toplevels_cv.notify_all();
     }
 }
@@ -1181,6 +1195,18 @@ impl PackageLoader {
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    /// Test hook: makes the builtins look as if `owner` is initializing them while `owner` itself
+    /// waits for a module this thread is evaluating, so waiting for them would close a cycle.
+    #[cfg(test)]
+    pub(crate) fn simulate_builtins_wait_cycle(&self, owner: std::thread::ThreadId) {
+        let me = std::thread::current().id();
+        *self.caches.builtin_toplevels.lock().unwrap() = BuiltinToplevels::Loading(Some(owner));
+        let mut st = self.caches.bzl_flights.lock().unwrap();
+        st.owners.insert(BUILTINS_FLIGHT_KEY.to_string(), owner);
+        st.owners.insert("\0simulated".to_string(), me);
+        st.waiting.insert(owner, "\0simulated".to_string());
+    }
+
     /// Looks up and evaluates the package `id`, bypassing the package cache.
     pub fn load_package_uncached(
         self: &Arc<Self>,
@@ -1229,6 +1255,24 @@ impl PackageLoader {
     }
 
     fn load_package_uncached_for_target(
+        self: &Arc<Self>,
+        id: &PackageIdentifier,
+        target_name: Option<&str>,
+    ) -> Result<Package, PackageLoadError> {
+        // A load that had to go on without builtins/autoloads (to avoid a wait cycle with another
+        // thread) is evaluated again, so the package that gets cached has them.
+        let mut attempts = 0;
+        loop {
+            let before = skipped_prereqs();
+            let result = self.load_package_uncached_once(id, target_name);
+            attempts += 1;
+            if skipped_prereqs() == before || attempts >= 3 {
+                return result;
+            }
+        }
+    }
+
+    fn load_package_uncached_once(
         self: &Arc<Self>,
         id: &PackageIdentifier,
         target_name: Option<&str>,
@@ -2456,13 +2500,29 @@ impl PackageLoader {
             }
         }
         // Only one thread evaluates a module at a time; the others wait and then find it cached.
-        let Ok(_flight) = self.caches.begin_bzl_flight(&key) else {
+        let Ok(flight) = self.caches.begin_bzl_flight(&key) else {
             return self.load_bzl(label, chain);
         };
+        // Another thread may have finished this module between our cache check and becoming the
+        // evaluator: look again before evaluating.
+        if self.caches.bzl_validated.lock().unwrap().get(&key) == Some(&epoch)
+            && self.caches.bzl_cache.lock().unwrap().contains_key(&key)
+        {
+            drop(flight);
+            return self.load_bzl(label, chain);
+        }
+        let skipped_before = skipped_prereqs();
         self.caches
             .bzl_evaluations
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let result = self.load_bzl_uncached(label, chain);
+        // An evaluation that went on without builtins/autoloads to avoid a wait cycle is not
+        // stored: it may differ from one made with them.
+        if skipped_prereqs() != skipped_before {
+            self.caches.bzl_cache.lock().unwrap().remove(&key);
+            self.caches.bzl_validated.lock().unwrap().remove(&key);
+            return result;
+        }
         // A load-cycle report names the BUILD file and the load path that led into the cycle, so
         // it is specific to this request and must not be replayed for another package.
         if result
@@ -2735,7 +2795,7 @@ impl PackageLoader {
                         // Waiting must not close a cycle with `.bzl` waits (the loading thread
                         // may be blocked on a module this thread is evaluating); then this
                         // thread goes on without builtins, as it did before they were awaited.
-                        if !self.caches.builtins_wait_begin(*owner) {
+                        if !self.caches.named_wait_begin(BUILTINS_FLIGHT_KEY, *owner) {
                             return;
                         }
                         st = self
@@ -2743,11 +2803,11 @@ impl PackageLoader {
                             .builtin_toplevels_cv
                             .wait(st)
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        self.caches.builtins_wait_end();
+                        self.caches.named_wait_end();
                     }
                     BuiltinToplevels::Unloaded => {
                         *st = BuiltinToplevels::Loading(Some(me));
-                        self.caches.builtins_flight_begin();
+                        self.caches.named_flight_begin(BUILTINS_FLIGHT_KEY);
                         break;
                     }
                 }
@@ -2816,7 +2876,7 @@ impl PackageLoader {
             Err(e) => *st = BuiltinToplevels::Failed(e),
         }
         drop(st);
-        self.caches.builtins_flight_end();
+        self.caches.named_flight_end(BUILTINS_FLIGHT_KEY);
         self.caches.builtin_toplevels_cv.notify_all();
     }
 
@@ -2982,21 +3042,29 @@ impl PackageLoader {
                     AutoloadValues::Ready(m) => return Ok(m.clone()),
                     AutoloadValues::Failed(e) => return Err(e.clone()),
                     AutoloadValues::Loading(owner) if *owner == me => return Ok(BTreeMap::new()),
-                    AutoloadValues::Loading(_) => {
+                    AutoloadValues::Loading(owner) => {
+                        // Not if the owner is (transitively) waiting for this thread; it then
+                        // goes on without autoloads, as the owner's own evaluation does.
+                        if !self.caches.named_wait_begin(AUTOLOAD_FLIGHT_KEY, *owner) {
+                            return Ok(BTreeMap::new());
+                        }
                         st = self
                             .caches
                             .autoload_values_cv
                             .wait(st)
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        self.caches.named_wait_end();
                     }
                     AutoloadValues::Unloaded => {
                         *st = AutoloadValues::Loading(me);
+                        self.caches.named_flight_begin(AUTOLOAD_FLIGHT_KEY);
                         break;
                     }
                 }
             }
         }
         struct LoadingGuard<'a> {
+            caches: &'a LoaderCaches,
             state: &'a Mutex<AutoloadValues>,
             cv: &'a std::sync::Condvar,
             armed: bool,
@@ -3011,11 +3079,14 @@ impl PackageLoader {
                     if matches!(&*st, AutoloadValues::Loading(_)) {
                         *st = AutoloadValues::Unloaded;
                     }
+                    drop(st);
+                    self.caches.named_flight_end(AUTOLOAD_FLIGHT_KEY);
                     self.cv.notify_all();
                 }
             }
         }
         let mut guard = LoadingGuard {
+            caches: &self.caches,
             state: &self.caches.autoload_values,
             cv: &self.caches.autoload_values_cv,
             armed: true,
@@ -3095,6 +3166,8 @@ impl PackageLoader {
             }
         };
         guard.armed = false;
+        drop(st);
+        self.caches.named_flight_end(AUTOLOAD_FLIGHT_KEY);
         self.caches.autoload_values_cv.notify_all();
         res
     }

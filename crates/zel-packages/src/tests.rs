@@ -4415,3 +4415,27 @@ fn concurrent_cold_loads_with_builtins_and_shared_bzl_do_not_deadlock() {
     rx.recv_timeout(std::time::Duration::from_secs(120))
         .expect("concurrent cold loads hung or panicked");
 }
+
+#[test]
+fn evaluations_that_skipped_a_cyclic_builtins_wait_are_not_cached() {
+    let ws = Ws::new(&[
+        ("lib/BUILD", ""),
+        ("lib/a.bzl", "a = 1"),
+        ("p/BUILD", "load('//lib:a.bzl', 'a')\nfilegroup(name = 'f')"),
+    ]);
+    let loader = ws.loader_with(|c| {
+        c.semantics.experimental_builtins_bzl_path = "%bundled%".into();
+    });
+    let other = std::thread::spawn(|| std::thread::current().id())
+        .join()
+        .unwrap();
+    loader.simulate_builtins_wait_cycle(other);
+    let p = loader.load_package(&pid("p")).unwrap();
+    assert!(!p.contains_errors, "{:?}", errors(&p));
+    let first = loader.bzl_evaluations();
+    assert!(first > 0);
+    // The module was evaluated without the builtins it should have had, so it was not cached:
+    // loading again evaluates it again.
+    loader.load_package(&pid("p")).unwrap();
+    assert!(loader.bzl_evaluations() > first);
+}
