@@ -2197,8 +2197,27 @@ where
                 format!("{apparent_rel}/{clean_name}")
             };
             let child_abs = cur_abs.get_relative_str(&e.name);
-            let lst = fs.stat(&child_abs, false)?;
-            if e.dirent_type == zel_vfs::DirentType::Symlink || lst.is_symlink {
+            // The dirent type from `readdir` is `lstat`-accurate (NOFOLLOW), so regular files and
+            // plain directories need no extra `lstat`; only `Unknown` entries (special files, or a
+            // type the directory listing could not tell) are stat'ed to see whether they are links.
+            let (lst_is_symlink, lst_is_special, lst_is_file, lst_is_dir) =
+                if e.dirent_type == zel_vfs::DirentType::Unknown {
+                    let st = fs.stat(&child_abs, false)?;
+                    (
+                        st.is_symlink,
+                        st.is_special_file,
+                        st.is_file,
+                        st.is_directory,
+                    )
+                } else {
+                    (
+                        false,
+                        false,
+                        e.dirent_type == zel_vfs::DirentType::File,
+                        e.dirent_type == zel_vfs::DirentType::Directory,
+                    )
+                };
+            if e.dirent_type == zel_vfs::DirentType::Symlink || lst_is_symlink {
                 let real_target = resolve_symlink_path(fs, &child_abs)?;
                 record_dep(&real_target);
                 let Some(target_st) = fs.stat_if_found(&real_target, false)? else {
@@ -2230,15 +2249,17 @@ where
                     ));
                 }
             } else if e.dirent_type == zel_vfs::DirentType::Unknown
-                || lst.is_special_file
-                || (!lst.is_file && !lst.is_directory)
+                || lst_is_special
+                || (!lst_is_file && !lst_is_dir)
             {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     format!("child {rel} has an unsupported type"),
                 ));
-            } else if lst.is_directory {
-                let real_dir = resolve_symlink_path(fs, &child_abs)?;
+            } else if lst_is_dir {
+                // `cur_abs` is already fully resolved and `child_abs` is a plain directory (not a
+                // link), so it is its own real path; no per-subdirectory resolution is needed.
+                let real_dir = child_abs.clone();
                 record_dep(&real_dir);
                 let inserted = active_dirs.insert(real_dir.clone());
                 on_entry(&rel, TreeVisitEvent::EnterDir)?;
@@ -8518,6 +8539,48 @@ mod tests {
         assert!(cache.get_entry("o/a").is_none());
         assert!(cache.get_entry("o/b").is_none());
         assert!(cache.get_entry("o/c").is_some());
+    }
+
+    #[test]
+    fn visit_tree_artifact_nested_dirs_report_sorted_events_and_ignore_plain_subdir_resolution() {
+        let fs = InMemoryFileSystem::default();
+        let root = PathFragment::create("/execroot/nested_tree");
+        fs.create_directory_and_parents(&root.get_relative_str("b/c"))
+            .unwrap();
+        fs.create_directory_and_parents(&root.get_relative_str("a"))
+            .unwrap();
+        fs.write_file(&root.get_relative_str("z.txt"), b"z")
+            .unwrap();
+        fs.write_file(&root.get_relative_str("b/c/d.txt"), b"d")
+            .unwrap();
+        fs.write_file(&root.get_relative_str("a/x.txt"), b"x")
+            .unwrap();
+        let mut events = Vec::new();
+        visit_tree_artifact(&fs, &root, |rel, ev| {
+            let kind = match ev {
+                TreeVisitEvent::File(p) => format!("file {rel} -> {p}"),
+                TreeVisitEvent::EnterDir => format!("enter {rel}"),
+                TreeVisitEvent::ExitDir => format!("exit {rel}"),
+            };
+            events.push(kind);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            events,
+            vec![
+                "enter a".to_string(),
+                "file a/x.txt -> /execroot/nested_tree/a/x.txt".to_string(),
+                "exit a".to_string(),
+                "enter b".to_string(),
+                "enter b/c".to_string(),
+                "file b/c/d.txt -> /execroot/nested_tree/b/c/d.txt".to_string(),
+                "exit b/c".to_string(),
+                "exit b".to_string(),
+                "file z.txt -> /execroot/nested_tree/z.txt".to_string(),
+            ]
+        );
+        assert!(path_digest(DigestFunction::Sha256, &fs, &root).is_some());
     }
 
     #[test]
