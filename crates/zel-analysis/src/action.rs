@@ -21,6 +21,7 @@
 
 use crate::{ActionAnalysisMetadata, Artifact};
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use zel_cmdline::Label;
 use zel_util::shared_map::{Shared, SharedMap, SharedPool};
 use zel_util::Fingerprint;
@@ -1648,7 +1649,7 @@ pub fn collect_action_conflicts<'a>(
 /// Map of output exec path → generating action; detects conflicting and shadowed actions.
 #[derive(Debug, Default)]
 pub struct ActionGraph {
-    generating: BTreeMap<String, Action>,
+    generating: BTreeMap<String, Arc<Action>>,
     artifacts: BTreeMap<String, Artifact>,
 }
 
@@ -1662,11 +1663,11 @@ impl ActionGraph {
     }
 
     pub fn actions(&self) -> impl Iterator<Item = &Action> {
-        self.generating.values()
+        self.generating.values().map(|a| &**a)
     }
 
     pub fn generating_action(&self, exec_path: &str) -> Option<&Action> {
-        self.generating.get(exec_path)
+        self.generating.get(exec_path).map(|a| &**a)
     }
 
     /// `ActionGraph.getGeneratingAction(Artifact)`: returns `None` for source artifacts.
@@ -1674,7 +1675,9 @@ impl ActionGraph {
         if artifact.is_source {
             return None;
         }
-        self.generating.get(artifact.exec_path.path_string())
+        self.generating
+            .get(artifact.exec_path.path_string())
+            .map(|a| &**a)
     }
 
     /// Registers `action`, mirroring `MapBasedActionGraph.registerAction` plus the
@@ -1745,6 +1748,7 @@ impl ActionGraph {
                 ))
                 .take_while(|(k, _)| k.starts_with(below.as_str()));
             for (other, prev) in ancestors.chain(descendants) {
+                let prev: &Action = prev;
                 let (short, long, first_a, second_a, short_art, long_art) = if p.len() < other.len()
                 {
                     (
@@ -1785,12 +1789,19 @@ impl ActionGraph {
                 }
             }
         }
+        // One copy of the action shared by all of its outputs, made only if one of them is new.
+        let mut shared: Option<Arc<Action>> = None;
         for out in &action.outputs {
-            let key = out.exec_path.path_string().to_string();
-            self.generating
-                .entry(key.clone())
-                .or_insert_with(|| action.clone());
-            self.artifacts.entry(key).or_insert_with(|| out.clone());
+            let path = out.exec_path.path_string();
+            if !self.generating.contains_key(path) {
+                let a = shared
+                    .get_or_insert_with(|| Arc::new(action.clone()))
+                    .clone();
+                self.generating.insert(path.to_string(), a);
+            }
+            if !self.artifacts.contains_key(path) {
+                self.artifacts.insert(path.to_string(), out.clone());
+            }
         }
         Ok(())
     }
@@ -2154,6 +2165,26 @@ mod tests {
         let c = index.add_target(target_with("//a:c", vec![write("//a:c", "a/x", "2")]));
         assert_eq!(c.len(), 1);
         assert!(!c[0].conflict.is_prefix_conflict);
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_register_multi_output_actions() {
+        let mut actions = Vec::new();
+        for i in 0..2000 {
+            let mut a = write("//a:b", &format!("a/m{i}/o0"), "1");
+            for j in 1..50 {
+                a.outputs.push(art(&format!("a/m{i}/o{j}")));
+            }
+            actions.push(a);
+        }
+        let t = std::time::Instant::now();
+        let mut g = ActionGraph::new();
+        for a in &actions {
+            g.register(a).unwrap();
+        }
+        assert_eq!(g.size(), 100_000);
+        eprintln!("register 2000 actions x 50 outputs: {:?}", t.elapsed());
     }
 
     #[test]
