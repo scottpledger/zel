@@ -5410,7 +5410,7 @@ pub(crate) fn run_tests(
     let verbose_timeout_warnings = opt_bool(parsed, "test_verbose_timeout_warnings", false);
 
     let mut job_by_label: HashMap<&str, &_> = HashMap::new();
-    for j in jobs.iter() {
+    for j in &jobs {
         job_by_label.entry(j.label.as_str()).or_insert(j);
     }
     let target_timeout_of = |label: &str| -> String {
@@ -5454,7 +5454,7 @@ pub(crate) fn run_tests(
         // The n-th result of a repeated label belongs to the n-th configured target of that label.
         let mut seen_counts: HashMap<&str, usize> = HashMap::new();
         let mut configured_by_label: HashMap<String, Vec<_>> = HashMap::new();
-        for c in input.configured.iter() {
+        for c in input.configured {
             configured_by_label
                 .entry(c.label.canonical_form())
                 .or_default()
