@@ -2033,6 +2033,8 @@ pub(crate) fn finish_execution(
     let mut validation_failed = HashSet::new();
     let mut validation_aspect_failures = HashSet::new();
     let validation_aspect = crate::analysis_phase::use_validation_aspect(parsed);
+    // Source existence is checked once per path across all targets (shared runfiles).
+    let mut source_exists: HashMap<String, bool> = HashMap::new();
     for ct in targets
         .iter()
         .filter(|ct| top_level.contains(&ct.label.canonical_form()))
@@ -2090,6 +2092,7 @@ pub(crate) fn finish_execution(
                 .all(|o| sched.output_ok(o.exec_path.path_string()).unwrap_or(true));
         if ok {
             let mut missing_sources = Vec::new();
+            let mut missing_sources_seen = HashSet::new();
             for a in ct
                 .default_info
                 .files
@@ -2102,8 +2105,16 @@ pub(crate) fn finish_execution(
                 )
             {
                 if a.is_source {
-                    let p = execroot.get_relative(&a.exec_path);
-                    if !fs.exists(&p, true) && !missing_sources.contains(&a.owner_label) {
+                    let key = a.exec_path.path_string();
+                    let exists = match source_exists.get(key) {
+                        Some(&e) => e,
+                        None => {
+                            let e = fs.exists(&execroot.get_relative(&a.exec_path), true);
+                            source_exists.insert(key.to_string(), e);
+                            e
+                        }
+                    };
+                    if !exists && missing_sources_seen.insert(a.owner_label.clone()) {
                         missing_sources.push(a.owner_label.clone());
                     }
                 }
@@ -5398,8 +5409,12 @@ pub(crate) fn run_tests(
     let mut has_wrong_size = false;
     let verbose_timeout_warnings = opt_bool(parsed, "test_verbose_timeout_warnings", false);
 
+    let mut job_by_label: HashMap<&str, &_> = HashMap::new();
+    for j in &jobs {
+        job_by_label.entry(j.label.as_str()).or_insert(j);
+    }
     let target_timeout_of = |label: &str| -> String {
-        if let Some(j) = jobs.iter().find(|j| j.label == label) {
+        if let Some(j) = job_by_label.get(label).copied() {
             match j.spec.timeout_secs {
                 60 => return "short".into(),
                 300 => return "moderate".into(),
@@ -5438,18 +5453,17 @@ pub(crate) fn run_tests(
         };
         // The n-th result of a repeated label belongs to the n-th configured target of that label.
         let mut seen_counts: HashMap<&str, usize> = HashMap::new();
+        let mut configured_by_label: HashMap<String, Vec<_>> = HashMap::new();
+        for c in input.configured {
+            configured_by_label
+                .entry(c.label.canonical_form())
+                .or_default()
+                .push(c);
+        }
         let mnemonic_of = |label: &str, nth: usize| -> String {
-            input
-                .configured
-                .iter()
-                .filter(|c| c.label.canonical_form() == label)
-                .nth(nth)
-                .or_else(|| {
-                    input
-                        .configured
-                        .iter()
-                        .find(|c| c.label.canonical_form() == label)
-                })
+            configured_by_label
+                .get(label)
+                .and_then(|v| v.get(nth).or_else(|| v.first()))
                 .map(|c| c.configuration.mnemonic())
                 .unwrap_or_default()
         };
