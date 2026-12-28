@@ -27,7 +27,7 @@ fn crc_tables() -> &'static [[u32; 256]; 8] {
     static T: OnceLock<[[u32; 256]; 8]> = OnceLock::new();
     T.get_or_init(|| {
         let mut t = [[0u32; 256]; 8];
-        for i in 0..256 {
+        for (i, e) in t[0].iter_mut().enumerate() {
             let mut c = i as u32;
             for _ in 0..8 {
                 c = if c & 1 != 0 {
@@ -36,10 +36,10 @@ fn crc_tables() -> &'static [[u32; 256]; 8] {
                     c >> 1
                 };
             }
-            t[0][i] = c;
+            *e = c;
         }
-        for i in 0..256 {
-            for k in 1..8 {
+        for k in 1..8 {
+            for i in 0..256 {
                 let prev = t[k - 1][i];
                 t[k][i] = t[0][(prev & 0xFF) as usize] ^ (prev >> 8);
             }
@@ -52,8 +52,8 @@ fn crc_tables() -> &'static [[u32; 256]; 8] {
 pub fn crc32(data: &[u8]) -> u32 {
     let t = crc_tables();
     let mut c = 0xFFFF_FFFFu32;
-    let mut chunks = data.chunks_exact(8);
-    for ch in &mut chunks {
+    let (chunks, remainder) = data.as_chunks::<8>();
+    for ch in chunks {
         let lo = u32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]) ^ c;
         let hi = u32::from_le_bytes([ch[4], ch[5], ch[6], ch[7]]);
         c = t[7][(lo & 0xFF) as usize]
@@ -65,7 +65,7 @@ pub fn crc32(data: &[u8]) -> u32 {
             ^ t[1][((hi >> 16) & 0xFF) as usize]
             ^ t[0][(hi >> 24) as usize];
     }
-    for &b in chunks.remainder() {
+    for &b in remainder {
         c = t[0][((c ^ b as u32) & 0xFF) as usize] ^ (c >> 8);
     }
     !c
