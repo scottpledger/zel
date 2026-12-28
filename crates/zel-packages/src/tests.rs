@@ -4294,3 +4294,39 @@ fn prefetch_load_repos_case(allow_concurrent: bool) {
         assert_eq!(overlapped, 0, "no repository was prefetched");
     }
 }
+
+#[test]
+fn concurrent_loads_evaluate_a_shared_bzl_once() {
+    let mut files: Vec<(String, String)> = vec![
+        ("lib/BUILD".into(), String::new()),
+        ("lib/a.bzl".into(), "load(':b.bzl', 'b')\na = b + 1".into()),
+        ("lib/b.bzl".into(), "b = 1".into()),
+    ];
+    for i in 0..16 {
+        files.push((
+            format!("p{i}/BUILD"),
+            "load('//lib:a.bzl', 'a')\nfilegroup(name = 'f')".into(),
+        ));
+    }
+    let refs: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(a, b)| (a.as_str(), b.as_str()))
+        .collect();
+    let ws = Ws::new(&refs);
+    let loader = ws.loader();
+    let barrier = Arc::new(std::sync::Barrier::new(16));
+    std::thread::scope(|s| {
+        for i in 0..16 {
+            let (loader, barrier) = (Arc::clone(&loader), Arc::clone(&barrier));
+            s.spawn(move || {
+                barrier.wait();
+                let p = loader.load_package(&pid(&format!("p{i}"))).unwrap();
+                assert!(!p.contains_errors, "{:?}", errors(&p));
+            });
+        }
+    });
+    // Without single-flight every racing thread evaluated the shared modules again.
+    let single = ws.loader();
+    single.load_package(&pid("p0")).unwrap();
+    assert_eq!(loader.bzl_evaluations(), single.bzl_evaluations());
+}

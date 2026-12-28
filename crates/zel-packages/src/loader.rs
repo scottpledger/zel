@@ -416,10 +416,88 @@ pub struct LoaderCaches {
     /// Lazily loaded autoloaded symbol values from external ruleset repositories.
     autoload_values: Mutex<AutoloadValues>,
     /// Notifies concurrent threads waiting on an in-flight `autoload_values` load.
+    /// Modules being evaluated right now and the threads waiting for them (single-flight).
+    bzl_flights: Mutex<BzlFlights>,
+    bzl_flights_cv: std::sync::Condvar,
+    /// Number of `.bzl` modules evaluated (cache misses that were not single-flighted away).
+    bzl_evaluations: std::sync::atomic::AtomicU64,
     autoload_values_cv: std::sync::Condvar,
     /// Canonical labels of the autoloaded modules and their transitive loads (counted in
     /// `PackageLoadMetrics.num_transitive_loads` for packages that use autoloads).
     autoload_modules: Mutex<std::collections::BTreeSet<String>>,
+}
+
+/// Which thread evaluates each in-flight module and which module each blocked thread waits for.
+#[derive(Default)]
+struct BzlFlights {
+    owners: HashMap<String, std::thread::ThreadId>,
+    waiting: HashMap<std::thread::ThreadId, String>,
+}
+
+/// Ends a module's flight when the evaluation finishes (or unwinds) and wakes its waiters.
+struct BzlFlightGuard<'a> {
+    caches: &'a LoaderCaches,
+    key: Option<String>,
+}
+
+impl Drop for BzlFlightGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(key) = self.key.take() {
+            self.caches
+                .bzl_flights
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .owners
+                .remove(&key);
+            self.caches.bzl_flights_cv.notify_all();
+        }
+    }
+}
+
+impl LoaderCaches {
+    /// Single-flight for `.bzl` evaluation: `Ok(guard)` means the caller evaluates the module;
+    /// `Err(())` means another thread evaluated it meanwhile and the caller should look at the
+    /// cache again. A thread never waits if that would close a wait cycle (two threads loading
+    /// modules that load each other's); it then evaluates the module itself, as before.
+    fn begin_bzl_flight(&self, key: &str) -> Result<BzlFlightGuard<'_>, ()> {
+        let me = std::thread::current().id();
+        let mut st = self
+            .bzl_flights
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(&owner) = st.owners.get(key) else {
+            st.owners.insert(key.to_string(), me);
+            return Ok(BzlFlightGuard {
+                caches: self,
+                key: Some(key.to_string()),
+            });
+        };
+        let mut t = owner;
+        let cycle = loop {
+            if t == me {
+                break true;
+            }
+            match st.waiting.get(&t).and_then(|k| st.owners.get(k)) {
+                Some(&next) => t = next,
+                None => break false,
+            }
+        };
+        if cycle {
+            return Ok(BzlFlightGuard {
+                caches: self,
+                key: None,
+            });
+        }
+        st.waiting.insert(me, key.to_string());
+        while st.owners.contains_key(key) {
+            st = self
+                .bzl_flights_cv
+                .wait(st)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        st.waiting.remove(&me);
+        Err(())
+    }
 }
 
 /// Key under which `exported_rules` are stored in the builtins map (not a valid identifier).
@@ -1012,6 +1090,14 @@ impl PackageLoader {
         if ids.len() >= 2 {
             cache.prefetch(self, &ids);
         }
+    }
+
+    /// Number of `.bzl` module evaluations so far (a module several threads ask for at once is
+    /// evaluated once).
+    pub fn bzl_evaluations(&self) -> u64 {
+        self.caches
+            .bzl_evaluations
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Looks up and evaluates the package `id`, bypassing the package cache.
@@ -2288,6 +2374,13 @@ impl PackageLoader {
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
         }
+        // Only one thread evaluates a module at a time; the others wait and then find it cached.
+        let Ok(_flight) = self.caches.begin_bzl_flight(&key) else {
+            return self.load_bzl(label, chain);
+        };
+        self.caches
+            .bzl_evaluations
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let result = self.load_bzl_uncached(label, chain);
         // A load-cycle report names the BUILD file and the load path that led into the cycle, so
         // it is specific to this request and must not be replayed for another package.
