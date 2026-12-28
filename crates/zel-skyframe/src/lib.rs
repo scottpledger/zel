@@ -1620,13 +1620,18 @@ pub struct PackageLoadContext {
 impl PackageLoadContext {
     /// Remembers the calling thread's load context for `ids` (only while timing is on).
     pub fn note_requester<'a>(&self, ids: impl IntoIterator<Item = &'a PackageIdentifier>) {
-        let snapshot = zel_util::phase_timing::context_snapshot();
-        if snapshot.is_empty() {
+        if !zel_util::phase_timing::enabled() {
             return;
         }
+        let snapshot = zel_util::phase_timing::context_snapshot();
         let mut map = self.requester.lock().unwrap();
         for id in ids {
-            map.insert(id.to_string(), snapshot.clone());
+            // An empty snapshot clears an earlier chain instead of leaving it to be reported.
+            if snapshot.is_empty() {
+                map.remove(&id.to_string());
+            } else {
+                map.insert(id.to_string(), snapshot.clone());
+            }
         }
     }
 

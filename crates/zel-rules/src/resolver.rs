@@ -2028,6 +2028,8 @@ impl TargetResolver {
         Self::begin_frame();
         let r = {
             let _t = zel_util::phase_timing::span("analyze_target");
+            let _ctx =
+                zel_util::phase_timing::context(|| format!("analyze {}", label.canonical_form()));
             self.analyze_uncached(label, cfg)
         };
         // A failed analysis must not leave staged warnings for a later analysis of this target.
