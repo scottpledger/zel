@@ -559,6 +559,30 @@ impl LoaderCaches {
 /// Key under which `exported_rules` are stored in the builtins map (not a valid identifier).
 const EXPORTED_RULES_KEY: &str = "<exported_rules>";
 
+/// Resets `Loading` to `Unloaded` and wakes waiters if the thread that set it unwinds.
+struct BuiltinsLoadGuard<'a> {
+    caches: &'a LoaderCaches,
+    armed: bool,
+}
+
+impl Drop for BuiltinsLoadGuard<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let mut st = self
+            .caches
+            .builtin_toplevels
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if matches!(&*st, BuiltinToplevels::Loading(Some(_))) {
+            *st = BuiltinToplevels::Unloaded;
+        }
+        drop(st);
+        self.caches.builtin_toplevels_cv.notify_all();
+    }
+}
+
 #[derive(Default)]
 enum BuiltinToplevels {
     #[default]
@@ -2729,6 +2753,12 @@ impl PackageLoader {
                 }
             }
         }
+        // If evaluating the builtins unwinds, put the state back so waiting threads (and later
+        // loads) are woken and can try again instead of blocking on `Loading` forever.
+        let mut load_guard = BuiltinsLoadGuard {
+            caches: &self.caches,
+            armed: true,
+        };
         let can_use_cached = self.cfg.semantics.experimental_builtins_bzl_path == "%bundled%"
             && self.cfg.incompatible_enable_deprecated_label_apis
             && self.cfg.bzl_override.is_none()
@@ -2776,6 +2806,7 @@ impl PackageLoader {
         } else {
             self.eval_builtin_toplevels_uncached()
         };
+        load_guard.armed = false;
         let mut st = self.caches.builtin_toplevels.lock().unwrap();
         match result {
             Ok(m) => {
