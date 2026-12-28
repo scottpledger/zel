@@ -696,10 +696,14 @@ impl RemoteSpawnRunner {
         invocation_id: &str,
         fallback: Arc<dyn SpawnRunner>,
     ) -> Result<Self, String> {
-        let http_cache = opts.build_http_cache()?;
+        let http_cache = {
+            let _span = zel_util::phase_timing::span("remote_setup:build_http_cache");
+            opts.build_http_cache()?
+        };
         let client = if http_cache.is_some() {
             None
         } else {
+            let _span = zel_util::phase_timing::span("remote_setup:build_client");
             opts.build_client(invocation_id)?.map(Arc::new)
         };
         Self::with_backends(opts, client, http_cache, fallback)
@@ -728,10 +732,13 @@ impl RemoteSpawnRunner {
         fallback: Arc<dyn SpawnRunner>,
     ) -> Result<Self, String> {
         let disk = match &opts.disk_cache {
-            Some(p) => Some(
-                DiskCache::open(Path::new(p), opts.digest_fn, true)
-                    .map_err(|e| format!("Failed to open disk cache {p}: {e}"))?,
-            ),
+            Some(p) => {
+                let _span = zel_util::phase_timing::span("remote_setup:open_disk_cache");
+                Some(
+                    DiskCache::open(Path::new(p), opts.digest_fn, true)
+                        .map_err(|e| format!("Failed to open disk cache {p}: {e}"))?,
+                )
+            }
             None => None,
         };
         let scrubber = match &opts.scrubbing_config {
@@ -746,6 +753,7 @@ impl RemoteSpawnRunner {
         }
         let mut warnings = Vec::new();
         if let Some(c) = &client {
+            let _span = zel_util::phase_timing::span("remote_setup:check_compatibility");
             let need_exec = c.executor.is_some();
             c.check_compatibility(need_exec)
                 .map_err(|e| e.to_string())?;
