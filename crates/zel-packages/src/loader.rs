@@ -430,7 +430,7 @@ enum BuiltinToplevels {
     #[default]
     Unloaded,
     Loading,
-    Ready(BTreeMap<String, Value>),
+    Ready(Arc<BTreeMap<String, Value>>),
     Failed(String),
 }
 
@@ -2542,16 +2542,21 @@ impl PackageLoader {
             *self.caches.builtin_toplevels.lock().unwrap() = BuiltinToplevels::Failed(e.clone());
             return;
         }
-        {
+        let ready = {
             let mut st = self.caches.builtin_toplevels.lock().unwrap();
             match &*st {
-                BuiltinToplevels::Ready(m) => {
-                    self.apply_builtin_map(ctx, m, is_build);
-                    return;
-                }
+                BuiltinToplevels::Ready(m) => Some(Arc::clone(m)),
                 BuiltinToplevels::Failed(_) | BuiltinToplevels::Loading => return,
-                BuiltinToplevels::Unloaded => *st = BuiltinToplevels::Loading,
+                BuiltinToplevels::Unloaded => {
+                    *st = BuiltinToplevels::Loading;
+                    None
+                }
             }
+        };
+        // Copying the builtins into the context needs no lock, so parallel loads do not queue on it.
+        if let Some(m) = ready {
+            self.apply_builtin_map(ctx, &m, is_build);
+            return;
         }
         let can_use_cached = self.cfg.semantics.experimental_builtins_bzl_path == "%bundled%"
             && self.cfg.incompatible_enable_deprecated_label_apis
@@ -2604,7 +2609,7 @@ impl PackageLoader {
         match result {
             Ok(m) => {
                 self.apply_builtin_map(ctx, &m, is_build);
-                *st = BuiltinToplevels::Ready(m);
+                *st = BuiltinToplevels::Ready(Arc::new(m));
             }
             Err(e) => *st = BuiltinToplevels::Failed(e),
         }
@@ -2723,7 +2728,7 @@ impl PackageLoader {
             names.insert(rc.clone());
         }
         if let BuiltinToplevels::Ready(m) = &*self.caches.builtin_toplevels.lock().unwrap() {
-            for (k, v) in m {
+            for (k, v) in m.iter() {
                 if k == EXPORTED_RULES_KEY {
                     if let Value::Dict(d) = v {
                         for (rk, rv) in &d.lock().unwrap().entries {
