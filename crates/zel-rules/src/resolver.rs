@@ -1826,6 +1826,8 @@ impl TargetResolver {
         // analysis proper, for the requester shown with slow repository fetches.
         let _ctx =
             zel_util::phase_timing::context(|| format!("analyze {}", label.canonical_form()));
+        parallel::trace_label(label, "analyze begin");
+        let _trace_end = parallel::TraceEnd::new(label);
         // The target is only inspected here, so borrow it from the package instead of cloning
         // the `RuleInstance` on every call (this runs for cache hits too).
         let loaded_package = self.package(label.package_identifier()).ok();
