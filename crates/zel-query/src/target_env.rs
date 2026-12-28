@@ -2288,6 +2288,8 @@ impl<'a> TargetEnv<'a> {
             if pkgs.len() > 1 && pkgs[0].package_fragment().is_empty() {
                 // Keep pkgs in find_packages_below order for query/aquery
             }
+            // Load the packages in parallel; the loops below read them back in order.
+            self.resolver.prefetch(&pkgs);
             let mut nodes: Vec<Node> = Vec::new();
             let mut errors: Vec<String> = Vec::new();
             // Without `--keep_going`, a package that cannot be loaded at all (`NoSuchPackageException`,
