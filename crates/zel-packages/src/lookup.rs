@@ -420,6 +420,14 @@ impl IgnoredSubdirectories {
     }
 }
 
+/// A repository's root and ignore files, read once for repeated
+/// [`PackageLookupConfig::lookup_in_root`] calls.
+pub struct PreparedLookup {
+    pub root: PathFragment,
+    pub bazelignore: Result<(), String>,
+    pub ignored: IgnoredSubdirectories,
+}
+
 /// Everything needed to decide whether a directory is a package.
 pub struct PackageLookupConfig {
     pub fs: Arc<dyn FileSystem>,
@@ -523,7 +531,27 @@ impl PackageLookupConfig {
                 ));
             }
         };
-        if let Err(e) = self.check_bazelignore(&root) {
+        let bazelignore = self.check_bazelignore(&root);
+        let ignored = IgnoredSubdirectories {
+            prefixes: bazelignore.clone().unwrap_or_default(),
+            patterns: self.repo_ignored_dirs(&root),
+        };
+        self.lookup_in_root(pkg, &root, &bazelignore.map(|_| ()), &ignored)
+    }
+
+    /// The part of [`lookup`](Self::lookup) after the repository root and its ignore files are
+    /// known. Callers that look up many packages of one repository (glob's subpackage checks)
+    /// read the ignore files once and pass them in: `bazelignore` is the outcome of
+    /// [`check_bazelignore`](Self::check_bazelignore) and `ignored` the matching
+    /// [`IgnoredSubdirectories`].
+    pub fn lookup_in_root(
+        &self,
+        pkg: &PackageIdentifier,
+        root: &PathFragment,
+        bazelignore: &Result<(), String>,
+        ignored: &IgnoredSubdirectories,
+    ) -> PackageLookup {
+        if let Err(e) = bazelignore {
             return PackageLookup::IoError(format!("Error reading .bazelignore: {e}"));
         }
         if self.deleted_packages.contains(pkg) {
@@ -531,14 +559,14 @@ impl PackageLookupConfig {
                 "Package is considered deleted due to --deleted_packages".to_string(),
             );
         }
-        if let Some(reason) = self.ignored_reason(pkg, &root) {
+        if let Some(reason) = ignored.ignored_reason(pkg.package_fragment()) {
             return PackageLookup::Deleted(reason);
         }
         let roots: &[PathFragment] = if pkg.repository().is_main() && !self.package_roots.is_empty()
         {
             &self.package_roots
         } else {
-            std::slice::from_ref(&root)
+            std::slice::from_ref(root)
         };
         for root in roots {
             let dir = root.get_relative(pkg.package_fragment());
@@ -549,6 +577,22 @@ impl PackageLookupConfig {
             }
         }
         PackageLookup::NoBuildFile
+    }
+
+    /// Resolves `repo`'s root and reads its ignore files once, for [`lookup_in_root`](Self::lookup_in_root).
+    /// `None` when the repository cannot be resolved (every lookup would then fail).
+    pub fn prepare_lookup(&self, repo: &RepositoryName) -> Option<PreparedLookup> {
+        let root = self.resolver.resolve_repo_root(repo).ok()?;
+        let bazelignore = self.check_bazelignore(&root);
+        let ignored = IgnoredSubdirectories {
+            prefixes: bazelignore.clone().unwrap_or_default(),
+            patterns: self.repo_ignored_dirs(&root),
+        };
+        Some(PreparedLookup {
+            root,
+            bazelignore: bazelignore.map(|_| ()),
+            ignored,
+        })
     }
 
     /// `PackageLookupFunction.explainNoBuildFileValue`.

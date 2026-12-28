@@ -4294,3 +4294,36 @@ fn prefetch_load_repos_case(allow_concurrent: bool) {
         assert_eq!(overlapped, 0, "no repository was prefetched");
     }
 }
+
+#[test]
+fn glob_patterns_share_ignore_and_subpackage_lookups() {
+    // Several patterns (and several glob calls) must each see `.bazelignore`, `REPO.bazel`
+    // `ignore_directories()`, and subpackage boundaries exactly as a single walk does.
+    let ws = Ws::new(&[
+        (".bazelignore", "pkg/ignored\n"),
+        ("REPO.bazel", "ignore_directories([\"**/node_modules\"])\n"),
+        (
+            "pkg/BUILD",
+            "filegroup(name = \"a\", srcs = glob([\"**/*.txt\"]))\n\
+             filegroup(name = \"b\", srcs = glob([\"**/*.h\", \"**/*.txt\"]))\n",
+        ),
+        ("pkg/x.txt", ""),
+        ("pkg/d/y.txt", ""),
+        ("pkg/d/y.h", ""),
+        ("pkg/ignored/z.txt", ""),
+        ("pkg/d/node_modules/n.txt", ""),
+        ("pkg/sub/BUILD", ""),
+        ("pkg/sub/s.txt", ""),
+    ]);
+    let pkg = ws.load("pkg");
+    assert!(!pkg.contains_errors, "{:?}", errors(&pkg));
+    let srcs = |name: &str| format!("{:?}", pkg.targets[name]);
+    for name in ["a", "b"] {
+        let t = srcs(name);
+        assert!(t.contains("pkg:x.txt") && t.contains("pkg:d/y.txt"), "{t}");
+        for bad in ["z.txt", "n.txt", "s.txt"] {
+            assert!(!t.contains(bad), "{name} unexpectedly matched {bad}: {t}");
+        }
+    }
+    assert!(srcs("b").contains("pkg:d/y.h"));
+}

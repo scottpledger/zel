@@ -473,6 +473,7 @@ struct PackageState {
     glob_io_error: Option<String>,
     /// Filesystem-operation cost of every `glob()` of this package (`GlobCache`).
     glob_cost: Arc<crate::glob::GlobCost>,
+    pub(crate) glob_cache: Arc<crate::glob::GlobCache>,
     macro_queue: std::collections::VecDeque<MacroCall>,
     finalizer_queue: std::collections::VecDeque<MacroCall>,
     in_finalizer_phase: bool,
@@ -1235,6 +1236,7 @@ impl PackageLoader {
             lazy_skipped_macros: false,
             glob_io_error: None,
             glob_cost: Default::default(),
+            glob_cache: Default::default(),
             macro_queue: Default::default(),
             finalizer_queue: Default::default(),
             in_finalizer_phase: false,
