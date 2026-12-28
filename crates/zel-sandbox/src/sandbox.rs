@@ -1182,10 +1182,6 @@ impl SandboxHelpers {
                     is_symlink,
                 } => {
                     let src = exec_root.join(exec_path.path_string());
-                    let actual_symlink = *is_symlink
-                        || std::fs::symlink_metadata(&src)
-                            .map(|m| m.file_type().is_symlink())
-                            .unwrap_or(false);
                     if *is_symlink {
                         last_file = None;
                         let target = std::fs::read_link(&src)?;
@@ -1193,15 +1189,11 @@ impl SandboxHelpers {
                             path.clone(),
                             PathFragment::create(&target.to_string_lossy()),
                         );
-                    } else if actual_symlink {
-                        // A non-symlink ActionInput that happens to point to a symlink on disk:
-                        // in Bazel `actionInput.isSymlink()` is false so it goes into `files`,
-                        // while `last_file` stays None if nested under symlink? No, in Bazel
-                        // `actionInput.isSymlink()` determines both! Keep `last_file = Some` for
-                        // non-symlink ActionInput, matching `SandboxHelpers.java:707`.
-                        last_file = Some(path.clone());
-                        files.insert(path.clone(), Some(src));
                     } else {
+                        // A non-symlink ActionInput that happens to point to a symlink on disk
+                        // is a plain file input as well (`SandboxHelpers.java:707` goes by
+                        // `actionInput.isSymlink()` only), so there is no need to look at the
+                        // path: that was one lstat per input per action.
                         last_file = Some(path.clone());
                         files.insert(path.clone(), Some(src));
                     }
