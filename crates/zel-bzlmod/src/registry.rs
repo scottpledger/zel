@@ -738,14 +738,10 @@ impl Registry {
                     if let (Some(rc), Ok(ck)) =
                         (&self.repo_cache, crate::hash::Checksum::sha256_hex(h))
                     {
-                        if let Ok(Some(f)) = rc.get(&ck, "") {
-                            if let Ok(c) = std::fs::read(&f) {
-                                let actual = sha256_hex(&c);
-                                if actual == *h {
-                                    hashes.insert(url.to_string(), Some(h.clone()));
-                                    return Ok(Some(c));
-                                }
-                            }
+                        // `get_with_data` has already verified the content against `ck`.
+                        if let Ok(Some((_, c))) = rc.get_with_data(&ck, "") {
+                            hashes.insert(url.to_string(), Some(h.clone()));
+                            return Ok(Some(c));
                         }
                     }
                 }
