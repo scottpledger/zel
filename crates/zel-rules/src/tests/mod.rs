@@ -11044,3 +11044,46 @@ sh_library(name = "a", deps = [":b", ":c", ":d", ":e"])
         assert_eq!(weak.strong_count(), 0);
     }
 }
+
+/// Native rules announce their dependencies before looking them up; the workers analyze them
+/// concurrently and the result equals the serial one.
+#[test]
+fn native_rule_dependency_prefetch_matches_serial_output() {
+    let files = [
+        (
+            "BUILD",
+            r#"
+sh_test(name = "t1", srcs = ["t1.sh"])
+sh_test(name = "t2", srcs = ["t2.sh"])
+sh_test(name = "t3", srcs = ["t3.sh"])
+sh_library(name = "l1", srcs = ["t1.sh"])
+sh_library(name = "l2", srcs = ["t2.sh"])
+filegroup(name = "fg", srcs = [":l1", ":l2", "t1.sh"], data = [":l1"])
+test_suite(name = "suite", tests = [":t1", ":t2", ":t3"])
+genrule(name = "g", srcs = [":fg"], outs = ["g.txt"], cmd = "cat $(SRCS) > $@")
+"#,
+        ),
+        ("t1.sh", ""),
+        ("t2.sh", ""),
+        ("t3.sh", ""),
+    ];
+    let cfg = BuildConfigurationKey::target("k8", "fastbuild");
+    let label = |n: &str| Label::parse_canonical(&format!("//:{n}")).unwrap();
+    let run = |threads: usize| {
+        let r = Ws::new(&files).resolver();
+        r.set_analysis_threads(threads);
+        for n in ["suite", "g"] {
+            r.analyze(&label(n), &cfg).unwrap();
+        }
+        let order: Vec<String> = r
+            .analyzed_targets()
+            .iter()
+            .map(|ct| ct.label.canonical_form())
+            .collect();
+        (order, r.take_warnings())
+    };
+    let serial = run(1);
+    for _ in 0..10 {
+        assert_eq!(run(4), serial);
+    }
+}

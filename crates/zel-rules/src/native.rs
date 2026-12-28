@@ -110,8 +110,11 @@ impl Nctx<'_> {
         } else {
             self.cfg.clone()
         };
-        let deps: Vec<_> = self
-            .labels(name)?
+        let labels = self.labels(name)?;
+        // Announce every dependency before the first lookup so that the analysis workers can
+        // analyze them concurrently instead of one lookup at a time.
+        self.resolver.prefetch_configured_targets(&labels, &cfg);
+        let deps: Vec<_> = labels
             .iter()
             .map(|l| {
                 let ct = self.resolver.configured_target(l, &cfg)?;
@@ -553,6 +556,7 @@ pub(crate) fn test_suite(n: &Nctx) -> Result<ConfiguredTarget, String> {
             })
     };
     let mut transitive_tests: Vec<Value> = Vec::new();
+    n.resolver.prefetch_configured_targets(&test_labels, n.cfg);
     for t in test_labels {
         let ct = n.resolver.configured_target(&t, n.cfg)?;
         // Every invisible test is reported (`RuleContext.reportError` per prerequisite).
@@ -1066,7 +1070,10 @@ pub(crate) fn genrule(n: &Nctx) -> Result<ConfiguredTarget, String> {
     let mut tc_types: Vec<crate::toolchain::ToolchainTypeRequest> = Vec::new();
     let mut tc_make_vars: BTreeMap<String, String> = BTreeMap::new();
     let mut toolchain_tools: Vec<Arc<ConfiguredTarget>> = Vec::new();
-    for l in n.labels("toolchains")? {
+    let toolchain_labels = n.labels("toolchains")?;
+    n.resolver
+        .prefetch_configured_targets(&toolchain_labels, n.cfg);
+    for l in toolchain_labels {
         let ct = n.resolver.configured_target(&l, n.cfg)?;
         n.resolver.check_dependency(n.rule, "toolchains", &ct)?;
         let has_tt = ct.providers.contains_key("ToolchainTypeInfo");
