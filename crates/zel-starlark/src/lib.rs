@@ -981,6 +981,7 @@ impl EvalContext {
                     repr_override: None,
                     closure: self.capture_closure(),
                     local_names: Default::default(),
+                    identity: Default::default(),
                 });
 
                 self.set_var(&func.name, Value::UserFunction(new_def));
@@ -1551,12 +1552,13 @@ impl EvalContext {
         run_post_assign: bool,
     ) -> Result<(), StarlarkError> {
         let is_global = self.thread.current_frame().is_none();
-        self.set_var(name, val.clone());
         if is_global && run_post_assign {
             if let Some(hook) = self.post_assign_hook.clone() {
-                hook(self, name, &val)?;
+                self.set_var(name, val.clone());
+                return hook(self, name, &val);
             }
         }
+        self.set_var(name, val);
         Ok(())
     }
 
@@ -2065,6 +2067,7 @@ impl EvalContext {
                     repr_override: None,
                     closure: self.capture_closure(),
                     local_names: Default::default(),
+                    identity: Default::default(),
                 });
                 Ok(Value::UserFunction(user_def))
             }
@@ -2120,6 +2123,7 @@ impl EvalContext {
                 local_names: vec![Arc::new(HashSet::new())],
             },
             local_names: Default::default(),
+            identity: Default::default(),
         }))
     }
 
@@ -3678,18 +3682,20 @@ impl EvalContext {
                 def_loc.column += 4;
                 // Recursion is keyed by the compiled function (its definition site), so
                 // distinct closures created from the same `def`/`lambda` are detected.
-                let func_id = if func.repr_override.is_some()
-                    || (func.location.file.is_empty() && func.location.line == 0)
-                {
-                    Arc::as_ptr(&func) as *const u8 as usize
-                } else {
-                    use std::hash::{Hash, Hasher};
-                    let mut h = std::collections::hash_map::DefaultHasher::new();
-                    func.location.file.hash(&mut h);
-                    func.location.line.hash(&mut h);
-                    func.location.column.hash(&mut h);
-                    h.finish() as usize
-                };
+                let func_id = func.identity.get_or_init(|| {
+                    if func.repr_override.is_some()
+                        || (func.location.file.is_empty() && func.location.line == 0)
+                    {
+                        Arc::as_ptr(&func) as *const u8 as usize
+                    } else {
+                        use std::hash::{Hash, Hasher};
+                        let mut h = std::collections::hash_map::DefaultHasher::new();
+                        func.location.file.hash(&mut h);
+                        func.location.line.hash(&mut h);
+                        func.location.column.hash(&mut h);
+                        h.finish() as usize
+                    }
+                });
                 self.thread
                     .push_frame_unchecked(&func.name, func_id, loc.clone());
                 self.cur_call_loc = def_loc.clone();
@@ -3702,7 +3708,18 @@ impl EvalContext {
                 }
                 let plural = |n: usize| if n == 1 { "" } else { "s" };
                 // Check positional / keyword arguments like `Starlark.fastcall` argument binding.
-                {
+                // Calls that pass only positional arguments to a function that takes no `*args`
+                // or `**kwargs`, and that supply every parameter without a default, cannot hit
+                // any of the errors below, so they skip building the diagnostics' scratch lists.
+                let simple_call = eval_kw.is_empty()
+                    && eval_pos.len() <= func.params.len()
+                    && func.params.iter().enumerate().all(|(i, p)| {
+                        !p.is_args
+                            && !p.is_kwargs
+                            && !p.is_kw_only
+                            && (i < eval_pos.len() || p.default.is_some())
+                    });
+                if !simple_call {
                     let has_args = func.params.iter().any(|p| p.is_args);
                     let has_kwargs = func.params.iter().any(|p| p.is_kwargs);
                     let non_kw_only: Vec<&str> = func
@@ -3834,14 +3851,15 @@ impl EvalContext {
                 }
 
                 // Bind parameters into frame (capture kw_order before recursion can overwrite it)
-                let kw_iter_order: Vec<String> =
-                    if self.call_kw_order.iter().all(|k| eval_kw.contains_key(k))
-                        && self.call_kw_order.len() == eval_kw.len()
-                    {
-                        self.call_kw_order.clone()
-                    } else {
-                        eval_kw.keys().cloned().collect()
-                    };
+                let kw_iter_order: Vec<String> = if eval_kw.is_empty() {
+                    Vec::new()
+                } else if self.call_kw_order.iter().all(|k| eval_kw.contains_key(k))
+                    && self.call_kw_order.len() == eval_kw.len()
+                {
+                    self.call_kw_order.clone()
+                } else {
+                    eval_kw.keys().cloned().collect()
+                };
                 let mut pos_idx = 0;
                 for param in &func.params {
                     if param.is_args {
