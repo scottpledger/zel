@@ -295,38 +295,47 @@ impl Depset {
     }
 
     pub fn to_list(&self) -> Vec<Value> {
-        let mut raw = Vec::new();
+        // Deduplicate while walking (first occurrence wins, as before) so every element is
+        // cloned once, into the result, plus once for the `seen` key.
+        let mut out = Vec::new();
         let mut visited_sets = HashSet::new();
-        self.collect_nested(&mut raw, &mut visited_sets);
-
-        let mut deduped = Vec::new();
         #[allow(clippy::mutable_key_type)]
         let mut seen = HashSet::new();
-        for item in raw {
-            if seen.insert(item.clone()) {
-                deduped.push(item);
-            }
-        }
+        self.collect_nested(&mut out, &mut visited_sets, &mut seen);
         if self.order == DepsetOrder::Topological {
-            deduped.reverse();
+            out.reverse();
         }
-        deduped
+        out
     }
 
-    fn collect_nested(&self, out: &mut Vec<Value>, visited: &mut HashSet<u64>) {
+    #[allow(clippy::mutable_key_type)]
+    fn collect_nested(
+        &self,
+        out: &mut Vec<Value>,
+        visited: &mut HashSet<u64>,
+        seen: &mut HashSet<Value>,
+    ) {
         if !visited.insert(self.id) {
             return;
         }
+        let mut push_direct = |out: &mut Vec<Value>, seen: &mut HashSet<Value>| {
+            for v in &self.direct {
+                if !seen.contains(v) {
+                    seen.insert(v.clone());
+                    out.push(v.clone());
+                }
+            }
+        };
         if self.node_order == DepsetOrder::Preorder {
-            out.extend(self.direct.iter().cloned());
+            push_direct(out, seen);
             for t in &self.transitive {
-                t.collect_nested(out, visited);
+                t.collect_nested(out, visited, seen);
             }
         } else {
             for t in &self.transitive {
-                t.collect_nested(out, visited);
+                t.collect_nested(out, visited, seen);
             }
-            out.extend(self.direct.iter().cloned());
+            push_direct(out, seen);
         }
     }
 }
