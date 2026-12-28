@@ -680,8 +680,17 @@ impl CompactPersistentActionCache {
     pub fn compute_md_digest(&self, inputs: &[(String, Option<String>)]) -> String {
         let mut v: Vec<&(String, Option<String>)> = inputs.iter().collect();
         v.sort();
+        self.compute_md_digest_sorted(v.into_iter().map(|(p, d)| (p.as_str(), d.as_deref())))
+    }
+
+    /// Same bytes as [`Self::compute_md_digest`], for entries the caller has already sorted
+    /// (by path, then digest) and deduplicated. Borrows everything, so no per-entry clones.
+    pub fn compute_md_digest_sorted<'a>(
+        &self,
+        sorted: impl IntoIterator<Item = (&'a str, Option<&'a str>)>,
+    ) -> String {
         let mut b = Vec::new();
-        for (p, d) in v {
+        for (p, d) in sorted {
             b.extend_from_slice(p.as_bytes());
             b.push(0);
             match d {
@@ -935,6 +944,28 @@ mod tests {
         assert_ne!(a, changed);
         let fewer = c.compute_md_digest(&[("a.c".into(), Some("d1".into()))]);
         assert_ne!(a, fewer);
+    }
+
+    #[test]
+    fn md_digest_sorted_matches_owned_and_is_pinned() {
+        let c = CompactPersistentActionCache::new();
+        let owned = [
+            ("b.h".to_string(), None),
+            ("a.c".to_string(), Some("d1".to_string())),
+            ("a.c".to_string(), None),
+        ];
+        let mut sorted: Vec<(&str, Option<&str>)> = owned
+            .iter()
+            .map(|(p, d)| (p.as_str(), d.as_deref()))
+            .collect();
+        sorted.sort();
+        assert_eq!(
+            c.compute_md_digest(&owned),
+            c.compute_md_digest_sorted(sorted)
+        );
+        // Wire format pinned independently of the helper: path NUL (1 digest NUL | 0).
+        let expected = c.digest.hex(b"a.c\0\0a.c\0\x01d1\0b.h\0\0");
+        assert_eq!(c.compute_md_digest(&owned), expected);
     }
 
     #[test]
