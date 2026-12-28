@@ -64,6 +64,8 @@ struct Pool {
     queued: AtomicUsize,
     /// Threads that may run at the same time (`--loading_phase_threads`).
     limit: AtomicUsize,
+    /// Threads spawned that have not reached their job loop yet (they will take queued work).
+    starting: AtomicUsize,
     /// Workers running a job (not blocked).
     running: AtomicUsize,
     /// Workers inside a job, blocked or not.
@@ -120,6 +122,7 @@ impl ParallelAnalysis {
                 cv: Condvar::new(),
                 queued: AtomicUsize::new(0),
                 limit: AtomicUsize::new(threads),
+                starting: AtomicUsize::new(0),
                 running: AtomicUsize::new(0),
                 active: AtomicUsize::new(0),
                 idle: AtomicUsize::new(0),
@@ -454,12 +457,15 @@ impl TargetResolver {
     fn spawn_worker(&self) {
         let pool = self.par.pool.clone();
         let i = pool.nthreads.fetch_add(1, SeqCst);
+        pool.starting.fetch_add(1, SeqCst);
         let me = self.me.clone();
-        let _ = std::thread::Builder::new()
+        let pool_after = self.par.pool.clone();
+        let spawned = std::thread::Builder::new()
             .name(format!("zel-analysis-{i}"))
             .stack_size(256 << 20)
             .spawn(move || {
                 WORKER.with(|w| w.set(true));
+                pool.starting.fetch_sub(1, SeqCst);
                 loop {
                     // Only the pool is held while idle: the resolver may be dropped meanwhile.
                     let job = {
@@ -497,6 +503,10 @@ impl TargetResolver {
                 }
                 pool.nthreads.fetch_sub(1, SeqCst);
             });
+        if spawned.is_err() {
+            pool_after.starting.fetch_sub(1, SeqCst);
+            pool_after.nthreads.fetch_sub(1, SeqCst);
+        }
     }
 
     /// A worker about to block gives up its running slot; a spare thread takes over when work
@@ -544,7 +554,7 @@ impl TargetResolver {
         drop(q);
         // Threads that wait on another thread's analysis give up their running slot but stay in
         // the pool; when every thread is one of those, nobody is left to take the new work.
-        if pool.queued.load(SeqCst) > 0
+        if pool.queued.load(SeqCst) > pool.starting.load(SeqCst)
             && pool.idle.load(SeqCst) == 0
             && pool.running.load(SeqCst) < pool.limit.load(SeqCst)
             && pool.nthreads.load(SeqCst) < self.par.max_threads()
