@@ -938,6 +938,16 @@ impl RepositoryCache {
     /// Returns the cached file if present (and, when `canonical_id` is non-empty, if it was
     /// stored with that id). Verifies the checksum of the cached content.
     pub fn get(&self, c: &Checksum, canonical_id: &str) -> Result<Option<PathBuf>, String> {
+        Ok(self.get_with_data(c, canonical_id)?.map(|(f, _)| f))
+    }
+
+    /// Like [`get`](Self::get), also returning the content that was read and verified, so a
+    /// caller that wants the bytes does not read and hash the file a second time.
+    pub fn get_with_data(
+        &self,
+        c: &Checksum,
+        canonical_id: &str,
+    ) -> Result<Option<(PathBuf, Vec<u8>)>, String> {
         let f = self.entry_file(c);
         if !f.is_file() {
             return Ok(None);
@@ -965,7 +975,7 @@ impl RepositoryCache {
                 file.set_times(fs::FileTimes::new().set_modified(std::time::SystemTime::now()))
             })
             .map_err(|e| format!("Failed to touch {}: {}", f.display(), e))?;
-        Ok(Some(f))
+        Ok(Some((f, data)))
     }
 
     pub fn put(&self, c: &Checksum, data: &[u8], canonical_id: &str) -> Result<(), String> {

@@ -411,8 +411,16 @@ pub struct LoaderCaches {
     /// see [`PackageLoader::begin_validation_epoch`].
     bzl_epoch: std::sync::atomic::AtomicU64,
     bzl_validated: Mutex<HashMap<String, u64>>,
+    /// What touching a validated module's observed files recorded, per epoch, so later loads in
+    /// the epoch replay it instead of stat-ing every file again.
+    /// Bumped whenever a `bzl_cache` entry is replaced or dropped, so a capture that raced with
+    /// that is not stored against the new entry.
+    bzl_generation: std::sync::atomic::AtomicU64,
+    bzl_observations: Mutex<HashMap<String, (u64, Arc<zel_vfs::Observations>)>>,
     /// `exported_toplevels` of `@_builtins//:exports.bzl` (computed on first use).
     builtin_toplevels: Mutex<BuiltinToplevels>,
+    /// Wakes threads waiting for another thread's `builtin_toplevels` evaluation.
+    builtin_toplevels_cv: std::sync::Condvar,
     /// Lazily loaded autoloaded symbol values from external ruleset repositories.
     autoload_values: Mutex<AutoloadValues>,
     /// Notifies concurrent threads waiting on an in-flight `autoload_values` load.
@@ -425,11 +433,36 @@ pub struct LoaderCaches {
 /// Key under which `exported_rules` are stored in the builtins map (not a valid identifier).
 const EXPORTED_RULES_KEY: &str = "<exported_rules>";
 
+/// Resets `Loading` to `Unloaded` and wakes waiters if the thread that set it unwinds.
+struct BuiltinsLoadGuard<'a> {
+    caches: &'a LoaderCaches,
+    armed: bool,
+}
+
+impl Drop for BuiltinsLoadGuard<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let mut st = self
+            .caches
+            .builtin_toplevels
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if matches!(&*st, BuiltinToplevels::Loading(Some(_))) {
+            *st = BuiltinToplevels::Unloaded;
+        }
+        drop(st);
+        self.caches.builtin_toplevels_cv.notify_all();
+    }
+}
+
 #[derive(Default)]
 enum BuiltinToplevels {
     #[default]
     Unloaded,
-    Loading,
+    /// Being evaluated by that thread (`None`: never waited for, see `cached_embedded_builtins`).
+    Loading(Option<std::thread::ThreadId>),
     Ready(BTreeMap<String, Value>),
     Failed(String),
 }
@@ -473,6 +506,7 @@ struct PackageState {
     glob_io_error: Option<String>,
     /// Filesystem-operation cost of every `glob()` of this package (`GlobCache`).
     glob_cost: Arc<crate::glob::GlobCost>,
+    pub(crate) glob_cache: Arc<crate::glob::GlobCache>,
     macro_queue: std::collections::VecDeque<MacroCall>,
     finalizer_queue: std::collections::VecDeque<MacroCall>,
     in_finalizer_phase: bool,
@@ -925,6 +959,10 @@ impl PackageLoader {
     pub fn invalidate_bzl_cache(&self) {
         self.caches.bzl_cache.lock().unwrap().clear();
         self.caches.bzl_validated.lock().unwrap().clear();
+        self.caches
+            .bzl_generation
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.caches.bzl_observations.lock().unwrap().clear();
         self.caches.closure_memo.lock().unwrap().clear();
         self.cfg.lookup.clear_lookup_memo();
     }
@@ -1235,6 +1273,7 @@ impl PackageLoader {
             lazy_skipped_macros: false,
             glob_io_error: None,
             glob_cost: Default::default(),
+            glob_cache: Default::default(),
             macro_queue: Default::default(),
             finalizer_queue: Default::default(),
             in_finalizer_phase: false,
@@ -2259,14 +2298,47 @@ impl PackageLoader {
         if let Some(r) = cached {
             let validated = self.caches.bzl_validated.lock().unwrap().get(&key) == Some(&epoch);
             if validated {
-                // Skip the content check but still touch each observed file: a recording file
-                // system turns these stats into dependencies of whatever is being loaded now.
-                let paths: Vec<&PathFragment> = match &r {
-                    Ok(m) => m.observed_files.iter().map(|(p, _)| p).collect(),
-                    Err(e) => e.observed_files.iter().map(|(p, _)| p).collect(),
-                };
-                for p in paths {
-                    let _ = self.fs().stat(p, true);
+                // Skip the content check but still record each observed file as a dependency of
+                // whatever is being loaded now. Without a recording file system the stats would
+                // be discarded; with one, the first touch in an epoch captures what it recorded
+                // (symlink chains included) and later loads replay that.
+                if self.fs().records_dependencies() {
+                    let memo = self
+                        .caches
+                        .bzl_observations
+                        .lock()
+                        .unwrap()
+                        .get(&key)
+                        .filter(|(e, _)| *e == epoch)
+                        .map(|(_, o)| Arc::clone(o));
+                    if let Some(obs) = memo {
+                        self.fs().replay_observations(&obs);
+                    } else {
+                        let paths: Vec<&PathFragment> = match &r {
+                            Ok(m) => m.observed_files.iter().map(|(p, _)| p).collect(),
+                            Err(e) => e.observed_files.iter().map(|(p, _)| p).collect(),
+                        };
+                        let generation = self
+                            .caches
+                            .bzl_generation
+                            .load(std::sync::atomic::Ordering::SeqCst);
+                        self.fs().begin_observation_capture();
+                        for p in paths {
+                            let _ = self.fs().stat(p, true);
+                        }
+                        if let Some(obs) = self.fs().end_observation_capture() {
+                            let mut memo = self.caches.bzl_observations.lock().unwrap();
+                            // Checked under the lock the invalidators take after bumping.
+                            if self
+                                .caches
+                                .bzl_generation
+                                .load(std::sync::atomic::Ordering::SeqCst)
+                                == generation
+                            {
+                                memo.insert(key.clone(), (epoch, Arc::new(obs)));
+                            }
+                        }
+                    }
                 }
                 // Likewise touch the `BUILD` files that locate the module's package, so every
                 // package that loads it depends on them.
@@ -2299,6 +2371,10 @@ impl PackageLoader {
             // Drop any earlier entry so a stale success is not left cached after a failed reload.
             self.caches.bzl_cache.lock().unwrap().remove(&key);
             self.caches.bzl_validated.lock().unwrap().remove(&key);
+            self.caches
+                .bzl_generation
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.caches.bzl_observations.lock().unwrap().remove(&key);
             return result;
         }
         self.caches
@@ -2306,6 +2382,10 @@ impl PackageLoader {
             .lock()
             .unwrap()
             .insert(key.clone(), result.clone());
+        self.caches
+            .bzl_generation
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.caches.bzl_observations.lock().unwrap().remove(&key);
         self.caches.bzl_validated.lock().unwrap().insert(key, epoch);
         // Closure results of other modules may name the module that was just replaced.
         self.caches.closure_memo.lock().unwrap().clear();
@@ -2511,7 +2591,7 @@ impl PackageLoader {
                 root,
             });
             let caches = Arc::new(LoaderCaches::default());
-            *caches.builtin_toplevels.lock().unwrap() = BuiltinToplevels::Loading;
+            *caches.builtin_toplevels.lock().unwrap() = BuiltinToplevels::Loading(None);
             let template = Arc::new(Self {
                 builtins_materialize_error: None,
                 autoload_symbols: Ok(crate::autoload::AutoloadSymbols::empty()),
@@ -2543,16 +2623,40 @@ impl PackageLoader {
             return;
         }
         {
+            let me = std::thread::current().id();
             let mut st = self.caches.builtin_toplevels.lock().unwrap();
-            match &*st {
-                BuiltinToplevels::Ready(m) => {
-                    self.apply_builtin_map(ctx, m, is_build);
-                    return;
+            loop {
+                match &*st {
+                    BuiltinToplevels::Ready(m) => {
+                        self.apply_builtin_map(ctx, m, is_build);
+                        return;
+                    }
+                    BuiltinToplevels::Failed(_) => return,
+                    // The evaluating thread itself (the builtins' own `.bzl` files) runs
+                    // without builtins; any other thread waits for them, since a package
+                    // evaluated before they are ready would be missing them.
+                    BuiltinToplevels::Loading(None) => return,
+                    BuiltinToplevels::Loading(Some(owner)) if *owner == me => return,
+                    BuiltinToplevels::Loading(Some(_)) => {
+                        st = self
+                            .caches
+                            .builtin_toplevels_cv
+                            .wait(st)
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    }
+                    BuiltinToplevels::Unloaded => {
+                        *st = BuiltinToplevels::Loading(Some(me));
+                        break;
+                    }
                 }
-                BuiltinToplevels::Failed(_) | BuiltinToplevels::Loading => return,
-                BuiltinToplevels::Unloaded => *st = BuiltinToplevels::Loading,
             }
         }
+        // If evaluating the builtins unwinds, put the state back so waiting threads (and later
+        // loads) are woken and can try again instead of blocking on `Loading` forever.
+        let mut load_guard = BuiltinsLoadGuard {
+            caches: &self.caches,
+            armed: true,
+        };
         let can_use_cached = self.cfg.semantics.experimental_builtins_bzl_path == "%bundled%"
             && self.cfg.incompatible_enable_deprecated_label_apis
             && self.cfg.bzl_override.is_none()
@@ -2600,6 +2704,7 @@ impl PackageLoader {
         } else {
             self.eval_builtin_toplevels_uncached()
         };
+        load_guard.armed = false;
         let mut st = self.caches.builtin_toplevels.lock().unwrap();
         match result {
             Ok(m) => {
@@ -2608,6 +2713,8 @@ impl PackageLoader {
             }
             Err(e) => *st = BuiltinToplevels::Failed(e),
         }
+        drop(st);
+        self.caches.builtin_toplevels_cv.notify_all();
     }
 
     fn builtin_symbol<'a>(&self, name: &'a str) -> Option<&'a str> {

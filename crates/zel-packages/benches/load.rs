@@ -82,6 +82,54 @@ fn load(c: &mut Criterion) {
     }
     bench_load(c, "package_load/glob_400_files", &files, "globs");
 
+    // Many patterns over a tree with `.bazelignore` and `REPO.bazel`: each pattern used to walk
+    // the tree again and re-read both files for every directory visited.
+    let globs: String = (0..8)
+        .map(|i| {
+            format!(
+                "filegroup(name = \"g{i}\", srcs = glob([\"**/*.{}\"]))\n",
+                ["txt", "h", "c", "cc", "py", "md", "json", "bzl"][i]
+            )
+        })
+        .collect();
+    let mut files = vec![
+        ("globs8/BUILD".to_string(), globs),
+        (
+            ".bazelignore".to_string(),
+            "ignored_a\nignored_b\n".to_string(),
+        ),
+        (
+            "REPO.bazel".to_string(),
+            "ignore_directories([\"**/node_modules\"])\n".to_string(),
+        ),
+    ];
+    for d in 0..40 {
+        for sub in 0..10 {
+            files.push((format!("globs8/d{d}/s{sub}/f.txt"), String::new()));
+            files.push((format!("globs8/d{d}/s{sub}/f.h"), String::new()));
+        }
+    }
+    bench_load(c, "package_load/glob_8_patterns_400_dirs", &files, "globs8");
+
+    // Warm loads of a package that loads a deep `.bzl` closure: each cached `load()` used to
+    // stat every observed file of its whole transitive set.
+    let mut files = vec![(
+        "chain/BUILD".to_string(),
+        "load(\":m0.bzl\", \"f0\")\nf0(name = \"t\")\n".to_string(),
+    )];
+    for i in 0..60 {
+        let body = if i == 59 {
+            format!("def f{i}(name):\n    native.filegroup(name = name)\n")
+        } else {
+            format!(
+                "load(\":m{n}.bzl\", \"f{n}\")\ndef f{i}(name):\n    f{n}(name = name)\n",
+                n = i + 1
+            )
+        };
+        files.push((format!("chain/m{i}.bzl"), body));
+    }
+    bench_load(c, "package_load/warm_60_deep_bzl_chain", &files, "chain");
+
     let files = vec![
         (
             "macros/defs.bzl".to_string(),
@@ -101,5 +149,40 @@ fn load(c: &mut Criterion) {
     bench_load(c, "package_load/100_macro_calls", &files, "macros");
 }
 
-criterion_group!(benches, load);
+/// What `//dir/...` in query paid per package: copying every target just to read its label.
+fn expand_labels(c: &mut Criterion) {
+    let genrules: String = (0..2000)
+        .map(|i| {
+            format!(
+                "genrule(name = \"g{i}\", srcs = [\"a{i}.txt\", \"b{i}.txt\"], outs = [\"o{i}.txt\"], cmd = \"cp $< $@\")\n"
+            )
+        })
+        .collect();
+    let files = vec![("big/BUILD".to_string(), genrules)];
+    let loader = loader(&files);
+    let pkg = loader
+        .load_package_uncached(&PackageIdentifier::create_in_main_repo("big").unwrap())
+        .unwrap();
+    c.bench_function("expand/2000_rules_labels_clone", |b| {
+        b.iter(|| {
+            black_box(
+                zel_packages::PatternResolver::rules_or_all(black_box(&pkg), false)
+                    .iter()
+                    .map(|t| t.label().clone())
+                    .collect::<Vec<_>>(),
+            )
+        })
+    });
+    c.bench_function("expand/2000_rules_labels_iter", |b| {
+        b.iter(|| {
+            black_box(
+                zel_packages::PatternResolver::rules_or_all_iter(black_box(&pkg), false)
+                    .map(|t| t.label().clone())
+                    .collect::<Vec<_>>(),
+            )
+        })
+    });
+}
+
+criterion_group!(benches, load, expand_labels);
 criterion_main!(benches);
