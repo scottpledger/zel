@@ -2662,6 +2662,10 @@ impl PackageLoader {
             drop(flight);
             return self.load_bzl(label, chain);
         }
+        // Whether this evaluation replaces an entry that was already trusted this epoch (its
+        // location became invalid); then no other thread's finished copy is the one to keep.
+        let replacing_validated =
+            self.caches.bzl_validated.lock().unwrap().get(&key) == Some(&epoch);
         let skipped_before = skipped_prereqs();
         self.caches
             .bzl_evaluations
@@ -2670,14 +2674,17 @@ impl PackageLoader {
         // An evaluation that went on without builtins/autoloads to avoid a wait cycle is not
         // stored: it may differ from one made with them.
         if skipped_prereqs() != skipped_before {
-            // Drop an older entry only if it is not one another thread has completed this epoch.
-            if self.caches.bzl_validated.lock().unwrap().get(&key) != Some(&epoch) {
+            // Drop an older entry only if it is not one another thread has completed this epoch;
+            // the check and the removal happen under the same locks.
+            let mut validated = self.caches.bzl_validated.lock().unwrap();
+            if validated.get(&key) != Some(&epoch) {
                 self.caches.bzl_cache.lock().unwrap().remove(&key);
-                self.caches.bzl_validated.lock().unwrap().remove(&key);
+                validated.remove(&key);
                 self.caches
                     .bzl_generation
                     .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             }
+            drop(validated);
             return result;
         }
         // A load-cycle report names the BUILD file and the load path that led into the cycle, so
@@ -2696,34 +2703,25 @@ impl PackageLoader {
             self.caches.bzl_observations.lock().unwrap().remove(&key);
             return result;
         }
-        // Without a flight this evaluation raced the module's owner (waiting could have closed a
-        // wait cycle). The copy that finished first is the one every thread sees, so a finished
-        // copy in the cache wins over this one.
-        if flight.key.is_none() && result.is_ok() {
-            let finished = self
-                .caches
-                .bzl_cache
-                .lock()
-                .unwrap()
-                .get(&key)
-                .cloned()
-                .filter(Result::is_ok);
-            if let Some(first) = finished {
-                if self.caches.bzl_validated.lock().unwrap().get(&key) == Some(&epoch) {
+        // The copy of a module that finishes first is the one every thread sees: if another
+        // evaluation (a fallback that ran without a flight, or the owner it raced) already stored
+        // a finished copy this epoch, this one is dropped. Check and store happen under the same
+        // locks (validated, then cache).
+        {
+            let mut validated = self.caches.bzl_validated.lock().unwrap();
+            let mut cache = self.caches.bzl_cache.lock().unwrap();
+            if !replacing_validated && validated.get(&key) == Some(&epoch) {
+                if let Some(first) = cache.get(&key).filter(|r| r.is_ok()).cloned() {
                     return first;
                 }
             }
+            cache.insert(key.clone(), result.clone());
+            validated.insert(key.clone(), epoch);
         }
-        self.caches
-            .bzl_cache
-            .lock()
-            .unwrap()
-            .insert(key.clone(), result.clone());
         self.caches
             .bzl_generation
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.caches.bzl_observations.lock().unwrap().remove(&key);
-        self.caches.bzl_validated.lock().unwrap().insert(key, epoch);
         // Closure results of other modules may name the module that was just replaced.
         self.caches.closure_memo.lock().unwrap().clear();
         result
