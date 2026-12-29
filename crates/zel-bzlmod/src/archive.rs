@@ -1255,7 +1255,7 @@ fn files_can_be_written_in_parallel(
 }
 
 /// Whether the existing contents of the destination cannot make two output paths the same file:
-/// no symlinks, reparse points or hard-linked files. Extraction can run into a directory that
+/// no symlinks, reparse points or hard-linked files (on Windows, no files at all). Extraction can run into a directory that
 /// already holds files, and a write through such an alias would race with the other path's write
 /// (ordered extraction applies them one after the other). A destination holding more than
 /// `MAX` entries is not scanned and counts as not plain; a fresh directory costs one `read_dir`.
@@ -1296,6 +1296,10 @@ fn destination_is_plain(root: &Path) -> bool {
                         return false;
                     }
                 }
+                // The link count of a file is not available on stable Rust for Windows, so any
+                // existing file there is treated as possibly hard-linked.
+                #[cfg(windows)]
+                return false;
             }
         }
     }
