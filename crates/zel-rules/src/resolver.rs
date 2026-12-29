@@ -1284,6 +1284,7 @@ impl TargetResolver {
         let started = std::time::Instant::now();
         let load = {
             let _t = zel_util::phase_timing::span("package_load");
+            let _slot = parallel::LoadSlot::release(self);
             self.loader.load_package(id)
         };
         report_slow_package_load(id, started);
