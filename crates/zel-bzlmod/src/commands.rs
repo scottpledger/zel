@@ -77,54 +77,6 @@ impl ExtensionInfoProvider for RtProvider {
             }
         }
     }
-
-    fn generated_repos_of_all(&self, ids: &[ExtensionId]) -> Vec<Option<Vec<String>>> {
-        let threads = std::thread::available_parallelism()
-            .map_or(1, std::num::NonZero::get)
-            .min(8)
-            .min(ids.len());
-        if threads <= 1 {
-            return ids.iter().map(|id| self.generated_repos(id)).collect();
-        }
-        // The extensions are evaluated on a few threads (the runtime serializes what must not
-        // overlap and lets a thread that needs another extension wait for it). Results and
-        // errors are reported in the order of `ids`, as the one-by-one loop did.
-        let next = std::sync::atomic::AtomicUsize::new(0);
-        type Slot = std::sync::Mutex<Option<Result<Vec<String>, String>>>;
-        let results: Vec<Slot> = ids.iter().map(|_| std::sync::Mutex::new(None)).collect();
-        std::thread::scope(|scope| {
-            for _ in 0..threads {
-                scope.spawn(|| loop {
-                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let Some(id) = ids.get(i) else {
-                        return;
-                    };
-                    let r = self
-                        .rt
-                        .eval_extension(id)
-                        .map(|r| r.generated.into_iter().map(|(n, _)| n).collect());
-                    *results[i]
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(r);
-                });
-            }
-        });
-        results
-            .into_iter()
-            .map(|slot| {
-                let r = slot
-                    .into_inner()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)?;
-                match r {
-                    Ok(repos) => Some(repos),
-                    Err(e) => {
-                        self.errors.lock().unwrap().push(e);
-                        None
-                    }
-                }
-            })
-            .collect()
-    }
 }
 
 fn err_out(code: i32, msg: &str) -> CmdOutput {
