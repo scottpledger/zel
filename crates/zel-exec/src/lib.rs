@@ -6980,6 +6980,17 @@ fn execute_builtin_ijar(
 
 #[cfg(test)]
 mod tests {
+    /// Tests that start a build of the process-wide computed digest cache (which drops entries
+    /// the last two builds did not use), or that rely on an entry staying in it, take this lock:
+    /// run side by side they evict each other's entries.
+    static COMPUTED_DIGEST_CACHE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn computed_digest_cache_test_guard() -> std::sync::MutexGuard<'static, ()> {
+        COMPUTED_DIGEST_CACHE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     fn digest_entry(n: u64) -> DigestEntry {
         (n, 1, 1, 1, vec![n as u8])
     }
@@ -7482,6 +7493,7 @@ mod tests {
     #[test]
     #[ignore = "timing probe, run by hand"]
     fn probe_repeated_builds_over_many_directory_inputs() {
+        let _digest_cache = computed_digest_cache_test_guard();
         use zel_remote::options::{options_from_args, RemoteOptions};
         use zel_remote::spawn_runner::{
             LocalSpawnRunner, PersistedRemoteOutput, RemoteSpawnRunner,
@@ -7652,6 +7664,7 @@ mod tests {
     #[test]
     #[ignore]
     fn bench_no_change_inputs() {
+        let _digest_cache = computed_digest_cache_test_guard();
         use zel_remote::options::{options_from_args, RemoteOptions};
         use zel_remote::spawn_runner::{
             LocalSpawnRunner, PersistedRemoteOutput, RemoteSpawnRunner,
@@ -8314,6 +8327,7 @@ mod tests {
 
     #[test]
     fn skipping_treats_an_unchanged_action_as_up_to_date_without_the_cache_check() {
+        let _digest_cache = computed_digest_cache_test_guard();
         action_verdicts::TEST_SKIP.with(|c| c.set(Some(true)));
         let dir = std::env::temp_dir().join(format!("zel-skip-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -8379,6 +8393,7 @@ mod tests {
 
     #[test]
     fn executing_an_action_keeps_the_computed_digest_of_its_inputs_cached() {
+        let _digest_cache = computed_digest_cache_test_guard();
         let dir =
             std::env::temp_dir().join(format!("zel-keep-input-digest-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -8444,6 +8459,7 @@ mod tests {
 
     #[test]
     fn file_write_tree_artifact_expands_via_in_memory_fs_and_tracks_cache_inputs() {
+        let _digest_cache = computed_digest_cache_test_guard();
         let fs = InMemoryFileSystem::default();
         let execroot = PathFragment::create("/mem/execroot/_main");
         let lbl = Label::parse_canonical("//pkg:writer").unwrap();
