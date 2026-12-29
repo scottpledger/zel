@@ -52,14 +52,15 @@ fn f(name: &str, v: Value) -> (String, Value) {
 
 pub(crate) struct Opts<'a> {
     pub(crate) cfg: &'a BuildConfigurationKey,
-    bo: crate::build_options::BuildOptions,
+    bo: Arc<crate::build_options::BuildOptions>,
 }
 
 impl<'a> Opts<'a> {
     pub(crate) fn new(cfg: &'a BuildConfigurationKey) -> Self {
         Self {
             cfg,
-            bo: cfg.build_options(),
+            // The configuration's cached options: a deep copy per `Opts` costs 9-15 us.
+            bo: cfg.build_options_arc(),
         }
     }
 
@@ -2567,5 +2568,22 @@ mod tests {
             apple_cpus_for_platform(&o, "ios").unwrap(),
             vec!["arm64".to_string(), String::new(), "x86_64".to_string()]
         );
+    }
+}
+
+#[cfg(test)]
+mod opts_bench {
+    use super::*;
+
+    #[test]
+    #[ignore]
+    fn bench_opts_new() {
+        let cfg = BuildConfigurationKey::target("k8", "fastbuild");
+        let _ = Opts::new(&cfg);
+        let t = std::time::Instant::now();
+        for _ in 0..100_000 {
+            std::hint::black_box(Opts::new(&cfg));
+        }
+        eprintln!("Opts::new x100k: {:?}", t.elapsed());
     }
 }

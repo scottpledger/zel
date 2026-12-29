@@ -410,6 +410,8 @@ pub(crate) struct StreamingSession<'a> {
     package_roots: Vec<PathFragment>,
     conflicts: zel_analysis::conflict_index::ConflictIndex,
     indexed: HashSet<usize>,
+    /// Targets whose actions are already in `streamed`: roots share most of their closure.
+    streamed_targets: HashSet<usize>,
     submitted: HashSet<String>,
     /// Actions of the roots submitted to the executor (see `streamed_actions`), as they were
     /// when the root was analyzed.
@@ -453,6 +455,7 @@ impl<'a> StreamingSession<'a> {
             package_roots,
             conflicts: Default::default(),
             indexed: HashSet::new(),
+            streamed_targets: HashSet::new(),
             submitted: HashSet::new(),
             streamed: HashSet::new(),
             rejected: HashSet::new(),
@@ -538,10 +541,13 @@ impl RootAnalysisHook for StreamingSession<'_> {
             self.rejected
                 .extend(c.actions.iter().map(zel_analysis::Action::instance_key));
         }
-        let tainted = reachable
-            .iter()
-            .flat_map(|ct| ct.typed_actions.iter())
-            .any(|a| self.rejected.contains(&a.instance_key()));
+        // Nothing rejected so far means no closure can reach a rejected action: skip hashing every
+        // action of the closure for each root.
+        let tainted = !self.rejected.is_empty()
+            && reachable
+                .iter()
+                .flat_map(|ct| ct.typed_actions.iter())
+                .any(|a| self.rejected.contains(&a.instance_key()));
         if tainted {
             // With `--keep_going` the build goes on without the roots that reach a rejected
             // action, as in Bazel, as long as no streamed action is involved. The final conflict
@@ -622,12 +628,15 @@ impl RootAnalysisHook for StreamingSession<'_> {
             executor.submit(fresh);
         }
         self.roots_submitted += 1;
-        self.streamed.extend(
-            reachable
-                .iter()
-                .flat_map(|ct| ct.typed_actions.iter())
-                .map(zel_analysis::Action::instance_key),
-        );
+        for ct in &reachable {
+            if self.streamed_targets.insert(Arc::as_ptr(ct) as usize) {
+                self.streamed.extend(
+                    ct.typed_actions
+                        .iter()
+                        .map(zel_analysis::Action::instance_key),
+                );
+            }
+        }
         self.conclude(root);
     }
 

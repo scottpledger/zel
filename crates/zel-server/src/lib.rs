@@ -3373,16 +3373,18 @@ impl ServerRuntime {
         // Roots rewritten by test-suite expansion or `--compile_one_dependency` are not in
         // `resolved_targets`; load them so `TargetConfigured` can report their attributes.
         let mut bep_targets = resolved_targets.clone();
+        // Hashed membership: a linear scan per configured target is quadratic on wide builds.
+        let mut bep_labels: std::collections::HashSet<zel_cmdline::Label> =
+            bep_targets.iter().map(|t| t.label().clone()).collect();
         for ct in &analysis.configured {
-            if root_labels.contains(&ct.label.canonical_form())
-                && !bep_targets.iter().any(|t| t.label() == &ct.label)
-            {
+            if root_labels.contains(&ct.label.canonical_form()) && !bep_labels.contains(&ct.label) {
                 if let Some(t) = resolver
                     .resolve_patterns(&[ct.label.canonical_form()])
                     .targets
                     .into_iter()
                     .next()
                 {
+                    bep_labels.insert(t.label().clone());
                     bep_targets.push(t);
                 }
             }
@@ -5079,10 +5081,11 @@ impl ServerRuntime {
                 }
                 return ExitCode::SUCCESS;
             }
-            let Some(Some(ct)) = analysis.roots.first().cloned() else {
+            let Some(Some(ct_arc)) = analysis.roots.first() else {
                 return ExitCode::BUILD_FAILURE;
             };
-            let ct: zel_analysis::ConfiguredTarget = (*ct).clone();
+            // Read-only below: borrow the analyzed target instead of deep-copying it.
+            let ct: &zel_analysis::ConfiguredTarget = ct_arc;
             if ct.is_test {
                 let runs_per_test = exec_phase::opt_last(&parsed, "runs_per_test")
                     .and_then(|v| v.parse::<usize>().ok())
@@ -5166,7 +5169,7 @@ impl ServerRuntime {
             }
 
             let runfiles_dir = match exec_phase::build_target_runfiles(
-                &ct,
+                ct,
                 std::path::Path::new(execroot.path_string()),
                 &self.dirs.execroot_workspace_name(),
                 &parsed,
@@ -5235,7 +5238,7 @@ impl ServerRuntime {
                                 .extend(files.iter().cloned());
                         }
                     };
-                    let mut current = Some(&ct);
+                    let mut current = Some(ct);
                     while let Some(target) = current {
                         for (dl, dc) in analysis
                             .resolver
