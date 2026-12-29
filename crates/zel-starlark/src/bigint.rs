@@ -53,24 +53,111 @@ impl From<BigIntError> for String {
 #[derive(Clone, Eq)]
 pub struct BigInt {
     is_negative: bool,
-    limbs: Vec<u32>,
+    limbs: Limbs,
 }
+
+/// Magnitude limbs. Two limbs cover every 64-bit integer, so those live inline and never touch
+/// the allocator; only larger magnitudes use a heap vector.
+#[derive(Clone)]
+enum Limbs {
+    Inline { len: u8, buf: [u32; 2] },
+    Heap(Vec<u32>),
+}
+
+impl Limbs {
+    const EMPTY: Self = Self::Inline {
+        len: 0,
+        buf: [0; 2],
+    };
+
+    fn push(&mut self, limb: u32) {
+        match self {
+            Self::Inline { len, buf } if (*len as usize) < 2 => {
+                buf[*len as usize] = limb;
+                *len += 1;
+            }
+            Self::Inline { len, buf } => {
+                let mut v = Vec::with_capacity(*len as usize + 4);
+                v.extend_from_slice(&buf[..*len as usize]);
+                v.push(limb);
+                *self = Self::Heap(v);
+            }
+            Self::Heap(v) => v.push(limb),
+        }
+    }
+
+    fn pop(&mut self) -> Option<u32> {
+        match self {
+            Self::Inline { len, buf } => {
+                if *len == 0 {
+                    None
+                } else {
+                    *len -= 1;
+                    Some(buf[*len as usize])
+                }
+            }
+            Self::Heap(v) => v.pop(),
+        }
+    }
+}
+
+impl std::ops::Deref for Limbs {
+    type Target = [u32];
+    fn deref(&self) -> &[u32] {
+        match self {
+            Self::Inline { len, buf } => &buf[..*len as usize],
+            Self::Heap(v) => v,
+        }
+    }
+}
+
+impl std::ops::DerefMut for Limbs {
+    fn deref_mut(&mut self) -> &mut [u32] {
+        match self {
+            Self::Inline { len, buf } => &mut buf[..*len as usize],
+            Self::Heap(v) => v,
+        }
+    }
+}
+
+impl From<Vec<u32>> for Limbs {
+    fn from(v: Vec<u32>) -> Self {
+        if v.len() <= 2 {
+            let mut buf = [0; 2];
+            buf[..v.len()].copy_from_slice(&v);
+            Self::Inline {
+                len: v.len() as u8,
+                buf,
+            }
+        } else {
+            Self::Heap(v)
+        }
+    }
+}
+
+impl PartialEq for Limbs {
+    fn eq(&self, other: &Self) -> bool {
+        **self == **other
+    }
+}
+
+impl Eq for Limbs {}
 
 impl BigInt {
     pub const ZERO: Self = Self {
         is_negative: false,
-        limbs: Vec::new(),
+        limbs: Limbs::EMPTY,
     };
 
     pub const ONE: Self = Self {
         is_negative: false,
-        limbs: Vec::new(), // will be normalized from from_u64
+        limbs: Limbs::EMPTY, // will be normalized from from_u64
     };
 
     pub fn zero() -> Self {
         Self {
             is_negative: false,
-            limbs: Vec::new(),
+            limbs: Limbs::EMPTY,
         }
     }
 
@@ -109,19 +196,13 @@ impl BigInt {
         if val == 0 {
             return Self::zero();
         }
-        let is_negative = val < 0;
-        let mag = if val == i64::MIN {
-            (i64::MAX as u64) + 1
-        } else {
-            val.unsigned_abs()
-        };
-        let mut res = Self::from_u64(mag);
-        res.is_negative = is_negative;
+        let mut res = Self::from_u64(val.unsigned_abs());
+        res.is_negative = val < 0;
         res
     }
 
     pub fn from_u64(val: u64) -> Self {
-        let mut limbs = Vec::new();
+        let mut limbs = Limbs::EMPTY;
         let low = val as u32;
         let high = (val >> 32) as u32;
         if low != 0 || high != 0 {
@@ -305,7 +386,7 @@ impl BigInt {
             }
             let mut q = Self {
                 is_negative: false,
-                limbs: q_limbs,
+                limbs: q_limbs.into(),
             };
             q.normalize();
             let mut r = Self::from_u64(rem);
@@ -333,7 +414,7 @@ impl BigInt {
 
         let mut q = Self {
             is_negative: false,
-            limbs: quot,
+            limbs: quot.into(),
         };
         q.normalize();
         rem.normalize();
@@ -360,7 +441,7 @@ impl BigInt {
 
     fn shl_one_bit(&mut self) {
         let mut carry = 0u32;
-        for limb in &mut self.limbs {
+        for limb in self.limbs.iter_mut() {
             let next_carry = *limb >> 31;
             *limb = (*limb << 1) | carry;
             carry = next_carry;
@@ -381,11 +462,16 @@ impl BigInt {
     fn sub_mag_self(&self, other: &Self) -> Self {
         Self {
             is_negative: false,
-            limbs: Self::sub_mag(&self.limbs, &other.limbs),
+            limbs: Self::sub_mag(&self.limbs, &other.limbs).into(),
         }
     }
 
     pub fn add(&self, other: &Self) -> Self {
+        if let (Some(a), Some(b)) = (self.to_i64(), other.to_i64()) {
+            if let Some(r) = a.checked_add(b) {
+                return Self::from_i64(r);
+            }
+        }
         if self.is_zero() {
             return other.clone();
         }
@@ -395,7 +481,7 @@ impl BigInt {
         if self.is_negative == other.is_negative {
             Self {
                 is_negative: self.is_negative,
-                limbs: Self::add_mag(&self.limbs, &other.limbs),
+                limbs: Self::add_mag(&self.limbs, &other.limbs).into(),
             }
         } else {
             match self.cmp_mag(other) {
@@ -403,7 +489,7 @@ impl BigInt {
                 Ordering::Greater => {
                     let mut res = Self {
                         is_negative: self.is_negative,
-                        limbs: Self::sub_mag(&self.limbs, &other.limbs),
+                        limbs: Self::sub_mag(&self.limbs, &other.limbs).into(),
                     };
                     res.normalize();
                     res
@@ -411,7 +497,7 @@ impl BigInt {
                 Ordering::Less => {
                     let mut res = Self {
                         is_negative: other.is_negative,
-                        limbs: Self::sub_mag(&other.limbs, &self.limbs),
+                        limbs: Self::sub_mag(&other.limbs, &self.limbs).into(),
                     };
                     res.normalize();
                     res
@@ -421,6 +507,11 @@ impl BigInt {
     }
 
     pub fn sub(&self, other: &Self) -> Self {
+        if let (Some(a), Some(b)) = (self.to_i64(), other.to_i64()) {
+            if let Some(r) = a.checked_sub(b) {
+                return Self::from_i64(r);
+            }
+        }
         self.add(&other.neg())
     }
 
@@ -436,13 +527,18 @@ impl BigInt {
     }
 
     pub fn mul(&self, other: &Self) -> Self {
+        if let (Some(a), Some(b)) = (self.to_i64(), other.to_i64()) {
+            if let Some(r) = a.checked_mul(b) {
+                return Self::from_i64(r);
+            }
+        }
         if self.is_zero() || other.is_zero() {
             return Self::zero();
         }
         let limbs = Self::mul_mag(&self.limbs, &other.limbs);
         Self {
             is_negative: self.is_negative ^ other.is_negative,
-            limbs,
+            limbs: limbs.into(),
         }
     }
 
@@ -450,6 +546,16 @@ impl BigInt {
     pub fn floored_div(&self, other: &Self) -> Result<Self, &'static str> {
         if other.is_zero() {
             return Err("integer division by zero");
+        }
+        if let (Some(a), Some(b)) = (self.to_i64(), other.to_i64()) {
+            if let Some(q) = a.checked_div(b) {
+                let floor = if a % b != 0 && ((a < 0) != (b < 0)) {
+                    q - 1
+                } else {
+                    q
+                };
+                return Ok(Self::from_i64(floor));
+            }
         }
         let (q_mag, r_mag) = Self::div_rem_mag(self, other);
         let same_sign = self.is_negative == other.is_negative;
@@ -468,6 +574,16 @@ impl BigInt {
     pub fn floored_mod(&self, other: &Self) -> Result<Self, &'static str> {
         if other.is_zero() {
             return Err("integer modulo by zero");
+        }
+        if let (Some(a), Some(b)) = (self.to_i64(), other.to_i64()) {
+            if let Some(r) = a.checked_rem(b) {
+                let floor = if r != 0 && ((r < 0) != (b < 0)) {
+                    r + b
+                } else {
+                    r
+                };
+                return Ok(Self::from_i64(floor));
+            }
         }
         let q = self.floored_div(other)?;
         let prod = q.mul(other);
@@ -490,7 +606,7 @@ impl BigInt {
                 }
                 let mut r = Self {
                     is_negative: false,
-                    limbs: res,
+                    limbs: res.into(),
                 };
                 r.normalize();
                 r
@@ -511,7 +627,7 @@ impl BigInt {
                 }
                 let mut r = Self {
                     is_negative: false,
-                    limbs: res,
+                    limbs: res.into(),
                 };
                 r.normalize();
                 r
@@ -533,7 +649,7 @@ impl BigInt {
                 }
                 let mut r = Self {
                     is_negative: false,
-                    limbs: res,
+                    limbs: res.into(),
                 };
                 r.normalize();
                 r
@@ -560,7 +676,7 @@ impl BigInt {
                 }
                 let mut r = Self {
                     is_negative: false,
-                    limbs: res,
+                    limbs: res.into(),
                 };
                 r.normalize();
                 r
@@ -593,7 +709,7 @@ impl BigInt {
 
         let mut res = vec![0u32; limb_shift];
         let mut carry = 0u32;
-        for &limb in &self.limbs {
+        for &limb in self.limbs.iter() {
             let low = if bit_shift == 0 {
                 limb
             } else {
@@ -611,7 +727,7 @@ impl BigInt {
         }
         let mut r = Self {
             is_negative: self.is_negative,
-            limbs: res,
+            limbs: res.into(),
         };
         r.normalize();
         r
@@ -668,7 +784,7 @@ impl BigInt {
         res.reverse();
         let mut r = Self {
             is_negative: false,
-            limbs: res,
+            limbs: res.into(),
         };
         r.normalize();
         Ok(r)
@@ -1096,6 +1212,45 @@ mod tests {
         let b = BigInt::from_i64(-7);
         assert_eq!(a.floored_div(&b).unwrap(), BigInt::from_i64(14));
         assert_eq!(a.floored_mod(&b).unwrap(), BigInt::from_i64(-2));
+    }
+
+    #[test]
+    fn small_int_fast_paths_match_the_general_algorithms() {
+        let vals: [i64; 14] = [
+            0,
+            1,
+            -1,
+            2,
+            -2,
+            7,
+            -7,
+            1 << 31,
+            -(1 << 31),
+            i64::MAX,
+            i64::MIN,
+            i64::MAX - 1,
+            i64::MIN + 1,
+            4_294_967_296,
+        ];
+        for &a in &vals {
+            for &b in &vals {
+                let (x, y) = (a as i128, b as i128);
+                let (ba, bb) = (BigInt::from_i64(a), BigInt::from_i64(b));
+                assert_eq!(ba.add(&bb).to_string(), (x + y).to_string());
+                assert_eq!(ba.sub(&bb).to_string(), (x - y).to_string());
+                assert_eq!(ba.mul(&bb).to_string(), (x * y).to_string());
+                if b != 0 {
+                    let mut q = x / y;
+                    let mut r = x % y;
+                    if r != 0 && ((r < 0) != (y < 0)) {
+                        q -= 1;
+                        r += y;
+                    }
+                    assert_eq!(ba.floored_div(&bb).unwrap().to_string(), q.to_string());
+                    assert_eq!(ba.floored_mod(&bb).unwrap().to_string(), r.to_string());
+                }
+            }
+        }
     }
 
     #[test]

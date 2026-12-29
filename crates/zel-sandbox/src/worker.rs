@@ -947,8 +947,9 @@ pub fn read_json_object(r: &mut dyn BufRead) -> std::io::Result<Option<String>> 
 static WORKER_IDS: AtomicU64 = AtomicU64::new(1);
 static PROXY_IDS: AtomicI32 = AtomicI32::new(1);
 
+/// `poll(2)` on one fd for readability (or hangup/error) for at most `timeout_ms`.
 #[cfg(unix)]
-fn poll_fd_ready(fd: std::os::unix::io::RawFd) -> io::Result<bool> {
+fn poll_fd_wait(fd: std::os::unix::io::RawFd, timeout_ms: i32) -> io::Result<bool> {
     #[repr(C)]
     struct PollFd {
         fd: i32,
@@ -965,7 +966,7 @@ fn poll_fd_ready(fd: std::os::unix::io::RawFd) -> io::Result<bool> {
         revents: 0,
     };
     // SAFETY: `poll` reads one `pollfd` from the live local `pfd` and the count passed is 1.
-    let rc = unsafe { poll(&mut pfd, 1, 0) };
+    let rc = unsafe { poll(&mut pfd, 1, timeout_ms) };
     if rc < 0 {
         let e = io::Error::last_os_error();
         if e.kind() == io::ErrorKind::Interrupted {
@@ -1832,7 +1833,9 @@ impl WorkerProcess {
                     break;
                 }
                 let fd = io.stdout.get_ref().as_raw_fd();
-                if poll_fd_ready(fd).unwrap_or(true) {
+                // Blocks until output (or EOF/hangup) arrives, at most 10 ms (Bazel's poll
+                // interval), so a response is seen at once instead of after the next sleep.
+                if poll_fd_wait(fd, 10).unwrap_or(true) {
                     break;
                 }
                 if !self.is_alive() {
@@ -1841,7 +1844,6 @@ impl WorkerProcess {
                         self.key.mnemonic
                     ));
                 }
-                std::thread::sleep(Duration::from_millis(10));
             }
         }
         match read_response(&mut io.stdout, self.key.protocol) {
@@ -2806,6 +2808,92 @@ pub fn expand_argument_with_cancel(
     Ok(())
 }
 
+/// What identifies a file's contents without reading them: the same stat fields Bazel's
+/// `FileContentsProxy` compares (size, mtime, ctime, inode).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[cfg_attr(not(unix), allow(dead_code))]
+struct FileStamp {
+    size: u64,
+    mtime_ns: i128,
+    ctime_ns: i128,
+    ino: u64,
+}
+
+#[cfg_attr(not(unix), allow(dead_code))]
+impl FileStamp {
+    /// `None` where inode and ctime are unavailable: a same-size, same-mtime replacement could
+    /// not be told apart there, so nothing is cached.
+    fn of(md: &std::fs::Metadata) -> Option<Self> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Some(Self {
+                size: md.len(),
+                mtime_ns: i128::from(md.mtime()) * 1_000_000_000 + i128::from(md.mtime_nsec()),
+                ctime_ns: i128::from(md.ctime()) * 1_000_000_000 + i128::from(md.ctime_nsec()),
+                ino: md.ino(),
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = md;
+            None
+        }
+    }
+
+    /// A file changed within this window of being hashed could change again without its stamp
+    /// changing (coarse timestamps), so such a digest is not cached.
+    fn is_racy(&self, window_ns: i128) -> bool {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos() as i128);
+        now - self.mtime_ns.max(self.ctime_ns) < window_ns
+    }
+}
+
+/// Per-runner cache of file content digests, so a worker request does not read and hash every
+/// tool and input file again (`WorkerFilesHash` / `WorkRequest.inputs`; Bazel reads these from
+/// its input metadata cache).
+#[cfg_attr(not(unix), allow(dead_code))]
+struct FileDigestCache {
+    entries: Mutex<HashMap<PathBuf, (FileStamp, String)>>,
+    racy_window_ns: i128,
+}
+
+impl Default for FileDigestCache {
+    fn default() -> Self {
+        Self {
+            entries: Mutex::default(),
+            racy_window_ns: 2_000_000_000,
+        }
+    }
+}
+
+impl FileDigestCache {
+    fn get_or_compute(&self, path: &Path, digest: fn(&[u8]) -> String) -> std::io::Result<String> {
+        let before = FileStamp::of(&std::fs::metadata(path)?);
+        if let Some(before) = before {
+            if let Some((stamp, hex)) = self.entries.lock().unwrap().get(path) {
+                if *stamp == before {
+                    return Ok(hex.clone());
+                }
+            }
+        }
+        let hex = digest(&std::fs::read(path)?);
+        // Only keep it if the file did not change while it was being read.
+        if let (Some(before), Ok(md)) = (before, std::fs::metadata(path)) {
+            let after = FileStamp::of(&md);
+            if after == Some(before) && !before.is_racy(self.racy_window_ns) {
+                self.entries
+                    .lock()
+                    .unwrap()
+                    .insert(path.to_path_buf(), (before, hex.clone()));
+            }
+        }
+        Ok(hex)
+    }
+}
+
 /// Executes spawns through the worker pool (`WorkerSpawnRunner`).
 pub struct WorkerSpawnRunner {
     pub exec_root: PathBuf,
@@ -2813,6 +2901,8 @@ pub struct WorkerSpawnRunner {
     pub client_env: BTreeMap<String, String>,
     /// Digest of a file's contents as the hex bytes used in `WorkRequest.inputs[].digest`.
     pub digest: fn(&[u8]) -> String,
+    /// Content digests of tool and input files, valid while the file's stat stamp is unchanged.
+    digest_cache: FileDigestCache,
 }
 
 impl WorkerSpawnRunner {
@@ -2827,7 +2917,13 @@ impl WorkerSpawnRunner {
             pool,
             client_env,
             digest,
+            digest_cache: FileDigestCache::default(),
         }
+    }
+
+    /// Hex digest of the file's contents, re-read only when its stat stamp changed.
+    fn file_digest_hex(&self, path: &Path) -> std::io::Result<String> {
+        self.digest_cache.get_or_compute(path, self.digest)
     }
 
     /// `canExec`: supports workers/multiplex workers, has non-empty tool files, and passes allowlist.
@@ -2860,9 +2956,7 @@ impl WorkerSpawnRunner {
         ),
         String,
     > {
-        let digest_fn = self.digest;
-        let digest_bytes = |b: &[u8]| -> Vec<u8> {
-            let hex = digest_fn(b);
+        let digest_bytes = |hex: String| -> Vec<u8> {
             if hex.len() >= 2
                 && hex.len().is_multiple_of(2)
                 && hex.bytes().all(|c| c.is_ascii_hexdigit())
@@ -2897,9 +2991,10 @@ impl WorkerSpawnRunner {
             let d = if md.is_dir() {
                 Vec::new()
             } else {
-                let bytes = std::fs::read(&p)
+                let hex = self
+                    .file_digest_hex(&p)
                     .map_err(|_| format!("Missing input metadata for: '{}'", tool.path_string()))?;
-                digest_bytes(&bytes)
+                digest_bytes(hex)
             };
             tool_map.insert(spawn.path_mapper.map(tool), d);
         }
@@ -2910,12 +3005,12 @@ impl WorkerSpawnRunner {
             for child_rel in children {
                 let child_exec = parent.get_relative(child_rel);
                 let p = self.exec_root.join(child_exec.path_string());
-                let bytes = std::fs::read(&p).map_err(|_| {
+                let hex = self.file_digest_hex(&p).map_err(|_| {
                     format!("Missing input metadata for: '{}'", child_exec.path_string())
                 })?;
                 tool_map.insert(
                     spawn.path_mapper.map(parent).get_relative(child_rel),
-                    digest_bytes(&bytes),
+                    digest_bytes(hex),
                 );
             }
         }
@@ -2934,7 +3029,7 @@ impl WorkerSpawnRunner {
                         if md.is_dir() {
                             continue;
                         }
-                        let bytes = std::fs::read(&p).map_err(|_| {
+                        let hex = self.file_digest_hex(&p).map_err(|_| {
                             format!("Missing input metadata for: '{}'", exec_path.path_string())
                         })?;
                         let mapped = crate::map_for_runfiles(
@@ -2942,7 +3037,7 @@ impl WorkerSpawnRunner {
                             &rf.exec_path,
                             &rf.exec_path.get_relative(rel_key),
                         );
-                        tool_map.insert(mapped, digest_bytes(&bytes));
+                        tool_map.insert(mapped, digest_bytes(hex));
                     }
                     crate::RunfilesTarget::TreeArtifact {
                         exec_path,
@@ -2951,7 +3046,7 @@ impl WorkerSpawnRunner {
                         for child_rel in children {
                             let child_exec = exec_path.get_relative(child_rel);
                             let p = self.exec_root.join(child_exec.path_string());
-                            let bytes = std::fs::read(&p).map_err(|_| {
+                            let hex = self.file_digest_hex(&p).map_err(|_| {
                                 format!(
                                     "Missing input metadata for: '{}'",
                                     child_exec.path_string()
@@ -2962,7 +3057,7 @@ impl WorkerSpawnRunner {
                                 &rf.exec_path,
                                 &rf.exec_path.get_relative(rel_key).get_relative(child_rel),
                             );
-                            tool_map.insert(mapped, digest_bytes(&bytes));
+                            tool_map.insert(mapped, digest_bytes(hex));
                         }
                     }
                     crate::RunfilesTarget::Fileset { .. }
@@ -2978,9 +3073,9 @@ impl WorkerSpawnRunner {
             if let Some(children) = spawn.tree_inputs.get(inp) {
                 for child_rel in children {
                     let child_exec = inp.get_relative(child_rel);
-                    let d = std::fs::read(self.exec_root.join(child_exec.path_string()))
-                        .ok()
-                        .map(|b| (self.digest)(&b).into_bytes())
+                    let d = self
+                        .file_digest_hex(&self.exec_root.join(child_exec.path_string()))
+                        .map(String::into_bytes)
                         .unwrap_or_default();
                     request_inputs.push((child_exec.path_string().to_string(), d));
                 }
@@ -2992,9 +3087,8 @@ impl WorkerSpawnRunner {
             let d = if let Some(vd) = virtual_digests.get(inp) {
                 zel_util::to_hex(vd).into_bytes()
             } else {
-                std::fs::read(self.exec_root.join(inp.path_string()))
-                    .ok()
-                    .map(|b| (self.digest)(&b).into_bytes())
+                self.file_digest_hex(&self.exec_root.join(inp.path_string()))
+                    .map(String::into_bytes)
                     .unwrap_or_default()
             };
             request_inputs.push((inp.path_string().to_string(), d));
@@ -3014,9 +3108,9 @@ impl WorkerSpawnRunner {
             if !spawn.inputs.contains(parent) {
                 for child_rel in children {
                     let child_exec = parent.get_relative(child_rel);
-                    let d = std::fs::read(self.exec_root.join(child_exec.path_string()))
-                        .ok()
-                        .map(|b| (self.digest)(&b).into_bytes())
+                    let d = self
+                        .file_digest_hex(&self.exec_root.join(child_exec.path_string()))
+                        .map(String::into_bytes)
                         .unwrap_or_default();
                     request_inputs.push((child_exec.path_string().to_string(), d));
                 }
@@ -3376,6 +3470,86 @@ pub fn wait_until(d: Duration, mut f: impl FnMut() -> bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    // One counter per test: unit tests run in parallel.
+    static CACHE_TEST_CALLS: AtomicU64 = AtomicU64::new(0);
+    static RACY_TEST_CALLS: AtomicU64 = AtomicU64::new(0);
+    fn sum_digest(b: &[u8]) -> String {
+        format!("{:08x}", b.iter().map(|&x| u32::from(x)).sum::<u32>())
+    }
+    fn counting_digest(b: &[u8]) -> String {
+        CACHE_TEST_CALLS.fetch_add(1, Ordering::SeqCst);
+        sum_digest(b)
+    }
+    fn racy_counting_digest(b: &[u8]) -> String {
+        RACY_TEST_CALLS.fetch_add(1, Ordering::SeqCst);
+        sum_digest(b)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn file_digest_cache_rereads_only_when_the_stamp_changes() {
+        let d = std::env::temp_dir().join(format!("zel-digcache-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let f = d.join("tool");
+        std::fs::write(&f, b"abc").unwrap();
+        let cache = FileDigestCache {
+            racy_window_ns: 0,
+            ..Default::default()
+        };
+        let before = CACHE_TEST_CALLS.load(Ordering::SeqCst);
+        let first = cache.get_or_compute(&f, counting_digest).unwrap();
+        let second = cache.get_or_compute(&f, counting_digest).unwrap();
+        assert_eq!(first, second);
+        assert_eq!(
+            CACHE_TEST_CALLS.load(Ordering::SeqCst) - before,
+            1,
+            "second call is cached"
+        );
+        // A different size is a different stamp, so the content is hashed again.
+        std::fs::write(&f, b"abcd").unwrap();
+        let third = cache.get_or_compute(&f, counting_digest).unwrap();
+        assert_ne!(first, third);
+        assert_eq!(CACHE_TEST_CALLS.load(Ordering::SeqCst) - before, 2);
+        // A missing file is an error, not a stale hit.
+        std::fs::remove_file(&f).unwrap();
+        assert!(cache.get_or_compute(&f, counting_digest).is_err());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[cfg(not(unix))]
+    #[test]
+    fn file_digest_cache_never_caches_without_inode_and_ctime() {
+        let d = std::env::temp_dir().join(format!("zel-digcache-nc-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let f = d.join("tool");
+        std::fs::write(&f, b"abc").unwrap();
+        let cache = FileDigestCache {
+            racy_window_ns: 0,
+            ..Default::default()
+        };
+        let before = CACHE_TEST_CALLS.load(Ordering::SeqCst);
+        cache.get_or_compute(&f, counting_digest).unwrap();
+        cache.get_or_compute(&f, counting_digest).unwrap();
+        assert_eq!(CACHE_TEST_CALLS.load(Ordering::SeqCst) - before, 2);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn file_digest_cache_does_not_keep_freshly_written_files() {
+        let d = std::env::temp_dir().join(format!("zel-digcache-racy-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let f = d.join("fresh");
+        std::fs::write(&f, b"abc").unwrap();
+        // Default window: a file written just now could change again within the same
+        // timestamp tick, so it must be hashed on every call.
+        let cache = FileDigestCache::default();
+        let before = RACY_TEST_CALLS.load(Ordering::SeqCst);
+        cache.get_or_compute(&f, racy_counting_digest).unwrap();
+        cache.get_or_compute(&f, racy_counting_digest).unwrap();
+        assert_eq!(RACY_TEST_CALLS.load(Ordering::SeqCst) - before, 2);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     use zel_vfs::PathFragment;
 
     fn sp(args: &[&str]) -> Spawn {

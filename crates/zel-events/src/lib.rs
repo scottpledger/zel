@@ -340,7 +340,8 @@ pub struct ActionInfo {
     /// Exec paths of the inputs that are unresolved symlinks (`Artifact.isSymlink`).
     pub unresolved_symlinks: std::collections::BTreeSet<String>,
     /// The runfiles trees (`<executable>.runfiles`) of the tools of a spawn.
-    pub runfiles_trees: Vec<RunfilesTreeInfo>,
+    /// Shared: every action using a tool reuses the one tree description.
+    pub runfiles_trees: Vec<Arc<RunfilesTreeInfo>>,
 }
 
 /// The mapping of a tool's runfiles tree, as logged by the compact execution log.
@@ -429,7 +430,8 @@ pub struct Reporter {
     config_id: Mutex<String>,
     deferred_finish: std::sync::atomic::AtomicBool,
     deferred_exit: Mutex<Option<(String, i32)>>,
-    action_listeners: Mutex<Vec<Arc<dyn ActionListener>>>,
+    /// Copy-on-write snapshot, so each event clones one `Arc` instead of the whole vector.
+    action_listeners: Mutex<Arc<Vec<Arc<dyn ActionListener>>>>,
     /// While `Some`, action events are queued instead of delivered
     /// ([`Reporter::defer_action_events`]).
     deferred_action_events: Mutex<Option<Vec<DeferredActionEvent>>>,
@@ -437,9 +439,9 @@ pub struct Reporter {
 
 #[derive(Debug)]
 enum DeferredActionEvent {
-    Started(ActionInfo),
+    Started(Arc<ActionInfo>),
     Phase(String, SpawnPhase, String),
-    Finished(ActionInfo, ActionResultInfo),
+    Finished(Arc<ActionInfo>, ActionResultInfo),
 }
 
 impl Default for Reporter {
@@ -463,7 +465,7 @@ impl Default for Reporter {
             config_id: Mutex::new("none".to_string()),
             deferred_finish: std::sync::atomic::AtomicBool::new(false),
             deferred_exit: Mutex::new(None),
-            action_listeners: Mutex::new(Vec::new()),
+            action_listeners: Mutex::new(Arc::default()),
             deferred_action_events: Mutex::new(None),
         }
     }
@@ -485,7 +487,7 @@ impl Reporter {
 
     /// Registers an action execution listener.
     pub fn add_action_listener(&self, l: Arc<dyn ActionListener>) {
-        self.action_listeners.lock().unwrap().push(l);
+        Arc::make_mut(&mut self.action_listeners.lock().unwrap()).push(l);
     }
 
     pub fn has_action_listeners(&self) -> bool {
@@ -493,11 +495,23 @@ impl Reporter {
     }
 
     pub fn action_started(&self, a: &ActionInfo) {
+        if self.defer(|| DeferredActionEvent::Started(Arc::new(a.clone()))) {
+            return;
+        }
+        self.deliver_started(a);
+    }
+
+    /// Like [`Reporter::action_started`] for a shared info; deferring queues the `Arc`, not a copy.
+    pub fn action_started_shared(&self, a: &Arc<ActionInfo>) {
         if self.defer(|| DeferredActionEvent::Started(a.clone())) {
             return;
         }
-        let ls: Vec<_> = self.action_listeners.lock().unwrap().clone();
-        for l in ls {
+        self.deliver_started(a);
+    }
+
+    fn deliver_started(&self, a: &ActionInfo) {
+        let ls = self.action_listeners.lock().unwrap().clone();
+        for l in ls.iter() {
             l.action_started(a);
         }
     }
@@ -508,18 +522,30 @@ impl Reporter {
         }) {
             return;
         }
-        let ls: Vec<_> = self.action_listeners.lock().unwrap().clone();
-        for l in ls {
+        let ls = self.action_listeners.lock().unwrap().clone();
+        for l in ls.iter() {
             l.action_phase(action_id, phase, strategy);
         }
     }
 
     pub fn action_finished(&self, a: &ActionInfo, r: &ActionResultInfo) {
+        if self.defer(|| DeferredActionEvent::Finished(Arc::new(a.clone()), r.clone())) {
+            return;
+        }
+        self.deliver_finished(a, r);
+    }
+
+    /// Like [`Reporter::action_finished`] for a shared info; deferring queues the `Arc`.
+    pub fn action_finished_shared(&self, a: &Arc<ActionInfo>, r: &ActionResultInfo) {
         if self.defer(|| DeferredActionEvent::Finished(a.clone(), r.clone())) {
             return;
         }
-        let ls: Vec<_> = self.action_listeners.lock().unwrap().clone();
-        for l in ls {
+        self.deliver_finished(a, r);
+    }
+
+    fn deliver_finished(&self, a: &ActionInfo, r: &ActionResultInfo) {
+        let ls = self.action_listeners.lock().unwrap().clone();
+        for l in ls.iter() {
             l.action_finished(a, r);
         }
     }
@@ -568,9 +594,9 @@ impl Reporter {
                     Some(q) => std::mem::take(q),
                 }
             };
-            let ls: Vec<_> = self.action_listeners.lock().unwrap().clone();
+            let ls = self.action_listeners.lock().unwrap().clone();
             for event in batch {
-                for l in &ls {
+                for l in ls.iter() {
                     match &event {
                         DeferredActionEvent::Started(a) => l.action_started(a),
                         DeferredActionEvent::Phase(id, phase, strategy) => {

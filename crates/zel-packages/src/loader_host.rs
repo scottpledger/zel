@@ -427,8 +427,11 @@ impl PackageLoader {
                 })
                 .map_err(|e| herr(ctx, e.0));
         }
-        if let Some(r) = zel_builtins::call(name, pos.clone(), kw.clone()) {
-            return r;
+        if zel_builtins::handles(name) {
+            if let Some(r) = zel_builtins::call(name, pos, kw) {
+                return r;
+            }
+            return Err(herr(ctx, format!("unknown builtin '{name}'")));
         }
         if let Some(sym) = name.strip_prefix("autoload_missing.") {
             return Err(herr(ctx, crate::autoload::missing_autoload_error(sym)));
@@ -1609,15 +1612,17 @@ impl PackageLoader {
         op: GlobOp,
         allow_empty: bool,
     ) -> Result<Vec<String>, StarlarkError> {
-        let (pkg_id, pkg_dir, cost_holder) = {
+        let (pkg_id, pkg_dir, cost_holder, cache_holder) = {
             let s = st.lock().unwrap();
             (
                 s.id.clone(),
                 s.pkg_dir.clone(),
                 Arc::clone(&s.glob_cost),
+                Arc::clone(&s.glob_cache),
             )
         };
         let gctx = GlobContext {
+            cache: Some(&*cache_holder),
             cost: Some(&*cost_holder),
             fs: self.fs(),
             package_dir: &pkg_dir,

@@ -824,6 +824,32 @@ fn pid_file_matches(d: &Daemon, pid_file: &zel_vfs::PathFragment) -> bool {
     }
 }
 
+/// Waits up to `timeout` for a client to connect, returning as soon as one does, so a command
+/// does not wait out a sleep tick before the daemon notices its connection (the old fixed 20 ms
+/// poll added 0-20 ms to each of the two connections a command makes). A signal also ends the wait,
+/// so the loop looks at `LAST_SIGNAL` at once.
+fn wait_for_connection(listener: &TcpListener, timeout: Duration) {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        let mut pfd = libc::pollfd {
+            fd: listener.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let ms = timeout.as_millis().min(i32::MAX as u128) as libc::c_int;
+        // SAFETY: `pfd` is a valid pollfd for the duration of the call and `nfds` is 1.
+        unsafe {
+            libc::poll(&mut pfd, 1, ms);
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = listener;
+        std::thread::sleep(timeout);
+    }
+}
+
 /// Writes `server/jvm.out`-style status files, then serves the gRPC `CommandServer` until
 /// shutdown (the `shutdown`/`clean` commands), idle timeout, or SIGTERM-driven removal of the
 /// pid file.  Returns when the server should exit.
@@ -910,7 +936,7 @@ pub fn serve_grpc(
                 }
             }
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                std::thread::sleep(Duration::from_millis(20));
+                wait_for_connection(&listener, Duration::from_millis(20));
             }
             Err(_) => {
                 // e.g. EMFILE/ENFILE: do not spin at 100% CPU while the condition persists.

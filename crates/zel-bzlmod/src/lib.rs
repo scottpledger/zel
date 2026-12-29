@@ -44,6 +44,8 @@ mod round7a_tests;
 pub mod rt;
 pub mod semantics_fp;
 pub mod session;
+#[cfg(unix)]
+mod spawn;
 pub mod stat_digest;
 pub mod tidy;
 pub mod usages_digest;
