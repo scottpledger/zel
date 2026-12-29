@@ -34,7 +34,7 @@ fn encode_host(kind: &str, id: &str, w: &mut Writer) -> Result<()> {
     match kind {
         "file" => {
             let (artifact, tree_relative_path) = {
-                let t = table().lock().unwrap();
+                let t = table().read().unwrap();
                 match t.items.get(idx) {
                     Some(Obj::File(a)) => (
                         a.clone(),
@@ -48,7 +48,7 @@ fn encode_host(kind: &str, id: &str, w: &mut Writer) -> Result<()> {
         }
         "runfiles" => {
             let runfiles = {
-                let t = table().lock().unwrap();
+                let t = table().read().unwrap();
                 match t.items.get(idx) {
                     Some(Obj::Runfiles(r)) => r.clone(),
                     _ => return Err(unsupported(kind)),
@@ -58,7 +58,7 @@ fn encode_host(kind: &str, id: &str, w: &mut Writer) -> Result<()> {
         }
         "target" => {
             let target = {
-                let t = table().lock().unwrap();
+                let t = table().read().unwrap();
                 match t.items.get(idx) {
                     Some(Obj::Target(c)) => c.clone(),
                     _ => return Err(unsupported(kind)),
@@ -68,7 +68,7 @@ fn encode_host(kind: &str, id: &str, w: &mut Writer) -> Result<()> {
         }
         "expanded_directory" => {
             let (directory, children) = {
-                let t = table().lock().unwrap();
+                let t = table().read().unwrap();
                 match t.items.get(idx) {
                     Some(Obj::ExpandedDirectory {
                         directory,
@@ -82,7 +82,7 @@ fn encode_host(kind: &str, id: &str, w: &mut Writer) -> Result<()> {
         }
         "analysis_failure" => {
             let (label, message) = {
-                let t = table().lock().unwrap();
+                let t = table().read().unwrap();
                 match t.items.get(idx) {
                     Some(Obj::AnalysisFailure { label, message }) => {
                         (label.clone(), message.clone())

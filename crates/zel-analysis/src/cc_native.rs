@@ -19,6 +19,105 @@ fn cc_extend(inputs: &mut crate::action_inputs::ActionInputs, v: Option<&Value>)
     }
 }
 
+#[derive(PartialEq, Eq, Hash)]
+enum ToolKey {
+    Set(u64),
+    File(Artifact),
+    End,
+}
+
+type ToolMemo = std::collections::HashMap<
+    Vec<ToolKey>,
+    (Vec<Arc<zel_starlark::types::depset::Depset>>, Arc<Vec<Artifact>>),
+>;
+
+static TOOL_LISTS: std::sync::RwLock<Option<ToolMemo>> = std::sync::RwLock::new(None);
+
+/// Forgets the memoized toolchain file lists (see `cc_toolchain_files`).
+pub(crate) fn clear_tool_lists() {
+    *TOOL_LISTS
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+}
+
+/// The files of the toolchain fields `fields`, in order and de-duplicated by exec path: what
+/// `cc_artifacts` over each field followed by `dedup` produced for every compile action. A
+/// toolchain's file sets are the same depsets for all of its actions and can hold thousands of
+/// files, so the list is built once per set of depsets (their ids name their contents) and
+/// shared; each flatten took the global object-table lock once per file.
+pub(crate) fn cc_toolchain_files(tc: Option<&Value>, fields: &[&str]) -> Arc<Vec<Artifact>> {
+    let Some(tc) = tc else {
+        return Arc::new(Vec::new());
+    };
+    let values: Vec<Option<Value>> = fields.iter().map(|f| field(tc, f)).collect();
+    let mut sets: Vec<Arc<zel_starlark::types::depset::Depset>> = Vec::new();
+    let mut key: Vec<ToolKey> = Vec::new();
+    for v in &values {
+        match v {
+            Some(Value::Depset(d)) => {
+                key.push(ToolKey::Set(d.id));
+                sets.push(d.clone());
+            }
+            // A plain list (the toolchain keeps `_builtin_include_files` as one) is keyed by
+            // the artifacts in it (every field, not just the path); such lists are short.
+            other => {
+                for a in cc_artifacts(other.as_ref()) {
+                    key.push(ToolKey::File(a));
+                }
+                key.push(ToolKey::End);
+            }
+        }
+    }
+    if let Some((_, hit)) = TOOL_LISTS
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_ref()
+        .and_then(|m| m.get(&key))
+    {
+        return hit.clone();
+    }
+    // Only a miss walks the depsets.
+    let all: Vec<Artifact> = values
+        .iter()
+        .flat_map(|v| cc_artifacts(v.as_ref()))
+        .collect();
+    let list = Arc::new(dedup(all));
+    TOOL_LISTS
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get_or_insert_with(Default::default)
+        // The entry keeps the depsets alive, so an id cannot be reused while it is cached.
+        .insert(key, (sets, list.clone()));
+    list
+}
+
+/// Adds the files of the toolchain fields `fields` to `inputs` as the shared sets they are.
+fn cc_extend_toolchain_sets(
+    inputs: &mut crate::action_inputs::ActionInputs,
+    tc: Option<&Value>,
+    fields: &[&str],
+) {
+    if let Some(tc) = tc {
+        for f in fields {
+            cc_extend(inputs, field(tc, f).as_ref());
+        }
+    }
+}
+
+/// `grep-includes` helper appended after the toolchain files, de-duplicated by exec path.
+fn cc_tools_with_grep(base: &Arc<Vec<Artifact>>, extra: Vec<Artifact>) -> Vec<Artifact> {
+    let mut tools: Vec<Artifact> = (**base).clone();
+    for a in extra {
+        if !tools
+            .iter()
+            .any(|t| t.exec_path.path_string() == a.exec_path.path_string())
+        {
+            tools.push(a);
+        }
+    }
+    tools
+}
+
 fn host_exec_os() -> &'static str {
     if cfg!(target_os = "macos") {
         "DARWIN"
@@ -758,13 +857,11 @@ fn cc_create_compile_action(st: &Arc<CtxState>, pos: &[Value], kw: &BTreeMap<Str
             inputs.push(a);
         }
     }
-    let mut tools: Vec<Artifact> = Vec::new();
-    if let Some(tc) = cc_kw(pos, kw, 2, "cc_toolchain") {
-        for f in ["_compiler_files", "compiler_files", "_builtin_include_files"] {
-            tools.extend(cc_artifacts(field(tc, f).as_ref()));
-        }
-    }
-    cc_attach_grep_includes(cc_kw(pos, kw, 2, "cc_toolchain"), &mut exec_reqs, &mut tools);
+    const COMPILER_TOOL_FIELDS: [&str; 3] = ["_compiler_files", "compiler_files", "_builtin_include_files"];
+    let tool_base = cc_toolchain_files(cc_kw(pos, kw, 2, "cc_toolchain"), &COMPILER_TOOL_FIELDS);
+    let mut grep_tools: Vec<Artifact> = Vec::new();
+    cc_attach_grep_includes(cc_kw(pos, kw, 2, "cc_toolchain"), &mut exec_reqs, &mut grep_tools);
+    let tools = cc_tools_with_grep(&tool_base, grep_tools);
     let label_name = source.exec_path.path_string().to_string();
     let prefix = match cc_kw(pos, kw, 100, "progress_message_prefix") {
         Some(Value::String(s)) => s.clone(),
@@ -786,9 +883,12 @@ fn cc_create_compile_action(st: &Arc<CtxState>, pos: &[Value], kw: &BTreeMap<Str
     a.progress_message = Some(format!("{prefix} {label_name}"));
     a.env = env.into();
     a.execution_requirements = exec_reqs.into();
-    inputs.extend(tools.iter().cloned());
+    // The toolchain's file sets stay shared sets in the inputs (flattened once, memoized); only
+    // the helpers added on top of them are plain files.
+    cc_extend_toolchain_sets(&mut inputs, cc_kw(pos, kw, 2, "cc_toolchain"), &COMPILER_TOOL_FIELDS);
+    inputs.extend(tools[tool_base.len()..].iter().cloned());
     a.inputs = inputs;
-    a.tools = dedup(tools);
+    a.tools = tools;
     a.outputs = outputs;
     a.use_default_shell_env = cc_kw(pos, kw, 100, "use_default_shell_env")
         .map(Value::is_truthy)
@@ -870,13 +970,11 @@ fn cc_create_compile_action_template(st: &Arc<CtxState>, pos: &[Value], kw: &BTr
     cc_extend(&mut inputs, cc_kw(pos, kw, 100, "additional_compilation_inputs"));
     cc_extend(&mut inputs, cc_kw(pos, kw, 100, "additional_compilation_inputs_set"));
     cc_collect_compilation_context_inputs(cc_kw(pos, kw, 1, "cc_compilation_context"), &mut inputs);
-    let mut tools = Vec::new();
-    if let Some(tc) = cc_kw(pos, kw, 2, "cc_toolchain") {
-        for f in ["_compiler_files", "compiler_files", "_builtin_include_files"] {
-            tools.extend(cc_artifacts(field(tc, f).as_ref()));
-        }
-    }
-    cc_attach_grep_includes(cc_kw(pos, kw, 2, "cc_toolchain"), &mut exec_reqs, &mut tools);
+    const COMPILER_TOOL_FIELDS: [&str; 3] = ["_compiler_files", "compiler_files", "_builtin_include_files"];
+    let tool_base = cc_toolchain_files(cc_kw(pos, kw, 2, "cc_toolchain"), &COMPILER_TOOL_FIELDS);
+    let mut grep_tools: Vec<Artifact> = Vec::new();
+    cc_attach_grep_includes(cc_kw(pos, kw, 2, "cc_toolchain"), &mut exec_reqs, &mut grep_tools);
+    let tools = cc_tools_with_grep(&tool_base, grep_tools);
     let mut a = Action::new(
         st.label.clone(),
         cc_default_compile_mnemonic(&action_name),
@@ -889,9 +987,12 @@ fn cc_create_compile_action_template(st: &Arc<CtxState>, pos: &[Value], kw: &BTr
     a.progress_message = Some(format!("Compiling {}", source.exec_path.path_string()));
     a.env = env.into();
     a.execution_requirements = exec_reqs.into();
-    inputs.extend(tools.iter().cloned());
+    // The toolchain's file sets stay shared sets in the inputs (flattened once, memoized); only
+    // the helpers added on top of them are plain files.
+    cc_extend_toolchain_sets(&mut inputs, cc_kw(pos, kw, 2, "cc_toolchain"), &COMPILER_TOOL_FIELDS);
+    inputs.extend(tools[tool_base.len()..].iter().cloned());
     a.inputs = inputs;
-    a.tools = dedup(tools);
+    a.tools = tools;
     a.outputs = outputs;
     a.use_default_shell_env = true;
     st.register(a)?;
@@ -983,12 +1084,11 @@ fn cc_create_lto_backend_action(st: &Arc<CtxState>, pos: &[Value], kw: &BTreeMap
     }
     let exec_reqs = cc_build_exec_reqs(&fc, action_name, None);
     let env = cc_lto_backend_env(&fc, action_name, &vars, cc_kw(pos, kw, 8, "env"))?;
-    let mut tools = Vec::new();
-    if let Some(tc) = cc_kw(pos, kw, 100, "cc_toolchain") {
-        for f in ["_compiler_files", "compiler_files", "_all_files", "all_files"] {
-            tools.extend(cc_artifacts(field(tc, f).as_ref()));
-        }
-    }
+    let tools: Vec<Artifact> = (*cc_toolchain_files(
+        cc_kw(pos, kw, 100, "cc_toolchain"),
+        &["_compiler_files", "compiler_files", "_all_files", "all_files"],
+    ))
+    .clone();
     let primary_out = outputs[0].exec_path.path_string().to_string();
     let mut a = Action::new(
         st.label.clone(),
@@ -1004,7 +1104,7 @@ fn cc_create_lto_backend_action(st: &Arc<CtxState>, pos: &[Value], kw: &BTreeMap
     a.execution_requirements = exec_reqs.into();
     inputs.extend(tools.iter().cloned());
     a.inputs = dedup(inputs).into();
-    a.tools = dedup(tools);
+    a.tools = tools;
     a.outputs = outputs;
     a.use_default_shell_env = false;
     st.register(a)?;
@@ -1064,12 +1164,11 @@ fn cc_create_lto_backend_action_template(st: &Arc<CtxState>, pos: &[Value], kw: 
             inputs.push(a);
         }
     }
-    let mut tools = Vec::new();
-    if let Some(tc) = cc_kw(pos, kw, 100, "cc_toolchain") {
-        for f in ["_compiler_files", "compiler_files", "_all_files", "all_files"] {
-            tools.extend(cc_artifacts(field(tc, f).as_ref()));
-        }
-    }
+    let tools: Vec<Artifact> = (*cc_toolchain_files(
+        cc_kw(pos, kw, 100, "cc_toolchain"),
+        &["_compiler_files", "compiler_files", "_all_files", "all_files"],
+    ))
+    .clone();
     let mut a = Action::new(
         st.label.clone(),
         "CcLtoBackendCompile",
@@ -1084,7 +1183,7 @@ fn cc_create_lto_backend_action_template(st: &Arc<CtxState>, pos: &[Value], kw: 
     a.execution_requirements = exec_reqs.into();
     inputs.extend(tools.iter().cloned());
     a.inputs = dedup(inputs).into();
-    a.tools = dedup(tools);
+    a.tools = tools;
     a.outputs = outputs;
     a.use_default_shell_env = false;
     st.register(a)?;

@@ -20,7 +20,7 @@
 use crate::args::ArgsBuilder;
 use crate::{Action, Artifact, ArtifactRoot, ConfiguredTarget, Runfiles};
 use std::collections::{BTreeMap, HashMap};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use zel_cmdline::Label;
 use zel_starlark::{StructValue, Value};
 
@@ -94,12 +94,12 @@ impl TargetIdentity {
     }
 }
 
-fn table() -> &'static Mutex<Table> {
-    static T: OnceLock<Mutex<Table>> = OnceLock::new();
+fn table() -> &'static RwLock<Table> {
+    static T: OnceLock<RwLock<Table>> = OnceLock::new();
     T.get_or_init(|| {
         let _ = zel_starlark::HOST_REPR.set(host_repr);
         register_host_codec();
-        Mutex::new(Table::default())
+        RwLock::new(Table::default())
     })
 }
 
@@ -137,7 +137,7 @@ impl Drop for CommandGuard {
 /// objects after the clear. A skipped clear is not lost memory: the next call made while the
 /// process is otherwise idle frees everything.
 pub fn clear_all() {
-    let mut t = table().lock().unwrap();
+    let mut t = table().write().unwrap();
     if ACTIVE_COMMANDS.load(std::sync::atomic::Ordering::SeqCst) > 1 {
         return;
     }
@@ -159,7 +159,7 @@ fn host_repr(kind: &str, id: &str) -> Option<String> {
         return Some(format!("<toolchain_context.resolved_labels: {id}>"));
     }
     let idx: usize = id.parse().ok()?;
-    let t = table().lock().unwrap();
+    let t = table().read().unwrap();
     if kind == "expanded_directory" {
         if let Some(Obj::ExpandedDirectory {
             directory,
@@ -241,8 +241,13 @@ fn file_key(a: &Artifact) -> (String, u8) {
 
 /// Interns an artifact as a Starlark `File` value.
 pub fn file_value(a: &Artifact) -> Value {
-    let mut t = table().lock().unwrap();
     let key = file_key(a);
+    // Most calls hit an already-interned file: look it up under the shared lock so analysis
+    // threads do not serialize on the table, and only take the write lock to insert.
+    if let Some(&i) = table().read().unwrap().files.get(&key) {
+        return Value::Host("file".into(), i.to_string());
+    }
+    let mut t = table().write().unwrap();
     if let Some(&i) = t.files.get(&key) {
         return Value::Host("file".into(), i.to_string());
     }
@@ -255,7 +260,7 @@ pub fn file_value(a: &Artifact) -> Value {
 /// Interns a `TreeFileArtifact` with its `tree_relative_path` (`FileApi.tree_relative_path`).
 pub(crate) fn tree_file_value(a: &Artifact, tree_relative_path: String) -> Value {
     {
-        let mut t = table().lock().unwrap();
+        let mut t = table().write().unwrap();
         t.tree_rel
             .insert(a.exec_path.path_string().to_string(), tree_relative_path);
     }
@@ -265,7 +270,7 @@ pub(crate) fn tree_file_value(a: &Artifact, tree_relative_path: String) -> Value
 /// The artifact behind a `File` (or `ExpandedDirectory`) value.
 pub fn artifact_of(v: &Value) -> Option<Artifact> {
     let Value::Host(k, id) = v else { return None };
-    let t = table().lock().unwrap();
+    let t = table().read().unwrap();
     match (k.as_str(), t.items.get(id.parse::<usize>().ok()?)?) {
         ("file", Obj::File(a)) => Some(a.clone()),
         ("expanded_directory", Obj::ExpandedDirectory { directory, .. }) => Some(directory.clone()),
@@ -293,15 +298,22 @@ pub(crate) fn file_root_value(path: String, root: crate::ArtifactRoot) -> Value 
 pub fn runfiles_value(r: Runfiles) -> Value {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    format!("{r:?}").hash(&mut h);
+    r.hash(&mut h);
     let key = h.finish();
-    let mut t = table().lock().unwrap();
-    if let Some(slots) = t.runfiles.get(&key) {
-        for &i in slots {
-            if matches!(&t.items[i], Obj::Runfiles(existing) if **existing == r) {
-                return Value::Host("runfiles".into(), i.to_string());
-            }
-        }
+    let find = |t: &Table| {
+        t.runfiles.get(&key).and_then(|slots| {
+            slots
+                .iter()
+                .copied()
+                .find(|&i| matches!(&t.items[i], Obj::Runfiles(existing) if **existing == r))
+        })
+    };
+    if let Some(i) = find(&table().read().unwrap()) {
+        return Value::Host("runfiles".into(), i.to_string());
+    }
+    let mut t = table().write().unwrap();
+    if let Some(i) = find(&t) {
+        return Value::Host("runfiles".into(), i.to_string());
     }
     let i = t.items.len();
     t.items.push(Obj::Runfiles(Arc::new(r)));
@@ -314,7 +326,7 @@ pub fn runfiles_of(v: &Value) -> Option<Arc<Runfiles>> {
     if k != "runfiles" {
         return None;
     }
-    let t = table().lock().unwrap();
+    let t = table().read().unwrap();
     match t.items.get(id.parse::<usize>().ok()?)? {
         Obj::Runfiles(r) => Some(r.clone()),
         _ => None,
@@ -322,15 +334,19 @@ pub fn runfiles_of(v: &Value) -> Option<Arc<Runfiles>> {
 }
 
 pub fn target_value(ct: Arc<ConfiguredTarget>) -> Value {
-    let mut t = table().lock().unwrap();
     // The table retains each Arc, so its address cannot be reused for another target.
     let key = Arc::as_ptr(&ct) as usize;
+    if let Some(&i) = table().read().unwrap().targets.get(&key) {
+        return Value::Host("target".into(), i.to_string());
+    }
+    // Built before taking the write lock: it formats the aspect parameters.
+    let ident = TargetIdentity::of(&ct);
+    let mut t = table().write().unwrap();
     if let Some(&i) = t.targets.get(&key) {
         return Value::Host("target".into(), i.to_string());
     }
     // A re-analysed target (equal identity, new `Arc`) takes over the slot of its predecessor, so
     // the table (and the old analysis result it kept alive) stays bounded across invocations.
-    let ident = TargetIdentity::of(&ct);
     if let Some(&i) = t.target_ids.get(&ident) {
         if let Obj::Target(old) = &t.items[i] {
             let old_key = Arc::as_ptr(old) as usize;
@@ -352,7 +368,7 @@ pub fn target_of(v: &Value) -> Option<Arc<ConfiguredTarget>> {
     if k != "target" {
         return None;
     }
-    let t = table().lock().unwrap();
+    let t = table().read().unwrap();
     match t.items.get(id.parse::<usize>().ok()?)? {
         Obj::Target(c) => Some(c.clone()),
         _ => None,
@@ -360,7 +376,7 @@ pub fn target_of(v: &Value) -> Option<Arc<ConfiguredTarget>> {
 }
 
 pub(crate) fn args_value(a: ArgsBuilder) -> Value {
-    let mut t = table().lock().unwrap();
+    let mut t = table().write().unwrap();
     t.items.push(Obj::Args(Arc::new(Mutex::new(a))));
     Value::Host("args".into(), (t.items.len() - 1).to_string())
 }
@@ -370,7 +386,7 @@ pub(crate) fn args_of(v: &Value) -> Option<Arc<Mutex<ArgsBuilder>>> {
     if k != "args" {
         return None;
     }
-    let t = table().lock().unwrap();
+    let t = table().read().unwrap();
     match t.items.get(id.parse::<usize>().ok()?)? {
         Obj::Args(a) => Some(a.clone()),
         _ => None,
@@ -392,7 +408,7 @@ pub(crate) fn file_attr(a: &Artifact, attr: &str) -> Result<Value, String> {
         "root" => file_root_value(a.root_path(), a.root),
         "tree_relative_path" => {
             if let Some(rel) = table()
-                .lock()
+                .read()
                 .unwrap()
                 .tree_rel
                 .get(a.exec_path.path_string())
@@ -411,7 +427,7 @@ pub(crate) fn file_attr(a: &Artifact, attr: &str) -> Result<Value, String> {
 
 /// `ctx.actions.template_dict()`.
 pub(crate) fn new_template_dict() -> Value {
-    let mut t = table().lock().unwrap();
+    let mut t = table().write().unwrap();
     t.items
         .push(Obj::TemplateDict(Arc::new(Mutex::new(Vec::new()))));
     Value::Host("template_dict".into(), (t.items.len() - 1).to_string())
@@ -424,7 +440,7 @@ pub(crate) fn template_dict_of(v: &Value) -> Option<TemplateDictEntries> {
     if k != "template_dict" {
         return None;
     }
-    let t = table().lock().unwrap();
+    let t = table().read().unwrap();
     match t.items.get(id.parse::<usize>().ok()?)? {
         Obj::TemplateDict(d) => Some(d.clone()),
         _ => None,
@@ -437,7 +453,7 @@ pub(crate) fn template_dict_entries(id: &str) -> Option<Vec<TemplateDictEntry>> 
 }
 
 pub fn action_value(a: Arc<Action>) -> Value {
-    let mut t = table().lock().unwrap();
+    let mut t = table().write().unwrap();
     t.items.push(Obj::Action(a));
     Value::Host("action".into(), (t.items.len() - 1).to_string())
 }
@@ -447,7 +463,7 @@ pub fn action_of(v: &Value) -> Option<Arc<Action>> {
     if k != "action" {
         return None;
     }
-    let t = table().lock().unwrap();
+    let t = table().read().unwrap();
     match t.items.get(id.parse::<usize>().ok()?)? {
         Obj::Action(a) => Some(a.clone()),
         _ => None,
@@ -455,7 +471,7 @@ pub fn action_of(v: &Value) -> Option<Arc<Action>> {
 }
 
 pub(crate) fn expanded_directory_value(directory: Artifact, children: Vec<Value>) -> Value {
-    let mut t = table().lock().unwrap();
+    let mut t = table().write().unwrap();
     t.items.push(Obj::ExpandedDirectory {
         directory,
         children,
@@ -468,7 +484,7 @@ pub(crate) fn expanded_directory_of(v: &Value) -> Option<(Artifact, Vec<Value>)>
     if k != "expanded_directory" {
         return None;
     }
-    let t = table().lock().unwrap();
+    let t = table().read().unwrap();
     match t.items.get(id.parse::<usize>().ok()?)? {
         Obj::ExpandedDirectory {
             directory,
@@ -479,7 +495,7 @@ pub(crate) fn expanded_directory_of(v: &Value) -> Option<(Artifact, Vec<Value>)>
 }
 
 pub fn analysis_failure_value(label: Label, message: String) -> Value {
-    let mut t = table().lock().unwrap();
+    let mut t = table().write().unwrap();
     t.items.push(Obj::AnalysisFailure { label, message });
     Value::Host("analysis_failure".into(), (t.items.len() - 1).to_string())
 }
@@ -489,7 +505,7 @@ pub fn analysis_failure_of(v: &Value) -> Option<(Label, String)> {
     if k != "analysis_failure" {
         return None;
     }
-    let t = table().lock().unwrap();
+    let t = table().read().unwrap();
     match t.items.get(id.parse::<usize>().ok()?)? {
         Obj::AnalysisFailure { label, message } => Some((label.clone(), message.clone())),
         _ => None,
@@ -548,7 +564,7 @@ mod tests {
     fn repeated_analysis_does_not_grow_the_table() {
         let len = || {
             table()
-                .lock()
+                .read()
                 .unwrap()
                 .items
                 .iter()
@@ -579,5 +595,56 @@ mod tests {
             assert_eq!(runfiles_value(r()), first_r);
         }
         assert_eq!(len(), before);
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_runfiles_value_large() {
+        let r = Runfiles {
+            artifacts: (0..10_000)
+                .map(|i| {
+                    crate::Artifact::source(
+                        zel_vfs::PathFragment::from(
+                            format!("pkg/dir{}/file{i}.txt", i % 50).as_str(),
+                        ),
+                        Label::parse_canonical("//pkg:t").unwrap(),
+                    )
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let t = std::time::Instant::now();
+        for _ in 0..20 {
+            runfiles_value(r.clone());
+        }
+        eprintln!("runfiles_value x20 (10k files): {:?}", t.elapsed());
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_parallel_handle_lookups() {
+        let files: Vec<Artifact> = (0..2000)
+            .map(|i| {
+                Artifact::source(
+                    zel_vfs::PathFragment::from(format!("bench/p{i}/f.txt").as_str()),
+                    Label::parse_canonical("//bench:t").unwrap(),
+                )
+            })
+            .collect();
+        let vals: Vec<Value> = files.iter().map(file_value).collect();
+        let t = std::time::Instant::now();
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                s.spawn(|| {
+                    for _ in 0..200 {
+                        for (f, v) in files.iter().zip(&vals) {
+                            assert_eq!(&file_value(f), v);
+                            assert!(artifact_of(v).is_some());
+                        }
+                    }
+                });
+            }
+        });
+        eprintln!("8 threads x 400k handle ops: {:?}", t.elapsed());
     }
 }

@@ -1002,3 +1002,194 @@ mod tests {
         assert_eq!(got, vec!["repo/link"]);
     }
 }
+
+/// What a tool's `.runfiles` tree looked like when this process last built it completely: the
+/// spec it was built from and the manifest file it was built beside. A later action that finds
+/// the same spec, the same manifest file (size and modification time, so a rewritten manifest
+/// counts as changed) and the tree's `MANIFEST` in place can skip the exclusive rebuild that
+/// stalls every sandbox being prepared (Bazel's `RunfilesTreeUpdater` updates a tree once per
+/// command).
+#[derive(Clone, PartialEq, Eq)]
+struct BuiltTree {
+    spec_hash: u64,
+    manifest_len: u64,
+    manifest_mtime: Option<std::time::SystemTime>,
+}
+
+static BUILT_TREES: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<PathBuf, BuiltTree>>,
+> = std::sync::LazyLock::new(Default::default);
+
+fn current_stamp(executable: &Path, spec_hash: u64) -> Option<BuiltTree> {
+    let mut manifest = executable.as_os_str().to_owned();
+    manifest.push(".runfiles_manifest");
+    let md = std::fs::metadata(&manifest).ok()?;
+    let mut tree_manifest = executable.as_os_str().to_owned();
+    tree_manifest.push(".runfiles/MANIFEST");
+    std::fs::symlink_metadata(&tree_manifest).ok()?;
+    Some(BuiltTree {
+        spec_hash,
+        manifest_len: md.len(),
+        manifest_mtime: md.modified().ok(),
+    })
+}
+
+/// A hash of everything that decides what a tool's runfiles tree contains.
+pub fn spec_hash(
+    workspace_name: &str,
+    entries: &BTreeMap<String, String>,
+    opts: &RunfilesTreeOptions,
+) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    workspace_name.hash(&mut h);
+    entries.hash(&mut h);
+    opts.enable_runfiles.hash(&mut h);
+    opts.legacy_external_runfiles.hash(&mut h);
+    opts.repo_mapping.hash(&mut h);
+    opts.unresolved_symlink_paths.hash(&mut h);
+    h.finish()
+}
+
+/// Forgets what was remembered about the tree of `executable` (its rebuild failed, so it may be
+/// half updated).
+pub fn forget_built_tree(executable: &Path) {
+    BUILT_TREES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(executable);
+}
+
+/// Whether the tree of `executable` was built completely from this very spec and is still there.
+pub fn tree_built_from(executable: &Path, spec_hash: u64) -> bool {
+    let built = BUILT_TREES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(executable)
+        .cloned();
+    built.is_some_and(|b| Some(b) == current_stamp(executable, spec_hash))
+}
+
+/// Remembers that the tree of `executable` was just built from the spec with `spec_hash`, if every
+/// source it links to exists (a tree built before its generated sources exist is rebuilt by the
+/// next action instead of being trusted).
+pub fn remember_built_tree(
+    exec_root: &Path,
+    executable: &Path,
+    spec_hash: u64,
+    entries: &BTreeMap<String, String>,
+    unresolved_symlink_paths: &std::collections::BTreeSet<String>,
+) {
+    // A tree that links to an unresolved symlink bakes in that symlink's target as read now, so
+    // a later change of the source would go unseen: such trees are always rebuilt.
+    let complete = entries.values().all(|src| {
+        src.is_empty()
+            || (!unresolved_symlink_paths.contains(src)
+                && std::fs::symlink_metadata(exec_root.join(src)).is_ok())
+    });
+    if !complete {
+        BUILT_TREES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(executable);
+        return;
+    }
+    if let Some(stamp) = current_stamp(executable, spec_hash) {
+        BUILT_TREES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(executable.to_path_buf(), stamp);
+    }
+}
+
+#[cfg(test)]
+mod built_tree_tests {
+    use super::*;
+
+    #[test]
+    fn a_tree_is_trusted_only_while_spec_manifest_and_tree_are_unchanged() {
+        let d = std::env::temp_dir().join(format!("zel-built-tree-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("pkg")).unwrap();
+        std::fs::write(d.join("pkg/data.txt"), b"x").unwrap();
+        let exe = d.join("pkg/tool");
+        std::fs::write(&exe, b"#!/bin/sh\n").unwrap();
+        let mut entries = BTreeMap::new();
+        entries.insert("_main/pkg/data.txt".to_string(), "pkg/data.txt".to_string());
+        let opts = RunfilesTreeOptions {
+            enable_runfiles: true,
+            legacy_external_runfiles: false,
+            repo_mapping: Vec::new(),
+            unresolved_symlink_paths: Default::default(),
+        };
+        let h = spec_hash("_main", &entries, &opts);
+        assert!(!tree_built_from(&exe, h), "nothing built yet");
+        build_runfiles_tree(&d, &exe, "_main", &entries, &opts).unwrap();
+        remember_built_tree(&d, &exe, h, &entries, &Default::default());
+        assert!(tree_built_from(&exe, h));
+
+        // Another spec is not the tree that was built.
+        let mut other = entries.clone();
+        other.insert("_main/pkg/more.txt".to_string(), "pkg/data.txt".to_string());
+        assert!(!tree_built_from(&exe, spec_hash("_main", &other, &opts)));
+
+        // A rewritten manifest (same bytes, new modification time) is not trusted.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let manifest = d.join("pkg/tool.runfiles_manifest");
+        let bytes = std::fs::read(&manifest).unwrap();
+        std::fs::write(&manifest, bytes).unwrap();
+        assert!(!tree_built_from(&exe, h));
+
+        // A tree whose sources are missing is not remembered.
+        let mut missing = entries.clone();
+        missing.insert("_main/pkg/gone.txt".to_string(), "pkg/gone.txt".to_string());
+        let hm = spec_hash("_main", &missing, &opts);
+        build_runfiles_tree(&d, &exe, "_main", &missing, &opts).unwrap();
+        remember_built_tree(&d, &exe, hm, &missing, &Default::default());
+        assert!(!tree_built_from(&exe, hm));
+
+        // A failed rebuild forgets the stamp even if the manifest and tree link look the same.
+        build_runfiles_tree(&d, &exe, "_main", &entries, &opts).unwrap();
+        remember_built_tree(&d, &exe, h, &entries, &Default::default());
+        assert!(tree_built_from(&exe, h));
+        forget_built_tree(&exe);
+        assert!(!tree_built_from(&exe, h));
+
+        // Unresolved-symlink sources are never trusted (the set holds source paths, not keys).
+        let mut dangling = entries.clone();
+        dangling.insert("_main/pkg/gone.txt".to_string(), "pkg/gone.txt".to_string());
+        let hd = spec_hash("_main", &dangling, &opts);
+        build_runfiles_tree(&d, &exe, "_main", &dangling, &opts).unwrap();
+        let by_key: std::collections::BTreeSet<String> =
+            ["_main/pkg/gone.txt".to_string()].into_iter().collect();
+        remember_built_tree(&d, &exe, hd, &dangling, &by_key);
+        assert!(
+            !tree_built_from(&exe, hd),
+            "a runfiles key is not a source path"
+        );
+        let by_source: std::collections::BTreeSet<String> =
+            ["pkg/gone.txt".to_string()].into_iter().collect();
+        remember_built_tree(&d, &exe, hd, &dangling, &by_source);
+        assert!(
+            !tree_built_from(&exe, hd),
+            "a tree linking an unresolved symlink bakes in its target and is always rebuilt"
+        );
+        // Even when that symlink exists now: its target could change later.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("/elsewhere", d.join("pkg/gone.txt")).unwrap();
+            build_runfiles_tree(&d, &exe, "_main", &dangling, &opts).unwrap();
+            remember_built_tree(&d, &exe, hd, &dangling, &by_source);
+            assert!(!tree_built_from(&exe, hd));
+            std::fs::remove_file(d.join("pkg/gone.txt")).unwrap();
+        }
+
+        // The tree's MANIFEST disappearing (output tree cleaned) invalidates it too.
+        build_runfiles_tree(&d, &exe, "_main", &entries, &opts).unwrap();
+        remember_built_tree(&d, &exe, h, &entries, &Default::default());
+        assert!(tree_built_from(&exe, h));
+        std::fs::remove_dir_all(d.join("pkg/tool.runfiles")).unwrap();
+        assert!(!tree_built_from(&exe, h));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}

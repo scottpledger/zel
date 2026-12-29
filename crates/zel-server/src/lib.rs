@@ -220,6 +220,7 @@ impl Drop for ModuleGcGuard {
         drop(self.0.take());
         // A command that panicked while holding the shared lock leaves it fine, but be robust to
         // poisoning anyway: collection must not silently stop for the life of the daemon.
+        let gc_started = std::time::Instant::now();
         match MODULE_GC_GATE.try_write() {
             Ok(_exclusive) => {
                 zel_starlark::gc::collect_unreachable_modules();
@@ -230,9 +231,19 @@ impl Drop for ModuleGcGuard {
             }
             Err(std::sync::TryLockError::WouldBlock) => {}
         }
+        let gc_elapsed = gc_started.elapsed();
         // The last thing a command does: its evaluation state and modules are gone now.
         #[cfg(target_os = "macos")]
         return_freed_memory_to_os();
+        // `ZEL_ANALYSIS_TIMING`: what the end of the command costs, in the server's log (the
+        // tables are printed before it runs).
+        if zel_util::phase_timing::enabled() {
+            eprintln!(
+                "[zel-timing] end of command: module gc {:.1} ms, freed memory returned {:.1} ms",
+                gc_elapsed.as_secs_f64() * 1000.0,
+                (gc_started.elapsed() - gc_elapsed).as_secs_f64() * 1000.0
+            );
+        }
     }
 }
 
@@ -2598,7 +2609,13 @@ impl ServerRuntime {
         }
         if command == "test" || command == "coverage" {
             let expand_suites = exec_phase::opt_bool(&parsed, "expand_test_suites", true);
-            if expand_suites {
+            // Only a `test_suite` among the resolved targets makes the pattern scan below matter
+            // (negative patterns only exclude tests of suites), so skip the per-pattern
+            // re-resolution for the common suite-free `test //...`.
+            let has_suite = resolved_targets.iter().any(
+                |rt| matches!(rt, zel_packages::Target::Rule(r) if r.rule_class == "test_suite"),
+            );
+            if expand_suites && has_suite {
                 let mut seen_suite = false;
                 for p in &patterns {
                     if let Some(neg) = p.strip_prefix('-') {

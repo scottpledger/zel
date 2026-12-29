@@ -6,7 +6,7 @@ use crate::{
 };
 use std::borrow::Borrow;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::{Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use zel_analysis::ActionAnalysisMetadata;
 use zel_events::Reporter;
 use zel_vfs::{FileSystem, PathFragment};
@@ -279,8 +279,12 @@ impl<A: Borrow<ActionAnalysisMetadata> + Clone> ActionSubmitter<'_, A> {
 
     fn add(&self, actions: Vec<A>) {
         let mut st = self.state.lock().unwrap();
+        let before = st.ready.len();
         st.add_actions(actions, &HashMap::new());
-        self.cv.notify_all();
+        // One wakeup per newly-ready action; a waiter that finds nothing to do re-waits.
+        for _ in before..st.ready.len() {
+            self.cv.notify_one();
+        }
     }
 }
 
@@ -649,6 +653,7 @@ where
         gate: Mutex::new((false, Vec::new())),
     };
 
+    let rf_infos = RunfilesInfoCache::default();
     let produced = std::thread::scope(|scope| {
         for _ in 0..workers {
             scope.spawn(|| loop {
@@ -686,10 +691,10 @@ where
                 };
                 let action: &ActionAnalysisMetadata = act.borrow();
                 let listening = reporter.has_action_listeners();
-                let info = listening.then(|| action_info(action, opts));
+                let info = listening.then(|| Arc::new(action_info_cached(action, opts, &rf_infos)));
                 let start_millis = zel_events::now_millis();
                 if let Some(i) = &info {
-                    reporter.action_started(i);
+                    reporter.action_started_shared(i);
                 }
                 let force = action
                     .outputs()
@@ -708,10 +713,11 @@ where
                 );
                 drop(action_span);
                 if let Some(i) = &info {
-                    reporter.action_finished(i, &action_result_info(&res, start_millis));
+                    reporter.action_finished_shared(i, &action_result_info(&res, start_millis));
                 }
                 let mut st = state.lock().unwrap();
                 st.running -= 1;
+                let ready_before = st.ready.len();
                 let (ok, catastrophic, outcome, err) = match res {
                     Ok(o) => {
                         let cat = o.failure.as_ref().is_some_and(|f| f.catastrophic);
@@ -765,7 +771,17 @@ where
                         st.stop = true;
                     }
                 }
-                cv.notify_all();
+                // Targeted wakeups. This worker returns to the top of the loop and takes one
+                // ready action itself, so only the rest need a waiter. Everything that changes
+                // the termination condition (stop, or the last running action finishing while
+                // the graph is closed) still wakes every waiter so they can exit.
+                if st.stop || st.catastrophic_stop || st.running == 0 {
+                    cv.notify_all();
+                } else {
+                    for _ in 1..(st.ready.len() - ready_before.min(st.ready.len())) {
+                        cv.notify_one();
+                    }
+                }
             });
         }
         let _close = CloseOnDrop {
@@ -885,7 +901,7 @@ where
             .as_ref()
             .map(|o| o.progress.clone())
             .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| action_info(st.actions[ci].borrow(), opts).progress_message);
+            .unwrap_or_else(|| progress_message(st.actions[ci].borrow()));
         critical_path.push(CriticalPathEntry {
             action_index: ci,
             duration_ms: dur_ms,
@@ -1702,6 +1718,52 @@ mod tests {
         );
     }
 
+    /// Targeted wakeups (`notify_one` per newly-ready action) must never strand a ready action
+    /// with every worker asleep. Wide fan-out / fan-in layers with more workers than ready
+    /// actions at the joins exercise the "finisher takes one, wake the rest" accounting; a
+    /// watchdog turns a lost wakeup into a failure instead of a hung test run.
+    #[test]
+    fn targeted_wakeups_do_not_lose_ready_actions() {
+        const WIDTH: usize = 12;
+        const LAYERS: usize = 3;
+        for round in 0..8 {
+            let r = root(&format!("wake{round}"));
+            let o = |name: &str| out(&format!("bazel-out/k8-fastbuild/bin/pkg/{name}"));
+            let mut actions = Vec::new();
+            let mut prev_join: Option<Artifact> = None;
+            for layer in 0..LAYERS {
+                let mut mids = Vec::new();
+                for i in 0..WIDTH {
+                    let m = o(&format!("m{layer}_{i}"));
+                    let inputs: Vec<Artifact> = prev_join.iter().cloned().collect();
+                    actions.push(sh(
+                        &format!("echo {i} > bazel-out/k8-fastbuild/bin/pkg/m{layer}_{i}"),
+                        inputs,
+                        vec![m.clone()],
+                    ));
+                    mids.push(m);
+                }
+                let j = o(&format!("j{layer}"));
+                actions.push(sh(
+                    &format!("echo j > bazel-out/k8-fastbuild/bin/pkg/j{layer}"),
+                    mids,
+                    vec![j.clone()],
+                ));
+                prev_join = Some(j);
+            }
+            let n = actions.len();
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let res = run(&actions, 16, false, &r);
+                let _ = tx.send((res.failed(), res.executed()));
+            });
+            let (failed, executed) = rx
+                .recv_timeout(std::time::Duration::from_secs(60))
+                .expect("scheduler hung: lost wakeup");
+            assert_eq!((failed, executed), (0, n));
+        }
+    }
+
     fn stream(
         r: &PathFragment,
         jobs: usize,
@@ -1906,7 +1968,7 @@ mod tests {
         );
         let info = action_info(&a, &opts);
         assert_eq!(info.runfiles_trees.len(), 1);
-        let t = &info.runfiles_trees[0];
+        let t = &*info.runfiles_trees[0];
         assert_eq!(t.path, format!("{tool_path}.runfiles"));
         assert_eq!(t.workspace, "_main");
         assert_eq!(t.entries.len(), 2);
@@ -1964,7 +2026,72 @@ mod tests {
 }
 
 /// Plain-data view of an action for [`zel_events::ActionListener`]s.
+#[cfg(test)]
 fn action_info(a: &ActionAnalysisMetadata, opts: &ExecOptions) -> zel_events::ActionInfo {
+    action_info_cached(a, opts, &RunfilesInfoCache::default())
+}
+
+type RunfilesEntry = (
+    Arc<zel_events::RunfilesTreeInfo>,
+    Arc<std::collections::BTreeSet<String>>,
+);
+
+/// Per-run memo of each tool's [`zel_events::RunfilesTreeInfo`], so the (possibly huge) entry list
+/// is built once and shared by every action that uses the tool. `SharedMap::get` deep-clones the
+/// whole spec, so a hit also avoids that. Only tools with a logged tree are memoized; a spec is
+/// registered before the actions that use it are submitted.
+#[derive(Default)]
+struct RunfilesInfoCache(Mutex<(u64, HashMap<String, RunfilesEntry>)>);
+
+impl RunfilesInfoCache {
+    fn get(&self, tool: &str, opts: &ExecOptions) -> Option<RunfilesEntry> {
+        // Skymeld re-registers specs for later roots; drop the memo whenever the map changed.
+        let generation = opts.tool_runfiles.generation();
+        {
+            let mut memo = self.0.lock().unwrap();
+            if memo.0 != generation {
+                *memo = (generation, HashMap::new());
+            }
+            if let Some(hit) = memo.1.get(tool) {
+                return Some(hit.clone());
+            }
+        }
+        // With `--nobuild_runfile_links` only a minimal directory exists, so no tree to log.
+        let spec = opts.tool_runfiles.get(tool).filter(|s| s.enable_runfiles)?;
+        let tree = Arc::new(zel_events::RunfilesTreeInfo {
+            path: format!("{tool}.runfiles"),
+            workspace: spec.workspace_name.clone(),
+            entries: spec
+                .entries
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+        });
+        let entry = (tree, Arc::new(spec.unresolved_symlink_paths));
+        let mut memo = self.0.lock().unwrap();
+        // Only memoize if no registration raced with the build of this tree.
+        if memo.0 == generation {
+            memo.1.insert(tool.to_string(), entry.clone());
+        }
+        Some(entry)
+    }
+}
+
+/// The progress message `action_info` reports for `a`, without building the rest of the info.
+fn progress_message(a: &ActionAnalysisMetadata) -> String {
+    match a {
+        ActionAnalysisMetadata::SpawnAction {
+            progress_message, ..
+        } if !progress_message.is_empty() => progress_message.clone(),
+        _ => format!("{} {}", a.mnemonic(), a.owner().canonical_form()),
+    }
+}
+
+fn action_info_cached(
+    a: &ActionAnalysisMetadata,
+    opts: &ExecOptions,
+    rf: &RunfilesInfoCache,
+) -> zel_events::ActionInfo {
     let action_inputs = a.inputs();
     let outputs: Vec<String> = a
         .outputs()
@@ -2007,24 +2134,10 @@ fn action_info(a: &ActionAnalysisMetadata, opts: &ExecOptions) -> zel_events::Ac
             .collect();
         // `Spawn.getRunfilesSupplier`: the `.runfiles` tree of every tool that has one.
         for t in tools {
-            // With `--nobuild_runfile_links` only a minimal directory exists, so no tree to log.
-            if let Some(spec) = opts
-                .tool_runfiles
-                .get(t.exec_path.path_string())
-                .filter(|spec| spec.enable_runfiles)
-            {
+            if let Some((tree, links)) = rf.get(t.exec_path.path_string(), opts) {
                 // Unresolved symlinks that are only runfiles targets are logged as links too.
-                info.unresolved_symlinks
-                    .extend(spec.unresolved_symlink_paths.iter().cloned());
-                info.runfiles_trees.push(zel_events::RunfilesTreeInfo {
-                    path: format!("{}.runfiles", t.exec_path.path_string()),
-                    workspace: spec.workspace_name.clone(),
-                    entries: spec
-                        .entries
-                        .iter()
-                        .map(|(k, v)| (k.clone(), v.clone()))
-                        .collect(),
-                });
+                info.unresolved_symlinks.extend(links.iter().cloned());
+                info.runfiles_trees.push(tree);
             }
         }
     }

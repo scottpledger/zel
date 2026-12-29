@@ -4294,3 +4294,75 @@ fn prefetch_load_repos_case(allow_concurrent: bool) {
         assert_eq!(overlapped, 0, "no repository was prefetched");
     }
 }
+
+#[test]
+fn glob_patterns_share_ignore_and_subpackage_lookups() {
+    // Several patterns (and several glob calls) must each see `.bazelignore`, `REPO.bazel`
+    // `ignore_directories()`, and subpackage boundaries exactly as a single walk does.
+    let ws = Ws::new(&[
+        (".bazelignore", "pkg/ignored\n"),
+        ("REPO.bazel", "ignore_directories([\"**/node_modules\"])\n"),
+        (
+            "pkg/BUILD",
+            "filegroup(name = \"a\", srcs = glob([\"**/*.txt\"]))\n\
+             filegroup(name = \"b\", srcs = glob([\"**/*.h\", \"**/*.txt\"]))\n",
+        ),
+        ("pkg/x.txt", ""),
+        ("pkg/d/y.txt", ""),
+        ("pkg/d/y.h", ""),
+        ("pkg/ignored/z.txt", ""),
+        ("pkg/d/node_modules/n.txt", ""),
+        ("pkg/sub/BUILD", ""),
+        ("pkg/sub/s.txt", ""),
+    ]);
+    let pkg = ws.load("pkg");
+    assert!(!pkg.contains_errors, "{:?}", errors(&pkg));
+    let srcs = |name: &str| format!("{:?}", pkg.targets[name]);
+    for name in ["a", "b"] {
+        let t = srcs(name);
+        assert!(t.contains("pkg:x.txt") && t.contains("pkg:d/y.txt"), "{t}");
+        for bad in ["z.txt", "n.txt", "s.txt"] {
+            assert!(!t.contains(bad), "{name} unexpectedly matched {bad}: {t}");
+        }
+    }
+    assert!(srcs("b").contains("pkg:d/y.h"));
+}
+
+/// Package cache that records the batches the resolver asks to prefetch.
+struct BatchRecordingCache {
+    batches: std::sync::Mutex<Vec<usize>>,
+}
+
+impl crate::loader::PackageCache for BatchRecordingCache {
+    fn load(
+        &self,
+        loader: &Arc<PackageLoader>,
+        id: &PackageIdentifier,
+    ) -> Result<Package, PackageLoadError> {
+        loader.load_package_uncached(id)
+    }
+
+    fn prefetch(&self, _loader: &Arc<PackageLoader>, ids: &[PackageIdentifier]) {
+        self.batches.lock().unwrap().push(ids.len());
+    }
+}
+
+#[test]
+fn recursive_pattern_prefetches_all_packages_as_one_batch() {
+    let ws = Ws::new(&[
+        ("a/BUILD", "filegroup(name='a')"),
+        ("a/b/BUILD", "filegroup(name='b')"),
+        ("c/BUILD", "filegroup(name='c')"),
+        ("c/d/BUILD", "filegroup(name='d')"),
+    ]);
+    let cache = Arc::new(BatchRecordingCache {
+        batches: Default::default(),
+    });
+    let loader = ws.loader_with(|c| c.package_cache = Some(cache.clone()));
+    let r = PatternResolver::new(loader, PathFragment::empty());
+    let outcome = r.resolve_patterns(&["//...".to_string()]);
+    assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+    let targets = outcome.targets;
+    assert_eq!(targets.len(), 4);
+    assert_eq!(*cache.batches.lock().unwrap(), vec![4]);
+}

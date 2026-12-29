@@ -449,6 +449,14 @@ impl RepositoryMapping {
         }
     }
 
+    /// The same entries seen from another owner repository; shares the entry tables.
+    pub fn with_owner(&self, owner_repo: RepositoryName) -> Self {
+        Self {
+            owner_repo,
+            ..self.clone()
+        }
+    }
+
     pub fn is_fallback(&self) -> bool {
         self.fallback
     }

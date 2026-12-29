@@ -188,6 +188,9 @@ pub struct CompactPersistentActionCache {
     dirty: std::sync::atomic::AtomicBool,
     /// The file the cache was last loaded from or saved to, and the size it had.
     persisted: Mutex<Option<(String, u64)>>,
+    /// Held for a whole `save_to_disk`: saves run one at a time, so a snapshot encoded earlier
+    /// can never be renamed over a later one (which would leave `dirty` clear on a stale file).
+    save_lock: Mutex<()>,
 }
 
 impl Default for CompactPersistentActionCache {
@@ -256,6 +259,7 @@ impl CompactPersistentActionCache {
             track_statistics: true,
             dirty: std::sync::atomic::AtomicBool::new(true),
             persisted: Mutex::new(None),
+            save_lock: Mutex::new(()),
         }
     }
 
@@ -453,6 +457,10 @@ impl CompactPersistentActionCache {
         if let Some(parent) = cache_file.parent_directory() {
             fs.create_directory_and_parents(&parent)?;
         }
+        let _one_save_at_a_time = self
+            .save_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         // Nothing changed since the file was loaded or written (a build in which every action
         // was up to date): it is still what the cache holds.
         if !self.dirty.load(Ordering::Acquire) {
@@ -680,8 +688,17 @@ impl CompactPersistentActionCache {
     pub fn compute_md_digest(&self, inputs: &[(String, Option<String>)]) -> String {
         let mut v: Vec<&(String, Option<String>)> = inputs.iter().collect();
         v.sort();
+        self.compute_md_digest_sorted(v.into_iter().map(|(p, d)| (p.as_str(), d.as_deref())))
+    }
+
+    /// Same bytes as [`Self::compute_md_digest`], for entries the caller has already sorted
+    /// (by path, then digest) and deduplicated. Borrows everything, so no per-entry clones.
+    pub fn compute_md_digest_sorted<'a>(
+        &self,
+        sorted: impl IntoIterator<Item = (&'a str, Option<&'a str>)>,
+    ) -> String {
         let mut b = Vec::new();
-        for (p, d) in v {
+        for (p, d) in sorted {
             b.extend_from_slice(p.as_bytes());
             b.push(0);
             match d {
@@ -798,6 +815,27 @@ pub struct ActionKeyParts {
 mod tests {
     use super::*;
     use zel_vfs::InMemoryFileSystem;
+
+    #[test]
+    fn concurrent_saves_leave_a_file_holding_every_entry() {
+        let fs = InMemoryFileSystem::default();
+        let file = PathFragment::create("/ob/action_cache.bin");
+        let c = CompactPersistentActionCache::new();
+        std::thread::scope(|scope| {
+            for i in 0..8 {
+                let (c, fs, file) = (&c, &fs, &file);
+                scope.spawn(move || {
+                    c.put(format!("{i}.o"), format!("k{i}"));
+                    c.save_to_disk(fs, file).unwrap();
+                });
+            }
+        });
+        // Saves run one at a time, so the last one encoded after every put.
+        let loaded = CompactPersistentActionCache::load_from_disk(&fs, &file);
+        for i in 0..8 {
+            assert_eq!(loaded.get(&format!("{i}.o")), Some(format!("k{i}")));
+        }
+    }
 
     #[test]
     fn the_cache_is_written_again_only_when_it_changed() {
@@ -935,6 +973,28 @@ mod tests {
         assert_ne!(a, changed);
         let fewer = c.compute_md_digest(&[("a.c".into(), Some("d1".into()))]);
         assert_ne!(a, fewer);
+    }
+
+    #[test]
+    fn md_digest_sorted_matches_owned_and_is_pinned() {
+        let c = CompactPersistentActionCache::new();
+        let owned = [
+            ("b.h".to_string(), None),
+            ("a.c".to_string(), Some("d1".to_string())),
+            ("a.c".to_string(), None),
+        ];
+        let mut sorted: Vec<(&str, Option<&str>)> = owned
+            .iter()
+            .map(|(p, d)| (p.as_str(), d.as_deref()))
+            .collect();
+        sorted.sort();
+        assert_eq!(
+            c.compute_md_digest(&owned),
+            c.compute_md_digest_sorted(sorted)
+        );
+        // Wire format pinned independently of the helper: path NUL (1 digest NUL | 0).
+        let expected = c.digest.hex(b"a.c\0\0a.c\0\x01d1\0b.h\0\0");
+        assert_eq!(c.compute_md_digest(&owned), expected);
     }
 
     #[test]
