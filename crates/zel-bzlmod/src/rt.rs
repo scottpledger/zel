@@ -283,6 +283,26 @@ impl FileStamp {
         }
     }
 
+    /// [`capture`](Self::capture), keeping `prev` (and not reading the file) when the file's
+    /// size and modification time are the ones `prev` recorded and are old enough not to be racy:
+    /// the same test [`matches`](Self::matches) trusts on the next command.
+    pub(crate) fn capture_reusing(path: &Path, prev: &FileStamp) -> Self {
+        if prev.exists && !prev.is_dir && prev.sha256.is_some() {
+            if let Ok(md) = std::fs::metadata(path) {
+                let mtime_ns = Self::mtime_ns(&md);
+                if !md.is_dir()
+                    && md.len() == prev.len
+                    && mtime_ns == prev.mtime_ns
+                    && mtime_ns != 0
+                    && Self::now_ns().saturating_sub(mtime_ns) > Self::RACY_WINDOW_NS
+                {
+                    return prev.clone();
+                }
+            }
+        }
+        Self::capture(path)
+    }
+
     pub(crate) fn capture_with_sha256(path: &Path, sha256: String) -> Self {
         let Ok(md) = std::fs::metadata(path) else {
             return Self {
@@ -690,6 +710,58 @@ mod timeout_scaling_tests {
         );
         assert_eq!(scale_timeout_seconds(3, 1.5), 5);
         assert_eq!(scale_timeout_seconds(3, 0.0), 3);
+    }
+}
+
+#[cfg(test)]
+mod file_stamp_reuse_tests {
+    use super::FileStamp;
+    use crate::registry::testutil::tmpdir;
+    use std::time::{Duration, SystemTime};
+
+    fn set_mtime(p: &std::path::Path, t: SystemTime) {
+        std::fs::File::options()
+            .write(true)
+            .open(p)
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(t))
+            .unwrap();
+    }
+
+    #[test]
+    fn an_unchanged_old_file_keeps_its_stamp_without_being_read() {
+        let d = tmpdir("stamp_reuse");
+        let f = d.join("lock");
+        let old = SystemTime::now() - Duration::from_secs(3600);
+        std::fs::write(&f, "aaaa").unwrap();
+        set_mtime(&f, old);
+        let first = FileStamp::capture(&f);
+        // Same size and modification time: the stamp is kept (the content is not read again, as
+        // `matches` would not read it either).
+        std::fs::write(&f, "bbbb").unwrap();
+        set_mtime(&f, old);
+        assert_eq!(FileStamp::capture_reusing(&f, &first), first);
+        // A different size, or a different modification time, is captured afresh.
+        std::fs::write(&f, "cccccc").unwrap();
+        set_mtime(&f, old);
+        let grown = FileStamp::capture_reusing(&f, &first);
+        assert_ne!(grown, first);
+        assert_eq!(grown, FileStamp::capture(&f));
+        set_mtime(&f, old + Duration::from_secs(5));
+        let touched = FileStamp::capture_reusing(&f, &grown);
+        assert_eq!(touched, FileStamp::capture(&f));
+    }
+
+    #[test]
+    fn a_recently_modified_file_is_always_read_again() {
+        let d = tmpdir("stamp_racy");
+        let f = d.join("lock");
+        std::fs::write(&f, "aaaa").unwrap();
+        let first = FileStamp::capture(&f);
+        std::fs::write(&f, "bbbb").unwrap();
+        let again = FileStamp::capture_reusing(&f, &first);
+        assert_eq!(again, FileStamp::capture(&f));
+        assert_ne!(again.sha256, first.sha256);
     }
 }
 

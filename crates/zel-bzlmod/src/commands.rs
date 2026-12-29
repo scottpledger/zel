@@ -77,6 +77,54 @@ impl ExtensionInfoProvider for RtProvider {
             }
         }
     }
+
+    fn generated_repos_of_all(&self, ids: &[ExtensionId]) -> Vec<Option<Vec<String>>> {
+        let threads = std::thread::available_parallelism()
+            .map_or(1, std::num::NonZero::get)
+            .min(8)
+            .min(ids.len());
+        if threads <= 1 {
+            return ids.iter().map(|id| self.generated_repos(id)).collect();
+        }
+        // The extensions are evaluated on a few threads (the runtime serializes what must not
+        // overlap and lets a thread that needs another extension wait for it). Results and
+        // errors are reported in the order of `ids`, as the one-by-one loop did.
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        type Slot = std::sync::Mutex<Option<Result<Vec<String>, String>>>;
+        let results: Vec<Slot> = ids.iter().map(|_| std::sync::Mutex::new(None)).collect();
+        std::thread::scope(|scope| {
+            for _ in 0..threads {
+                scope.spawn(|| loop {
+                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(id) = ids.get(i) else {
+                        return;
+                    };
+                    let r = self
+                        .rt
+                        .eval_extension(id)
+                        .map(|r| r.generated.into_iter().map(|(n, _)| n).collect());
+                    *results[i]
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(r);
+                });
+            }
+        });
+        results
+            .into_iter()
+            .map(|slot| {
+                let r = slot
+                    .into_inner()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)?;
+                match r {
+                    Ok(repos) => Some(repos),
+                    Err(e) => {
+                        self.errors.lock().unwrap().push(e);
+                        None
+                    }
+                }
+            })
+            .collect()
+    }
 }
 
 fn err_out(code: i32, msg: &str) -> CmdOutput {
@@ -735,6 +783,54 @@ mod tests {
             std::fs::read_to_string(vd.join("c+/data.txt")).unwrap(),
             "manually_pinned_content"
         );
+    }
+
+    #[test]
+    fn mod_evaluates_several_extensions_and_reports_each_one_in_order() {
+        let f = fixture(
+            "mod_many_extensions",
+            r#"
+module(name = "root", version = "0.1")
+e1 = use_extension("//:e1.bzl", "ext")
+use_repo(e1, "r1a", "r1b")
+e2 = use_extension("//:e2.bzl", "ext")
+use_repo(e2, "r2a")
+e3 = use_extension("//:e3.bzl", "ext")
+e4 = use_extension("//:e4.bzl", "ext")
+use_repo(e4, "r4a", "r4b", "r4c")
+"#,
+        );
+        write(&f.ws, "BUILD.bazel", "");
+        let rule = "def _r(rctx):\n    rctx.file('BUILD.bazel', '')\nr = repository_rule(implementation = _r)\n";
+        for (n, repos) in [
+            ("e1", vec!["r1a", "r1b"]),
+            ("e2", vec!["r2a"]),
+            ("e4", vec!["r4a", "r4b", "r4c"]),
+        ] {
+            let calls: String = repos
+                .iter()
+                .map(|r| format!("    r(name = '{r}')\n"))
+                .collect();
+            write(
+                &f.ws,
+                &format!("{n}.bzl"),
+                &format!("{rule}def _impl(mctx):\n{calls}ext = module_extension(implementation = _impl)\n"),
+            );
+        }
+        write(
+            &f.ws,
+            "e3.bzl",
+            "def _impl(mctx):\n    fail('boom from e3')\next = module_extension(implementation = _impl)\n",
+        );
+        let out = run(&f, "mod", &["graph", "--extension_info=repos"]);
+        let all = format!("{}\n{}", out.stdout, out.stderr);
+        for r in ["r1a", "r1b", "r2a", "r4a", "r4b", "r4c"] {
+            assert!(out.stdout.contains(r), "{r} missing:\n{all}");
+        }
+        assert!(all.contains("boom from e3"), "{all}");
+        // Same answer on a second command (cached results, concurrent lookups).
+        let again = run(&f, "mod", &["graph", "--extension_info=repos"]);
+        assert_eq!(again.stdout, out.stdout);
     }
 
     #[test]

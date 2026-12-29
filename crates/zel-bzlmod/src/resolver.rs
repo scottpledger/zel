@@ -376,9 +376,13 @@ struct CachedBzlmodSession {
     watched_files: Vec<(PathBuf, FileStamp)>,
 }
 
+/// The files whose change ends the cached session, stamped. A file that still has the size and
+/// (old enough) modification time of its stamp in `previous` keeps that stamp instead of being read
+/// and hashed again, which matters for a large lockfile on every command.
 fn collect_watched_files(
     cfg: &crate::session::BzlmodConfig,
     resolution: &crate::resolve::Resolution,
+    previous: &[(PathBuf, FileStamp)],
 ) -> Vec<(PathBuf, FileStamp)> {
     let mut paths: BTreeSet<PathBuf> = BTreeSet::new();
     for name in ["MODULE.bazel", "REPO.bazel", "WORKSPACE", "WORKSPACE.bazel"] {
@@ -425,10 +429,15 @@ fn collect_watched_files(
     if let Some(v) = &cfg.vendor_dir {
         paths.insert(v.join("VENDOR.bazel"));
     }
+    let previous: std::collections::HashMap<&Path, &FileStamp> =
+        previous.iter().map(|(p, s)| (p.as_path(), s)).collect();
     paths
         .into_iter()
         .map(|p| {
-            let stamp = FileStamp::capture(&p);
+            let stamp = match previous.get(p.as_path()) {
+                Some(prev) => FileStamp::capture_reusing(&p, prev),
+                None => FileStamp::capture(&p),
+            };
             (p, stamp)
         })
         .collect()
@@ -677,7 +686,15 @@ impl CommandResolver {
                 let cacheable = !r.cfg.force && r.cfg.lockfile_mode != LockfileMode::Refresh;
                 if cacheable {
                     if let Some(session) = r.opened_session() {
-                        let watched_files = collect_watched_files(&r.cfg, &session.resolution);
+                        let previous = self
+                            .cached
+                            .lock()
+                            .unwrap()
+                            .as_ref()
+                            .map(|c| c.watched_files.clone())
+                            .unwrap_or_default();
+                        let watched_files =
+                            collect_watched_files(&r.cfg, &session.resolution, &previous);
                         *self.cached.lock().unwrap() = Some(CachedBzlmodSession {
                             session,
                             watched_files,
