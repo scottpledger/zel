@@ -267,7 +267,6 @@ impl DiskCache {
         self.save(Store::Cas, &d.hash, |tmp| {
             let mut f = File::create(tmp)?;
             f.write_all(data)?;
-            f.sync_all()?;
             drop(f);
             set_mode_0644(tmp);
             Ok(())
@@ -280,9 +279,6 @@ impl DiskCache {
         }
         self.save(Store::Cas, &d.hash, |tmp| {
             std::fs::copy(file, tmp)?;
-            if let Ok(f) = File::open(tmp) {
-                let _ = f.sync_all();
-            }
             set_mode_0644(tmp);
             Ok(())
         })
@@ -372,7 +368,6 @@ impl DiskCache {
         self.save(Store::Ac, &action.hash, |tmp| {
             let mut f = File::create(tmp)?;
             f.write_all(&bytes)?;
-            f.sync_all()?;
             drop(f);
             set_mode_0644(tmp);
             Ok(())

@@ -844,11 +844,18 @@ enum HttpAttemptError {
 
 fn adler32(data: &[u8]) -> u32 {
     const MOD_ADLER: u32 = 65_521;
+    // Largest n such that 255*n*(n+1)/2 + (n+1)*(MOD_ADLER-1) fits in u32: the modulo can be
+    // deferred for this many bytes.
+    const NMAX: usize = 5552;
     let mut s1 = 1u32;
     let mut s2 = 0u32;
-    for &b in data {
-        s1 = (s1 + u32::from(b)) % MOD_ADLER;
-        s2 = (s2 + s1) % MOD_ADLER;
+    for chunk in data.chunks(NMAX) {
+        for &b in chunk {
+            s1 += u32::from(b);
+            s2 += s1;
+        }
+        s1 %= MOD_ADLER;
+        s2 %= MOD_ADLER;
     }
     (s2 << 16) | s1
 }

@@ -1238,6 +1238,71 @@ fn push_block_header(out: &mut Vec<u8>, last: bool, btype: u32, bsize: usize) {
     out.push((h >> 16) as u8);
 }
 
+enum EncodedBlock {
+    Rle,
+    Compressed(Vec<u8>),
+    Raw,
+}
+
+fn encode_block(chunk: &[u8]) -> EncodedBlock {
+    let first = chunk[0];
+    if chunk.len() > 1 && chunk.iter().all(|&b| b == first) {
+        EncodedBlock::Rle
+    } else if let Some(comp) = try_compress_block(chunk) {
+        EncodedBlock::Compressed(comp)
+    } else {
+        EncodedBlock::Raw
+    }
+}
+
+/// Inputs below this size are compressed on the calling thread; thread startup would dominate.
+const PARALLEL_MIN_BYTES: usize = 1 << 20;
+
+/// Encodes every block independently (blocks never reference earlier blocks), spreading the
+/// work over the available cores for large inputs. The result is identical to a serial pass.
+fn encode_blocks(data: &[u8], total_blocks: usize) -> Vec<EncodedBlock> {
+    let workers = if data.len() >= PARALLEL_MIN_BYTES {
+        std::thread::available_parallelism()
+            .map_or(1, std::num::NonZero::get)
+            .min(total_blocks)
+            .min(16)
+    } else {
+        1
+    };
+    if workers <= 1 {
+        return data.chunks(BLOCK_MAX).map(encode_block).collect();
+    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let mut slots: Vec<Option<EncodedBlock>> = (0..total_blocks).map(|_| None).collect();
+    let results = std::sync::Mutex::new(&mut slots);
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                // Claim runs of blocks to keep the lock rare.
+                const RUN: usize = 8;
+                loop {
+                    let start = next.fetch_add(RUN, std::sync::atomic::Ordering::Relaxed);
+                    if start >= total_blocks {
+                        break;
+                    }
+                    let end = (start + RUN).min(total_blocks);
+                    let done: Vec<EncodedBlock> = (start..end)
+                        .map(|i| {
+                            let lo = i * BLOCK_MAX;
+                            encode_block(&data[lo..(lo + BLOCK_MAX).min(data.len())])
+                        })
+                        .collect();
+                    let mut guard = results.lock().unwrap();
+                    for (k, b) in done.into_iter().enumerate() {
+                        guard[start + k] = Some(b);
+                    }
+                }
+            });
+        }
+    });
+    slots.into_iter().map(|b| b.unwrap()).collect()
+}
+
 /// Compresses `data` into a single RFC 8878 Zstandard frame with a 32-bit xxHash-64 checksum.
 pub fn compress(data: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(data.len().min(65536) + 18);
@@ -1260,18 +1325,22 @@ pub fn compress(data: &[u8]) -> Vec<u8> {
         push_block_header(&mut out, true, 0, 0);
     } else {
         let total_blocks = data.len().div_ceil(BLOCK_MAX);
-        for (idx, chunk) in data.chunks(BLOCK_MAX).enumerate() {
+        let encoded = encode_blocks(data, total_blocks);
+        for (idx, (chunk, comp)) in data.chunks(BLOCK_MAX).zip(encoded).enumerate() {
             let last = idx + 1 == total_blocks;
-            let first = chunk[0];
-            if chunk.len() > 1 && chunk.iter().all(|&b| b == first) {
-                push_block_header(&mut out, last, 1, chunk.len());
-                out.push(first);
-            } else if let Some(comp) = try_compress_block(chunk) {
-                push_block_header(&mut out, last, 2, comp.len());
-                out.extend_from_slice(&comp);
-            } else {
-                push_block_header(&mut out, last, 0, chunk.len());
-                out.extend_from_slice(chunk);
+            match comp {
+                EncodedBlock::Rle => {
+                    push_block_header(&mut out, last, 1, chunk.len());
+                    out.push(chunk[0]);
+                }
+                EncodedBlock::Compressed(comp) => {
+                    push_block_header(&mut out, last, 2, comp.len());
+                    out.extend_from_slice(&comp);
+                }
+                EncodedBlock::Raw => {
+                    push_block_header(&mut out, last, 0, chunk.len());
+                    out.extend_from_slice(chunk);
+                }
             }
         }
     }
@@ -1444,5 +1513,43 @@ mod error_message_tests {
             ZstdError::DictionaryRequired { dict_id: 7 }.to_string(),
             "Zstd frame requires dictionary 7, which is not supported"
         );
+    }
+}
+
+#[cfg(test)]
+mod parallel_tests {
+    use super::*;
+
+    #[test]
+    fn parallel_compress_matches_serial_and_roundtrips() {
+        // Mixed blocks: compressible text, incompressible noise, and runs.
+        let mut data = Vec::new();
+        let mut x = 12345u64;
+        for blk in 0..40usize {
+            for i in 0..BLOCK_MAX {
+                x = x
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                data.push(match blk % 3 {
+                    0 => b"hello world "[i % 12],
+                    1 => (x >> 33) as u8,
+                    _ => 7,
+                });
+            }
+        }
+        data.extend_from_slice(b"tail");
+        let total = data.len().div_ceil(BLOCK_MAX);
+        let par = encode_blocks(&data, total);
+        let ser: Vec<EncodedBlock> = data.chunks(BLOCK_MAX).map(encode_block).collect();
+        assert_eq!(par.len(), ser.len());
+        for (a, b) in par.iter().zip(&ser) {
+            match (a, b) {
+                (EncodedBlock::Rle, EncodedBlock::Rle) | (EncodedBlock::Raw, EncodedBlock::Raw) => {
+                }
+                (EncodedBlock::Compressed(x), EncodedBlock::Compressed(y)) => assert_eq!(x, y),
+                _ => panic!("block kind mismatch"),
+            }
+        }
+        assert_eq!(decompress(&compress(&data)).unwrap(), data);
     }
 }

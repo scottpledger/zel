@@ -1064,7 +1064,7 @@ impl Profiler {
     pub fn to_bytes(&self) -> Vec<u8> {
         let j = self.to_json();
         if self.opts.compress {
-            zel_util::deflate::gzip(j.as_bytes())
+            zel_util::deflate::gzip_fast(j.as_bytes())
         } else {
             j.into_bytes()
         }
