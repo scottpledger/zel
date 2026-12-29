@@ -2157,6 +2157,12 @@ impl TargetResolver {
         std::mem::take(&mut *self.warnings.lock().unwrap())
     }
 
+    /// Number of entries `analyzed_targets` would return; lets callers cache that list and notice growth
+    /// without cloning every target.
+    pub fn analyzed_total(&self) -> usize {
+        self.order.lock().unwrap().len() + self.aspects.lock().unwrap().len()
+    }
+
     pub fn analyzed_targets(&self) -> Vec<Arc<ConfiguredTarget>> {
         let mut v = self.order.lock().unwrap().clone();
         // Targets decorated by aspects applied along dependency edges carry the aspects' actions

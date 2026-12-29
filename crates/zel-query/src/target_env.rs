@@ -2669,6 +2669,7 @@ impl QueryEnv for TargetEnv<'_> {
     ) -> Result<Vec<Node>, QueryError> {
         let pats = self.universe_patterns(patterns);
         let mut roots = Vec::new();
+        let mut roots_seen: HashSet<Node> = HashSet::new();
         if pats.is_empty() {
             return Ok(roots);
         }
@@ -2697,7 +2698,7 @@ impl QueryEnv for TargetEnv<'_> {
                 }
             }
             for n in nodes {
-                if !roots.contains(&n) {
+                if roots_seen.insert(n.clone()) {
                     roots.push(n);
                 }
             }
