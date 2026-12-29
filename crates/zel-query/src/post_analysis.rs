@@ -175,7 +175,7 @@ pub struct PostEnv<'a> {
 }
 
 struct AnalyzedIndex {
-    total: usize,
+    version: (u64, usize),
     all: Arc<Vec<Arc<ConfiguredTarget>>>,
     by_label: HashMap<Label, Vec<usize>>,
 }
@@ -236,11 +236,11 @@ impl<'a> PostEnv<'a> {
     }
 
     fn analyzed_index(&mut self) -> &AnalyzedIndex {
-        let total = self.tr.analyzed_total();
+        let version = self.tr.analyzed_version();
         if self
             .analyzed_cache
             .as_ref()
-            .is_none_or(|c| c.total != total)
+            .is_none_or(|c| c.version != version)
         {
             let all = self.tr.analyzed_targets();
             let mut by_label: HashMap<Label, Vec<usize>> = HashMap::new();
@@ -248,7 +248,7 @@ impl<'a> PostEnv<'a> {
                 by_label.entry(ct.label.clone()).or_default().push(i);
             }
             self.analyzed_cache = Some(AnalyzedIndex {
-                total: all.len(),
+                version,
                 all: Arc::new(all),
                 by_label,
             });
