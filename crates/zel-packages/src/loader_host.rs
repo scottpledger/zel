@@ -306,6 +306,7 @@ fn is_valid_configuration_field(fragment: &str, name: &str) -> bool {
             "launcher",
             "java_plugins",
             "plugin",
+            "proguard_top",
             "bytecode_optimizer",
             "java_toolchain_bytecode_optimizer",
             "local_java_optimization_configuration",

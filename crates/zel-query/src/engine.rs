@@ -957,6 +957,19 @@ impl<'a, E: QueryEnv> Engine<'a, E> {
                 frontier.push(t.clone());
             }
         }
+        // child -> parents in `parents_ordered` order (each parent once), built once instead of
+        // scanning every parent's dep list per frontier node.
+        let mut parents_of: HashMap<&Node, Vec<Node>> = HashMap::new();
+        for p in &parents_ordered {
+            if let Some(ds) = edges.get(p) {
+                for d in ds {
+                    let list = parents_of.entry(d).or_default();
+                    if list.last() != Some(p) {
+                        list.push(p.clone());
+                    }
+                }
+            }
+        }
         let mut level = 0usize;
         while !frontier.is_empty() {
             if let Some(d) = depth {
@@ -991,16 +1004,8 @@ impl<'a, E: QueryEnv> Engine<'a, E> {
             }
             let mut rdeps_by_target: Vec<(&Node, Vec<Node>)> = Vec::new();
             for n in &ordered {
-                let mut r_list = Vec::new();
-                for p in &parents_ordered {
-                    if let Some(ds) = edges.get(p) {
-                        if ds.contains(n) {
-                            r_list.push(p.clone());
-                        }
-                    }
-                }
-                if !r_list.is_empty() {
-                    rdeps_by_target.push((n, r_list));
+                if let Some(r_list) = parents_of.get(n) {
+                    rdeps_by_target.push((n, r_list.clone()));
                 }
             }
             if rdeps_by_target

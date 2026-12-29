@@ -4472,3 +4472,24 @@ fn evaluations_that_skipped_a_cyclic_builtins_wait_are_not_cached() {
     loader.load_package(&pid("p")).unwrap();
     assert!(loader.bzl_evaluations() > first);
 }
+
+/// Bazel's `JavaConfiguration` exposes `proguard_top` as a `@StarlarkConfigurationField`
+/// (rules_android reads it with `configuration_field("java", "proguard_top")`).
+#[test]
+fn configuration_field_java_proguard_top_is_valid() {
+    let ws = Ws::new(&[
+        ("BUILD", "load(':defs.bzl', 'r')\nr(name='x')"),
+        (
+            "defs.bzl",
+            r#"
+def _impl(ctx): pass
+r = rule(implementation = _impl, attrs = {"_proguard": attr.label(default = configuration_field(fragment = "java", name = "proguard_top"))}, fragments = ["java"])
+"#,
+        ),
+    ]);
+    assert!(
+        errors(&ws.load("")).is_empty(),
+        "{:?}",
+        errors(&ws.load(""))
+    );
+}
