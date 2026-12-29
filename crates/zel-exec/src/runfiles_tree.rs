@@ -249,6 +249,34 @@ pub fn resolve_manifest_entries(
     )
 }
 
+/// Writes `bytes` to `path`, replacing it if it is read-only: outputs of earlier steps are made
+/// read-only (`0555`), and Bazel deletes an output before its action rewrites it.
+fn write_replacing(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    match std::fs::write(path, bytes) {
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+            match std::fs::remove_file(path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(_) => {
+                    // A read-only parent blocks the unlink.
+                    #[cfg(unix)]
+                    if let Some(parent) = path.parent() {
+                        use std::os::unix::fs::PermissionsExt;
+                        let mode = std::fs::metadata(parent)?.permissions().mode();
+                        std::fs::set_permissions(
+                            parent,
+                            std::fs::Permissions::from_mode(mode | 0o700),
+                        )?;
+                    }
+                    std::fs::remove_file(path)?;
+                }
+            }
+            std::fs::write(path, bytes)
+        }
+        other => other,
+    }
+}
+
 /// Builds the runfiles tree. `entries` maps runfiles-relative paths to execroot-relative (or
 /// absolute) source paths; an empty value creates an empty file. Returns the manifest text written.
 pub fn build_runfiles_tree(
@@ -283,7 +311,7 @@ pub fn build_runfiles_tree(
         if let Some(p) = input_manifest.parent() {
             std::fs::create_dir_all(p)?;
         }
-        std::fs::write(&input_manifest, &manifest_bytes)?;
+        write_replacing(&input_manifest, &manifest_bytes)?;
     }
     let out_manifest = dir.join("MANIFEST");
     let helper = SymlinkTreeLayout::new(input_manifest, out_manifest, dir.clone(), workspace_name);
@@ -522,6 +550,39 @@ pub fn spawn_inputs_with_runfiles_tree(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn rebuilding_replaces_a_read_only_manifest_and_works_in_a_read_only_directory() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("zel-rf-ro-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("pkg")).unwrap();
+        std::fs::write(root.join("pkg/data.txt"), "d").unwrap();
+        let bin = root.join("bazel-out/k8-opt-exec/bin/pkg");
+        std::fs::create_dir_all(&bin).unwrap();
+        let exe = bin.join("t");
+        std::fs::write(&exe, "x").unwrap();
+        // What a tool's outputs look like: files and directories made read-only, with a
+        // manifest from an earlier step that differs from the resolved one.
+        let manifest = bin.join("t.runfiles_manifest");
+        std::fs::write(&manifest, "stale\n").unwrap();
+        std::fs::set_permissions(&manifest, std::fs::Permissions::from_mode(0o555)).unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let mut entries = BTreeMap::new();
+        entries.insert("_main/pkg/data.txt".to_string(), "pkg/data.txt".to_string());
+        let opts = RunfilesTreeOptions {
+            enable_runfiles: true,
+            legacy_external_runfiles: false,
+            repo_mapping: Vec::new(),
+            unresolved_symlink_paths: Default::default(),
+        };
+        let r = build_runfiles_tree(&root, &exe, "_main", &entries, &opts);
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        r.unwrap();
+        assert!(bin.join("t.runfiles/_main/pkg/data.txt").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn builds_tree_prunes_stale_and_writes_manifest() {
