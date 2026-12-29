@@ -1604,6 +1604,44 @@ mod budget_tests {
                 });
             }
         });
-        assert_eq!(ACTIVE_HELPERS.load(std::sync::atomic::Ordering::Relaxed), 0);
+        // The budget is process-wide, so other tests compressing large inputs in this binary may
+        // still hold slots here. A leak never drains; in-flight work does.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while ACTIVE_HELPERS.load(std::sync::atomic::Ordering::Relaxed) != 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "helper budget slots leaked: {}",
+                ACTIVE_HELPERS.load(std::sync::atomic::Ordering::Relaxed)
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+}
+
+#[cfg(test)]
+mod budget_release_tests {
+    use super::*;
+
+    #[test]
+    fn a_reservation_is_released_on_drop_even_when_unwinding() {
+        let before = ACTIVE_HELPERS.load(std::sync::atomic::Ordering::Relaxed);
+        let held = HelperBudget::reserve(1);
+        let granted = held.0;
+        assert!(ACTIVE_HELPERS.load(std::sync::atomic::Ordering::Relaxed) >= granted);
+        let res = std::panic::catch_unwind(move || {
+            let _held = held;
+            panic!("boom");
+        });
+        assert!(res.is_err());
+        // Other tests may be reserving concurrently, so only our own slots are accounted for:
+        // the counter must not still include them once nothing else changes it.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while ACTIVE_HELPERS.load(std::sync::atomic::Ordering::Relaxed) > before {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "slot leaked after unwind"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
     }
 }
