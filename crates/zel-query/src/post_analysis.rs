@@ -172,6 +172,12 @@ pub struct PostEnv<'a> {
     cfg_hashes: HashMap<String, i32>,
     /// Cached `analyzed_targets()` plus a per-label index into it, rebuilt only when the analysed set grows.
     analyzed_cache: Option<AnalyzedIndex>,
+    /// `graph_rdeps` index: for each dependency label, the adjusted configuration keys it is reached under
+    /// and how many analysed edges reach it that way. Rebuilt when the analysed set changes.
+    rdeps_index: Option<(
+        (u64, usize),
+        HashMap<Label, Vec<(BuildConfigurationKey, usize)>>,
+    )>,
 }
 
 struct AnalyzedIndex {
@@ -232,6 +238,7 @@ impl<'a> PostEnv<'a> {
             filters: ActionFilters::default(),
             cfg_hashes: HashMap::new(),
             analyzed_cache: None,
+            rdeps_index: None,
         }
     }
 
@@ -1269,20 +1276,35 @@ impl QueryEnv for PostEnv<'_> {
             return Vec::new();
         };
         let mut out = Vec::new();
-        let top = self.top.clone();
-        for ct in self.analyzed_all().iter() {
-            if self.aquery
-                && ct.configuration != self.adjust_key(&ct.label, &top)
-                && ct.configuration != top
-            {
-                continue;
-            }
-            for (dep_lbl, dep_cfg) in self.tr.direct_deps(&ct.label, &ct.configuration) {
-                if dep_lbl == n.label && self.adjust_key(&dep_lbl, &dep_cfg) == n_key {
-                    out.push(String::new());
+        let version = self.tr.analyzed_version();
+        if self.rdeps_index.as_ref().is_none_or(|(v, _)| *v != version) {
+            let top = self.top.clone();
+            let mut index: HashMap<Label, Vec<(BuildConfigurationKey, usize)>> = HashMap::new();
+            for ct in self.analyzed_all().iter() {
+                if self.aquery
+                    && ct.configuration != self.adjust_key(&ct.label, &top)
+                    && ct.configuration != top
+                {
+                    continue;
+                }
+                for (dep_lbl, dep_cfg) in self.tr.direct_deps(&ct.label, &ct.configuration) {
+                    let k = self.adjust_key(&dep_lbl, &dep_cfg);
+                    let slot = index.entry(dep_lbl).or_default();
+                    match slot.iter_mut().find(|(sk, _)| *sk == k) {
+                        Some((_, c)) => *c += 1,
+                        None => slot.push((k, 1)),
+                    }
                 }
             }
+            self.rdeps_index = Some((version, index));
         }
+        let hits = self
+            .rdeps_index
+            .as_ref()
+            .and_then(|(_, idx)| idx.get(&n.label))
+            .and_then(|v| v.iter().find(|(k, _)| *k == n_key))
+            .map_or(0, |(_, c)| *c);
+        out.extend(std::iter::repeat_n(String::new(), hits));
         if !self.aquery && self.tenv.opts.keep_going {
             let failed_lbls: Vec<Label> = self.kg_groups.iter().map(|(l, _)| l.clone()).collect();
             let top = self.top.clone();
