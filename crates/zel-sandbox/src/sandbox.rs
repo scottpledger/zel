@@ -3627,6 +3627,31 @@ mod tests {
     }
 
     #[test]
+    fn a_new_server_removes_what_a_stopped_one_left_in_the_sandbox_base() {
+        // `SandboxModule.beforeCommand`: stale trash and leftover sandboxes of a previous server
+        // are moved aside and deleted in the background; `_moved_trash_dir` is recreated.
+        let root = tmp("stale-base");
+        let base = root.join("sandbox");
+        std::fs::create_dir_all(base.join("_moved_trash_dir/0/a")).unwrap();
+        std::fs::write(base.join("_moved_trash_dir/0/a/f"), "x").unwrap();
+        std::fs::create_dir_all(base.join("sandbox_stash/Genrule/1")).unwrap();
+        std::fs::write(base.join("sandbox_stash/Genrule/1/f"), "x").unwrap();
+        let d = crate::tree_deleter::AsyncTreeDeleter::new(base.join("_moved_trash_dir"));
+        initialize_sandbox_base_with(&base, Some(&d)).unwrap();
+        d.wait_idle();
+        assert!(!base.join("sandbox_stash").exists());
+        assert!(base.join("_moved_trash_dir").is_dir());
+        assert_eq!(
+            std::fs::read_dir(base.join("_moved_trash_dir"))
+                .unwrap()
+                .count(),
+            0
+        );
+        d.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn enforce_resources_regexp_selects_per_spawn_limits() {
         let runner = |re: &str, new_impl: bool| {
             let d = tmp("enforce-res");
