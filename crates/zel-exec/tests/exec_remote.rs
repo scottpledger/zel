@@ -1579,7 +1579,7 @@ fn persisted_remote_outputs_survive_a_server_restart_until_their_lease_expires()
 
     // Once the lease has expired the persisted metadata is not trusted any more.
     let ac3 = CompactPersistentActionCache::load_from_disk(&fs, &cache_file);
-    let mut stale = ac3.get_entry(key).unwrap();
+    let mut stale = (*ac3.get_entry(key).unwrap()).clone();
     for o in stale.remote_outputs.values_mut() {
         o.expires_at_ms = 1;
     }
