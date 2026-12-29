@@ -4381,5 +4381,9 @@ r = rule(implementation = _impl, attrs = {"_proguard": attr.label(default = conf
 "#,
         ),
     ]);
-    assert!(errors(&ws.load("")).is_empty(), "{:?}", errors(&ws.load("")));
+    assert!(
+        errors(&ws.load("")).is_empty(),
+        "{:?}",
+        errors(&ws.load(""))
+    );
 }
