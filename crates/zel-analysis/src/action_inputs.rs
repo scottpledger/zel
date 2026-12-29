@@ -555,6 +555,18 @@ mod tests {
         assert_eq!(paths(&first), ["x/a", "x/b", "x/c", "x/loose"]);
         let second = crate::starlark_rule::cc_toolchain_files(Some(&tc), &fields);
         assert!(Arc::ptr_eq(&first, &second));
+        // Same paths but a different artifact (here a tree artifact) must not reuse the list.
+        let mut tree = art("x/loose");
+        tree.is_tree_artifact = true;
+        let tc2 = crate::starlark_rule::mk_struct(vec![(
+            "_builtin_include_files",
+            crate::starlark_rule::mk_list(vec![crate::objects::file_value(&tree)]),
+        )]);
+        let loose_only = ["_builtin_include_files"];
+        let plain = crate::starlark_rule::cc_toolchain_files(Some(&tc), &loose_only);
+        let treed = crate::starlark_rule::cc_toolchain_files(Some(&tc2), &loose_only);
+        assert!(!plain[0].is_tree_artifact);
+        assert!(treed[0].is_tree_artifact);
         clear_flatten_memo();
         let third = crate::starlark_rule::cc_toolchain_files(Some(&tc), &fields);
         assert!(!Arc::ptr_eq(&first, &third));

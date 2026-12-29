@@ -22,7 +22,7 @@ fn cc_extend(inputs: &mut crate::action_inputs::ActionInputs, v: Option<&Value>)
 #[derive(PartialEq, Eq, Hash)]
 enum ToolKey {
     Set(u64),
-    File(String),
+    File(Artifact),
     End,
 }
 
@@ -59,10 +59,10 @@ pub(crate) fn cc_toolchain_files(tc: Option<&Value>, fields: &[&str]) -> Arc<Vec
                 sets.push(d.clone());
             }
             // A plain list (the toolchain keeps `_builtin_include_files` as one) is keyed by
-            // the paths in it; such lists are short.
+            // the artifacts in it (every field, not just the path); such lists are short.
             other => {
                 for a in cc_artifacts(other.as_ref()) {
-                    key.push(ToolKey::File(a.exec_path.path_string().to_string()));
+                    key.push(ToolKey::File(a));
                 }
                 key.push(ToolKey::End);
             }
