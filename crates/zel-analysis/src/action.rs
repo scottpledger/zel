@@ -407,6 +407,15 @@ pub struct PkgMeta {
     pub mapping: zel_util::shared_map::Shared<Vec<(String, String)>>,
 }
 
+// Hash only the identifying fields: the mapping is shared and can have hundreds of entries, and
+// equal values always agree on `package` and `repo`.
+impl std::hash::Hash for PkgMeta {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.package.hash(state);
+        self.repo.hash(state);
+    }
+}
+
 /// Extra `computeKey` inputs of specific action types.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[allow(clippy::large_enum_variant)]

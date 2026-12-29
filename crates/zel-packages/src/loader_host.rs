@@ -427,8 +427,11 @@ impl PackageLoader {
                 })
                 .map_err(|e| herr(ctx, e.0));
         }
-        if let Some(r) = zel_builtins::call(name, pos.clone(), kw.clone()) {
-            return r;
+        if zel_builtins::handles(name) {
+            if let Some(r) = zel_builtins::call(name, pos, kw) {
+                return r;
+            }
+            return Err(herr(ctx, format!("unknown builtin '{name}'")));
         }
         if let Some(sym) = name.strip_prefix("autoload_missing.") {
             return Err(herr(ctx, crate::autoload::missing_autoload_error(sym)));
