@@ -205,8 +205,22 @@ struct ModuleGcGuard(Option<std::sync::RwLockReadGuard<'static, ()>>);
 
 static MODULE_GC_GATE: std::sync::RwLock<()> = std::sync::RwLock::new(());
 
+/// Whether the daemon runs the module collection as an idle task (`--idle_server_tasks`, as
+/// Bazel's `GcAndInternerShrinkingIdleTask`) instead of before each command's response.
+static MODULE_GC_DEFERRED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+/// Commands that ended since the last collection.
+static MODULE_GC_PENDING: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static MODULE_GC_RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Commands whose collection may wait for an idle moment before the next command runs it
+/// first, so back-to-back commands cannot grow memory without bound.
+const MODULE_GC_MAX_DEFERRED: u32 = 4;
+
 impl ModuleGcGuard {
     fn start() -> Self {
+        if MODULE_GC_PENDING.load(Ordering::SeqCst) >= MODULE_GC_MAX_DEFERRED {
+            run_pending_module_gc();
+        }
         ModuleGcGuard(Some(
             MODULE_GC_GATE
                 .read()
@@ -215,34 +229,72 @@ impl ModuleGcGuard {
     }
 }
 
+/// Lets the daemon's idle loop run the module collection after commands instead of before
+/// their responses.
+pub(crate) fn defer_module_gc_to_idle(enabled: bool) {
+    MODULE_GC_DEFERRED.store(enabled, Ordering::SeqCst);
+}
+
+/// Whether a module collection is waiting for an idle moment.
+pub(crate) fn module_gc_pending() -> bool {
+    MODULE_GC_PENDING.load(Ordering::SeqCst) > 0
+}
+
+/// Runs the module collection (and returns freed memory to the OS) for the commands that ended
+/// since the last one. Skipped when a command is evaluating (it holds the shared lock): the
+/// collection stays pending.
+pub(crate) fn run_pending_module_gc() {
+    if MODULE_GC_RUNNING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let pending = MODULE_GC_PENDING.swap(0, Ordering::SeqCst);
+    let gc_started = std::time::Instant::now();
+    let collected = match MODULE_GC_GATE.try_write() {
+        Ok(_exclusive) => {
+            zel_starlark::gc::collect_unreachable_modules();
+            true
+        }
+        // A command that panicked while holding the shared lock leaves it fine, but be robust to
+        // poisoning anyway: collection must not silently stop for the life of the daemon.
+        Err(std::sync::TryLockError::Poisoned(exclusive)) => {
+            let _exclusive = exclusive.into_inner();
+            zel_starlark::gc::collect_unreachable_modules();
+            true
+        }
+        Err(std::sync::TryLockError::WouldBlock) => false,
+    };
+    if !collected {
+        MODULE_GC_PENDING.fetch_add(pending, Ordering::SeqCst);
+        MODULE_GC_RUNNING.store(false, Ordering::SeqCst);
+        return;
+    }
+    let gc_elapsed = gc_started.elapsed();
+    // The command's evaluation state and modules are gone now.
+    #[cfg(target_os = "macos")]
+    return_freed_memory_to_os();
+    // `ZEL_ANALYSIS_TIMING`: what the end of the command costs, in the server's log (the
+    // tables are printed before it runs).
+    if zel_util::phase_timing::enabled() {
+        eprintln!(
+            "[zel-timing] module gc ({}): module gc {:.1} ms, freed memory returned {:.1} ms",
+            if MODULE_GC_DEFERRED.load(Ordering::SeqCst) {
+                "idle"
+            } else {
+                "end of command"
+            },
+            gc_elapsed.as_secs_f64() * 1000.0,
+            (gc_started.elapsed() - gc_elapsed).as_secs_f64() * 1000.0
+        );
+    }
+    MODULE_GC_RUNNING.store(false, Ordering::SeqCst);
+}
+
 impl Drop for ModuleGcGuard {
     fn drop(&mut self) {
         drop(self.0.take());
-        // A command that panicked while holding the shared lock leaves it fine, but be robust to
-        // poisoning anyway: collection must not silently stop for the life of the daemon.
-        let gc_started = std::time::Instant::now();
-        match MODULE_GC_GATE.try_write() {
-            Ok(_exclusive) => {
-                zel_starlark::gc::collect_unreachable_modules();
-            }
-            Err(std::sync::TryLockError::Poisoned(exclusive)) => {
-                let _exclusive = exclusive.into_inner();
-                zel_starlark::gc::collect_unreachable_modules();
-            }
-            Err(std::sync::TryLockError::WouldBlock) => {}
-        }
-        let gc_elapsed = gc_started.elapsed();
-        // The last thing a command does: its evaluation state and modules are gone now.
-        #[cfg(target_os = "macos")]
-        return_freed_memory_to_os();
-        // `ZEL_ANALYSIS_TIMING`: what the end of the command costs, in the server's log (the
-        // tables are printed before it runs).
-        if zel_util::phase_timing::enabled() {
-            eprintln!(
-                "[zel-timing] end of command: module gc {:.1} ms, freed memory returned {:.1} ms",
-                gc_elapsed.as_secs_f64() * 1000.0,
-                (gc_started.elapsed() - gc_elapsed).as_secs_f64() * 1000.0
-            );
+        MODULE_GC_PENDING.fetch_add(1, Ordering::SeqCst);
+        if !MODULE_GC_DEFERRED.load(Ordering::SeqCst) {
+            run_pending_module_gc();
         }
     }
 }
