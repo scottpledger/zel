@@ -24,7 +24,7 @@ use crate::{Event, EventHandler, EventKind};
 use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const ELLIPSIS: &str = "...";
@@ -1740,6 +1740,8 @@ struct Shared {
     state: Mutex<HandlerState>,
     shutdown: AtomicBool,
     thread_started: AtomicBool,
+    /// Lets `stop_update_thread` end the update thread's wait at once.
+    wake: (Mutex<()>, Condvar),
     thread: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
@@ -1827,6 +1829,7 @@ impl UiEventHandler {
                 state: Mutex::new(state),
                 shutdown: AtomicBool::new(false),
                 thread_started: AtomicBool::new(false),
+                wake: (Mutex::new(()), Condvar::new()),
                 thread: Mutex::new(None),
             }),
         }
@@ -2217,7 +2220,18 @@ impl UiEventHandler {
             .name("cli-update-thread".into())
             .spawn(move || {
                 while !me.s.shutdown.load(Ordering::SeqCst) {
-                    std::thread::sleep(Duration::from_millis(me.s.minimal_update_interval as u64));
+                    {
+                        let (lock, cv) = &me.s.wake;
+                        let guard = lock.lock().unwrap();
+                        let _ = cv.wait_timeout_while(
+                            guard,
+                            Duration::from_millis(me.s.minimal_update_interval as u64),
+                            |_| !me.s.shutdown.load(Ordering::SeqCst),
+                        );
+                    }
+                    if me.s.shutdown.load(Ordering::SeqCst) {
+                        break;
+                    }
                     let mut st = me.s.state.lock().unwrap();
                     let must = st.must_refresh_after;
                     if st.last_refresh < must && must < me.s.clock.millis() {
@@ -2232,6 +2246,12 @@ impl UiEventHandler {
 
     fn stop_update_thread(&self) {
         self.s.shutdown.store(true, Ordering::SeqCst);
+        {
+            // Taking the lock first means the thread is either not yet waiting (and sees the
+            // flag) or already waiting (and is woken here), so the wake-up cannot be missed.
+            let _guard = self.s.wake.0.lock().unwrap();
+            self.s.wake.1.notify_all();
+        }
         let h = self.s.thread.lock().unwrap().take();
         if let Some(h) = h {
             if h.thread().id() != std::thread::current().id() {

@@ -10873,6 +10873,74 @@ fn toolchain_patterns_prefetch_their_packages_together() {
     );
 }
 
+#[test]
+fn toolchain_patterns_prefetch_the_repositories_of_every_pattern_together() {
+    /// Records the repositories asked to prefetch and only returns once two prefetches overlap.
+    struct Recording {
+        inner: SimpleRepoResolver,
+        seen: std::sync::Mutex<Vec<String>>,
+        running: std::sync::atomic::AtomicUsize,
+    }
+    impl zel_packages::lookup::RepoResolver for Recording {
+        fn repo_root(&self, repo: &zel_cmdline::RepositoryName) -> Option<zel_vfs::PathFragment> {
+            self.inner.repo_root(repo)
+        }
+        fn prefetch_repo(&self, repo: &zel_cmdline::RepositoryName) {
+            use std::sync::atomic::Ordering::SeqCst;
+            self.seen.lock().unwrap().push(repo.name().to_string());
+            self.running.fetch_add(1, SeqCst);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            while self.running.load(SeqCst) < 2 && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+        fn mapping(&self, owner: &zel_cmdline::RepositoryName) -> zel_cmdline::RepositoryMapping {
+            self.inner.mapping(owner)
+        }
+    }
+    struct NoPrefetch;
+    impl zel_packages::loader::PackageCache for NoPrefetch {
+        fn load(
+            &self,
+            loader: &Arc<PackageLoader>,
+            id: &zel_cmdline::PackageIdentifier,
+        ) -> Result<zel_packages::Package, zel_packages::loader::PackageLoadError> {
+            loader.load_package_uncached(id)
+        }
+    }
+    let ws = Ws::new(&[]);
+    let mut inner = SimpleRepoResolver::new(ws.root.clone());
+    for r in ["r1", "r2", "r3"] {
+        inner.external.insert(
+            r.into(),
+            zel_vfs::PathFragment::create(&format!("/ext/{r}")),
+        );
+        inner
+            .apparent
+            .insert(r.into(), zel_cmdline::RepositoryName::create(r).unwrap());
+    }
+    let resolver = Arc::new(Recording {
+        inner,
+        seen: Default::default(),
+        running: Default::default(),
+    });
+    let mut lc = LoaderConfig::new(ws.fs, resolver.clone());
+    lc.package_cache = Some(Arc::new(NoPrefetch));
+    let mut acfg = AnalysisConfig::new();
+    // A recursive pattern, a package pattern and an exclusion: only the positive ones count.
+    acfg.toolchain_patterns = vec![
+        "@r1//...".into(),
+        "@r2//a:all".into(),
+        "@r3//:all".into(),
+        "-@r3//b:all".into(),
+    ];
+    let r = TargetResolver::new(PackageLoader::new(lc), acfg);
+    r.config.prefetch_toolchain_patterns();
+    let mut seen = resolver.seen.lock().unwrap().clone();
+    seen.sort();
+    assert_eq!(seen, ["r1", "r2", "r3"]);
+}
+
 /// Targets analyzed ahead by a worker report their warnings and join the analysis order when the
 /// analysis thread first looks them up, in the order a serial analysis produces them.
 #[test]
@@ -10974,5 +11042,48 @@ sh_library(name = "a", deps = [":b", ":c", ":d", ":e"])
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         assert_eq!(weak.strong_count(), 0);
+    }
+}
+
+/// Native rules announce their dependencies before looking them up; the workers analyze them
+/// concurrently and the result equals the serial one.
+#[test]
+fn native_rule_dependency_prefetch_matches_serial_output() {
+    let files = [
+        (
+            "BUILD",
+            r#"
+sh_test(name = "t1", srcs = ["t1.sh"])
+sh_test(name = "t2", srcs = ["t2.sh"])
+sh_test(name = "t3", srcs = ["t3.sh"])
+sh_library(name = "l1", srcs = ["t1.sh"])
+sh_library(name = "l2", srcs = ["t2.sh"])
+filegroup(name = "fg", srcs = [":l1", ":l2", "t1.sh"], data = [":l1"])
+test_suite(name = "suite", tests = [":t1", ":t2", ":t3"])
+genrule(name = "g", srcs = [":fg"], outs = ["g.txt"], cmd = "cat $(SRCS) > $@")
+"#,
+        ),
+        ("t1.sh", ""),
+        ("t2.sh", ""),
+        ("t3.sh", ""),
+    ];
+    let cfg = BuildConfigurationKey::target("k8", "fastbuild");
+    let label = |n: &str| Label::parse_canonical(&format!("//:{n}")).unwrap();
+    let run = |threads: usize| {
+        let r = Ws::new(&files).resolver();
+        r.set_analysis_threads(threads);
+        for n in ["suite", "g"] {
+            r.analyze(&label(n), &cfg).unwrap();
+        }
+        let order: Vec<String> = r
+            .analyzed_targets()
+            .iter()
+            .map(|ct| ct.label.canonical_form())
+            .collect();
+        (order, r.take_warnings())
+    };
+    let serial = run(1);
+    for _ in 0..10 {
+        assert_eq!(run(4), serial);
     }
 }

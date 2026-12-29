@@ -424,6 +424,7 @@ fn run_memo(run: &[Segment]) -> Arc<RunMemo> {
 /// Segments still held by live actions stay, so a build that changes nothing does not flatten
 /// them again.
 pub fn clear_flatten_memo() {
+    crate::starlark_rule::clear_tool_lists();
     RUNS.write()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clear();
@@ -507,6 +508,7 @@ impl std::fmt::Debug for ActionInputs {
 mod tests {
     use super::*;
     use zel_starlark::types::depset::DepsetOrder;
+    use zel_starlark::types::value::Value;
     use zel_vfs::PathFragment;
 
     fn art(name: &str) -> Artifact {
@@ -528,6 +530,47 @@ mod tests {
         v.iter()
             .map(|a| a.exec_path.path_string().to_string())
             .collect()
+    }
+
+    #[test]
+    fn toolchain_files_are_flattened_once_per_set_of_depsets() {
+        let a = set_of(&["x/a", "x/b"]);
+        let b = set_of(&["x/b", "x/c"]);
+        let loose = crate::objects::file_value(&art("x/loose"));
+        let tc = crate::starlark_rule::mk_struct(vec![
+            (
+                "_builtin_include_files",
+                crate::starlark_rule::mk_list(vec![loose]),
+            ),
+            ("compiler_files", Value::Depset(a)),
+            ("_all_files", Value::Depset(b)),
+        ]);
+        let fields = [
+            "compiler_files",
+            "missing",
+            "_all_files",
+            "_builtin_include_files",
+        ];
+        let first = crate::starlark_rule::cc_toolchain_files(Some(&tc), &fields);
+        assert_eq!(paths(&first), ["x/a", "x/b", "x/c", "x/loose"]);
+        let second = crate::starlark_rule::cc_toolchain_files(Some(&tc), &fields);
+        assert!(Arc::ptr_eq(&first, &second));
+        // Same paths but a different artifact (here a tree artifact) must not reuse the list.
+        let mut tree = art("x/loose");
+        tree.is_tree_artifact = true;
+        let tc2 = crate::starlark_rule::mk_struct(vec![(
+            "_builtin_include_files",
+            crate::starlark_rule::mk_list(vec![crate::objects::file_value(&tree)]),
+        )]);
+        let loose_only = ["_builtin_include_files"];
+        let plain = crate::starlark_rule::cc_toolchain_files(Some(&tc), &loose_only);
+        let treed = crate::starlark_rule::cc_toolchain_files(Some(&tc2), &loose_only);
+        assert!(!plain[0].is_tree_artifact);
+        assert!(treed[0].is_tree_artifact);
+        clear_flatten_memo();
+        let third = crate::starlark_rule::cc_toolchain_files(Some(&tc), &fields);
+        assert!(!Arc::ptr_eq(&first, &third));
+        assert_eq!(paths(&third), paths(&first));
     }
 
     #[test]

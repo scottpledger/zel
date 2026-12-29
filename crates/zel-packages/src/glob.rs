@@ -16,11 +16,12 @@
 //! `FragmentProducer`, `DirectoryDirentProducer`, `PatternWithWildcardProducer`,
 //! `PatternWithoutWildcardProducer`, `SymlinkProducer`).
 
-use crate::lookup::{IgnoredSubdirectories, PackageLookup, PackageLookupConfig};
-use std::collections::{BTreeSet, HashSet};
+use crate::lookup::{IgnoredSubdirectories, PackageLookup, PackageLookupConfig, PreparedLookup};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io;
+use std::sync::{Arc, Mutex, OnceLock};
 use zel_cmdline::PackageIdentifier;
-use zel_vfs::{resolve_symlink_chain, DirentType, FileSystem, PathFragment, SymlinkError};
+use zel_vfs::{resolve_symlink_chain, Dirent, DirentType, FileSystem, PathFragment, SymlinkError};
 
 /// What a glob operation returns.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -278,8 +279,28 @@ impl GlobCost {
     }
 }
 
+/// Work shared by the globs of one package (and by the patterns of one glob): the repository's
+/// ignore files, which directories are subpackages, and directory listings. Like Bazel's
+/// per-package `GlobCache`, it is a snapshot of the file system taken while the package loads,
+/// so it must not outlive the load of the package it was created for.
+#[derive(Default)]
+pub struct GlobCache {
+    prep: OnceLock<GlobPrep>,
+    subpackages: Mutex<HashMap<String, bool>>,
+    readdirs: Mutex<HashMap<String, Arc<Vec<Dirent>>>>,
+}
+
+struct GlobPrep {
+    /// Pruning rules, read from the repository root.
+    ignored: IgnoredSubdirectories,
+    /// Root and ignore files for subpackage lookups; `None` if the repository cannot be resolved.
+    lookup: Option<PreparedLookup>,
+}
+
 /// Describes where a glob is evaluated.
 pub struct GlobContext<'a> {
+    /// Shared across the globs of a package; `None` shares only within one `evaluate_checked`.
+    pub cache: Option<&'a GlobCache>,
     /// Accumulates [`GlobCost`] across the globs of a package, if wanted.
     pub cost: Option<&'a GlobCost>,
     pub fs: &'a dyn FileSystem,
@@ -351,28 +372,38 @@ pub fn remove_excludes(
 
 struct Walker<'a, 'b> {
     ctx: &'a GlobContext<'b>,
+    cache: &'a GlobCache,
     op: GlobOp,
-    ignored: IgnoredSubdirectories,
     out: BTreeSet<String>,
 }
 
 impl<'a, 'b> Walker<'a, 'b> {
-    fn new(ctx: &'a GlobContext<'b>, op: GlobOp) -> Self {
-        let ignored = if let Some((cfg, pkg_id)) = ctx.lookup {
-            if let Some(root) = cfg.resolver.repo_root(pkg_id.repository()) {
-                cfg.ignored_subdirectories(&root)
-            } else {
-                IgnoredSubdirectories::default()
-            }
-        } else {
-            IgnoredSubdirectories::default()
-        };
+    fn new(ctx: &'a GlobContext<'b>, cache: &'a GlobCache, op: GlobOp) -> Self {
         Self {
             ctx,
+            cache,
             op,
-            ignored,
             out: BTreeSet::new(),
         }
+    }
+
+    fn prep(&self) -> &GlobPrep {
+        self.cache.prep.get_or_init(|| {
+            let Some((cfg, pkg_id)) = self.ctx.lookup else {
+                return GlobPrep {
+                    ignored: IgnoredSubdirectories::default(),
+                    lookup: None,
+                };
+            };
+            let ignored = match cfg.resolver.repo_root(pkg_id.repository()) {
+                Some(root) => cfg.ignored_subdirectories(&root),
+                None => IgnoredSubdirectories::default(),
+            };
+            GlobPrep {
+                ignored,
+                lookup: cfg.prepare_lookup(pkg_id.repository()),
+            }
+        })
     }
 
     fn join(rel_dir: &str, name: &str) -> String {
@@ -394,7 +425,7 @@ impl<'a, 'b> Walker<'a, 'b> {
     fn is_ignored_dir(&self, rel: &str) -> bool {
         if let Some((_, pkg_id)) = self.ctx.lookup {
             let frag = pkg_id.package_fragment().get_relative_str(rel);
-            return self.ignored.is_ignored(&frag);
+            return self.prep().ignored.is_ignored(&frag);
         }
         false
     }
@@ -402,13 +433,35 @@ impl<'a, 'b> Walker<'a, 'b> {
     /// Checks whether `rel` is a valid subpackage (honor `.bazelignore`, `REPO.bazel`,
     /// `--deleted_packages`, and package-name validity when `lookup` is present).
     fn check_subpackage(&self, rel: &str) -> Result<bool, GlobIoError> {
+        let memo = |m: &Mutex<HashMap<String, bool>>| {
+            m.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(rel)
+                .copied()
+        };
+        if let Some(hit) = memo(&self.cache.subpackages) {
+            return Ok(hit);
+        }
+        let is_subpkg = self.check_subpackage_uncached(rel)?;
+        self.cache
+            .subpackages
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(rel.to_string(), is_subpkg);
+        Ok(is_subpkg)
+    }
+
+    fn check_subpackage_uncached(&self, rel: &str) -> Result<bool, GlobIoError> {
         if let Some((cfg, pkg_id)) = self.ctx.lookup {
             let frag = pkg_id.package_fragment().get_relative_str(rel);
             let Ok(sub_id) = PackageIdentifier::create(pkg_id.repository().clone(), frag) else {
                 // Invalid package names (e.g. non-ASCII or `.`-only segments) are not subpackages.
                 return Ok(false);
             };
-            return match cfg.lookup(&sub_id) {
+            let Some(prep) = &self.prep().lookup else {
+                return Ok(false);
+            };
+            return match cfg.lookup_in_root(&sub_id, &prep.root, &prep.bazelignore, &prep.ignored) {
                 PackageLookup::Found { .. } => Ok(true),
                 PackageLookup::IoError(e) => Err(GlobIoError::Lookup(e)),
                 _ => Ok(false),
@@ -420,6 +473,34 @@ impl<'a, 'b> Walker<'a, 'b> {
             return Ok(false);
         }
         Ok(is_subpackage_dir_fs(self.ctx.fs, &self.abs_of(rel)))
+    }
+
+    fn readdir(
+        &self,
+        rel_dir: &str,
+        dir_abs: &PathFragment,
+    ) -> Result<Arc<Vec<Dirent>>, GlobIoError> {
+        if let Some(hit) = self
+            .cache
+            .readdirs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(rel_dir)
+        {
+            return Ok(Arc::clone(hit));
+        }
+        let entries = Arc::new(
+            self.ctx
+                .fs
+                .readdir(dir_abs)
+                .map_err(|e| GlobIoError::Fs(e.to_string()))?,
+        );
+        self.cache
+            .readdirs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(rel_dir.to_string(), Arc::clone(&entries));
+        Ok(entries)
     }
 
     fn all_remaining_double_star(segs: &[&str], frag_idx: usize) -> bool {
@@ -530,15 +611,11 @@ impl<'a, 'b> Walker<'a, 'b> {
         } else {
             // `PatternWithWildcardProducer`
             let dir_abs = self.abs_of(rel_dir);
-            let entries = self
-                .ctx
-                .fs
-                .readdir(&dir_abs)
-                .map_err(|e| GlobIoError::Fs(e.to_string()))?;
+            let entries = self.readdir(rel_dir, &dir_abs)?;
             if let Some(c) = self.ctx.cost {
                 c.readdir(&dir_abs, entries.len());
             }
-            for e in entries {
+            for e in entries.iter() {
                 if e.dirent_type == DirentType::Unknown {
                     continue;
                 }
@@ -627,13 +704,21 @@ pub fn evaluate_checked(
     if let (Some(c), false) = (ctx.cost, includes.is_empty()) {
         c.stat(ctx.package_dir);
     }
+    let local_cache;
+    let cache = match ctx.cache {
+        Some(c) => c,
+        None => {
+            local_cache = GlobCache::default();
+            &local_cache
+        }
+    };
     let mut all = BTreeSet::new();
     let mut empty_includes = Vec::new();
     for pat in includes {
         let segs: Vec<&str> = pat.split('/').collect();
         let multi_double_star = segs.iter().filter(|&&s| s == "**").count() > 1;
         let mut visited = multi_double_star.then(HashSet::new);
-        let mut w = Walker::new(ctx, op);
+        let mut w = Walker::new(ctx, cache, op);
         w.walk(&segs, 0, "", &mut visited)
             .map_err(GlobEvalError::IoError)?;
         if w.out.is_empty() {
@@ -691,6 +776,7 @@ mod tests {
         let empty_frag = PathFragment::empty();
         let _ = empty_frag;
         let ctx = GlobContext {
+            cache: None,
             cost: None,
             fs: fs.as_ref(),
             package_dir: &root,
@@ -763,6 +849,7 @@ mod tests {
         // `?` in include is forbidden, but allowed in exclude.
         let (fs, root) = fs_with(&files);
         let ctx = GlobContext {
+            cache: None,
             cost: None,
             fs: fs.as_ref(),
             package_dir: &root,
@@ -851,6 +938,7 @@ mod tests {
         )
         .unwrap();
         let ctx_skip = GlobContext {
+            cache: None,
             cost: None,
             fs: fs.as_ref(),
             package_dir: &root,
@@ -882,6 +970,7 @@ mod tests {
         let empty_frag = PathFragment::empty();
         let _ = empty_frag;
         let ctx = GlobContext {
+            cache: None,
             cost: None,
             fs: fs.as_ref(),
             package_dir: &root,

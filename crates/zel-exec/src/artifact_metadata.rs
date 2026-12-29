@@ -26,11 +26,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::ThreadId;
 
-/// (generation, digests by path, tree listings by directory)
+/// (generation, digests by path, tree listings by directory, index of their dependencies)
 type StoreState = (
     u64,
     HashMap<String, Entry<String>>,
     HashMap<String, Entry<Arc<Vec<String>>>>,
+    DepIndex,
 );
 
 /// A memoized value and the absolute paths whose contents it was derived from (the artifact, each
@@ -47,6 +48,86 @@ fn paths_related(a: &str, b: &str) -> bool {
     long == short
         || (long.starts_with(short)
             && (short.ends_with('/') || long.as_bytes().get(short.len()) == Some(&b'/')))
+}
+
+/// The candidates for paths related to `o` that are shorter than or equal to it: its prefixes
+/// ending at a component boundary (an exact lookup of each in a sorted set finds them).
+fn ancestor_candidates(o: &str) -> impl Iterator<Item = &str> {
+    let b = o.as_bytes();
+    (0..=o.len())
+        .filter(move |&i| i == 0 || i == b.len() || b[i] == b'/' || b[i - 1] == b'/')
+        .map(move |i| &o[..i])
+}
+
+/// Every longer path related to `o` starts with this.
+fn descendant_prefix(o: &str) -> String {
+    if o.ends_with('/') {
+        o.to_string()
+    } else {
+        format!("{o}/")
+    }
+}
+
+/// The entries of the store by dependency path, so that the ones related to a rewritten path are
+/// found without looking at every entry. Entries are `(is_listing, key)`.
+#[derive(Debug, Default)]
+struct DepIndex {
+    by_dep: std::collections::BTreeSet<(String, bool, String)>,
+    /// Entries with unknown dependencies, dropped by any invalidation.
+    unknown: std::collections::BTreeSet<(bool, String)>,
+}
+
+impl DepIndex {
+    fn add(&mut self, listing: bool, key: &str, deps: Option<&Vec<String>>) {
+        match deps {
+            None => {
+                self.unknown.insert((listing, key.to_string()));
+            }
+            Some(deps) => self
+                .by_dep
+                .extend(deps.iter().map(|d| (d.clone(), listing, key.to_string()))),
+        }
+    }
+
+    fn remove(&mut self, listing: bool, key: &str, deps: Option<&Vec<String>>) {
+        match deps {
+            None => {
+                self.unknown.remove(&(listing, key.to_string()));
+            }
+            Some(deps) => {
+                for d in deps {
+                    self.by_dep.remove(&(d.clone(), listing, key.to_string()));
+                }
+            }
+        }
+    }
+
+    /// The entries with unknown dependencies or one related to any of `outputs`.
+    fn affected(&self, outputs: &[String]) -> std::collections::BTreeSet<(bool, String)> {
+        let mut out = self.unknown.clone();
+        let mut take = |start: &str, exact: bool, o: &str| {
+            let from = (start.to_string(), false, String::new());
+            for (d, l, k) in self.by_dep.range(from..) {
+                if if exact {
+                    d != start
+                } else {
+                    !d.starts_with(start)
+                } {
+                    break;
+                }
+                if paths_related(d, o) {
+                    out.insert((*l, k.clone()));
+                }
+            }
+        };
+        for o in outputs {
+            for a in ancestor_candidates(o) {
+                take(a, true, o);
+            }
+            take(&descendant_prefix(o), false, o);
+        }
+        out
+    }
 }
 
 /// A computation of one store key in progress. Other threads that need the same key wait for it
@@ -137,7 +218,7 @@ pub struct ArtifactMetadataStore {
     flights: Mutex<HashMap<(bool, String), Arc<Flight>>>,
     /// Absolute paths known to be directories that are not symlinks (shared by all lookups of a
     /// build, so resolving the thousands of inputs below one directory stats it once).
-    plain_dirs: std::sync::RwLock<std::collections::HashSet<String>>,
+    plain_dirs: std::sync::RwLock<std::collections::BTreeSet<String>>,
     /// The paths of recent `invalidate_outputs` calls, so that a computation that finished after
     /// some of them can tell whether any touched what it read. Taken after `digests`.
     log: Mutex<InvalidationLog>,
@@ -312,6 +393,10 @@ impl ArtifactMetadataStore {
                 );
             }
             if current {
+                if let Some(old) = m.1.remove(rel) {
+                    m.3.remove(false, rel, old.deps.as_ref());
+                }
+                m.3.add(false, rel, deps.as_ref());
                 m.1.insert(
                     rel.to_string(),
                     Entry {
@@ -427,6 +512,7 @@ impl ArtifactMetadataStore {
             }
             m.1.clear();
             m.2.clear();
+            m.3 = DepIndex::default();
             if let Ok(mut d) = self.plain_dirs.write() {
                 d.clear();
             }
@@ -450,36 +536,52 @@ impl ArtifactMetadataStore {
                     }
                 }
             }
-            let affected = |deps: &Option<Vec<String>>| match deps {
-                None => true,
-                Some(d) => d
-                    .iter()
-                    .any(|p| outputs.iter().any(|o| paths_related(p, o))),
-            };
+            let m = &mut *m;
+            let victims = m.3.affected(outputs);
             if walk_diag() {
-                let (mut trees, mut trees_unknown, mut total) = (0, 0, 0);
-                for (k, e) in &m.1 {
-                    if affected(&e.deps) {
-                        total += 1;
-                        if k.starts_with("\0hybrid-tree") {
-                            trees += 1;
-                            trees_unknown += usize::from(e.deps.is_none());
-                        }
+                let (mut trees, mut trees_unknown) = (0, 0);
+                for (_, k) in victims.iter().filter(|(l, _)| !l) {
+                    if k.starts_with("\0hybrid-tree") {
+                        trees += 1;
+                        trees_unknown += usize::from(m.1.get(k).is_some_and(|e| e.deps.is_none()));
                     }
                 }
                 if trees > 0 {
                     eprintln!(
-                        "[zel-walk] invalidate_outputs {:?} (+{} more) dropped {total} entries, {trees} hybrid trees ({trees_unknown} with unknown deps)",
+                        "[zel-walk] invalidate_outputs {:?} (+{} more) dropped {} entries, {trees} hybrid trees ({trees_unknown} with unknown deps)",
                         outputs.first(),
-                        outputs.len().saturating_sub(1)
+                        outputs.len().saturating_sub(1),
+                        victims.len()
                     );
                 }
             }
-            m.1.retain(|_, e| !affected(&e.deps));
-            m.2.retain(|_, e| !affected(&e.deps));
+            for (listing, key) in &victims {
+                let deps = if *listing {
+                    m.2.remove(key).map(|e| e.deps)
+                } else {
+                    m.1.remove(key).map(|e| e.deps)
+                };
+                m.3.remove(*listing, key, deps.flatten().as_ref());
+            }
             // A directory at, above or below a rewritten path may now be something else.
             if let Ok(mut d) = self.plain_dirs.write() {
-                d.retain(|p| !outputs.iter().any(|o| paths_related(p, o)));
+                for o in outputs {
+                    for a in ancestor_candidates(o).filter(|a| paths_related(a, o)) {
+                        d.remove(a);
+                    }
+                    let prefix = descendant_prefix(o);
+                    let below: Vec<String> = d
+                        .range::<str, _>((
+                            std::ops::Bound::Included(prefix.as_str()),
+                            std::ops::Bound::Unbounded,
+                        ))
+                        .take_while(|p| p.starts_with(&prefix))
+                        .cloned()
+                        .collect();
+                    for p in below {
+                        d.remove(&p);
+                    }
+                }
             }
         }
     }
@@ -523,6 +625,10 @@ impl ArtifactMetadataStore {
         let l = Arc::new(l);
         if let Ok(mut m) = self.digests.lock() {
             if self.computed_value_is_current(generation, m.0, deps.as_ref()) {
+                if let Some(old) = m.2.remove(dir) {
+                    m.3.remove(true, dir, old.deps.as_ref());
+                }
+                m.3.add(true, dir, deps.as_ref());
                 m.2.insert(
                     dir.to_string(),
                     Entry {
@@ -590,6 +696,81 @@ mod tests {
         // An output containing a dependency also invalidates it.
         s.invalidate_outputs(&["/er/out".to_string()]);
         assert!(computed("far"));
+    }
+
+    /// The linear scan `invalidate_outputs` replaced, as the reference for the index.
+    #[test]
+    fn invalidate_outputs_matches_linear_semantics_on_random_data() {
+        let mut seed = 0x2545_f491_4f6c_dd1d_u64;
+        let mut next = move |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        let parts = ["a", "b", "ab", "c", ""];
+        let path = |n: &mut dyn FnMut(usize) -> usize| {
+            let depth = n(4);
+            let mut p = String::new();
+            if n(8) != 0 {
+                p.push('/');
+            }
+            for i in 0..depth {
+                if i > 0 || p.is_empty() {
+                    p.push('/');
+                }
+                p.push_str(parts[n(parts.len())]);
+            }
+            if n(6) == 0 {
+                p.push('/');
+            }
+            p
+        };
+        for _round in 0..200 {
+            let s = ArtifactMetadataStore::new();
+            let mut model: Vec<(bool, String, Option<Vec<String>>)> = Vec::new();
+            let mut dirs = Vec::new();
+            for i in 0..40 {
+                let deps = match next(5) {
+                    0 => None,
+                    k => Some((0..k - 1).map(|_| path(&mut next)).collect::<Vec<_>>()),
+                };
+                let key = format!("k{i}");
+                if next(2) == 0 {
+                    s.get_or_compute_with_deps(&key, || Some(("d".into(), deps.clone())));
+                    model.push((false, key, deps));
+                } else {
+                    let _ = s.get_or_compute_listing_with_deps(&key, || Ok((vec![], deps.clone())));
+                    model.push((true, key, deps));
+                }
+                dirs.push(path(&mut next));
+            }
+            let g = s.generation();
+            s.note_plain_dirs(g, dirs.clone());
+            for _ in 0..3 {
+                let outs: Vec<String> = (0..next(3)).map(|_| path(&mut next)).collect();
+                s.invalidate_outputs(&outs);
+                model.retain(|(_, _, d)| match d {
+                    None => false,
+                    Some(d) => !d.iter().any(|p| outs.iter().any(|o| paths_related(p, o))),
+                });
+                dirs.retain(|p| !outs.iter().any(|o| paths_related(p, o)));
+                for (listing, key, _) in &model {
+                    let present = if *listing {
+                        s.digests.lock().unwrap().2.contains_key(key)
+                    } else {
+                        s.contains(key)
+                    };
+                    assert!(present, "{key} must survive {outs:?}");
+                }
+                let m = s.digests.lock().unwrap();
+                assert_eq!(m.1.len() + m.2.len(), model.len(), "after {outs:?}");
+                drop(m);
+                let d = s.plain_dirs.read().unwrap();
+                let want: std::collections::BTreeSet<_> = dirs.iter().cloned().collect();
+                assert_eq!(*d, want, "plain dirs after {outs:?}");
+            }
+        }
     }
 
     #[test]
