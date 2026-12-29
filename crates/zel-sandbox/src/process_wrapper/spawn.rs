@@ -223,6 +223,10 @@ pub(super) fn spawn_session_leader(
         }
         _ => cstring(OsStr::new(program))?,
     };
+    // `chdir` + a short relative path can work where the joined absolute path is too long.
+    if exe.as_bytes().len() >= libc::PATH_MAX as usize {
+        return Ok(None);
+    }
     let cwd = cwd
         .map(|c| cstring(std::path::absolute(c)?.as_os_str()))
         .transpose()?;
