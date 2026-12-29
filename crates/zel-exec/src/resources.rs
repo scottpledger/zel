@@ -957,7 +957,12 @@ mod tests {
                     let _h = m.acquire(&rs2).unwrap();
                     let n = cur.fetch_add(1, Ordering::SeqCst) + 1;
                     peak.fetch_max(n, Ordering::SeqCst);
-                    std::thread::sleep(std::time::Duration::from_millis(20));
+                    // Hold the slot until two holders overlapped (the cap), so the peak does not
+                    // depend on how the threads happen to be scheduled.
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+                    while peak.load(Ordering::SeqCst) < 2 && std::time::Instant::now() < deadline {
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    }
                     cur.fetch_sub(1, Ordering::SeqCst);
                 });
             }

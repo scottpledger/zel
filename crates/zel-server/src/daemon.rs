@@ -1341,8 +1341,9 @@ mod tests {
         };
         let handle = std::thread::spawn(move || serve_grpc(listener, rt, cfg));
 
-        // Wait up to 3s for background idle GC to evict the older blob.
-        let deadline = Instant::now() + Duration::from_secs(3);
+        // Wait for background idle GC to evict the older blob. The wait ends as soon as it
+        // happens; the deadline is only how long a loaded machine may take to start the daemon.
+        let deadline = Instant::now() + Duration::from_secs(60);
         while p1.exists() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(25));
         }
