@@ -387,6 +387,9 @@ pub struct ServerRuntime {
     pub(crate) last_sync_option_parts: Mutex<Option<Vec<String>>>,
     /// Set by the daemon loop: the module collection runs as an idle task, not before responses.
     pub(crate) module_gc_deferred: AtomicBool,
+    /// Instance keys of the actions whose outputs were last checked and found conflict-free
+    /// (each `Action::new` has a fresh key, so equal keys mean the very same actions).
+    pub(crate) conflict_free_actions: Mutex<Option<Vec<u64>>>,
     /// `loading_signature` computed for the current command and option parts, so the several
     /// syncs of one command hash the root files once. Dropped when the lockfile is flushed.
     pub(crate) signature_memo: Mutex<Option<(u64, Vec<String>, String)>>,
@@ -794,6 +797,7 @@ impl ServerRuntime {
             command_seq: std::sync::atomic::AtomicU64::new(0),
             synced_command: Mutex::new(None),
             module_gc_deferred: AtomicBool::new(false),
+            conflict_free_actions: Mutex::new(None),
             signature_memo: Mutex::new(None),
             last_sync_option_parts: Mutex::new(None),
             loader_caches: Mutex::new(Vec::new()),
