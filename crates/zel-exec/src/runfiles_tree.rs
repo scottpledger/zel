@@ -249,6 +249,35 @@ pub fn resolve_manifest_entries(
     )
 }
 
+/// Writes `bytes` to `path`, replacing it if it is read-only: outputs of earlier steps are made
+/// read-only (`0555`), and Bazel deletes an output before its action rewrites it.
+fn write_replacing(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    match std::fs::write(path, bytes) {
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+            // Either the file is read-only or its directory is: make the directory writable
+            // (a no-op if it is), delete the file (it may not exist) and write it anew.
+            #[cfg(unix)]
+            if let Some(parent) = path.parent() {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = std::fs::metadata(parent)?.permissions().mode();
+                if mode & 0o700 != 0o700 {
+                    std::fs::set_permissions(
+                        parent,
+                        std::fs::Permissions::from_mode(mode | 0o700),
+                    )?;
+                }
+            }
+            match std::fs::remove_file(path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+            std::fs::write(path, bytes)
+        }
+        other => other,
+    }
+}
+
 /// Builds the runfiles tree. `entries` maps runfiles-relative paths to execroot-relative (or
 /// absolute) source paths; an empty value creates an empty file. Returns the manifest text written.
 pub fn build_runfiles_tree(
@@ -283,7 +312,7 @@ pub fn build_runfiles_tree(
         if let Some(p) = input_manifest.parent() {
             std::fs::create_dir_all(p)?;
         }
-        std::fs::write(&input_manifest, &manifest_bytes)?;
+        write_replacing(&input_manifest, &manifest_bytes)?;
     }
     let out_manifest = dir.join("MANIFEST");
     let helper = SymlinkTreeLayout::new(input_manifest, out_manifest, dir.clone(), workspace_name);
@@ -419,19 +448,20 @@ pub fn compute_runfiles_artifact_map(
 }
 
 /// The tree paths (as [`build_runfiles_tree`] makes them, `--legacy_external_runfiles` aliases
-/// included) whose source is one of `unresolved_symlink_paths`: those stay symlinks as spawn inputs.
-pub fn unresolved_symlink_tree_keys(
+/// included) whose source is one of `unresolved_symlink_paths`, with that source: those stay
+/// symlinks as spawn inputs, read from the source artifact.
+pub fn unresolved_symlink_tree_sources(
     entries: &BTreeMap<String, String>,
     unresolved_symlink_paths: &BTreeSet<String>,
     workspace_name: &str,
     legacy_external_runfiles: bool,
-) -> BTreeSet<String> {
-    let mut keys = BTreeSet::new();
+) -> BTreeMap<String, String> {
+    let mut keys = BTreeMap::new();
     for (k, v) in entries {
         if !unresolved_symlink_paths.contains(v) {
             continue;
         }
-        keys.insert(k.clone());
+        keys.insert(k.clone(), v.clone());
         if legacy_external_runfiles
             && !workspace_name.is_empty()
             && !k.starts_with(&format!("{workspace_name}/"))
@@ -441,12 +471,29 @@ pub fn unresolved_symlink_tree_keys(
                 // `resolve_manifest_entries_with` keeps an existing entry over the alias.
                 let alias = format!("{workspace_name}/external/{repo}/{rest}");
                 if !entries.contains_key(&alias) {
-                    keys.insert(alias);
+                    keys.insert(alias, v.clone());
                 }
             }
         }
     }
     keys
+}
+
+/// The tree paths of [`unresolved_symlink_tree_sources`].
+pub fn unresolved_symlink_tree_keys(
+    entries: &BTreeMap<String, String>,
+    unresolved_symlink_paths: &BTreeSet<String>,
+    workspace_name: &str,
+    legacy_external_runfiles: bool,
+) -> BTreeSet<String> {
+    unresolved_symlink_tree_sources(
+        entries,
+        unresolved_symlink_paths,
+        workspace_name,
+        legacy_external_runfiles,
+    )
+    .into_keys()
+    .collect()
 }
 
 /// The spawn inputs of an action that runs `tool_exe`, with the tool's runfiles expressed the way
@@ -504,6 +551,48 @@ pub fn spawn_inputs_with_runfiles_tree(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn rebuilding_replaces_a_read_only_manifest_and_works_in_a_read_only_directory() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("zel-rf-ro-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("pkg")).unwrap();
+        std::fs::write(root.join("pkg/data.txt"), "d").unwrap();
+        let bin = root.join("bazel-out/k8-opt-exec/bin/pkg");
+        std::fs::create_dir_all(&bin).unwrap();
+        let exe = bin.join("t");
+        std::fs::write(&exe, "x").unwrap();
+        // What a tool's outputs look like: files and directories made read-only, with a
+        // manifest from an earlier step that differs from the resolved one.
+        let manifest = bin.join("t.runfiles_manifest");
+        std::fs::write(&manifest, "stale\n").unwrap();
+        std::fs::set_permissions(&manifest, std::fs::Permissions::from_mode(0o555)).unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let mut entries = BTreeMap::new();
+        entries.insert("_main/pkg/data.txt".to_string(), "pkg/data.txt".to_string());
+        let opts = RunfilesTreeOptions {
+            enable_runfiles: true,
+            legacy_external_runfiles: false,
+            repo_mapping: Vec::new(),
+            unresolved_symlink_paths: Default::default(),
+        };
+        let r = build_runfiles_tree(&root, &exe, "_main", &entries, &opts);
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        r.unwrap();
+        assert!(bin.join("t.runfiles/_main/pkg/data.txt").exists());
+        // No manifest at all, in a read-only directory.
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::remove_dir_all(bin.join("t.runfiles")).unwrap();
+        std::fs::remove_file(&manifest).unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let r = build_runfiles_tree(&root, &exe, "_main", &entries, &opts);
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        r.unwrap();
+        assert!(manifest.exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn builds_tree_prunes_stale_and_writes_manifest() {

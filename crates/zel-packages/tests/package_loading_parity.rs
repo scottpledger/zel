@@ -2027,6 +2027,46 @@ fn same_rule_output_prefix_conflict_is_order_independent() {
     }
 }
 
+/// Concurrent loads of one `.bzl` module share a single evaluation: each evaluation would otherwise
+/// register its own subrule (and rules, providers), and a rule from one copy calling a subrule from
+/// another fails the `subrules` declaration check.
+#[test]
+fn concurrent_loads_of_one_bzl_module_evaluate_it_once() {
+    let fs = Arc::new(InMemoryFileSystem::default());
+    let root = PathFragment::create("/ws");
+    fs.create_directory_and_parents(&root).unwrap();
+    write(&fs, &root, "BUILD", "");
+    write(&fs, &root, "pkg/BUILD", "");
+    write(
+        &fs,
+        &root,
+        "pkg/defs.bzl",
+        "def _impl(ctx):\n    return None\n_busy = [i for i in range(300000)]\nsub = subrule(implementation = _impl)\n",
+    );
+    let lbl = Label::parse_canonical("//pkg:defs.bzl").unwrap();
+    let loader = PackageLoader::new(LoaderConfig::new(
+        Arc::clone(&fs) as Arc<dyn FileSystem>,
+        Arc::new(SimpleRepoResolver::new(root)),
+    ));
+    let barrier = Arc::new(std::sync::Barrier::new(6));
+    let handles: Vec<_> = (0..6)
+        .map(|_| {
+            let (loader, lbl, barrier) = (Arc::clone(&loader), lbl.clone(), Arc::clone(&barrier));
+            std::thread::spawn(move || {
+                barrier.wait();
+                loader.load_bzl_export(&lbl, "sub").unwrap()
+            })
+        })
+        .collect();
+    let values: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+    for v in &values[1..] {
+        assert_eq!(
+            v, &values[0],
+            "every thread must see the same module instance"
+        );
+    }
+}
+
 #[test]
 fn android_common_is_guarded_by_stop_exporting_language_modules() {
     let fs = Arc::new(InMemoryFileSystem::default());

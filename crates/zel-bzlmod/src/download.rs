@@ -5593,39 +5593,52 @@ mod tests {
         let connect_port = connect_listener.local_addr().unwrap().port();
         let connect_seen = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let connect_seen_t = connect_seen.clone();
+        // Every tunnel is served on its own thread. A tunnel stays open until the client closes
+        // its end, and the client may keep the first one (the 301) open while it opens a second
+        // for the redirect target; a proxy that served tunnels one after another would then
+        // never accept the second CONNECT, the client would time out, and its retries would hit
+        // a listener that is already gone ("Connection refused" on slow Windows runners).
         std::thread::spawn(move || {
-            for _ in 0..2 {
-                let Ok((mut cli, _)) = connect_listener.accept() else {
-                    break;
-                };
+            while let Ok((mut cli, _)) = connect_listener.accept() {
                 connect_seen_t.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                let mut head = Vec::new();
-                let mut b = [0u8; 1];
-                while cli.read_exact(&mut b).is_ok() {
-                    head.push(b[0]);
-                    if head.ends_with(b"\r\n\r\n") {
-                        break;
+                std::thread::spawn(move || {
+                    let mut head = Vec::new();
+                    let mut b = [0u8; 1];
+                    while cli.read_exact(&mut b).is_ok() {
+                        head.push(b[0]);
+                        if head.ends_with(b"\r\n\r\n") {
+                            break;
+                        }
                     }
-                }
-                let line = String::from_utf8_lossy(&head);
-                let target = line
-                    .lines()
-                    .next()
-                    .and_then(|l| l.split_whitespace().nth(1))
-                    .unwrap()
-                    .to_string();
-                let mut up = TcpStream::connect(&target).unwrap();
-                cli.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
-                    .unwrap();
-                let mut cli_r = cli.try_clone().unwrap();
-                let mut up_w = up.try_clone().unwrap();
-                let t = std::thread::spawn(move || {
-                    let _ = std::io::copy(&mut cli_r, &mut up_w);
-                    let _ = up_w.shutdown(std::net::Shutdown::Write);
+                    let line = String::from_utf8_lossy(&head);
+                    let Some(target) = line
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .map(str::to_string)
+                    else {
+                        return;
+                    };
+                    let Ok(mut up) = TcpStream::connect(&target) else {
+                        return;
+                    };
+                    if cli
+                        .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
+                        .is_err()
+                    {
+                        return;
+                    }
+                    let (Ok(mut cli_r), Ok(mut up_w)) = (cli.try_clone(), up.try_clone()) else {
+                        return;
+                    };
+                    let t = std::thread::spawn(move || {
+                        let _ = std::io::copy(&mut cli_r, &mut up_w);
+                        let _ = up_w.shutdown(std::net::Shutdown::Write);
+                    });
+                    let _ = std::io::copy(&mut up, &mut cli);
+                    let _ = cli.shutdown(std::net::Shutdown::Write);
+                    let _ = t.join();
                 });
-                let _ = std::io::copy(&mut up, &mut cli);
-                let _ = cli.shutdown(std::net::Shutdown::Write);
-                let _ = t.join();
             }
         });
         let mut proxy_env = BTreeMap::new();

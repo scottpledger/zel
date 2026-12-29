@@ -3675,6 +3675,40 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
+    fn a_runfiles_symlink_input_is_read_from_its_artifact_not_the_tree_path() {
+        // A venv-style `bin/python3 -> ../../../ext/python3` of a tool's runfiles: the tree
+        // (`<tool>.runfiles/...`) does not exist, the link is read from the artifact.
+        let root = tmp("runfiles-symlink-source");
+        std::fs::create_dir_all(root.join("bin/pkg/_t.venv/bin")).unwrap();
+        std::os::unix::fs::symlink(
+            "../../../../ext/bin/python3",
+            root.join("bin/pkg/_t.venv/bin/python3"),
+        )
+        .unwrap();
+        let tree_path = PathFragment::create("bin/pkg/t.runfiles/_main/pkg/_t.venv/bin/python3");
+        let spawn = Spawn {
+            inputs: vec![tree_path.clone()],
+            symlink_inputs: vec![tree_path.clone()],
+            symlink_input_sources: BTreeMap::from([(
+                tree_path.clone(),
+                PathFragment::create("bin/pkg/_t.venv/bin/python3"),
+            )]),
+            ..Default::default()
+        };
+        let map = spawn.build_input_mapping(&PathFragment::empty()).unwrap();
+        let (inputs, _) = SandboxHelpers::process_input_files(&map, &root, None).unwrap();
+        assert_eq!(
+            inputs
+                .symlinks
+                .get(&tree_path)
+                .map(PathFragment::path_string),
+            Some("../../../../ext/bin/python3")
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn enforce_resources_regexp_selects_per_spawn_limits() {
         let runner = |re: &str, new_impl: bool| {
             let d = tmp("enforce-res");
