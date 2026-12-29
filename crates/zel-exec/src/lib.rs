@@ -3775,7 +3775,7 @@ pub(crate) fn execute_action_with_rewind(
             .outputs()
             .first()
             .and_then(|primary| action_cache.get_entry(primary.exec_path.path_string()))
-            .map(|e| e.discovered_inputs)
+            .map(|e| e.discovered_inputs.clone())
             .unwrap_or_default();
         action_verdicts::finish(
             verdict_mark,
@@ -4443,7 +4443,10 @@ fn execute_action_inner(
             // Leases extended since the entry was written are persisted with it
             // (`RemoteLeaseExtension.extendLeaseForAction` updating the action cache).
             if let Some(r) = remote_runner {
-                if let Some(mut e) = action_cache.get_entry(primary.exec_path.path_string()) {
+                if let Some(mut e) = action_cache
+                    .get_entry(primary.exec_path.path_string())
+                    .map(|e| (*e).clone())
+                {
                     if !e.remote_outputs.is_empty() {
                         let fresh = r.persisted_remote_outputs(
                             outputs.iter().map(|o| o.exec_path.path_string()),
@@ -8362,7 +8365,7 @@ mod tests {
         // From here the verdict holds. An entry that the full check would reject (its recorded
         // output digests differ) is still a hit, which shows that the check was skipped.
         let primary = "bazel-out/k8-fastbuild/bin/pkg/skip.params";
-        let mut entry = cache.get_entry(primary).unwrap();
+        let mut entry = (*cache.get_entry(primary).unwrap()).clone();
         entry.files.clear();
         cache.put_entry(primary, entry);
         assert!(run(&cache).cache_hit);

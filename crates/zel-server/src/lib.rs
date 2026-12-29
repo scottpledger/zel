@@ -387,6 +387,9 @@ pub struct ServerRuntime {
     pub(crate) last_sync_option_parts: Mutex<Option<Vec<String>>>,
     /// Set by the daemon loop: the module collection runs as an idle task, not before responses.
     pub(crate) module_gc_deferred: AtomicBool,
+    /// `loading_signature` computed for the current command and option parts, so the several
+    /// syncs of one command hash the root files once. Dropped when the lockfile is flushed.
+    pub(crate) signature_memo: Mutex<Option<(u64, Vec<String>, String)>>,
     /// `.bzl` evaluation caches kept across commands, keyed by loading signature.
     pub(crate) loader_caches: Mutex<Vec<(String, Arc<zel_packages::LoaderCaches>)>>,
     pub action_cache: Arc<CompactPersistentActionCache>,
@@ -791,6 +794,7 @@ impl ServerRuntime {
             command_seq: std::sync::atomic::AtomicU64::new(0),
             synced_command: Mutex::new(None),
             module_gc_deferred: AtomicBool::new(false),
+            signature_memo: Mutex::new(None),
             last_sync_option_parts: Mutex::new(None),
             loader_caches: Mutex::new(Vec::new()),
             action_cache: Arc::new(action_cache),
@@ -2501,6 +2505,14 @@ impl ServerRuntime {
                 return ExitCode::COMMAND_LINE_ERROR;
             }
         }
+        let _early_remote = matches!(command, "build" | "test" | "run" | "coverage").then(|| {
+            exec_phase::start_remote_setup_early(
+                &parsed,
+                &self.dirs.workspace_dir,
+                &obs.reporter,
+                &self.client_env(),
+            )
+        });
         let patterns = match self.command_patterns(&parsed) {
             Ok(p) => p,
             Err(e) => {
