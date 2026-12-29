@@ -3460,7 +3460,9 @@ impl SandboxRunner {
             // `cleanupSandboxBase`: `VirtualCgroup.deleteInstance()`.
             crate::cgroups::delete_instance();
         }
-        let _ = delete_tree(&self.stash_root());
+        // The stashed sandboxes hold many links each: move them aside for background removal
+        // like the live ones above, instead of deleting them before the command can finish.
+        let _ = self.delete_sandbox_tree(&self.stash_root());
         chmod_inaccessible_helpers_writable(&self.sandbox_base);
         let _ = delete_tree(&self.sandbox_base.join("inaccessibleHelperDir"));
         let _ = delete_tree(&self.sandbox_base.join("inaccessibleHelperFile"));
