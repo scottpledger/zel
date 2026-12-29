@@ -1000,24 +1000,52 @@ struct EarlyRemote {
 
 static EARLY_REMOTE: Mutex<Option<EarlyRemote>> = Mutex::new(None);
 
+/// Drops an early remote setup that its command never used (it returned before execution
+/// started), so the connection does not outlive the command.
+pub(crate) struct EarlyRemoteGuard;
+
+impl Drop for EarlyRemoteGuard {
+    fn drop(&mut self) {
+        EARLY_REMOTE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+    }
+}
+
+/// The remote options `build_runtime` will use for this command (`prepare_execution` and
+/// `build_runtime` apply the same steps), or `None` without a remote cache.
+fn remote_options_for_command(
+    parsed: &ParsedCommandOptions,
+    workspace_dir: &PathFragment,
+    build_request_id: Option<String>,
+    client_env: &BTreeMap<String, String>,
+) -> Option<RemoteOptions> {
+    let mut cfg = exec_config_with_env(parsed, Some(client_env)).ok()?;
+    adjust_remote_options(&mut cfg.remote, workspace_dir, build_request_id);
+    cfg.remote.set_client_env(client_env.clone());
+    cfg.remote.has_remote_cache().then_some(cfg.remote)
+}
+
 /// Starts connecting to the remote cache and checking its capabilities on a thread of its own,
 /// so the round trips overlap with the command's pattern evaluation and configuration instead of
 /// delaying the start of analysis. `build_runtime` picks the result up (or builds its own
-/// when anything it needs differs).
+/// when anything it needs differs). The returned guard drops whatever was not picked up.
 pub(crate) fn start_remote_setup_early(
     parsed: &ParsedCommandOptions,
     workspace_dir: &PathFragment,
     reporter: &Reporter,
     client_env: &BTreeMap<String, String>,
-) {
-    let Ok(mut cfg) = exec_config_with_env(parsed, Some(client_env)) else {
-        return;
-    };
-    adjust_remote_options(&mut cfg.remote, workspace_dir, reporter.build_request_id());
-    if !cfg.remote.has_remote_cache() {
-        return;
+) -> EarlyRemoteGuard {
+    if let Some(remote) = remote_options_for_command(
+        parsed,
+        workspace_dir,
+        reporter.build_request_id(),
+        client_env,
+    ) {
+        spawn_early_remote(remote, reporter.invocation_id());
     }
-    spawn_early_remote(cfg.remote, reporter.invocation_id());
+    EarlyRemoteGuard
 }
 
 fn spawn_early_remote(remote: RemoteOptions, invocation_id: String) {
@@ -7282,6 +7310,24 @@ mod issue102_tests {
 #[cfg(test)]
 mod early_remote_tests {
     use super::*;
+
+    #[test]
+    fn the_early_remote_options_equal_those_build_runtime_uses() {
+        let parsed = ParsedCommandOptions::parse_for_command(
+            "build",
+            &["--remote_cache=grpc://127.0.0.1:1".to_string()],
+        )
+        .unwrap();
+        let ws = PathFragment::create("/ws");
+        let env: BTreeMap<String, String> = [("HOME".to_string(), "/home/x".to_string())].into();
+        let early =
+            remote_options_for_command(&parsed, &ws, Some("req".to_string()), &env).unwrap();
+        // The steps `prepare_execution` and `build_runtime` take.
+        let mut cfg = exec_config_with_env(&parsed, Some(&env)).unwrap();
+        adjust_remote_options(&mut cfg.remote, &ws, Some("req".to_string()));
+        cfg.remote.set_client_env(env);
+        assert_eq!(format!("{early:?}"), format!("{:?}", cfg.remote));
+    }
 
     #[test]
     fn the_early_remote_setup_is_taken_only_by_the_command_it_was_started_for() {

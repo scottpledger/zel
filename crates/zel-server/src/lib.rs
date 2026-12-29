@@ -2427,14 +2427,14 @@ impl ServerRuntime {
                 return ExitCode::COMMAND_LINE_ERROR;
             }
         }
-        if matches!(command, "build" | "test" | "run" | "coverage") {
+        let _early_remote = matches!(command, "build" | "test" | "run" | "coverage").then(|| {
             exec_phase::start_remote_setup_early(
                 &parsed,
                 &self.dirs.workspace_dir,
                 &obs.reporter,
                 &self.client_env(),
-            );
-        }
+            )
+        });
         let patterns = match self.command_patterns(&parsed) {
             Ok(p) => p,
             Err(e) => {
