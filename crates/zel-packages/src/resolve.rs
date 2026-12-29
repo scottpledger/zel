@@ -619,6 +619,9 @@ impl PatternResolver {
             &mut pkgs,
             events,
         )?;
+        // Load the packages in parallel (as `PrepareDepsOfTargetsUnderDirectory` does); the loop
+        // below consumes them in order, so results and events are reported as before.
+        self.prefetch(&pkgs);
         let mut pkg_failures: Vec<ExpandError> = Vec::new();
         let mut pkg_err_events = Vec::new();
         for id in pkgs {
