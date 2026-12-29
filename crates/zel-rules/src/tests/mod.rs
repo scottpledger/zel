@@ -2177,7 +2177,9 @@ def _impl(ctx):
     args = ctx.actions.args()
     args.add_all(depset(["external/a+", ".", "b/c/d/e"]), map_each = _inc)
     args.add("-I.")
-    ctx.actions.run(executable = "/bin/true", arguments = [args], outputs = [out])
+    tree = ctx.actions.declare_directory(ctx.label.name + "_tree")
+    ctx.actions.run_shell(outputs = [tree], command = "mkdir -p " + tree.path)
+    ctx.actions.run(executable = "/bin/true", arguments = [args], inputs = [tree], outputs = [out])
     return [DefaultInfo(files = depset([out]))]
 
 r = rule(implementation = _impl)
@@ -2189,7 +2191,7 @@ r = rule(implementation = _impl)
     let action = ct
         .typed_actions
         .iter()
-        .find(|a| a.mnemonic == "Action")
+        .find(|a| a.mnemonic == "Action" && a.inputs.iter().any(|i| i.is_tree_artifact))
         .expect("run action");
     assert_eq!(
         action.all_arguments_expanded(),

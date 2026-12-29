@@ -152,11 +152,17 @@ pub type ExpandedCommandLine = (Vec<String>, Vec<(usize, usize)>);
 
 impl CommandLineArgs {
     /// The arguments with the deferred vectors evaluated, or `None` when there are none or when
-    /// evaluating them needs the contents of a tree artifact.
+    /// evaluating them fails. Tree artifacts are not listed (nothing exists at analysis time), so
+    /// they stay as the directory itself, like `aquery` shows them in Bazel.
     pub fn expanded_args(&self, inputs: &[Artifact]) -> Option<ExpandedCommandLine> {
         let deferred = self.deferred.as_ref()?;
+        let files: Vec<Artifact> = inputs
+            .iter()
+            .filter(|i| !i.is_tree_artifact)
+            .cloned()
+            .collect();
         deferred
-            .expand(inputs, &|p| {
+            .expand(&files, &|p| {
                 Err(format!("no listing of '{p}' at analysis time"))
             })
             .ok()
@@ -1252,7 +1258,7 @@ impl Action {
 
     /// `all_arguments` as `aquery` reports it: the vector arguments whose `map_each`/`format`
     /// evaluation is deferred to execution are expanded too. An argument that needs the contents
-    /// of a tree artifact keeps its unexpanded form, as no listing exists at analysis time.
+    /// that cannot be evaluated keeps its unexpanded form.
     pub fn all_arguments_expanded(&self) -> Vec<String> {
         let ActionKind::Spawn {
             executable,
