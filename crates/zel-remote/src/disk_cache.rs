@@ -790,8 +790,8 @@ fn open_for_mtime(path: &Path) -> io::Result<std::fs::File> {
 
 /// Sets the mtime of `path` to now with a single `utimensat(UTIME_NOW)` call (no open), like
 /// Bazel's `setLastModifiedTime(NOW_SENTINEL_TIME)`. Returns whether the entry exists. `UTIME_NOW`
-/// succeeds for any user with write access, and a refusal on an existing entry (a shared cache
-/// owned by another user) is ignored.
+/// succeeds for any user with write access; a refusal is ignored only when a stat confirms the
+/// entry exists (a shared cache owned by another user).
 #[cfg(unix)]
 fn touch_now(path: &Path) -> io::Result<bool> {
     use std::os::unix::ffi::OsStrExt;
@@ -816,7 +816,13 @@ fn touch_now(path: &Path) -> io::Result<bool> {
     let err = io::Error::last_os_error();
     match err.raw_os_error() {
         Some(libc::ENOENT | libc::ENOTDIR) => Ok(false),
-        Some(libc::EPERM | libc::EACCES | libc::EROFS) => Ok(true),
+        // The entry may exist but belong to another user (shared cache), or a parent directory
+        // may be unsearchable: only a successful stat proves the entry is there.
+        Some(libc::EPERM | libc::EACCES | libc::EROFS) => match std::fs::metadata(path) {
+            Ok(_) => Ok(true),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(_) => Err(err),
+        },
         _ => Err(err),
     }
 }
