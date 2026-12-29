@@ -2384,7 +2384,7 @@ mod tests {
         let s = FakeReapiServer::new();
         let d = s.put_blob(b"hello world");
         s.configure(|cfg| {
-            cfg.read_delay = Duration::from_millis(600);
+            cfg.read_delay = Duration::from_secs(5);
             cfg.max_batch_total_size_bytes = 1;
         });
         let mut c = client_for(&s, false);
@@ -2397,8 +2397,11 @@ mod tests {
             err.to_string().contains("download_idle_timeout"),
             "unexpected error: {err}"
         );
-        assert!(started.elapsed() < Duration::from_millis(500));
+        // The read stalls for 5 s; giving up well before that shows the idle timeout (100 ms)
+        // cut it, and leaves seconds of slack for a loaded machine.
+        assert!(started.elapsed() < Duration::from_secs(4));
         // Zero disables the idle timeout: the slow read completes.
+        s.configure(|cfg| cfg.read_delay = Duration::from_millis(600));
         c.cfg.download_idle_timeout = Duration::ZERO;
         assert_eq!(c.download_blob(&d, &meta()).unwrap(), b"hello world");
     }

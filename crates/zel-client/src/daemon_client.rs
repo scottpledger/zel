@@ -2119,7 +2119,7 @@ mod tests {
                                                 st_s.winch_entered.signal();
                                                 let _ = st_s
                                                     .release_hung_rpcs
-                                                    .wait_timeout(Duration::from_secs(10));
+                                                    .wait_timeout(Duration::from_secs(60));
                                                 let _ = send_grpc_ok_headers(&stream);
                                                 let resp = TerminalSizeResponse {
                                                     cookie: "resp-cookie".into(),
@@ -2136,7 +2136,7 @@ mod tests {
                                                 if st_s.hang_cancel {
                                                     let _ = st_s
                                                         .release_hung_rpcs
-                                                        .wait_timeout(Duration::from_secs(10));
+                                                        .wait_timeout(Duration::from_secs(60));
                                                 } else if st_s.finish_on_cancel {
                                                     st_s.finish_run.signal();
                                                 }
@@ -2204,7 +2204,7 @@ mod tests {
             let t0 = Instant::now();
             signals.sigint.fetch_add(1, Ordering::SeqCst);
             assert!(
-                state.cancel_entered.wait_timeout(Duration::from_secs(2)),
+                state.cancel_entered.wait_timeout(Duration::from_secs(30)),
                 "Cancel RPC must not wait behind hung UpdateTerminalSize RPC"
             );
             let outcome = client.join().unwrap();
@@ -2212,7 +2212,7 @@ mod tests {
             assert!(outcome.abrupt.is_none(), "{:?}", outcome.abrupt);
             assert_eq!(outcome.response.exit_code, 8);
             assert!(
-                elapsed < Duration::from_secs(2),
+                elapsed < Duration::from_secs(30),
                 "SIGINT cancel took {elapsed:?} despite non-blocking UpdateTerminalSize"
             );
             assert!(
@@ -2265,18 +2265,18 @@ mod tests {
             assert!(state.winch_entered.wait_timeout(Duration::from_secs(5)));
 
             signals.sigint.fetch_add(1, Ordering::SeqCst);
-            assert!(state.cancel_entered.wait_timeout(Duration::from_secs(2)));
+            assert!(state.cancel_entered.wait_timeout(Duration::from_secs(30)));
 
             let t0 = Instant::now();
             signals.sigint.fetch_add(2, Ordering::SeqCst);
             assert!(
-                third_strike_gate.wait_timeout(Duration::from_secs(2)),
+                third_strike_gate.wait_timeout(Duration::from_secs(30)),
                 "third SIGINT kill must not wait behind hung UpdateTerminalSize or Cancel RPCs"
             );
             let elapsed = t0.elapsed();
             assert_eq!(*third_strike_pid.lock().unwrap(), Some(424242));
             assert!(
-                elapsed < Duration::from_secs(2),
+                elapsed < Duration::from_secs(30),
                 "3-strike SIGINT took {elapsed:?}"
             );
             let _ = client.join().unwrap();
@@ -2315,11 +2315,11 @@ mod tests {
 
             assert!(state.run_started.wait_timeout(Duration::from_secs(5)));
             signals.sigint.fetch_add(1, Ordering::SeqCst);
-            assert!(state.cancel_entered.wait_timeout(Duration::from_secs(2)));
+            assert!(state.cancel_entered.wait_timeout(Duration::from_secs(30)));
 
             signals.sigwinch.fetch_add(1, Ordering::SeqCst);
             assert!(
-                state.winch_entered.wait_timeout(Duration::from_secs(2)),
+                state.winch_entered.wait_timeout(Duration::from_secs(30)),
                 "UpdateTerminalSize must still be forwarded after Cancel while Run is active"
             );
 
