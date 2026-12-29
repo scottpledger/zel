@@ -82,6 +82,54 @@ fn load(c: &mut Criterion) {
     }
     bench_load(c, "package_load/glob_400_files", &files, "globs");
 
+    // Many patterns over a tree with `.bazelignore` and `REPO.bazel`: each pattern used to walk
+    // the tree again and re-read both files for every directory visited.
+    let globs: String = (0..8)
+        .map(|i| {
+            format!(
+                "filegroup(name = \"g{i}\", srcs = glob([\"**/*.{}\"]))\n",
+                ["txt", "h", "c", "cc", "py", "md", "json", "bzl"][i]
+            )
+        })
+        .collect();
+    let mut files = vec![
+        ("globs8/BUILD".to_string(), globs),
+        (
+            ".bazelignore".to_string(),
+            "ignored_a\nignored_b\n".to_string(),
+        ),
+        (
+            "REPO.bazel".to_string(),
+            "ignore_directories([\"**/node_modules\"])\n".to_string(),
+        ),
+    ];
+    for d in 0..40 {
+        for sub in 0..10 {
+            files.push((format!("globs8/d{d}/s{sub}/f.txt"), String::new()));
+            files.push((format!("globs8/d{d}/s{sub}/f.h"), String::new()));
+        }
+    }
+    bench_load(c, "package_load/glob_8_patterns_400_dirs", &files, "globs8");
+
+    // Warm loads of a package that loads a deep `.bzl` closure: each cached `load()` used to
+    // stat every observed file of its whole transitive set.
+    let mut files = vec![(
+        "chain/BUILD".to_string(),
+        "load(\":m0.bzl\", \"f0\")\nf0(name = \"t\")\n".to_string(),
+    )];
+    for i in 0..60 {
+        let body = if i == 59 {
+            format!("def f{i}(name):\n    native.filegroup(name = name)\n")
+        } else {
+            format!(
+                "load(\":m{n}.bzl\", \"f{n}\")\ndef f{i}(name):\n    f{n}(name = name)\n",
+                n = i + 1
+            )
+        };
+        files.push((format!("chain/m{i}.bzl"), body));
+    }
+    bench_load(c, "package_load/warm_60_deep_bzl_chain", &files, "chain");
+
     let files = vec![
         (
             "macros/defs.bzl".to_string(),
