@@ -2160,6 +2160,44 @@ r = rule(implementation = _impl)
 }
 
 #[test]
+fn aquery_command_line_includes_map_each_arguments() {
+    // `proto_common.compile` adds its `-I` flags with `add_all(depset, map_each = ...)`. They are
+    // evaluated late, but `aquery` reports them like Bazel does.
+    let ws = Ws::new(&[
+        (
+            "defs.bzl",
+            r#"
+def _inc(path):
+    if path.count("/") <= 2 and path != ".":
+        return "-I" + path
+    return None
+
+def _impl(ctx):
+    out = ctx.actions.declare_file(ctx.label.name + ".out")
+    args = ctx.actions.args()
+    args.add_all(depset(["external/a+", ".", "b/c/d/e"]), map_each = _inc)
+    args.add("-I.")
+    ctx.actions.run(executable = "/bin/true", arguments = [args], outputs = [out])
+    return [DefaultInfo(files = depset([out]))]
+
+r = rule(implementation = _impl)
+"#,
+        ),
+        ("BUILD", "load(\":defs.bzl\", \"r\")\nr(name = \"r\")\n"),
+    ]);
+    let ct = ws.analyze("//:r").unwrap();
+    let action = ct
+        .typed_actions
+        .iter()
+        .find(|a| a.mnemonic == "Action")
+        .expect("run action");
+    assert_eq!(
+        action.all_arguments_expanded(),
+        vec!["/bin/true", "-Iexternal/a+", "-I."]
+    );
+}
+
+#[test]
 fn int_list_and_string_keyed_label_dict_attrs() {
     let ws = Ws::new(&[
         (

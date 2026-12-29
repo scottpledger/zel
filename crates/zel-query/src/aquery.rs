@@ -864,7 +864,7 @@ fn tool_runfiles_inputs(
 }
 
 fn command_line(e: &Entry) -> Vec<String> {
-    e.action.all_arguments()
+    e.action.all_arguments_expanded()
 }
 
 fn describe_command(e: &Entry) -> String {

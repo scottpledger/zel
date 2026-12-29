@@ -147,6 +147,22 @@ pub struct CommandLineArgs {
     pub deferred: Option<Box<crate::DeferredArgs>>,
 }
 
+/// Arguments and the `(start, end)` ranges of their flag groups.
+pub type ExpandedCommandLine = (Vec<String>, Vec<(usize, usize)>);
+
+impl CommandLineArgs {
+    /// The arguments with the deferred vectors evaluated, or `None` when there are none or when
+    /// evaluating them needs the contents of a tree artifact.
+    pub fn expanded_args(&self, inputs: &[Artifact]) -> Option<ExpandedCommandLine> {
+        let deferred = self.deferred.as_ref()?;
+        deferred
+            .expand(inputs, &|p| {
+                Err(format!("no listing of '{p}' at analysis time"))
+            })
+            .ok()
+    }
+}
+
 /// Default `--min_param_file_size` (`CoreOptions.minParamFileSize`).
 pub const DEFAULT_PARAM_FILE_THRESHOLD: i32 = 32768;
 
@@ -1230,6 +1246,28 @@ impl Action {
         let mut argv = vec![executable.clone()];
         for a in arguments {
             argv.extend(a.args.iter().cloned());
+        }
+        argv
+    }
+
+    /// `all_arguments` as `aquery` reports it: the vector arguments whose `map_each`/`format`
+    /// evaluation is deferred to execution are expanded too. An argument that needs the contents
+    /// of a tree artifact keeps its unexpanded form, as no listing exists at analysis time.
+    pub fn all_arguments_expanded(&self) -> Vec<String> {
+        let ActionKind::Spawn {
+            executable,
+            arguments,
+            ..
+        } = &self.kind
+        else {
+            return Vec::new();
+        };
+        let mut argv = vec![executable.clone()];
+        for a in arguments {
+            match a.expanded_args(&self.inputs.to_vec()) {
+                Some((args, _)) => argv.extend(args),
+                None => argv.extend(a.args.iter().cloned()),
+            }
         }
         argv
     }
