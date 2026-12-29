@@ -5048,10 +5048,11 @@ impl ServerRuntime {
                 }
                 return ExitCode::SUCCESS;
             }
-            let Some(Some(ct)) = analysis.roots.first().cloned() else {
+            let Some(Some(ct_arc)) = analysis.roots.first() else {
                 return ExitCode::BUILD_FAILURE;
             };
-            let ct: zel_analysis::ConfiguredTarget = (*ct).clone();
+            // Read-only below: borrow the analyzed target instead of deep-copying it.
+            let ct: &zel_analysis::ConfiguredTarget = ct_arc;
             if ct.is_test {
                 let runs_per_test = exec_phase::opt_last(&parsed, "runs_per_test")
                     .and_then(|v| v.parse::<usize>().ok())
@@ -5135,7 +5136,7 @@ impl ServerRuntime {
             }
 
             let runfiles_dir = match exec_phase::build_target_runfiles(
-                &ct,
+                ct,
                 std::path::Path::new(execroot.path_string()),
                 &self.dirs.execroot_workspace_name(),
                 &parsed,
@@ -5204,7 +5205,7 @@ impl ServerRuntime {
                                 .extend(files.iter().cloned());
                         }
                     };
-                    let mut current = Some(&ct);
+                    let mut current = Some(ct);
                     while let Some(target) = current {
                         for (dl, dc) in analysis
                             .resolver
