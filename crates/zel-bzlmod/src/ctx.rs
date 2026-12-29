@@ -4204,7 +4204,7 @@ mod tests {
         assert_eq!(out, b"ran-via-sh\n");
         // A relative path with a directory part resolves against the working directory.
         std::fs::create_dir_all(dir.join("bin")).unwrap();
-        std::fs::write(dir.join("bin/tool2"), "#!/bin/sh\necho rel-ok\n").unwrap();
+        std::fs::write(dir.join("bin/tool2"), "#!/bin/sh\necho \"$0\"\n").unwrap();
         std::fs::set_permissions(
             dir.join("bin/tool2"),
             std::fs::Permissions::from_mode(0o755),
@@ -4212,7 +4212,8 @@ mod tests {
         .unwrap();
         let argv = vec!["bin/tool2".to_string()];
         let (code, out, _) = run_process(&argv, &dir, &exec_env(), 20).unwrap();
-        assert_eq!((code, out.as_slice()), (0, b"rel-ok\n".as_slice()));
+        // The script sees the path as written, like `execvp`/`Command`, not an absolute one.
+        assert_eq!((code, out.as_slice()), (0, b"bin/tool2\n".as_slice()));
         let sleep = vec!["/bin/sh".into(), "-c".into(), "exec sleep 30".into()];
         let started = std::time::Instant::now();
         let (code, _, err) = run_process(&sleep, &dir, &exec_env(), 1).unwrap();

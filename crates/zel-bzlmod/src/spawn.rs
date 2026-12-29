@@ -66,30 +66,27 @@ fn check(rc: libc::c_int) -> std::io::Result<()> {
 }
 
 /// Every file `execvp(program)` would try, in order. `execvp` keeps going after `EACCES` and a
-/// few other errors, so the caller tries each candidate until one starts. `wd` must be absolute
-/// (relative `PATH` entries are relative to the child's working directory).
-fn program_candidates(program: &str, wd: &Path, env: &BTreeMap<String, String>) -> Vec<PathBuf> {
+/// few other errors, so the caller tries each candidate until one starts. An empty result means
+/// "use `Command`".
+fn program_candidates(program: &str, env: &BTreeMap<String, String>) -> Vec<PathBuf> {
     if program.contains('/') {
-        // Resolved against the child's working directory. Made absolute here because macOS
-        // `posix_spawn` misreports `ENOENT` for a relative path combined with `addchdir_np`.
-        return vec![wd.join(program)];
+        // A path with a directory part is resolved against the child's working directory after
+        // the chdir. It is passed as written (a shebang script sees it as its `$0`), except on
+        // macOS, where `posix_spawn` with `addchdir_np` and a relative path starts the program
+        // but returns `ENOENT`: there the `Command` path handles it.
+        if cfg!(target_os = "macos") && !Path::new(program).is_absolute() {
+            return Vec::new();
+        }
+        return vec![PathBuf::from(program)];
     }
     let path = env.get("PATH").map_or(DEFAULT_PATH, String::as_str);
+    // `execvp` hands the kernel `dir/program` as written, so a relative (or empty) `PATH` entry
+    // would be seen by a script as a relative `$0`; leave those to `Command`.
+    if path.split(':').any(|dir| !Path::new(dir).is_absolute()) {
+        return Vec::new();
+    }
     path.split(':')
-        .map(|dir| {
-            // An empty entry means the current directory.
-            let dir = if dir.is_empty() {
-                Path::new(".")
-            } else {
-                Path::new(dir)
-            };
-            let full = if dir.is_absolute() {
-                dir.to_path_buf()
-            } else {
-                wd.join(dir)
-            };
-            full.join(program)
-        })
+        .map(|dir| Path::new(dir).join(program))
         .filter(|cand| std::fs::symlink_metadata(cand).is_ok())
         .collect()
 }
@@ -171,9 +168,7 @@ pub(crate) fn spawn_in_new_session(
     let Some(program) = argv.first() else {
         return Ok(None);
     };
-    // `chdir` and the relative `PATH` entries must agree on one directory.
-    let wd = std::path::absolute(wd)?;
-    let candidates = program_candidates(program, &wd, env);
+    let candidates = program_candidates(program, env);
     if candidates.is_empty() {
         return Ok(None);
     }
