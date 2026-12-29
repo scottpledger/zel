@@ -1328,7 +1328,8 @@ fn encode_blocks(data: &[u8], total_blocks: usize) -> Vec<EncodedBlock> {
     };
     std::thread::scope(|scope| {
         for _ in 0..helpers.0 {
-            scope.spawn(work);
+            // A failed spawn only costs parallelism: the other threads drain the queue.
+            let _ = std::thread::Builder::new().spawn_scoped(scope, work);
         }
         work();
     });
