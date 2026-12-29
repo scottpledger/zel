@@ -1846,8 +1846,14 @@ fn release_digest_gate(
         .shard(key)
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    // The map holds one reference and `gate` another; more means a waiter still needs the lock.
-    if std::sync::Arc::strong_count(&gate) <= 2 {
+    // Drop this thread's reference while the shard is locked: every release does so, so the
+    // last one to run sees only the map's reference. Dropping it after unlocking let two
+    // concurrent releases each still count the other's reference and both leave the entry.
+    drop(gate);
+    // The map holds one reference; more means a waiter still needs the lock.
+    if m.get(key)
+        .is_some_and(|g| std::sync::Arc::strong_count(g) <= 1)
+    {
         m.remove(key);
     }
 }
