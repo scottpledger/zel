@@ -150,9 +150,12 @@ pub fn hashmap_order_cap(entries: &[(i32, usize)], init_cap: usize) -> Vec<usize
 }
 
 pub fn parallelism() -> usize {
-    std::thread::available_parallelism()
-        .map(std::num::NonZero::get)
-        .unwrap_or(1)
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        std::thread::available_parallelism()
+            .map(std::num::NonZero::get)
+            .unwrap_or(1)
+    })
 }
 
 #[cfg(test)]

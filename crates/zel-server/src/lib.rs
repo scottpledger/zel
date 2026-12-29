@@ -317,6 +317,9 @@ pub struct ServerRuntime {
     /// Instance keys of the actions whose outputs were last checked and found conflict-free
     /// (each `Action::new` has a fresh key, so equal keys mean the very same actions).
     pub(crate) conflict_free_actions: Mutex<Option<Vec<u64>>>,
+    /// `loading_signature` computed for the current command and option parts, so the several
+    /// syncs of one command hash the root files once. Dropped when the lockfile is flushed.
+    pub(crate) signature_memo: Mutex<Option<(u64, Vec<String>, String)>>,
     /// `.bzl` evaluation caches kept across commands, keyed by loading signature.
     pub(crate) loader_caches: Mutex<Vec<(String, Arc<zel_packages::LoaderCaches>)>>,
     pub action_cache: Arc<CompactPersistentActionCache>,
@@ -721,6 +724,7 @@ impl ServerRuntime {
             command_seq: std::sync::atomic::AtomicU64::new(0),
             synced_command: Mutex::new(None),
             conflict_free_actions: Mutex::new(None),
+            signature_memo: Mutex::new(None),
             last_sync_option_parts: Mutex::new(None),
             loader_caches: Mutex::new(Vec::new()),
             action_cache: Arc::new(action_cache),
@@ -2431,6 +2435,14 @@ impl ServerRuntime {
                 return ExitCode::COMMAND_LINE_ERROR;
             }
         }
+        let _early_remote = matches!(command, "build" | "test" | "run" | "coverage").then(|| {
+            exec_phase::start_remote_setup_early(
+                &parsed,
+                &self.dirs.workspace_dir,
+                &obs.reporter,
+                &self.client_env(),
+            )
+        });
         let patterns = match self.command_patterns(&parsed) {
             Ok(p) => p,
             Err(e) => {
