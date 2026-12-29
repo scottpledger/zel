@@ -2292,7 +2292,24 @@ impl ServerRuntime {
             .partition(|a| streamed.contains(&a.instance_key()));
         let conflicts = {
             let _timing = zel_util::phase_timing::span("action_conflicts");
-            zel_analysis::collect_action_conflicts(first.into_iter().chain(rest))
+            // A build that analyzes the very same actions as the previous one (every action
+            // keeps its instance key) found no conflicts then and finds none now.
+            let keys: Vec<u64> = first
+                .iter()
+                .chain(rest.iter())
+                .map(|a| a.instance_key())
+                .collect();
+            let mut checked = self
+                .conflict_free_actions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if checked.as_ref() == Some(&keys) {
+                Vec::new()
+            } else {
+                let found = zel_analysis::collect_action_conflicts(first.into_iter().chain(rest));
+                *checked = found.is_empty().then_some(keys);
+                found
+            }
         };
         for c in &conflicts {
             report_analysis_error(stderr, &c.conflict.message);
