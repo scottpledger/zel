@@ -221,9 +221,7 @@ pub(super) fn spawn_session_leader(
         return Ok(None);
     }
     let exe = cstring(OsStr::new(program))?;
-    let cwd = cwd
-        .map(|c| cstring(std::path::absolute(c)?.as_os_str()))
-        .transpose()?;
+    let cwd = cwd.map(|c| cstring(OsStr::new(c))).transpose()?;
     let null_path = cstring(OsStr::new("/dev/null"))?;
 
     let mut argv_ptrs: Vec<*mut libc::c_char> = argv.iter().map(|a| a.as_ptr() as *mut _).collect();
