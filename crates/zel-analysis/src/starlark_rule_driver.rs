@@ -5,7 +5,7 @@
 /// Attributes not exposed through `ctx.attr` (`visibility`-like metadata Bazel hides).
 const PACKAGE_METADATA_ATTR: &str = "package_metadata";
 
-const HIDDEN_ATTRS: &[&str] = &["visibility", "compatible_with", "restricted_to", "package_metadata", "aspect_hints"];
+const HIDDEN_ATTRS: &[&str] = &["visibility", "compatible_with", "restricted_to", "aspect_hints"];
 
 fn pkg_relative(label: &Label, pkg_dir: &PathFragment) -> PathFragment {
     let _ = pkg_dir;
@@ -205,6 +205,8 @@ pub fn prefetch_rule_dependencies(rule: &RuleInstance, cfg: &BuildConfigurationK
                 || attr.late_bound.is_some()
                 || (attr.computed_default.is_some() && !rule.extra.attr_values.contains_key(name))
                 || HIDDEN_ATTRS.contains(&name.as_str())
+                // Analyzed in the no-config configuration, not the rule's own.
+                || name == PACKAGE_METADATA_ATTR
                 || !matches!(
                     attr.ty,
                     AttrType::Label
@@ -714,10 +716,7 @@ fn convert_rule_attrs(
     for name in attr_order {
         let attr = &attrs[name];
         // Aspects (the `hook` callers) see `aspect_hints` in `ctx.rule.attr`; rules do not.
-        // `package_metadata` is a real dependency (analyzed with the no-config transition) that
-        // `ctx.attr` does not expose.
-        let metadata_dep = name == PACKAGE_METADATA_ATTR && hook.is_none();
-        if HIDDEN_ATTRS.contains(&name.as_str()) && !(name == "aspect_hints" && hook.is_some()) && !metadata_dep {
+        if HIDDEN_ATTRS.contains(&name.as_str()) && !(name == "aspect_hints" && hook.is_some()) {
             continue;
         }
         let explicit = if name == "name" {
@@ -808,10 +807,6 @@ fn convert_rule_attrs(
             }
         }
         let conv = attr_to_value(attr, &av, rule, cfg, inputs, pkg_dir, out_root, Some(&raw_attrs), hook).map_err(wrap)?;
-        if metadata_dep {
-            deps_by_attr.insert(name.clone(), conv.deps);
-            continue;
-        }
         let skyname = name
             .strip_prefix('$')
             .or_else(|| name.strip_prefix(':'))

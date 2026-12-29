@@ -3970,3 +3970,20 @@ fn cquery_deps_include_package_metadata_targets_in_no_config() {
         "metadata target must not share the rule's configuration: {out}"
     );
 }
+
+#[test]
+fn rule_context_exposes_package_metadata_attribute() {
+    // `ctx.attr.package_metadata` is visible to rule implementations in Bazel (rules_go reads it
+    // to feed its link actions), and the targets it names are the no-config metadata targets.
+    let ws = Ws::new(&[
+        ("meta/BUILD", "filegroup(name = 'm', srcs = [], visibility = ['//visibility:public'])\n"),
+        (
+            "app/defs.bzl",
+            "def _impl(ctx):\n    if [t.label.name for t in ctx.attr.package_metadata] != ['m']:\n        fail('package_metadata not visible: %s' % ctx.attr.package_metadata)\n    return []\n\
+             r = rule(implementation = _impl)\n",
+        ),
+        ("app/BUILD", "load(':defs.bzl', 'r')\nr(name = 'app', package_metadata = ['//meta:m'])\n"),
+    ]);
+    let o = ws.post("deps(//app:app)", |_, _, _| {});
+    assert_eq!(o.exit_code, 0, "{:?}", o.stderr);
+}
