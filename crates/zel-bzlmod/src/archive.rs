@@ -1233,6 +1233,54 @@ fn files_can_be_written_in_parallel(
     !file_keys.iter().any(|k| parents.contains(k))
 }
 
+/// Whether the existing contents of the destination cannot make two output paths the same file:
+/// no symlinks, reparse points or hard-linked files. Extraction can run into a directory that
+/// already holds files, and a write through such an alias would race with the other path's write
+/// (ordered extraction applies them one after the other). A destination holding more than
+/// `MAX` entries is not scanned and counts as not plain; a fresh directory costs one `read_dir`.
+fn destination_is_plain(root: &Path) -> bool {
+    const MAX: usize = 10_000;
+    let mut stack = vec![root.to_path_buf()];
+    let mut seen = 0usize;
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            return false;
+        };
+        for entry in entries {
+            let Ok(entry) = entry else {
+                return false;
+            };
+            seen += 1;
+            let Ok(md) = fs::symlink_metadata(entry.path()) else {
+                return false;
+            };
+            if seen > MAX || md.file_type().is_symlink() {
+                return false;
+            }
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                // FILE_ATTRIBUTE_REPARSE_POINT: junctions and other mount points.
+                if md.file_attributes() & 0x400 != 0 {
+                    return false;
+                }
+            }
+            if md.is_dir() {
+                stack.push(entry.path());
+            } else {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    if md.nlink() > 1 {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
 /// Writes one regular file the way `extract_entries` always has: contents, mode, mtime.
 fn write_one_file(
     buf: &[u8],
@@ -1343,7 +1391,8 @@ fn extract_entries(
     // handled in archive order (see `write_file_jobs`). That is only done when no two entries
     // share an output path, so the order of writes cannot matter; otherwise each file is written
     // right where it is met, as before.
-    let defer_files = files_can_be_written_in_parallel(&entries, &prefix_segs, opts);
+    let defer_files = files_can_be_written_in_parallel(&entries, &prefix_segs, opts)
+        && destination_is_plain(root);
     let mut file_jobs: Vec<FileJob<'_>> = Vec::new();
     let mut made_dirs: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
 
@@ -2937,6 +2986,48 @@ mod tests {
                 data: Data::None,
             })
             .collect()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn parallel_writes_are_refused_into_a_destination_with_aliases() {
+        let d = tmpdir("parallel-plain-dest");
+        let root = d.join("out");
+        fs::create_dir_all(root.join("sub")).unwrap();
+        assert!(destination_is_plain(&root));
+        fs::write(root.join("sub/file"), "x").unwrap();
+        assert!(destination_is_plain(&root));
+        fs::hard_link(root.join("sub/file"), root.join("linked")).unwrap();
+        assert!(!destination_is_plain(&root));
+        fs::remove_file(root.join("linked")).unwrap();
+        fs::remove_file(root.join("sub/file")).unwrap();
+        assert!(destination_is_plain(&root));
+        std::os::unix::fs::symlink("sub", root.join("alias")).unwrap();
+        assert!(!destination_is_plain(&root));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn many_files_into_a_destination_with_a_symlink_keep_archive_order() {
+        // `a` is a symlink to `b`; ordered extraction writes `a` (through the link) and then
+        // `b`, so `b` ends with the later entry's content. It must not depend on thread timing.
+        let d = tmpdir("parallel-alias-dest");
+        let root = d.join("out");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("b"), "old").unwrap();
+        std::os::unix::fs::symlink("b", root.join("a")).unwrap();
+        let mut tar = Vec::new();
+        for i in 0..400 {
+            tar_add(&mut tar, &format!("f{i}"), b'0', b"x", 0o644, "");
+        }
+        tar_add(&mut tar, "a", b'0', b"first", 0o644, "");
+        tar_add(&mut tar, "b", b'0', b"second", 0o644, "");
+        tar_end(&mut tar);
+        fs::write(d.join("a.tar"), &tar).unwrap();
+        for _ in 0..20 {
+            extract(&d.join("a.tar"), &root, &ExtractOptions::default()).unwrap();
+            assert_eq!(fs::read_to_string(root.join("b")).unwrap(), "second");
+        }
     }
 
     #[test]
