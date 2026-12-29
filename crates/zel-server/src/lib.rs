@@ -201,38 +201,53 @@ struct CommandStartGuard(Option<std::time::Instant>);
 /// (#54). Collecting while another command is evaluating could reclaim state that only that
 /// command reaches through host ids, so commands hold a shared lock and the collection runs only
 /// if it can take the lock exclusively (and holds off new commands while it runs).
-struct ModuleGcGuard(Option<std::sync::RwLockReadGuard<'static, ()>>);
+struct ModuleGcGuard(Option<std::sync::RwLockReadGuard<'static, ()>>, bool);
 
 static MODULE_GC_GATE: std::sync::RwLock<()> = std::sync::RwLock::new(());
 
-/// Whether the daemon runs the module collection as an idle task (`--idle_server_tasks`, as
-/// Bazel's `GcAndInternerShrinkingIdleTask`) instead of before each command's response.
-static MODULE_GC_DEFERRED: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
 /// Commands that ended since the last collection.
 static MODULE_GC_PENDING: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static MODULE_GC_RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// After an idle collection found a command holding the module lock, when to try again.
+static MODULE_GC_RETRY_AFTER: Mutex<Option<std::time::Instant>> = Mutex::new(None);
 /// Commands whose collection may wait for an idle moment before the next command runs it
 /// first, so back-to-back commands cannot grow memory without bound.
 const MODULE_GC_MAX_DEFERRED: u32 = 4;
 
 impl ModuleGcGuard {
-    fn start() -> Self {
+    /// `deferred`: the daemon runs the module collection as an idle task (`--idle_server_tasks`,
+    /// as Bazel's `GcAndInternerShrinkingIdleTask`) instead of before the command's response.
+    fn start(deferred: bool) -> Self {
         if MODULE_GC_PENDING.load(Ordering::SeqCst) >= MODULE_GC_MAX_DEFERRED {
             run_pending_module_gc();
         }
-        ModuleGcGuard(Some(
-            MODULE_GC_GATE
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        ))
+        ModuleGcGuard(
+            Some(
+                MODULE_GC_GATE
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            ),
+            deferred,
+        )
     }
 }
 
-/// Lets the daemon's idle loop run the module collection after commands instead of before
-/// their responses.
-pub(crate) fn defer_module_gc_to_idle(enabled: bool) {
-    MODULE_GC_DEFERRED.store(enabled, Ordering::SeqCst);
+/// Starts the module collection on a thread of its own, unless one is running or a recent
+/// attempt found a command holding the module lock.
+pub(crate) fn spawn_idle_module_gc() {
+    if MODULE_GC_RUNNING.load(Ordering::SeqCst) {
+        return;
+    }
+    if MODULE_GC_RETRY_AFTER
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .is_some_and(|t| std::time::Instant::now() < t)
+    {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("module-gc".into())
+        .spawn(|| run_module_gc(true));
 }
 
 /// Whether a module collection is waiting for an idle moment.
@@ -244,6 +259,10 @@ pub(crate) fn module_gc_pending() -> bool {
 /// since the last one. Skipped when a command is evaluating (it holds the shared lock): the
 /// collection stays pending.
 pub(crate) fn run_pending_module_gc() {
+    run_module_gc(false);
+}
+
+fn run_module_gc(idle: bool) {
     if MODULE_GC_RUNNING.swap(true, Ordering::SeqCst) {
         return;
     }
@@ -265,6 +284,10 @@ pub(crate) fn run_pending_module_gc() {
     };
     if !collected {
         MODULE_GC_PENDING.fetch_add(pending, Ordering::SeqCst);
+        *MODULE_GC_RETRY_AFTER
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some(std::time::Instant::now() + std::time::Duration::from_secs(1));
         MODULE_GC_RUNNING.store(false, Ordering::SeqCst);
         return;
     }
@@ -277,11 +300,7 @@ pub(crate) fn run_pending_module_gc() {
     if zel_util::phase_timing::enabled() {
         eprintln!(
             "[zel-timing] module gc ({}): module gc {:.1} ms, freed memory returned {:.1} ms",
-            if MODULE_GC_DEFERRED.load(Ordering::SeqCst) {
-                "idle"
-            } else {
-                "end of command"
-            },
+            if idle { "idle" } else { "end of command" },
             gc_elapsed.as_secs_f64() * 1000.0,
             (gc_started.elapsed() - gc_elapsed).as_secs_f64() * 1000.0
         );
@@ -293,7 +312,7 @@ impl Drop for ModuleGcGuard {
     fn drop(&mut self) {
         drop(self.0.take());
         MODULE_GC_PENDING.fetch_add(1, Ordering::SeqCst);
-        if !MODULE_GC_DEFERRED.load(Ordering::SeqCst) {
+        if !self.1 {
             run_pending_module_gc();
         }
     }
@@ -366,6 +385,8 @@ pub struct ServerRuntime {
     pub command_seq: std::sync::atomic::AtomicU64,
     pub(crate) synced_command: Mutex<Option<(u64, String)>>,
     pub(crate) last_sync_option_parts: Mutex<Option<Vec<String>>>,
+    /// Set by the daemon loop: the module collection runs as an idle task, not before responses.
+    pub(crate) module_gc_deferred: AtomicBool,
     /// `.bzl` evaluation caches kept across commands, keyed by loading signature.
     pub(crate) loader_caches: Mutex<Vec<(String, Arc<zel_packages::LoaderCaches>)>>,
     pub action_cache: Arc<CompactPersistentActionCache>,
@@ -769,6 +790,7 @@ impl ServerRuntime {
             fsvc_threads: std::sync::atomic::AtomicUsize::new(0),
             command_seq: std::sync::atomic::AtomicU64::new(0),
             synced_command: Mutex::new(None),
+            module_gc_deferred: AtomicBool::new(false),
             last_sync_option_parts: Mutex::new(None),
             loader_caches: Mutex::new(Vec::new()),
             action_cache: Arc::new(action_cache),
@@ -995,7 +1017,7 @@ impl ServerRuntime {
         let _dispatch_policy = zel_options::scoped_dispatch_policy(&req.invocation_policy);
         // Declared first so it runs last: after the command's evaluation state is gone, reclaim
         // the `.bzl` modules only kept alive by function <-> module reference cycles.
-        let _module_gc = ModuleGcGuard::start();
+        let _module_gc = ModuleGcGuard::start(self.module_gc_deferred.load(Ordering::SeqCst));
         let _scoped_our = zel_bzlmod::session::scoped_output_user_root(Some(std::path::Path::new(
             self.dirs.output_user_root.path_string(),
         )));

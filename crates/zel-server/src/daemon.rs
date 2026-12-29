@@ -864,7 +864,8 @@ pub fn serve_grpc(
     let pid_file = server_dir.get_relative_str("server.pid.txt");
     let mut last_mem_check = Instant::now();
     let mut idle_tasks_done = false;
-    crate::defer_module_gc_to_idle(d.cfg.idle_server_tasks);
+    d.rt.module_gc_deferred
+        .store(d.cfg.idle_server_tasks, Ordering::SeqCst);
     let mut active_disk_cache_gc: Option<ActiveDiskCacheGc> = None;
     let mut disk_cache_gc_done_epoch: Option<u64> = None;
     let mut repo_cache_gc: Option<(Arc<AtomicBool>, std::thread::JoinHandle<bool>)> = None;
@@ -984,9 +985,7 @@ pub fn serve_grpc(
             && crate::module_gc_pending()
             && d.last_activity.lock().unwrap().elapsed() >= Duration::from_millis(250)
         {
-            let _ = std::thread::Builder::new()
-                .name("module-gc".into())
-                .spawn(crate::run_pending_module_gc);
+            crate::spawn_idle_module_gc();
         }
         // `--idle_server_tasks`: persist the action cache once, after 10s of idleness.
         if d.cfg.idle_server_tasks
