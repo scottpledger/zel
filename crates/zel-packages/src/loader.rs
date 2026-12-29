@@ -2295,6 +2295,7 @@ impl PackageLoader {
             .bzl_epoch
             .load(std::sync::atomic::Ordering::SeqCst);
         let cached = self.caches.bzl_cache.lock().unwrap().get(&key).cloned();
+        let replaces_cached_entry = cached.is_some();
         if let Some(r) = cached {
             let validated = self.caches.bzl_validated.lock().unwrap().get(&key) == Some(&epoch);
             if validated {
@@ -2386,9 +2387,19 @@ impl PackageLoader {
             .bzl_generation
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.caches.bzl_observations.lock().unwrap().remove(&key);
+        // Closure results of other modules may name a module that was just replaced. A module
+        // evaluated for the first time cannot be named by any memoized closure (those belong to
+        // cached modules that already loaded it), so only its own entry can be stale; clearing
+        // everything on each new module made a cold start quadratic in the module count.
+        {
+            let mut memo = self.caches.closure_memo.lock().unwrap();
+            if replaces_cached_entry {
+                memo.clear();
+            } else {
+                memo.remove(&key);
+            }
+        }
         self.caches.bzl_validated.lock().unwrap().insert(key, epoch);
-        // Closure results of other modules may name the module that was just replaced.
-        self.caches.closure_memo.lock().unwrap().clear();
         result
     }
 

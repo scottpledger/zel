@@ -184,5 +184,43 @@ fn expand_labels(c: &mut Criterion) {
     });
 }
 
-criterion_group!(benches, load, expand_labels);
+/// Cold start: every module is evaluated for the first time, so a memo cleared on each new
+/// module is rebuilt over the whole closure again and again.
+fn cold_bzl_closure(c: &mut Criterion) {
+    let mut files = vec![(
+        "cold/BUILD".to_string(),
+        (0..200)
+            .map(|i| format!("load(\":m{i}.bzl\", \"v{i}\")\n"))
+            .collect::<String>(),
+    )];
+    for i in 0..200 {
+        let body = if i == 0 {
+            "v0 = 0\n".to_string()
+        } else {
+            format!(
+                "load(\":m{p}.bzl\", \"v{p}\")\nv{i} = v{p} + 1\n",
+                p = i - 1
+            )
+        };
+        files.push((format!("cold/m{i}.bzl"), body));
+    }
+    let id = PackageIdentifier::create_in_main_repo("cold").unwrap();
+    c.bench_function("package_load/cold_200_bzl_chain", |b| {
+        b.iter_custom(|iters| {
+            let mut total = Duration::ZERO;
+            for _ in 0..iters {
+                let loader = loader(&files);
+                let start = Instant::now();
+                drop(black_box(
+                    loader.load_package_uncached(black_box(&id)).unwrap(),
+                ));
+                total += start.elapsed();
+                zel_starlark::gc::collect_unreachable_modules();
+            }
+            total
+        })
+    });
+}
+
+criterion_group!(benches, load, cold_bzl_closure, expand_labels);
 criterion_main!(benches);
