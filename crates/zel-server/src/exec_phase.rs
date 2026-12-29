@@ -1567,13 +1567,19 @@ pub(crate) fn auto_output_filter_for<'a>(
 /// Registers the per-target execution settings actions look up while running: the configuration
 /// checksum of each output directory and the runfiles tree of each tool executable. Safe to
 /// call again as more targets are analyzed (the first registration of a key wins).
+/// `--legacy_external_runfiles` is accepted but does nothing in Bazel 9.3.2 (a no-op option in
+/// `BazelRulesModule`), so runfiles never get the `<workspace>/external/<repo>` aliases.
+pub(crate) fn legacy_external_runfiles(_parsed: &ParsedCommandOptions) -> bool {
+    false
+}
+
 pub(crate) fn register_execution_targets(
     opts: &ExecOptions,
     parsed: &ParsedCommandOptions,
     targets: &[ConfiguredTarget],
 ) {
     let enable_rf = runfiles_enabled(parsed);
-    let legacy_rf = opt_bool(parsed, "legacy_external_runfiles", false);
+    let legacy_rf = legacy_external_runfiles(parsed);
     for ct in targets {
         // Later targets overwrite earlier ones, as the one-shot map construction did.
         opts.config_checksums
@@ -2882,7 +2888,7 @@ pub(crate) fn build_target_runfiles(
     let exe_abs = execroot.join(exe.exec_path.path_string());
     let opts = RunfilesTreeOptions {
         enable_runfiles: runfiles_enabled(parsed),
-        legacy_external_runfiles: opt_bool(parsed, "legacy_external_runfiles", false),
+        legacy_external_runfiles: legacy_external_runfiles(parsed),
         repo_mapping: ct
             .runfiles_support
             .as_ref()
@@ -3471,7 +3477,7 @@ fn run_coverage_actions(
                     entries: runfiles_entries(ct, &rs.workspace_name),
                     repo_mapping: rs.repo_mapping.clone(),
                     enable_runfiles: runfiles_enabled(parsed),
-                    legacy_external_runfiles: opt_bool(parsed, "legacy_external_runfiles", false),
+                    legacy_external_runfiles: legacy_external_runfiles(parsed),
                     unresolved_symlink_paths: runfiles_unresolved_symlinks(ct),
                 },
             );
@@ -4012,7 +4018,7 @@ pub(crate) fn run_tests(
         {
             let opts = RunfilesTreeOptions {
                 enable_runfiles: runfiles_enabled(parsed),
-                legacy_external_runfiles: opt_bool(parsed, "legacy_external_runfiles", false),
+                legacy_external_runfiles: legacy_external_runfiles(parsed),
                 repo_mapping: ct
                     .runfiles_support
                     .as_ref()
@@ -4165,7 +4171,7 @@ pub(crate) fn run_tests(
             unresolved_symlink_inputs: logged_unresolved_symlink_inputs(
                 exe.exec_path.path_string(),
                 input.workspace_name,
-                opt_bool(parsed, "legacy_external_runfiles", false),
+                legacy_external_runfiles(parsed),
                 &entries_map,
                 &unresolved_symlinks,
             ),
