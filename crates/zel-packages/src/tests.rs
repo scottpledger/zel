@@ -4366,3 +4366,24 @@ fn recursive_pattern_prefetches_all_packages_as_one_batch() {
     assert_eq!(targets.len(), 4);
     assert_eq!(*cache.batches.lock().unwrap(), vec![4]);
 }
+
+/// Bazel's `JavaConfiguration` exposes `proguard_top` as a `@StarlarkConfigurationField`
+/// (rules_android reads it with `configuration_field("java", "proguard_top")`).
+#[test]
+fn configuration_field_java_proguard_top_is_valid() {
+    let ws = Ws::new(&[
+        ("BUILD", "load(':defs.bzl', 'r')\nr(name='x')"),
+        (
+            "defs.bzl",
+            r#"
+def _impl(ctx): pass
+r = rule(implementation = _impl, attrs = {"_proguard": attr.label(default = configuration_field(fragment = "java", name = "proguard_top"))}, fragments = ["java"])
+"#,
+        ),
+    ]);
+    assert!(
+        errors(&ws.load("")).is_empty(),
+        "{:?}",
+        errors(&ws.load(""))
+    );
+}
