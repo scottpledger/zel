@@ -711,6 +711,9 @@ jobs:
         run: |
           # A failed or cancelled plan would otherwise look like "this OS was not scheduled".
           if [ "$PLAN_RESULT" != success ]; then echo "plan job result: $PLAN_RESULT" >&2; exit 1; fi
+          # Not planned (a draft PR on the Windows VMs): `selfhost-windows` is skipped but still listed by
+          # the jobs API, so don't count it. The run started by marking the PR ready plans Windows.
+          if [ "$EXPECTED" != true ]; then echo "$OS not planned for this run"; exit 0; fi
           # Matrix jobs report one aggregate result, so look at this OS's jobs directly.
           # `filter=latest` keeps jobs carried over from an earlier attempt, so "Re-run failed jobs"
           # still sees every job (a per-attempt listing would only show the re-run ones).
