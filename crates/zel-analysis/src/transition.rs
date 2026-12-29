@@ -1006,8 +1006,14 @@ fn set_setting_with_spec(
     if baseline.as_deref() == Some(new_rendered.as_str()) || (baseline.is_none() && is_default) {
         cfg.transition_changes.remove(resolved);
     } else {
-        cfg.transition_changes
-            .insert(resolved.clone(), new_rendered);
+        // A flag set back to its default is removed from the options, so the change that
+        // `OutputPathMnemonicComputer` hashes is `<label>@null` (not `<label>=<default>`).
+        let change = if is_default {
+            crate::NULL_VALUE.to_string()
+        } else {
+            new_rendered
+        };
+        cfg.transition_changes.insert(resolved.clone(), change);
     }
     Ok(())
 }
@@ -1813,6 +1819,28 @@ mod tests {
                 vec![Value::String("a,b".into()), Value::String(String::new())]
             );
         }
+    }
+
+    #[test]
+    fn resetting_a_flag_to_its_default_records_a_null_change_for_the_st_hash() {
+        // rules_go's `go_reset_transition` sets `//go/config:pure` back to its default: the flag
+        // leaves the options, so `OutputPathMnemonicComputer` hashes `<label>@null`, not
+        // `<label>=false`.
+        let spec = BuildSettingSpec {
+            resolved_key: "//p:flag".into(),
+            ty: BuildSettingType::Bool,
+            allow_multiple: false,
+            default_attr: Some(zel_packages::attr::AttrValue::Bool(false)),
+            setting_ctx: None,
+        };
+        let mut cfg = BuildConfigurationKey::default();
+        cfg.flag_values.insert("//p:flag".into(), "true".into());
+        cfg.flag_types
+            .insert("//p:flag".into(), BuildSettingType::Bool);
+        set_setting_with_spec(&mut cfg, "//p:flag", &Value::Bool(false), Some(&spec), None)
+            .unwrap();
+        assert!(!cfg.flag_values.contains_key("//p:flag"));
+        assert_eq!(cfg.transition_changes["//p:flag"], crate::NULL_VALUE);
     }
 
     #[test]
