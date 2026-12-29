@@ -2033,6 +2033,8 @@ pub(crate) fn finish_execution(
     let mut validation_failed = HashSet::new();
     let mut validation_aspect_failures = HashSet::new();
     let validation_aspect = crate::analysis_phase::use_validation_aspect(parsed);
+    // Source existence is checked once per path across all targets (shared runfiles).
+    let mut source_exists: HashMap<String, bool> = HashMap::new();
     for ct in targets
         .iter()
         .filter(|ct| top_level.contains(&ct.label.canonical_form()))
@@ -2090,6 +2092,7 @@ pub(crate) fn finish_execution(
                 .all(|o| sched.output_ok(o.exec_path.path_string()).unwrap_or(true));
         if ok {
             let mut missing_sources = Vec::new();
+            let mut missing_sources_seen = HashSet::new();
             for a in ct
                 .default_info
                 .files
@@ -2102,8 +2105,16 @@ pub(crate) fn finish_execution(
                 )
             {
                 if a.is_source {
-                    let p = execroot.get_relative(&a.exec_path);
-                    if !fs.exists(&p, true) && !missing_sources.contains(&a.owner_label) {
+                    let key = a.exec_path.path_string();
+                    let exists = match source_exists.get(key) {
+                        Some(&e) => e,
+                        None => {
+                            let e = fs.exists(&execroot.get_relative(&a.exec_path), true);
+                            source_exists.insert(key.to_string(), e);
+                            e
+                        }
+                    };
+                    if !exists && missing_sources_seen.insert(a.owner_label.clone()) {
                         missing_sources.push(a.owner_label.clone());
                     }
                 }
@@ -3771,6 +3782,52 @@ pub(crate) fn run_tests(
             results.push((skipped_lbl.clone(), TestStatus::NoStatus, None));
         }
     }
+    // Content digests of every test binary and runfile, computed once up front: files shared by
+    // many tests are hashed once, and the reads/hashes run on all cores instead of serially on
+    // the command thread (this happens even when every test result is cached).
+    let file_digests: HashMap<PathBuf, Vec<u8>> = {
+        let mut paths: HashSet<PathBuf> = HashSet::new();
+        for ct in input.configured.iter().filter(|c| c.is_test) {
+            if input
+                .skipped_tests
+                .iter()
+                .any(|s| *s == ct.label.canonical_form())
+            {
+                continue;
+            }
+            if let Some(exe) = &ct.default_info.executable {
+                paths.insert(execroot.join(exe.exec_path.path_string()));
+            }
+            for v in runfiles_entries(ct, input.workspace_name).into_values() {
+                if !v.is_empty() {
+                    paths.insert(execroot.join(&v));
+                }
+            }
+        }
+        let paths: Vec<PathBuf> = paths.into_iter().collect();
+        let workers = std::thread::available_parallelism()
+            .map_or(4, std::num::NonZero::get)
+            .min(paths.len().max(1));
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let digest_fn = server_digest_function();
+        let merged = std::sync::Mutex::new(HashMap::with_capacity(paths.len()));
+        std::thread::scope(|sc| {
+            for _ in 0..workers {
+                sc.spawn(|| {
+                    let mut local = Vec::new();
+                    loop {
+                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(p) = paths.get(i) else { break };
+                        if let Ok(b) = std::fs::read(p) {
+                            local.push((p.clone(), digest_fn.hash(&b)));
+                        }
+                    }
+                    merged.lock().unwrap().extend(local);
+                });
+            }
+        });
+        merged.into_inner().unwrap()
+    };
     for ct in input.configured.iter().filter(|c| c.is_test) {
         let label = ct.label.canonical_form();
         if input.skipped_tests.iter().any(|s| s == &label) {
@@ -4018,8 +4075,8 @@ pub(crate) fn run_tests(
                 base_env.test_env.used_client_env(client_env),
             )
         ));
-        if let Ok(b) = std::fs::read(&exe_abs) {
-            fp.add_bytes(&server_digest_function().hash(&b));
+        if let Some(d) = file_digests.get(&exe_abs) {
+            fp.add_bytes(d);
         }
         let mut entries: Vec<_> = runfiles_entries(ct, input.workspace_name)
             .into_iter()
@@ -4029,8 +4086,8 @@ pub(crate) fn run_tests(
             fp.add_str(&k);
             if !v.is_empty() {
                 let p = execroot.join(&v);
-                if let Ok(b) = std::fs::read(&p) {
-                    fp.add_bytes(&server_digest_function().hash(&b));
+                if let Some(d) = file_digests.get(&p) {
+                    fp.add_bytes(d);
                 } else if let Ok(link_target) = std::fs::read_link(&p) {
                     fp.add_str(&link_target.to_string_lossy());
                 }
@@ -5398,8 +5455,12 @@ pub(crate) fn run_tests(
     let mut has_wrong_size = false;
     let verbose_timeout_warnings = opt_bool(parsed, "test_verbose_timeout_warnings", false);
 
+    let mut job_by_label: HashMap<&str, &_> = HashMap::new();
+    for j in &jobs {
+        job_by_label.entry(j.label.as_str()).or_insert(j);
+    }
     let target_timeout_of = |label: &str| -> String {
-        if let Some(j) = jobs.iter().find(|j| j.label == label) {
+        if let Some(j) = job_by_label.get(label).copied() {
             match j.spec.timeout_secs {
                 60 => return "short".into(),
                 300 => return "moderate".into(),
@@ -5438,18 +5499,17 @@ pub(crate) fn run_tests(
         };
         // The n-th result of a repeated label belongs to the n-th configured target of that label.
         let mut seen_counts: HashMap<&str, usize> = HashMap::new();
+        let mut configured_by_label: HashMap<String, Vec<_>> = HashMap::new();
+        for c in input.configured {
+            configured_by_label
+                .entry(c.label.canonical_form())
+                .or_default()
+                .push(c);
+        }
         let mnemonic_of = |label: &str, nth: usize| -> String {
-            input
-                .configured
-                .iter()
-                .filter(|c| c.label.canonical_form() == label)
-                .nth(nth)
-                .or_else(|| {
-                    input
-                        .configured
-                        .iter()
-                        .find(|c| c.label.canonical_form() == label)
-                })
+            configured_by_label
+                .get(label)
+                .and_then(|v| v.get(nth).or_else(|| v.first()))
                 .map(|c| c.configuration.mnemonic())
                 .unwrap_or_default()
         };

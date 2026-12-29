@@ -20,12 +20,14 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 // CRC32
 // ===========================================================================
 
-fn crc_table() -> &'static [u32; 256] {
+/// Slice-by-8 tables: `t[0]` is the usual byte table, `t[k][i]` is the CRC of byte `i` followed
+/// by `k` zero bytes.
+fn crc_tables() -> &'static [[u32; 256]; 8] {
     use std::sync::OnceLock;
-    static T: OnceLock<[u32; 256]> = OnceLock::new();
+    static T: OnceLock<[[u32; 256]; 8]> = OnceLock::new();
     T.get_or_init(|| {
-        let mut t = [0u32; 256];
-        for (i, e) in t.iter_mut().enumerate() {
+        let mut t = [[0u32; 256]; 8];
+        for (i, e) in t[0].iter_mut().enumerate() {
             let mut c = i as u32;
             for _ in 0..8 {
                 c = if c & 1 != 0 {
@@ -36,16 +38,35 @@ fn crc_table() -> &'static [u32; 256] {
             }
             *e = c;
         }
+        for k in 1..8 {
+            for i in 0..256 {
+                let prev = t[k - 1][i];
+                t[k][i] = t[0][(prev & 0xFF) as usize] ^ (prev >> 8);
+            }
+        }
         t
     })
 }
 
 /// CRC-32 (IEEE) of `data`.
 pub fn crc32(data: &[u8]) -> u32 {
-    let t = crc_table();
+    let t = crc_tables();
     let mut c = 0xFFFF_FFFFu32;
-    for &b in data {
-        c = t[((c ^ b as u32) & 0xFF) as usize] ^ (c >> 8);
+    let (chunks, remainder) = data.as_chunks::<8>();
+    for ch in chunks {
+        let lo = u32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]) ^ c;
+        let hi = u32::from_le_bytes([ch[4], ch[5], ch[6], ch[7]]);
+        c = t[7][(lo & 0xFF) as usize]
+            ^ t[6][((lo >> 8) & 0xFF) as usize]
+            ^ t[5][((lo >> 16) & 0xFF) as usize]
+            ^ t[4][(lo >> 24) as usize]
+            ^ t[3][(hi & 0xFF) as usize]
+            ^ t[2][((hi >> 8) & 0xFF) as usize]
+            ^ t[1][((hi >> 16) & 0xFF) as usize]
+            ^ t[0][(hi >> 24) as usize];
+    }
+    for &b in remainder {
+        c = t[0][((c ^ b as u32) & 0xFF) as usize] ^ (c >> 8);
     }
     !c
 }
@@ -1165,6 +1186,214 @@ pub(crate) fn extract_entries_7z(
     extract_entries(buf, entries, archive, root, opts, "7z")
 }
 
+/// A regular file whose bytes are written after the walk over the archive's entries.
+struct FileJob<'a> {
+    entry: &'a Entry,
+    out_path: PathBuf,
+}
+
+/// Fewer files than this are written on the calling thread.
+const PARALLEL_WRITE_MIN_FILES: usize = 256;
+
+/// Whether the regular files of an archive may be written in any order: no two entries end up at
+/// the same path (a later entry replaces an earlier one, and a file that meets a directory of the
+/// same name is an error that depends on what came before).
+fn files_can_be_written_in_parallel(
+    entries: &[Entry],
+    prefix_segs: &[String],
+    opts: &ExtractOptions,
+) -> bool {
+    if entries
+        .iter()
+        .filter(|e| matches!(e.kind, Kind::File))
+        .count()
+        < PARALLEL_WRITE_MIN_FILES
+    {
+        return false;
+    }
+    // Paths are compared the way a case-insensitive filesystem would, and archives whose names
+    // a filesystem might alias in other ways (non-ASCII normalization forms, Windows short names,
+    // trailing dots or spaces, stream separators) are written one by one.
+    let mut seen: std::collections::HashSet<String> =
+        std::collections::HashSet::with_capacity(entries.len());
+    let mut parents: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut file_keys: Vec<String> = Vec::new();
+    for entry in entries {
+        let name = opts
+            .rename_files
+            .get(&entry.name)
+            .map_or(entry.name.as_str(), String::as_str);
+        let dp = deprefix(name, prefix_segs, opts.strip_components);
+        if dp.skip || dp.segs.is_empty() {
+            continue;
+        }
+        if dp
+            .segs
+            .iter()
+            .any(|s| !s.is_ascii() || s.contains(['~', ':', '\\']) || s.ends_with(['.', ' ']))
+        {
+            return false;
+        }
+        let key = dp.segs.join("/").to_ascii_lowercase();
+        // A file whose path is also a directory on the way to another entry would make the walk
+        // fail at that directory when run in order; deferred writes would not see it.
+        let mut rest = key.as_str();
+        while let Some(i) = rest.rfind('/') {
+            rest = &rest[..i];
+            if !parents.insert(rest.to_string()) {
+                break;
+            }
+        }
+        if matches!(entry.kind, Kind::File) {
+            file_keys.push(key.clone());
+        }
+        if !seen.insert(key) {
+            return false;
+        }
+    }
+    !file_keys.iter().any(|k| parents.contains(k))
+}
+
+/// Whether the existing contents of the destination cannot make two output paths the same file:
+/// no symlinks, reparse points or hard-linked files (on Windows, no files at all). Extraction can run into a directory that
+/// already holds files, and a write through such an alias would race with the other path's write
+/// (ordered extraction applies them one after the other). A destination holding more than
+/// `MAX` entries is not scanned and counts as not plain; a fresh directory costs one `read_dir`.
+fn destination_is_plain(root: &Path) -> bool {
+    const MAX: usize = 10_000;
+    let mut stack = vec![root.to_path_buf()];
+    let mut seen = 0usize;
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            return false;
+        };
+        for entry in entries {
+            let Ok(entry) = entry else {
+                return false;
+            };
+            seen += 1;
+            let Ok(md) = fs::symlink_metadata(entry.path()) else {
+                return false;
+            };
+            if seen > MAX || md.file_type().is_symlink() {
+                return false;
+            }
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                // FILE_ATTRIBUTE_REPARSE_POINT: junctions and other mount points.
+                if md.file_attributes() & 0x400 != 0 {
+                    return false;
+                }
+            }
+            if md.is_dir() {
+                stack.push(entry.path());
+            } else {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    if md.nlink() > 1 {
+                        return false;
+                    }
+                }
+                // The link count of a file is not available on stable Rust for Windows, so any
+                // existing file there is treated as possibly hard-linked.
+                #[cfg(windows)]
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Writes one regular file the way `extract_entries` always has: contents, mode, mtime.
+fn write_one_file(
+    buf: &[u8],
+    entry: &Entry,
+    out_path: &Path,
+    archive: &Path,
+    noun: &str,
+) -> Result<(), String> {
+    let data = entry_data(buf, &entry.data, archive, &entry.name)?;
+    if let Ok(md) = fs::symlink_metadata(out_path) {
+        if md.is_dir() {
+            return Err(format!(
+                "Failed to extract {}: a directory with that name exists",
+                out_path.display()
+            ));
+        }
+    }
+    fs::write(out_path, &data).map_err(|e| io_err("Failed to write", out_path, e))?;
+    #[cfg(unix)]
+    {
+        // Bazel does not chmod 7z entries; their mode follows file creation and umask.
+        if noun != "7z" {
+            let mode = (entry.mode & 0o7777) | 0o400;
+            fs::set_permissions(out_path, fs::Permissions::from_mode(mode))
+                .map_err(|e| io_err("Failed to chmod", out_path, e))?;
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = noun;
+    if let Some(time) = entry.mtime {
+        set_mtime(out_path, time)?;
+    }
+    Ok(())
+}
+
+/// Writes the deferred files, on a pool when there are enough of them. The error of the earliest
+/// entry in the archive is the one returned.
+fn write_file_jobs(
+    buf: &[u8],
+    jobs: &[FileJob<'_>],
+    archive: &Path,
+    noun: &str,
+) -> Result<(), String> {
+    if jobs.is_empty() {
+        return Ok(());
+    }
+    let threads = std::thread::available_parallelism()
+        .map_or(4, std::num::NonZero::get)
+        .min(8);
+    if threads < 2 || jobs.len() < PARALLEL_WRITE_MIN_FILES {
+        for job in jobs {
+            write_one_file(buf, job.entry, &job.out_path, archive, noun)?;
+        }
+        return Ok(());
+    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let failed_at = std::sync::atomic::AtomicUsize::new(usize::MAX);
+    let first_error: std::sync::Mutex<Option<(usize, String)>> = std::sync::Mutex::new(None);
+    std::thread::scope(|scope| {
+        for _ in 0..threads {
+            scope.spawn(|| loop {
+                let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                // Files after the earliest failure are not needed.
+                if i >= jobs.len() || i > failed_at.load(std::sync::atomic::Ordering::Relaxed) {
+                    return;
+                }
+                let job = &jobs[i];
+                if let Err(e) = write_one_file(buf, job.entry, &job.out_path, archive, noun) {
+                    failed_at.fetch_min(i, std::sync::atomic::Ordering::Relaxed);
+                    let mut slot = first_error
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if slot.as_ref().is_none_or(|(at, _)| i < *at) {
+                        *slot = Some((i, e));
+                    }
+                }
+            });
+        }
+    });
+    match first_error
+        .into_inner()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+    {
+        Some((_, e)) => Err(e),
+        None => Ok(()),
+    }
+}
+
 fn extract_entries(
     buf: &[u8],
     entries: Vec<Entry>,
@@ -1183,115 +1412,149 @@ fn extract_entries(
     #[cfg(not(unix))]
     let mut windows_pending: Vec<(PathBuf, String)> = Vec::new();
 
-    for entry in &entries {
-        let name = opts
-            .rename_files
-            .get(&entry.name)
-            .cloned()
-            .unwrap_or_else(|| entry.name.clone());
-        let dp = deprefix(&name, &prefix_segs, opts.strip_components);
-        found_prefix = found_prefix || dp.found;
-        if !prefix_segs.is_empty() && !found_prefix {
-            let full = normalize(&name);
-            if full.len() > 1 {
-                available.insert(full[0].clone());
+    // Files are written by a pool once the directory tree and every other entry kind has been
+    // handled in archive order (see `write_file_jobs`). That is only done when no two entries
+    // share an output path, so the order of writes cannot matter; otherwise each file is written
+    // right where it is met, as before.
+    let defer_files = files_can_be_written_in_parallel(&entries, &prefix_segs, opts)
+        && destination_is_plain(root);
+    let mut file_jobs: Vec<FileJob<'_>> = Vec::new();
+    let mut made_dirs: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+
+    let walk: Result<(), String> = (|| {
+        for entry in &entries {
+            let name = opts
+                .rename_files
+                .get(&entry.name)
+                .cloned()
+                .unwrap_or_else(|| entry.name.clone());
+            let dp = deprefix(&name, &prefix_segs, opts.strip_components);
+            found_prefix = found_prefix || dp.found;
+            if !prefix_segs.is_empty() && !found_prefix {
+                let full = normalize(&name);
+                if full.len() > 1 {
+                    available.insert(full[0].clone());
+                }
             }
-        }
-        let rel = dp.segs;
-        if dp.skip || rel.is_empty() {
-            continue;
-        }
-        let out_path = join_rel(root, &rel);
-        if let Some(parent) = out_path.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|e| io_err("Failed to create directory", parent, e))?;
-        }
-        match &entry.kind {
-            Kind::Dir => {
-                fs::create_dir_all(&out_path)
-                    .map_err(|e| io_err("Failed to create directory", &out_path, e))?;
+            let rel = dp.segs;
+            if dp.skip || rel.is_empty() {
+                continue;
             }
-            Kind::File => {
-                let data = entry_data(buf, &entry.data, archive, &entry.name)?;
-                if let Ok(md) = fs::symlink_metadata(&out_path) {
-                    if md.is_dir() {
-                        return Err(format!(
-                            "Failed to extract {}: a directory with that name exists",
-                            out_path.display()
-                        ));
+            let out_path = join_rel(root, &rel);
+            if let Some(parent) = out_path.parent() {
+                // Only with deferred writes: a directory made here is not looked at again.
+                if !defer_files || !made_dirs.contains(parent) {
+                    fs::create_dir_all(parent)
+                        .map_err(|e| io_err("Failed to create directory", parent, e))?;
+                    if defer_files {
+                        made_dirs.insert(parent.to_path_buf());
                     }
                 }
-                fs::write(&out_path, &data).map_err(|e| io_err("Failed to write", &out_path, e))?;
-                #[cfg(unix)]
-                {
-                    // Bazel does not chmod 7z entries; their mode follows file creation and umask.
-                    if noun != "7z" {
-                        let mode = (entry.mode & 0o7777) | 0o400;
-                        fs::set_permissions(&out_path, fs::Permissions::from_mode(mode))
-                            .map_err(|e| io_err("Failed to chmod", &out_path, e))?;
+            }
+            match &entry.kind {
+                Kind::Dir => {
+                    fs::create_dir_all(&out_path)
+                        .map_err(|e| io_err("Failed to create directory", &out_path, e))?;
+                    if defer_files {
+                        made_dirs.insert(out_path);
                     }
                 }
-                if let Some(time) = entry.mtime {
-                    set_mtime(&out_path, time)?;
+                Kind::File if defer_files => {
+                    file_jobs.push(FileJob { entry, out_path });
                 }
-            }
-            Kind::Symlink(target) => {
-                let is_abs = target.starts_with('/');
-                let final_target = if is_abs {
-                    if !opts.allow_absolute {
-                        return Err(format!(
+                Kind::File => {
+                    let data = entry_data(buf, &entry.data, archive, &entry.name)?;
+                    if let Ok(md) = fs::symlink_metadata(&out_path) {
+                        if md.is_dir() {
+                            return Err(format!(
+                                "Failed to extract {}: a directory with that name exists",
+                                out_path.display()
+                            ));
+                        }
+                    }
+                    fs::write(&out_path, &data)
+                        .map_err(|e| io_err("Failed to write", &out_path, e))?;
+                    #[cfg(unix)]
+                    {
+                        // Bazel does not chmod 7z entries; their mode follows file creation and umask.
+                        if noun != "7z" {
+                            let mode = (entry.mode & 0o7777) | 0o400;
+                            fs::set_permissions(&out_path, fs::Permissions::from_mode(mode))
+                                .map_err(|e| io_err("Failed to chmod", &out_path, e))?;
+                        }
+                    }
+                    if let Some(time) = entry.mtime {
+                        set_mtime(&out_path, time)?;
+                    }
+                }
+                Kind::Symlink(target) => {
+                    let is_abs = target.starts_with('/');
+                    let final_target = if is_abs {
+                        if !opts.allow_absolute {
+                            return Err(format!(
                             "Failed to extract {}: absolute symlink targets are not allowed ({})",
                             rel.join("/"),
                             target
                         ));
-                    }
-                    maybe_deprefix_symlink(target, &prefix_segs, opts.strip_components, root)
-                } else {
-                    let rewritten =
-                        maybe_deprefix_symlink(target, &prefix_segs, opts.strip_components, root);
-                    if noun == "zip" {
-                        // check for escaping the extraction root for zip archives
-                        let mut depth = rel.len() as i64 - 1;
-                        for seg in rewritten.split('/') {
-                            match seg {
-                                "" | "." => {}
-                                ".." => {
-                                    depth -= 1;
-                                    if depth < 0 {
-                                        return Err(format!(
+                        }
+                        maybe_deprefix_symlink(target, &prefix_segs, opts.strip_components, root)
+                    } else {
+                        let rewritten = maybe_deprefix_symlink(
+                            target,
+                            &prefix_segs,
+                            opts.strip_components,
+                            root,
+                        );
+                        if noun == "zip" {
+                            // check for escaping the extraction root for zip archives
+                            let mut depth = rel.len() as i64 - 1;
+                            for seg in rewritten.split('/') {
+                                match seg {
+                                    "" | "." => {}
+                                    ".." => {
+                                        depth -= 1;
+                                        if depth < 0 {
+                                            return Err(format!(
                                             "Zip entries cannot refer to files outside of their directory: {} has a symlink {} pointing to {}",
                                             archive.display(),
                                             rel.join("/"),
                                             target
                                         ));
+                                        }
                                     }
+                                    _ => depth += 1,
                                 }
-                                _ => depth += 1,
                             }
                         }
-                    }
-                    rewritten
-                };
-                symlinks.push((out_path, final_target));
-            }
-            Kind::Hardlink(target) => {
-                let tdp = deprefix(target, &prefix_segs, 0);
-                if tdp.segs.first().map(|s| s == "..").unwrap_or(false) {
-                    return Err(format!(
+                        rewritten
+                    };
+                    symlinks.push((out_path, final_target));
+                }
+                Kind::Hardlink(target) => {
+                    let tdp = deprefix(target, &prefix_segs, 0);
+                    if tdp.segs.first().map(|s| s == "..").unwrap_or(false) {
+                        return Err(format!(
                         "Tar entries cannot refer to files outside of their directory: {} has a link {} pointing to {}",
                         archive.display(),
                         entry.name,
                         target
                     ));
+                    }
+                    let resolved = join_rel(root, &tdp.segs);
+                    if resolved == out_path {
+                        continue;
+                    }
+                    hardlinks.push((out_path, resolved, target.clone()));
                 }
-                let resolved = join_rel(root, &tdp.segs);
-                if resolved == out_path {
-                    continue;
-                }
-                hardlinks.push((out_path, resolved, target.clone()));
             }
         }
-    }
+        Ok(())
+    })();
+
+    // Every file met before a failing entry is written before that failure is reported, as when
+    // the files are written one by one.
+    write_file_jobs(buf, &file_jobs, archive, noun)?;
+    walk?;
 
     if !prefix_segs.is_empty() && !found_prefix {
         return Err(prefix_not_found(
@@ -2508,6 +2771,30 @@ mod tests {
     }
 
     #[test]
+    fn crc32_matches_the_bytewise_definition() {
+        fn bytewise(data: &[u8]) -> u32 {
+            let mut c = 0xFFFF_FFFFu32;
+            for &b in data {
+                c ^= b as u32;
+                for _ in 0..8 {
+                    c = if c & 1 != 0 {
+                        0xEDB88320 ^ (c >> 1)
+                    } else {
+                        c >> 1
+                    };
+                }
+            }
+            !c
+        }
+        assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
+        assert_eq!(crc32(b""), 0);
+        let data: Vec<u8> = (0..1000u32).map(|i| (i * 31 + i / 7) as u8).collect();
+        for len in [0, 1, 7, 8, 9, 15, 16, 17, 63, 64, 65, 1000] {
+            assert_eq!(crc32(&data[..len]), bytewise(&data[..len]), "{len}");
+        }
+    }
+
+    #[test]
     fn gunzip_allocates_the_trailer_size_once() {
         let data: Vec<u8> = (0..3_000_000u32).map(|i| (i / 7 % 251) as u8).collect();
         let gz = zel_util::deflate::gzip(&data);
@@ -2663,6 +2950,150 @@ mod tests {
                 .unwrap_err()
                 .contains("Prefix"));
         }
+    }
+
+    #[test]
+    fn many_files_are_written_in_parallel_with_the_same_result() {
+        let d = tmpdir("parallel-write");
+        let mut tar = Vec::new();
+        tar_add(&mut tar, "pkg/", b'5', b"", 0o755, "");
+        for i in 0..600 {
+            let name = format!("pkg/d{}/f{i}.txt", i % 7);
+            let mode = if i % 5 == 0 { 0o755 } else { 0o644 };
+            tar_add(
+                &mut tar,
+                &name,
+                b'0',
+                format!("content {i}").as_bytes(),
+                mode,
+                "",
+            );
+        }
+        tar_add(&mut tar, "pkg/link", b'2', b"", 0o777, "d0/f0.txt");
+        tar_end(&mut tar);
+        fs::write(d.join("a.tar"), &tar).unwrap();
+        let opts = ExtractOptions {
+            strip_prefix: Some("pkg".into()),
+            ..ExtractOptions::default()
+        };
+        extract(&d.join("a.tar"), &d.join("out"), &opts).unwrap();
+        for i in 0..600 {
+            let p = d.join(format!("out/d{}/f{i}.txt", i % 7));
+            assert_eq!(fs::read_to_string(&p).unwrap(), format!("content {i}"));
+            #[cfg(unix)]
+            {
+                let mode = fs::metadata(&p).unwrap().permissions().mode() & 0o777;
+                assert_eq!(mode, if i % 5 == 0 { 0o755 } else { 0o644 }, "{i}");
+            }
+        }
+        #[cfg(unix)]
+        assert_eq!(
+            fs::read_link(d.join("out/link")).unwrap(),
+            PathBuf::from("d0/f0.txt")
+        );
+    }
+
+    #[test]
+    fn duplicate_paths_keep_the_last_entry_even_with_many_files() {
+        let d = tmpdir("parallel-dup");
+        let mut tar = Vec::new();
+        for i in 0..400 {
+            tar_add(&mut tar, &format!("f{i}"), b'0', b"first", 0o644, "");
+        }
+        tar_add(&mut tar, "f7", b'0', b"second", 0o644, "");
+        tar_end(&mut tar);
+        fs::write(d.join("a.tar"), &tar).unwrap();
+        extract(&d.join("a.tar"), &d.join("out"), &ExtractOptions::default()).unwrap();
+        assert_eq!(fs::read_to_string(d.join("out/f7")).unwrap(), "second");
+        assert_eq!(fs::read_to_string(d.join("out/f8")).unwrap(), "first");
+    }
+
+    #[test]
+    fn a_file_that_meets_a_directory_fails_with_many_files() {
+        let d = tmpdir("parallel-dir-clash");
+        let mut tar = Vec::new();
+        for i in 0..400 {
+            tar_add(&mut tar, &format!("f{i}"), b'0', b"x", 0o644, "");
+        }
+        tar_add(&mut tar, "clash/", b'5', b"", 0o755, "");
+        tar_add(&mut tar, "clash", b'0', b"x", 0o644, "");
+        tar_end(&mut tar);
+        fs::write(d.join("a.tar"), &tar).unwrap();
+        let err =
+            extract(&d.join("a.tar"), &d.join("out"), &ExtractOptions::default()).unwrap_err();
+        assert!(err.contains("clash"), "{err}");
+    }
+
+    fn entries_for(names: &[&str]) -> Vec<Entry> {
+        names
+            .iter()
+            .map(|n| Entry {
+                name: (*n).to_string(),
+                kind: Kind::File,
+                mode: 0o644,
+                mtime: None,
+                data: Data::None,
+            })
+            .collect()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn parallel_writes_are_refused_into_a_destination_with_aliases() {
+        let d = tmpdir("parallel-plain-dest");
+        let root = d.join("out");
+        fs::create_dir_all(root.join("sub")).unwrap();
+        assert!(destination_is_plain(&root));
+        fs::write(root.join("sub/file"), "x").unwrap();
+        assert!(destination_is_plain(&root));
+        fs::hard_link(root.join("sub/file"), root.join("linked")).unwrap();
+        assert!(!destination_is_plain(&root));
+        fs::remove_file(root.join("linked")).unwrap();
+        fs::remove_file(root.join("sub/file")).unwrap();
+        assert!(destination_is_plain(&root));
+        std::os::unix::fs::symlink("sub", root.join("alias")).unwrap();
+        assert!(!destination_is_plain(&root));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn many_files_into_a_destination_with_a_symlink_keep_archive_order() {
+        // `a` is a symlink to `b`; ordered extraction writes `a` (through the link) and then
+        // `b`, so `b` ends with the later entry's content. It must not depend on thread timing.
+        let d = tmpdir("parallel-alias-dest");
+        let root = d.join("out");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("b"), "old").unwrap();
+        std::os::unix::fs::symlink("b", root.join("a")).unwrap();
+        let mut tar = Vec::new();
+        for i in 0..400 {
+            tar_add(&mut tar, &format!("f{i}"), b'0', b"x", 0o644, "");
+        }
+        tar_add(&mut tar, "a", b'0', b"first", 0o644, "");
+        tar_add(&mut tar, "b", b'0', b"second", 0o644, "");
+        tar_end(&mut tar);
+        fs::write(d.join("a.tar"), &tar).unwrap();
+        for _ in 0..20 {
+            extract(&d.join("a.tar"), &root, &ExtractOptions::default()).unwrap();
+            assert_eq!(fs::read_to_string(root.join("b")).unwrap(), "second");
+        }
+    }
+
+    #[test]
+    fn parallel_writes_are_refused_when_paths_could_alias_or_nest() {
+        let opts = ExtractOptions::default();
+        let many = |extra: &[&str]| {
+            let mut v: Vec<String> = (0..300).map(|i| format!("f{i}")).collect();
+            v.extend(extra.iter().map(|s| (*s).to_string()));
+            let refs: Vec<&str> = v.iter().map(String::as_str).collect();
+            files_can_be_written_in_parallel(&entries_for(&refs), &[], &opts)
+        };
+        assert!(many(&["d/a", "d/b"]));
+        // Same path modulo case, a file that is another entry's parent, non-ASCII names.
+        assert!(!many(&["F1"]));
+        assert!(!many(&["a", "a/b"]));
+        assert!(!many(&["d/\u{e9}"]));
+        assert!(!many(&["trailing."]));
     }
 
     #[test]
