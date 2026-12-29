@@ -952,6 +952,7 @@ pub fn rule_deps_ext(
     nodep: bool,
 ) -> Vec<(Label, String)> {
     let mut out: Vec<(Label, String)> = Vec::new();
+    let mut seen: HashSet<Label> = HashSet::new();
     for a in rule_attributes(rule) {
         if matches!(a.ty, AttrType::Output | AttrType::OutputList) {
             continue;
@@ -977,7 +978,7 @@ pub fn rule_deps_ext(
             a.value.labels()
         };
         for l in labels {
-            if !out.iter().any(|(x, _)| *x == l) {
+            if seen.insert(l.clone()) {
                 out.push((l, a.name.clone()));
             }
         }
@@ -992,7 +993,7 @@ pub fn rule_deps_ext(
             }
             for (_, value) in cases {
                 for label in value.labels() {
-                    if !out.iter().any(|(existing, _)| *existing == label) {
+                    if seen.insert(label.clone()) {
                         let shown_name = name
                             .strip_prefix('_')
                             .map(|rest| format!("${rest}"))
@@ -1006,7 +1007,7 @@ pub fn rule_deps_ext(
     // `LabelVisitationUtils.visitRuleToolchains`: toolchain types of the rule class (implicit deps).
     if implicit {
         for l in rule_class_toolchain_types(rule) {
-            if !out.iter().any(|(x, _)| *x == l) {
+            if seen.insert(l.clone()) {
                 out.push((l, "_hidden_toolchain_types".to_string()));
             }
         }
@@ -1254,12 +1255,13 @@ pub fn aspect_deps_with_env(
     aspect_deps_mode: &str,
 ) -> Vec<(Label, String)> {
     let mut out = Vec::new();
+    let mut seen: HashSet<Label> = HashSet::new();
     for (_, entry) in aspect_attrs_for_rule(env, rule, implicit, tool, nodep, aspect_deps_mode) {
         if entry.nodep && entry.name != "visibility" {
             continue;
         }
         for l in entry.value.labels() {
-            if !out.iter().any(|(x, _)| *x == l) {
+            if seen.insert(l.clone()) {
                 out.push((l, entry.name.clone()));
             }
         }
@@ -1286,8 +1288,9 @@ pub fn rule_deps_with_aspect_env(
     aspect_deps_mode: &str,
 ) -> Vec<(Label, String)> {
     let mut out = rule_deps_ext(rule, implicit, tool, nodep);
+    let mut seen: HashSet<Label> = out.iter().map(|(l, _)| l.clone()).collect();
     for (l, name) in aspect_deps_with_env(env, rule, implicit, tool, nodep, aspect_deps_mode) {
-        if !out.iter().any(|(x, _)| *x == l) {
+        if seen.insert(l.clone()) {
             out.push((l, name));
         }
     }
