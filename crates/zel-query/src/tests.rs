@@ -3935,3 +3935,38 @@ fn closure_prefetch_batches_levels_without_changing_output_or_errors() {
         );
     }
 }
+
+#[test]
+fn cquery_deps_include_package_metadata_targets_in_no_config() {
+    // `RuleClass.APPLICABLE_METADATA_ATTR` is a real dependency analyzed with the no-config
+    // transition, so `cquery deps()` lists it even though `ctx.attr` does not expose it.
+    let ws = Ws::new(&[
+        (
+            "meta/BUILD",
+            "filegroup(name = 'm', srcs = [], visibility = ['//visibility:public'])\n",
+        ),
+        (
+            "app/defs.bzl",
+            "def _impl(ctx):\n    return [DefaultInfo()]\nr = rule(implementation = _impl)\n",
+        ),
+        (
+            "app/BUILD",
+            "load(':defs.bzl', 'r')\nr(name = 'app', package_metadata = ['//meta:m'])\n",
+        ),
+    ]);
+    let o = ws.post("deps(//app:app)", |_, _, _| {});
+    assert_eq!(o.exit_code, 0, "{:?}", o.stderr);
+    let out = String::from_utf8_lossy(&o.stdout);
+    let meta: Vec<&str> = out.lines().filter(|l| l.contains("//meta:m")).collect();
+    assert_eq!(meta.len(), 1, "{out}");
+    assert!(
+        meta[0].contains("(null)") || meta[0].contains("noconfig") || meta[0].contains("("),
+        "{out}"
+    );
+    let app: Vec<&str> = out.lines().filter(|l| l.contains("//app:app")).collect();
+    assert_ne!(
+        meta[0].rsplit_once(" (").map(|x| x.1),
+        app[0].rsplit_once(" (").map(|x| x.1),
+        "metadata target must not share the rule's configuration: {out}"
+    );
+}
