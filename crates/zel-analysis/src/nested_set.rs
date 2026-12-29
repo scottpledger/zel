@@ -10,14 +10,14 @@ pub const LINK_ORDER: i32 = 2;
 pub const NAIVE_LINK_ORDER: i32 = 3;
 
 /// A child of a set: a direct element or a (>= 2 element) transitive array.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum NNode<E> {
     Leaf(E),
     Arr(Arc<Vec<NNode<E>>>),
 }
 
 /// A nested set: `children == None` is the empty set; a single element is stored as a bare leaf.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct NSet<E> {
     pub order: i32,
     pub children: Option<NNode<E>>,
