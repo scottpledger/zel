@@ -469,6 +469,31 @@ pub struct UserFunctionDef {
     pub closure: ClosureEnv,
     /// The names local to the function, found on its first call.
     pub local_names: LocalNamesCache,
+    /// Recursion identity of the function, found on its first call.
+    pub identity: IdentityCache,
+}
+
+/// The recursion identity of a function (see `call_callable`), computed once per function
+/// definition. It never takes part in equality.
+#[derive(Clone, Default)]
+pub struct IdentityCache(std::sync::OnceLock<usize>);
+
+impl IdentityCache {
+    pub fn get_or_init(&self, init: impl FnOnce() -> usize) -> usize {
+        *self.0.get_or_init(init)
+    }
+}
+
+impl std::fmt::Debug for IdentityCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("IdentityCache")
+    }
+}
+
+impl PartialEq for IdentityCache {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
 }
 
 /// The local names of a function (parameters and every name its body assigns), computed once per
