@@ -1167,7 +1167,7 @@ impl SandboxHelpers {
                 ExpandedInput::Virtual(v) => {
                     let digest = io_context(
                         v.atomically_write_relative_to(exec_root),
-                        "writing virtual input",
+                        "preparing virtual input (reading its source or writing it)",
                         &exec_root.join(v.exec_path().path_string()),
                     )?;
                     virtual_inputs.insert(v.exec_path().clone(), digest);
