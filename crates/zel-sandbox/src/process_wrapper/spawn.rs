@@ -215,18 +215,12 @@ pub(super) fn spawn_session_leader(
     };
     // A relative program path is resolved against the child's cwd after the chdir file action.
     // macOS has a bug where `posix_spawn` with `addchdir_np` and a relative program path starts
-    // the program but returns `ENOENT`, so hand it an absolute path (the same file, since the
-    // cwd is made absolute here too). `argv[0]` keeps the original spelling.
-    let exe = match cwd {
-        Some(c) if !Path::new(program).is_absolute() => {
-            cstring(std::path::absolute(c)?.join(program).as_os_str())?
-        }
-        _ => cstring(OsStr::new(program))?,
-    };
-    // `chdir` + a short relative path can work where the joined absolute path is too long.
-    if exe.as_bytes().len() >= libc::PATH_MAX as usize {
+    // the program but returns `ENOENT`, so leave that combination to `Command`. The path is
+    // passed as written elsewhere so a script's `$0` matches what `exec` would give it.
+    if cfg!(target_os = "macos") && cwd.is_some() && !Path::new(program).is_absolute() {
         return Ok(None);
     }
+    let exe = cstring(OsStr::new(program))?;
     let cwd = cwd
         .map(|c| cstring(std::path::absolute(c)?.as_os_str()))
         .transpose()?;
