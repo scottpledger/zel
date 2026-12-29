@@ -70,8 +70,9 @@ fn check(rc: libc::c_int) -> std::io::Result<()> {
 /// (relative `PATH` entries are relative to the child's working directory).
 fn program_candidates(program: &str, wd: &Path, env: &BTreeMap<String, String>) -> Vec<PathBuf> {
     if program.contains('/') {
-        // Resolved against the child's working directory, after the chdir file action.
-        return vec![PathBuf::from(program)];
+        // Resolved against the child's working directory. Made absolute here because macOS
+        // `posix_spawn` misreports `ENOENT` for a relative path combined with `addchdir_np`.
+        return vec![wd.join(program)];
     }
     let path = env.get("PATH").map_or(DEFAULT_PATH, String::as_str);
     path.split(':')
