@@ -1693,7 +1693,9 @@ fn run_command_inner(
                         send_terminal_size_async(info.clone(), cid, Arc::clone(&winch_in_flight));
                     }
                 }
-                std::thread::sleep(Duration::from_millis(25));
+                // Woken at once when the command is over, so joining this thread does not wait
+                // for the rest of the interval.
+                std::thread::park_timeout(Duration::from_millis(25));
             }
         })
     };
@@ -1734,6 +1736,7 @@ fn run_command_inner(
         },
     );
     watch_stop.store(true, Ordering::SeqCst);
+    watcher.thread().unpark();
     let _ = watcher.join();
     ch.close();
     match (final_resp, result) {
