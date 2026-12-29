@@ -1262,22 +1262,30 @@ const PARALLEL_MIN_BYTES: usize = 1 << 20;
 static ACTIVE_HELPERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// Reserved helper-thread slots, released on drop.
-struct HelperBudget(usize);
+struct HelperBudget(usize, &'static std::sync::atomic::AtomicUsize);
 
 impl HelperBudget {
     /// Reserves up to `want` helper slots, never letting the process-wide total exceed the
     /// number of cores (the compressing caller itself is not counted).
     fn reserve(want: usize) -> Self {
-        use std::sync::atomic::Ordering::Relaxed;
         let cap = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
-        let mut cur = ACTIVE_HELPERS.load(Relaxed);
+        Self::reserve_in(&ACTIVE_HELPERS, cap, want)
+    }
+
+    fn reserve_in(
+        counter: &'static std::sync::atomic::AtomicUsize,
+        cap: usize,
+        want: usize,
+    ) -> Self {
+        use std::sync::atomic::Ordering::Relaxed;
+        let mut cur = counter.load(Relaxed);
         loop {
             let grant = want.min(cap.saturating_sub(cur));
             if grant == 0 {
-                return Self(0);
+                return Self(0, counter);
             }
-            match ACTIVE_HELPERS.compare_exchange_weak(cur, cur + grant, Relaxed, Relaxed) {
-                Ok(_) => return Self(grant),
+            match counter.compare_exchange_weak(cur, cur + grant, Relaxed, Relaxed) {
+                Ok(_) => return Self(grant, counter),
                 Err(actual) => cur = actual,
             }
         }
@@ -1286,7 +1294,8 @@ impl HelperBudget {
 
 impl Drop for HelperBudget {
     fn drop(&mut self) {
-        ACTIVE_HELPERS.fetch_sub(self.0, std::sync::atomic::Ordering::Relaxed);
+        self.1
+            .fetch_sub(self.0, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
@@ -1604,6 +1613,45 @@ mod budget_tests {
                 });
             }
         });
-        assert_eq!(ACTIVE_HELPERS.load(std::sync::atomic::Ordering::Relaxed), 0);
+        // The budget is process-wide, so other tests compressing large inputs in this binary may
+        // still hold slots here. A leak never drains; in-flight work does.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while ACTIVE_HELPERS.load(std::sync::atomic::Ordering::Relaxed) != 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "helper budget slots leaked: {}",
+                ACTIVE_HELPERS.load(std::sync::atomic::Ordering::Relaxed)
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+}
+
+#[cfg(test)]
+mod budget_release_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+    // A private counter, so other tests using the process-wide budget cannot interfere.
+    static LOCAL: AtomicUsize = AtomicUsize::new(0);
+
+    #[test]
+    fn reservations_are_capped_and_released_on_drop_even_when_unwinding() {
+        let held = HelperBudget::reserve_in(&LOCAL, 4, 3);
+        assert_eq!((held.0, LOCAL.load(Relaxed)), (3, 3));
+        // Only one slot is left under the cap of 4.
+        let second = HelperBudget::reserve_in(&LOCAL, 4, 3);
+        assert_eq!((second.0, LOCAL.load(Relaxed)), (1, 4));
+        let none = HelperBudget::reserve_in(&LOCAL, 4, 2);
+        assert_eq!((none.0, LOCAL.load(Relaxed)), (0, 4));
+        drop(none);
+        drop(second);
+        assert_eq!(LOCAL.load(Relaxed), 3);
+        let res = std::panic::catch_unwind(move || {
+            let _held = held;
+            panic!("boom");
+        });
+        assert!(res.is_err());
+        assert_eq!(LOCAL.load(Relaxed), 0, "slots leaked after unwind");
     }
 }
