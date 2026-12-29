@@ -314,6 +314,9 @@ pub struct ServerRuntime {
     pub command_seq: std::sync::atomic::AtomicU64,
     pub(crate) synced_command: Mutex<Option<(u64, String)>>,
     pub(crate) last_sync_option_parts: Mutex<Option<Vec<String>>>,
+    /// `loading_signature` computed for the current command and option parts, so the several
+    /// syncs of one command hash the root files once. Dropped when the lockfile is flushed.
+    pub(crate) signature_memo: Mutex<Option<(u64, Vec<String>, String)>>,
     /// `.bzl` evaluation caches kept across commands, keyed by loading signature.
     pub(crate) loader_caches: Mutex<Vec<(String, Arc<zel_packages::LoaderCaches>)>>,
     pub action_cache: Arc<CompactPersistentActionCache>,
@@ -717,6 +720,7 @@ impl ServerRuntime {
             fsvc_threads: std::sync::atomic::AtomicUsize::new(0),
             command_seq: std::sync::atomic::AtomicU64::new(0),
             synced_command: Mutex::new(None),
+            signature_memo: Mutex::new(None),
             last_sync_option_parts: Mutex::new(None),
             loader_caches: Mutex::new(Vec::new()),
             action_cache: Arc::new(action_cache),
