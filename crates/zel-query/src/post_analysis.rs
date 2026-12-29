@@ -174,11 +174,10 @@ pub struct PostEnv<'a> {
     analyzed_cache: Option<AnalyzedIndex>,
     /// `graph_rdeps` index: for each dependency label, the adjusted configuration keys it is reached under
     /// and how many analysed edges reach it that way. Rebuilt when the analysed set changes.
-    rdeps_index: Option<(
-        (u64, usize),
-        HashMap<Label, Vec<(BuildConfigurationKey, usize)>>,
-    )>,
+    rdeps_index: Option<((u64, usize), RdepsIndex)>,
 }
+
+type RdepsIndex = HashMap<Label, Vec<(BuildConfigurationKey, usize)>>;
 
 struct AnalyzedIndex {
     version: (u64, usize),
@@ -1279,7 +1278,7 @@ impl QueryEnv for PostEnv<'_> {
         let version = self.tr.analyzed_version();
         if self.rdeps_index.as_ref().is_none_or(|(v, _)| *v != version) {
             let top = self.top.clone();
-            let mut index: HashMap<Label, Vec<(BuildConfigurationKey, usize)>> = HashMap::new();
+            let mut index: RdepsIndex = HashMap::new();
             for ct in self.analyzed_all().iter() {
                 if self.aquery
                     && ct.configuration != self.adjust_key(&ct.label, &top)
