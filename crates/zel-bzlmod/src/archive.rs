@@ -1165,6 +1165,162 @@ pub(crate) fn extract_entries_7z(
     extract_entries(buf, entries, archive, root, opts, "7z")
 }
 
+/// A regular file whose bytes are written after the walk over the archive's entries.
+struct FileJob<'a> {
+    entry: &'a Entry,
+    out_path: PathBuf,
+}
+
+/// Fewer files than this are written on the calling thread.
+const PARALLEL_WRITE_MIN_FILES: usize = 256;
+
+/// Whether the regular files of an archive may be written in any order: no two entries end up at
+/// the same path (a later entry replaces an earlier one, and a file that meets a directory of the
+/// same name is an error that depends on what came before).
+fn files_can_be_written_in_parallel(
+    entries: &[Entry],
+    prefix_segs: &[String],
+    opts: &ExtractOptions,
+) -> bool {
+    if entries
+        .iter()
+        .filter(|e| matches!(e.kind, Kind::File))
+        .count()
+        < PARALLEL_WRITE_MIN_FILES
+    {
+        return false;
+    }
+    // Paths are compared the way a case-insensitive filesystem would, and archives whose names
+    // a filesystem might alias in other ways (non-ASCII normalization forms, Windows short names,
+    // trailing dots or spaces, stream separators) are written one by one.
+    let mut seen: std::collections::HashSet<String> =
+        std::collections::HashSet::with_capacity(entries.len());
+    let mut parents: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut file_keys: Vec<String> = Vec::new();
+    for entry in entries {
+        let name = opts
+            .rename_files
+            .get(&entry.name)
+            .map_or(entry.name.as_str(), String::as_str);
+        let dp = deprefix(name, prefix_segs, opts.strip_components);
+        if dp.skip || dp.segs.is_empty() {
+            continue;
+        }
+        if dp
+            .segs
+            .iter()
+            .any(|s| !s.is_ascii() || s.contains(['~', ':', '\\']) || s.ends_with(['.', ' ']))
+        {
+            return false;
+        }
+        let key = dp.segs.join("/").to_ascii_lowercase();
+        // A file whose path is also a directory on the way to another entry would make the walk
+        // fail at that directory when run in order; deferred writes would not see it.
+        let mut rest = key.as_str();
+        while let Some(i) = rest.rfind('/') {
+            rest = &rest[..i];
+            if !parents.insert(rest.to_string()) {
+                break;
+            }
+        }
+        if matches!(entry.kind, Kind::File) {
+            file_keys.push(key.clone());
+        }
+        if !seen.insert(key) {
+            return false;
+        }
+    }
+    !file_keys.iter().any(|k| parents.contains(k))
+}
+
+/// Writes one regular file the way `extract_entries` always has: contents, mode, mtime.
+fn write_one_file(
+    buf: &[u8],
+    entry: &Entry,
+    out_path: &Path,
+    archive: &Path,
+    noun: &str,
+) -> Result<(), String> {
+    let data = entry_data(buf, &entry.data, archive, &entry.name)?;
+    if let Ok(md) = fs::symlink_metadata(out_path) {
+        if md.is_dir() {
+            return Err(format!(
+                "Failed to extract {}: a directory with that name exists",
+                out_path.display()
+            ));
+        }
+    }
+    fs::write(out_path, &data).map_err(|e| io_err("Failed to write", out_path, e))?;
+    #[cfg(unix)]
+    {
+        // Bazel does not chmod 7z entries; their mode follows file creation and umask.
+        if noun != "7z" {
+            let mode = (entry.mode & 0o7777) | 0o400;
+            fs::set_permissions(out_path, fs::Permissions::from_mode(mode))
+                .map_err(|e| io_err("Failed to chmod", out_path, e))?;
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = noun;
+    if let Some(time) = entry.mtime {
+        set_mtime(out_path, time)?;
+    }
+    Ok(())
+}
+
+/// Writes the deferred files, on a pool when there are enough of them. The error of the earliest
+/// entry in the archive is the one returned.
+fn write_file_jobs(
+    buf: &[u8],
+    jobs: &[FileJob<'_>],
+    archive: &Path,
+    noun: &str,
+) -> Result<(), String> {
+    if jobs.is_empty() {
+        return Ok(());
+    }
+    let threads = std::thread::available_parallelism()
+        .map_or(4, std::num::NonZero::get)
+        .min(8);
+    if threads < 2 || jobs.len() < PARALLEL_WRITE_MIN_FILES {
+        for job in jobs {
+            write_one_file(buf, job.entry, &job.out_path, archive, noun)?;
+        }
+        return Ok(());
+    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let failed_at = std::sync::atomic::AtomicUsize::new(usize::MAX);
+    let first_error: std::sync::Mutex<Option<(usize, String)>> = std::sync::Mutex::new(None);
+    std::thread::scope(|scope| {
+        for _ in 0..threads {
+            scope.spawn(|| loop {
+                let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                // Files after the earliest failure are not needed.
+                if i >= jobs.len() || i > failed_at.load(std::sync::atomic::Ordering::Relaxed) {
+                    return;
+                }
+                let job = &jobs[i];
+                if let Err(e) = write_one_file(buf, job.entry, &job.out_path, archive, noun) {
+                    failed_at.fetch_min(i, std::sync::atomic::Ordering::Relaxed);
+                    let mut slot = first_error
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if slot.as_ref().is_none_or(|(at, _)| i < *at) {
+                        *slot = Some((i, e));
+                    }
+                }
+            });
+        }
+    });
+    match first_error
+        .into_inner()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+    {
+        Some((_, e)) => Err(e),
+        None => Ok(()),
+    }
+}
+
 fn extract_entries(
     buf: &[u8],
     entries: Vec<Entry>,
@@ -1183,115 +1339,148 @@ fn extract_entries(
     #[cfg(not(unix))]
     let mut windows_pending: Vec<(PathBuf, String)> = Vec::new();
 
-    for entry in &entries {
-        let name = opts
-            .rename_files
-            .get(&entry.name)
-            .cloned()
-            .unwrap_or_else(|| entry.name.clone());
-        let dp = deprefix(&name, &prefix_segs, opts.strip_components);
-        found_prefix = found_prefix || dp.found;
-        if !prefix_segs.is_empty() && !found_prefix {
-            let full = normalize(&name);
-            if full.len() > 1 {
-                available.insert(full[0].clone());
+    // Files are written by a pool once the directory tree and every other entry kind has been
+    // handled in archive order (see `write_file_jobs`). That is only done when no two entries
+    // share an output path, so the order of writes cannot matter; otherwise each file is written
+    // right where it is met, as before.
+    let defer_files = files_can_be_written_in_parallel(&entries, &prefix_segs, opts);
+    let mut file_jobs: Vec<FileJob<'_>> = Vec::new();
+    let mut made_dirs: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+
+    let walk: Result<(), String> = (|| {
+        for entry in &entries {
+            let name = opts
+                .rename_files
+                .get(&entry.name)
+                .cloned()
+                .unwrap_or_else(|| entry.name.clone());
+            let dp = deprefix(&name, &prefix_segs, opts.strip_components);
+            found_prefix = found_prefix || dp.found;
+            if !prefix_segs.is_empty() && !found_prefix {
+                let full = normalize(&name);
+                if full.len() > 1 {
+                    available.insert(full[0].clone());
+                }
             }
-        }
-        let rel = dp.segs;
-        if dp.skip || rel.is_empty() {
-            continue;
-        }
-        let out_path = join_rel(root, &rel);
-        if let Some(parent) = out_path.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|e| io_err("Failed to create directory", parent, e))?;
-        }
-        match &entry.kind {
-            Kind::Dir => {
-                fs::create_dir_all(&out_path)
-                    .map_err(|e| io_err("Failed to create directory", &out_path, e))?;
+            let rel = dp.segs;
+            if dp.skip || rel.is_empty() {
+                continue;
             }
-            Kind::File => {
-                let data = entry_data(buf, &entry.data, archive, &entry.name)?;
-                if let Ok(md) = fs::symlink_metadata(&out_path) {
-                    if md.is_dir() {
-                        return Err(format!(
-                            "Failed to extract {}: a directory with that name exists",
-                            out_path.display()
-                        ));
+            let out_path = join_rel(root, &rel);
+            if let Some(parent) = out_path.parent() {
+                // Only with deferred writes: a directory made here is not looked at again.
+                if !defer_files || !made_dirs.contains(parent) {
+                    fs::create_dir_all(parent)
+                        .map_err(|e| io_err("Failed to create directory", parent, e))?;
+                    if defer_files {
+                        made_dirs.insert(parent.to_path_buf());
                     }
                 }
-                fs::write(&out_path, &data).map_err(|e| io_err("Failed to write", &out_path, e))?;
-                #[cfg(unix)]
-                {
-                    // Bazel does not chmod 7z entries; their mode follows file creation and umask.
-                    if noun != "7z" {
-                        let mode = (entry.mode & 0o7777) | 0o400;
-                        fs::set_permissions(&out_path, fs::Permissions::from_mode(mode))
-                            .map_err(|e| io_err("Failed to chmod", &out_path, e))?;
+            }
+            match &entry.kind {
+                Kind::Dir => {
+                    fs::create_dir_all(&out_path)
+                        .map_err(|e| io_err("Failed to create directory", &out_path, e))?;
+                    if defer_files {
+                        made_dirs.insert(out_path);
                     }
                 }
-                if let Some(time) = entry.mtime {
-                    set_mtime(&out_path, time)?;
+                Kind::File if defer_files => {
+                    file_jobs.push(FileJob { entry, out_path });
                 }
-            }
-            Kind::Symlink(target) => {
-                let is_abs = target.starts_with('/');
-                let final_target = if is_abs {
-                    if !opts.allow_absolute {
-                        return Err(format!(
+                Kind::File => {
+                    let data = entry_data(buf, &entry.data, archive, &entry.name)?;
+                    if let Ok(md) = fs::symlink_metadata(&out_path) {
+                        if md.is_dir() {
+                            return Err(format!(
+                                "Failed to extract {}: a directory with that name exists",
+                                out_path.display()
+                            ));
+                        }
+                    }
+                    fs::write(&out_path, &data)
+                        .map_err(|e| io_err("Failed to write", &out_path, e))?;
+                    #[cfg(unix)]
+                    {
+                        // Bazel does not chmod 7z entries; their mode follows file creation and umask.
+                        if noun != "7z" {
+                            let mode = (entry.mode & 0o7777) | 0o400;
+                            fs::set_permissions(&out_path, fs::Permissions::from_mode(mode))
+                                .map_err(|e| io_err("Failed to chmod", &out_path, e))?;
+                        }
+                    }
+                    if let Some(time) = entry.mtime {
+                        set_mtime(&out_path, time)?;
+                    }
+                }
+                Kind::Symlink(target) => {
+                    let is_abs = target.starts_with('/');
+                    let final_target = if is_abs {
+                        if !opts.allow_absolute {
+                            return Err(format!(
                             "Failed to extract {}: absolute symlink targets are not allowed ({})",
                             rel.join("/"),
                             target
                         ));
-                    }
-                    maybe_deprefix_symlink(target, &prefix_segs, opts.strip_components, root)
-                } else {
-                    let rewritten =
-                        maybe_deprefix_symlink(target, &prefix_segs, opts.strip_components, root);
-                    if noun == "zip" {
-                        // check for escaping the extraction root for zip archives
-                        let mut depth = rel.len() as i64 - 1;
-                        for seg in rewritten.split('/') {
-                            match seg {
-                                "" | "." => {}
-                                ".." => {
-                                    depth -= 1;
-                                    if depth < 0 {
-                                        return Err(format!(
+                        }
+                        maybe_deprefix_symlink(target, &prefix_segs, opts.strip_components, root)
+                    } else {
+                        let rewritten = maybe_deprefix_symlink(
+                            target,
+                            &prefix_segs,
+                            opts.strip_components,
+                            root,
+                        );
+                        if noun == "zip" {
+                            // check for escaping the extraction root for zip archives
+                            let mut depth = rel.len() as i64 - 1;
+                            for seg in rewritten.split('/') {
+                                match seg {
+                                    "" | "." => {}
+                                    ".." => {
+                                        depth -= 1;
+                                        if depth < 0 {
+                                            return Err(format!(
                                             "Zip entries cannot refer to files outside of their directory: {} has a symlink {} pointing to {}",
                                             archive.display(),
                                             rel.join("/"),
                                             target
                                         ));
+                                        }
                                     }
+                                    _ => depth += 1,
                                 }
-                                _ => depth += 1,
                             }
                         }
-                    }
-                    rewritten
-                };
-                symlinks.push((out_path, final_target));
-            }
-            Kind::Hardlink(target) => {
-                let tdp = deprefix(target, &prefix_segs, 0);
-                if tdp.segs.first().map(|s| s == "..").unwrap_or(false) {
-                    return Err(format!(
+                        rewritten
+                    };
+                    symlinks.push((out_path, final_target));
+                }
+                Kind::Hardlink(target) => {
+                    let tdp = deprefix(target, &prefix_segs, 0);
+                    if tdp.segs.first().map(|s| s == "..").unwrap_or(false) {
+                        return Err(format!(
                         "Tar entries cannot refer to files outside of their directory: {} has a link {} pointing to {}",
                         archive.display(),
                         entry.name,
                         target
                     ));
+                    }
+                    let resolved = join_rel(root, &tdp.segs);
+                    if resolved == out_path {
+                        continue;
+                    }
+                    hardlinks.push((out_path, resolved, target.clone()));
                 }
-                let resolved = join_rel(root, &tdp.segs);
-                if resolved == out_path {
-                    continue;
-                }
-                hardlinks.push((out_path, resolved, target.clone()));
             }
         }
-    }
+        Ok(())
+    })();
+
+    // Every file met before a failing entry is written before that failure is reported, as when
+    // the files are written one by one.
+    write_file_jobs(buf, &file_jobs, archive, noun)?;
+    walk?;
 
     if !prefix_segs.is_empty() && !found_prefix {
         return Err(prefix_not_found(
@@ -2663,6 +2852,108 @@ mod tests {
                 .unwrap_err()
                 .contains("Prefix"));
         }
+    }
+
+    #[test]
+    fn many_files_are_written_in_parallel_with_the_same_result() {
+        let d = tmpdir("parallel-write");
+        let mut tar = Vec::new();
+        tar_add(&mut tar, "pkg/", b'5', b"", 0o755, "");
+        for i in 0..600 {
+            let name = format!("pkg/d{}/f{i}.txt", i % 7);
+            let mode = if i % 5 == 0 { 0o755 } else { 0o644 };
+            tar_add(
+                &mut tar,
+                &name,
+                b'0',
+                format!("content {i}").as_bytes(),
+                mode,
+                "",
+            );
+        }
+        tar_add(&mut tar, "pkg/link", b'2', b"", 0o777, "d0/f0.txt");
+        tar_end(&mut tar);
+        fs::write(d.join("a.tar"), &tar).unwrap();
+        let opts = ExtractOptions {
+            strip_prefix: Some("pkg".into()),
+            ..ExtractOptions::default()
+        };
+        extract(&d.join("a.tar"), &d.join("out"), &opts).unwrap();
+        for i in 0..600 {
+            let p = d.join(format!("out/d{}/f{i}.txt", i % 7));
+            assert_eq!(fs::read_to_string(&p).unwrap(), format!("content {i}"));
+            #[cfg(unix)]
+            {
+                let mode = fs::metadata(&p).unwrap().permissions().mode() & 0o777;
+                assert_eq!(mode, if i % 5 == 0 { 0o755 } else { 0o644 }, "{i}");
+            }
+        }
+        #[cfg(unix)]
+        assert_eq!(
+            fs::read_link(d.join("out/link")).unwrap(),
+            PathBuf::from("d0/f0.txt")
+        );
+    }
+
+    #[test]
+    fn duplicate_paths_keep_the_last_entry_even_with_many_files() {
+        let d = tmpdir("parallel-dup");
+        let mut tar = Vec::new();
+        for i in 0..400 {
+            tar_add(&mut tar, &format!("f{i}"), b'0', b"first", 0o644, "");
+        }
+        tar_add(&mut tar, "f7", b'0', b"second", 0o644, "");
+        tar_end(&mut tar);
+        fs::write(d.join("a.tar"), &tar).unwrap();
+        extract(&d.join("a.tar"), &d.join("out"), &ExtractOptions::default()).unwrap();
+        assert_eq!(fs::read_to_string(d.join("out/f7")).unwrap(), "second");
+        assert_eq!(fs::read_to_string(d.join("out/f8")).unwrap(), "first");
+    }
+
+    #[test]
+    fn a_file_that_meets_a_directory_fails_with_many_files() {
+        let d = tmpdir("parallel-dir-clash");
+        let mut tar = Vec::new();
+        for i in 0..400 {
+            tar_add(&mut tar, &format!("f{i}"), b'0', b"x", 0o644, "");
+        }
+        tar_add(&mut tar, "clash/", b'5', b"", 0o755, "");
+        tar_add(&mut tar, "clash", b'0', b"x", 0o644, "");
+        tar_end(&mut tar);
+        fs::write(d.join("a.tar"), &tar).unwrap();
+        let err =
+            extract(&d.join("a.tar"), &d.join("out"), &ExtractOptions::default()).unwrap_err();
+        assert!(err.contains("clash"), "{err}");
+    }
+
+    fn entries_for(names: &[&str]) -> Vec<Entry> {
+        names
+            .iter()
+            .map(|n| Entry {
+                name: (*n).to_string(),
+                kind: Kind::File,
+                mode: 0o644,
+                mtime: None,
+                data: Data::None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn parallel_writes_are_refused_when_paths_could_alias_or_nest() {
+        let opts = ExtractOptions::default();
+        let many = |extra: &[&str]| {
+            let mut v: Vec<String> = (0..300).map(|i| format!("f{i}")).collect();
+            v.extend(extra.iter().map(|s| (*s).to_string()));
+            let refs: Vec<&str> = v.iter().map(String::as_str).collect();
+            files_can_be_written_in_parallel(&entries_for(&refs), &[], &opts)
+        };
+        assert!(many(&["d/a", "d/b"]));
+        // Same path modulo case, a file that is another entry's parent, non-ASCII names.
+        assert!(!many(&["F1"]));
+        assert!(!many(&["a", "a/b"]));
+        assert!(!many(&["d/\u{e9}"]));
+        assert!(!many(&["trailing."]));
     }
 
     #[test]
