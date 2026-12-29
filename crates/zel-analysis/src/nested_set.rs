@@ -32,7 +32,7 @@ impl<E> Default for NSet<E> {
     }
 }
 
-impl<E: Clone + PartialEq> NSet<E> {
+impl<E: Clone + Eq + std::hash::Hash> NSet<E> {
     pub fn empty(order: i32) -> Self {
         NSet {
             order,
@@ -47,10 +47,14 @@ impl<E: Clone + PartialEq> NSet<E> {
     /// `NestedSetBuilder.build()` of a builder with `direct` items (`add`/`addAll`, deduplicated)
     /// and `transitive` sets (`addTransitive`, empty sets ignored, identical arrays collapsed).
     pub fn build(order: i32, direct: Vec<E>, transitive: Vec<NSet<E>>) -> Self {
-        let mut d: Vec<E> = Vec::new();
-        for e in direct {
-            if !d.contains(&e) {
-                d.push(e);
+        let mut d: Vec<E> = Vec::with_capacity(direct.len());
+        {
+            // Hashed dedup: `Vec::contains` is quadratic in the number of direct elements.
+            let mut seen: std::collections::HashSet<E> = std::collections::HashSet::new();
+            for e in direct {
+                if seen.insert(e.clone()) {
+                    d.push(e);
+                }
             }
         }
         let mut t: Vec<NSet<E>> = Vec::new();
@@ -94,20 +98,18 @@ impl<E: Clone + PartialEq> NSet<E> {
             }
         }
         let mut children: Vec<NNode<E>> = Vec::new();
-        let mut hoisted: Vec<E> = Vec::new();
+        let mut hoisted: std::collections::HashSet<E> = std::collections::HashSet::new();
         if order == NAIVE_LINK_ORDER {
             // Preorder: direct elements first, then transitive children.
             for e in d {
-                if !hoisted.contains(&e) {
-                    hoisted.push(e.clone());
+                if hoisted.insert(e.clone()) {
                     children.push(NNode::Leaf(e));
                 }
             }
             for s in &t {
                 match &s.children {
                     Some(NNode::Arr(a)) => children.push(NNode::Arr(a.clone())),
-                    Some(NNode::Leaf(x)) if !hoisted.contains(x) => {
-                        hoisted.push(x.clone());
+                    Some(NNode::Leaf(x)) if hoisted.insert(x.clone()) => {
                         children.push(NNode::Leaf(x.clone()));
                     }
                     Some(NNode::Leaf(_)) => {}
@@ -119,8 +121,7 @@ impl<E: Clone + PartialEq> NSet<E> {
             for s in &t {
                 match &s.children {
                     Some(NNode::Arr(a)) => children.push(NNode::Arr(a.clone())),
-                    Some(NNode::Leaf(x)) if !hoisted.contains(x) => {
-                        hoisted.push(x.clone());
+                    Some(NNode::Leaf(x)) if hoisted.insert(x.clone()) => {
                         children.push(NNode::Leaf(x.clone()));
                     }
                     Some(NNode::Leaf(_)) => {}
@@ -146,28 +147,30 @@ impl<E: Clone + PartialEq> NSet<E> {
 
     /// Flattened deduplicated elements in `NestedSet.toList()` traversal order.
     pub fn to_vec(&self) -> Vec<E> {
-        fn walk<E: Clone + PartialEq>(
+        fn walk<E: Clone + Eq + std::hash::Hash>(
             n: &NNode<E>,
             visited: &mut std::collections::HashSet<usize>,
+            seen: &mut std::collections::HashSet<E>,
             out: &mut Vec<E>,
         ) {
             match n {
                 NNode::Leaf(e) => {
-                    if !out.contains(e) {
+                    if seen.insert(e.clone()) {
                         out.push(e.clone());
                     }
                 }
                 NNode::Arr(a) => {
                     if visited.insert(Arc::as_ptr(a) as usize) {
-                        a.iter().for_each(|c| walk(c, visited, out));
+                        a.iter().for_each(|c| walk(c, visited, seen, out));
                     }
                 }
             }
         }
         let mut v = Vec::new();
         let mut visited = std::collections::HashSet::new();
+        let mut seen = std::collections::HashSet::new();
         if let Some(c) = &self.children {
-            walk(c, &mut visited, &mut v);
+            walk(c, &mut visited, &mut seen, &mut v);
         }
         if self.order == LINK_ORDER {
             v.reverse();
@@ -269,5 +272,29 @@ mod tests {
         let pre_leaf = NSet::build(NAIVE_LINK_ORDER, vec!["b", "c"], vec![]);
         let pre_top = NSet::build(NAIVE_LINK_ORDER, vec!["a", "b"], vec![pre_leaf]);
         assert_eq!(pre_top.to_vec(), vec!["a", "b", "c"]);
+    }
+}
+
+#[cfg(test)]
+mod dedup_tests {
+    use super::*;
+
+    #[test]
+    fn dedups_direct_and_flattens_in_order() {
+        let inner = NSet::build(COMPILE_ORDER, vec![3, 1, 3, 4], vec![]);
+        let s = NSet::build(COMPILE_ORDER, vec![5, 1, 5, 2], vec![inner.clone(), inner]);
+        assert_eq!(s.to_vec(), vec![3, 1, 4, 5, 2]);
+        let l = NSet::build(NAIVE_LINK_ORDER, vec![2, 2, 1], vec![]);
+        assert_eq!(l.to_vec(), vec![2, 1]);
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_large_dedup() {
+        let n = 20_000u32;
+        let t = std::time::Instant::now();
+        let s = NSet::build(COMPILE_ORDER, (0..n).chain(0..n).collect(), vec![]);
+        assert_eq!(s.to_vec().len(), n as usize);
+        eprintln!("build+to_vec of {n} elements: {:?}", t.elapsed());
     }
 }
