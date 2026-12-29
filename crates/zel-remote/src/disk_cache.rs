@@ -215,14 +215,8 @@ impl DiskCache {
             }
         }
         #[cfg(not(windows))]
-        match open_for_mtime(path) {
-            Ok(f) => {
-                // Best effort: a shared cache may be owned by another user.
-                let _ = f.set_modified(SystemTime::now());
-                Ok(true)
-            }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
-            Err(e) => Err(e),
+        {
+            touch_now(path)
         }
     }
 
@@ -360,11 +354,51 @@ impl DiskCache {
 
     /// Copies a blob to `dest` via an atomic temp file, optionally marking it executable.
     pub fn copy_blob_to(&self, d: &Digest, dest: &Path, executable: bool) -> io::Result<bool> {
+        if !self.verify_downloads && d.size_bytes > 0 {
+            // Like Bazel, copy the entry file to its destination without reading it into memory
+            // (`std::fs::copy` can clone or `copy_file_range` it). A size mismatch falls back to
+            // the verifying path below, which evicts the corrupt entry.
+            let src = self.path(Store::Cas, &d.hash);
+            match std::fs::metadata(&src) {
+                Ok(m) if m.is_file() && m.len() as i64 == d.size_bytes => {
+                    if let Some(done) = self.copy_entry_to(&src, dest, executable)? {
+                        return Ok(done);
+                    }
+                }
+                Ok(_) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+                Err(e) => return Err(e),
+            }
+        }
         let Some(data) = self.get_blob(d)? else {
             return Ok(false);
         };
         write_atomic_output(dest, &data, executable)?;
         Ok(true)
+    }
+
+    /// Refreshes `src` and copies it atomically to `dest`. Returns `Ok(None)` when the entry
+    /// vanished mid-copy (for example removed by a concurrent GC) so the caller can fall back.
+    fn copy_entry_to(&self, src: &Path, dest: &Path, executable: bool) -> io::Result<Option<bool>> {
+        if !self.refresh(src)? {
+            return Ok(Some(false));
+        }
+        if let Some(p) = dest.parent() {
+            std::fs::create_dir_all(p)?;
+        }
+        let file_name = dest.file_name().and_then(|n| n.to_str()).unwrap_or("out");
+        let tmp = dest.with_file_name(format!(".{file_name}.zel-tmp-{}", zel_util::uuid_v4()));
+        let guard = zel_util::scratch::ScratchPath::new(&tmp);
+        match std::fs::copy(src, &tmp) {
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound && !src.exists() => return Ok(None),
+            Err(e) => return Err(e),
+        }
+        set_executable(&tmp, executable);
+        let _ = crate::merkle::remove_existing_entry(dest);
+        std::fs::rename(&tmp, dest)?;
+        guard.persist();
+        Ok(Some(true))
     }
 
     pub fn put_action_result(&self, action: &Digest, r: &ActionResult) -> io::Result<()> {
@@ -523,47 +557,51 @@ impl DiskCache {
             mtime: SystemTime,
         }
 
+        // List level by level; the directories of one level are read concurrently (Bazel's
+        // `DiskCacheGarbageCollector` also lists in parallel).
         let mut entries: Vec<GcEntry> = Vec::new();
-        for store_root in store_roots {
+        let mut level: Vec<PathBuf> = store_roots.into_iter().collect();
+        while !level.is_empty() {
             if cancelled() {
                 return Ok(DiskCacheGcStats::default());
             }
-            let mut stack = vec![store_root];
-            while let Some(dir) = stack.pop() {
+            let listed = par_map(&level, |dir| {
+                let mut files = Vec::new();
+                let mut dirs = Vec::new();
                 if cancelled() {
-                    return Ok(DiskCacheGcStats::default());
+                    return (files, dirs);
                 }
-                let read_dir = match std::fs::read_dir(&dir) {
-                    Ok(rd) => rd,
-                    Err(e)
-                        if matches!(
-                            e.kind(),
-                            io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
-                        ) =>
-                    {
-                        continue;
-                    }
-                    Err(_) => continue,
+                let Ok(read_dir) = std::fs::read_dir(dir) else {
+                    return (files, dirs);
                 };
                 for entry in read_dir {
                     let Ok(entry) = entry else { continue };
                     let Ok(ft) = entry.file_type() else { continue };
                     let path = entry.path();
                     if ft.is_dir() {
-                        stack.push(path);
+                        dirs.push(path);
                     } else if ft.is_file() {
                         let Ok(meta) = std::fs::symlink_metadata(&path) else {
                             continue;
                         };
                         let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-                        entries.push(GcEntry {
+                        files.push(GcEntry {
                             path,
                             size: meta.len(),
                             mtime,
                         });
                     }
                 }
+                (files, dirs)
+            });
+            level = Vec::new();
+            for (files, dirs) in listed {
+                entries.extend(files);
+                level.extend(dirs);
             }
+        }
+        if cancelled() {
+            return Ok(DiskCacheGcStats::default());
         }
 
         let mut deleted_entries: u64 = 0;
@@ -585,9 +623,11 @@ impl DiskCache {
                 }
             }
             expired.sort_by(|a, b| a.mtime.cmp(&b.mtime).then_with(|| a.path.cmp(&b.path)));
-            for (idx, e) in expired.iter().enumerate() {
+            // Delete in chunks (in sorted order), concurrently within a chunk, checking for
+            // cancellation between chunks.
+            for (ci, chunk) in expired.chunks(GC_DELETE_CHUNK).enumerate() {
                 if cancelled() {
-                    let unvisited = &expired[idx..];
+                    let unvisited = &expired[ci * GC_DELETE_CHUNK..];
                     let unvisited_bytes = unvisited
                         .iter()
                         .fold(0u64, |acc, item| acc.saturating_add(item.size));
@@ -606,15 +646,18 @@ impl DiskCache {
                         skipped_locked: false,
                     });
                 }
-                match std::fs::remove_file(&e.path) {
-                    Ok(()) => {
-                        deleted_entries = deleted_entries.saturating_add(1);
-                        deleted_bytes = deleted_bytes.saturating_add(e.size);
-                    }
-                    Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-                    Err(_) => {
-                        undeletable_entries = undeletable_entries.saturating_add(1);
-                        undeletable_bytes = undeletable_bytes.saturating_add(e.size);
+                let results = par_map(chunk, |e| std::fs::remove_file(&e.path));
+                for (e, res) in chunk.iter().zip(results) {
+                    match res {
+                        Ok(()) => {
+                            deleted_entries = deleted_entries.saturating_add(1);
+                            deleted_bytes = deleted_bytes.saturating_add(e.size);
+                        }
+                        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                        Err(_) => {
+                            undeletable_entries = undeletable_entries.saturating_add(1);
+                            undeletable_bytes = undeletable_bytes.saturating_add(e.size);
+                        }
                     }
                 }
             }
@@ -632,22 +675,34 @@ impl DiskCache {
 
         if policy.max_size > 0 && remaining_bytes > policy.max_size {
             kept.sort_by(|a, b| a.mtime.cmp(&b.mtime).then_with(|| a.path.cmp(&b.path)));
-            for e in &kept {
-                if cancelled() || remaining_bytes <= policy.max_size {
-                    break;
+            // Delete the oldest entries until under the limit. Each round takes the shortest
+            // prefix that would reach the limit if every deletion succeeded, deletes it
+            // concurrently, and continues if failures left the cache over the limit.
+            let mut next = 0usize;
+            while next < kept.len() && !cancelled() && remaining_bytes > policy.max_size {
+                let mut need = remaining_bytes - policy.max_size;
+                let mut end = next;
+                while end < kept.len() && need > 0 {
+                    need = need.saturating_sub(kept[end].size);
+                    end += 1;
                 }
-                match std::fs::remove_file(&e.path) {
-                    Ok(()) => {
-                        deleted_entries = deleted_entries.saturating_add(1);
-                        deleted_bytes = deleted_bytes.saturating_add(e.size);
-                        remaining_bytes = remaining_bytes.saturating_sub(e.size);
-                        remaining_entries = remaining_entries.saturating_sub(1);
+                let batch = &kept[next..end];
+                next = end;
+                let results = par_map(batch, |e| std::fs::remove_file(&e.path));
+                for (e, res) in batch.iter().zip(results) {
+                    match res {
+                        Ok(()) => {
+                            deleted_entries = deleted_entries.saturating_add(1);
+                            deleted_bytes = deleted_bytes.saturating_add(e.size);
+                            remaining_bytes = remaining_bytes.saturating_sub(e.size);
+                            remaining_entries = remaining_entries.saturating_sub(1);
+                        }
+                        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                            remaining_bytes = remaining_bytes.saturating_sub(e.size);
+                            remaining_entries = remaining_entries.saturating_sub(1);
+                        }
+                        Err(_) => {}
                     }
-                    Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                        remaining_bytes = remaining_bytes.saturating_sub(e.size);
-                        remaining_entries = remaining_entries.saturating_sub(1);
-                    }
-                    Err(_) => {}
                 }
             }
         }
@@ -660,6 +715,44 @@ impl DiskCache {
             skipped_locked: false,
         })
     }
+}
+
+/// Entries deleted per cancellation check (and per concurrent round) during garbage collection.
+const GC_DELETE_CHUNK: usize = 512;
+
+/// Maps `f` over `items` on up to a few threads, returning results in item order. Falls back to
+/// the calling thread for small inputs or when threads cannot be started.
+fn par_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    let workers = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZero::get)
+        .min(8)
+        .min(items.len());
+    if workers <= 1 || items.len() < 16 {
+        return items.iter().map(f).collect();
+    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let slots: std::sync::Mutex<Vec<Option<R>>> =
+        std::sync::Mutex::new((0..items.len()).map(|_| None).collect());
+    let work = || loop {
+        let i = next.fetch_add(1, Ordering::Relaxed);
+        if i >= items.len() {
+            break;
+        }
+        let r = f(&items[i]);
+        slots.lock().unwrap()[i] = Some(r);
+    };
+    std::thread::scope(|scope| {
+        for _ in 1..workers {
+            let _ = std::thread::Builder::new().spawn_scoped(scope, work);
+        }
+        work();
+    });
+    slots
+        .into_inner()
+        .unwrap()
+        .into_iter()
+        .map(|r| r.expect("every item is processed"))
+        .collect()
 }
 
 /// Writes `data` to a sibling temp file, applies `0755` / `0644` permissions (Bazel `0555` /
@@ -690,9 +783,42 @@ fn open_for_mtime(path: &Path) -> io::Result<std::fs::File> {
         .open(path)
 }
 
-#[cfg(not(windows))]
+#[cfg(all(not(windows), test))]
 fn open_for_mtime(path: &Path) -> io::Result<std::fs::File> {
     std::fs::File::open(path)
+}
+
+/// Sets the mtime of `path` to now with a single `utimensat(UTIME_NOW)` call (no open), like
+/// Bazel's `setLastModifiedTime(NOW_SENTINEL_TIME)`. Returns whether the entry exists. `UTIME_NOW`
+/// succeeds for any user with write access, and a refusal on an existing entry (a shared cache
+/// owned by another user) is ignored.
+#[cfg(unix)]
+fn touch_now(path: &Path) -> io::Result<bool> {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(c_path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+        return Ok(false);
+    };
+    let times = [
+        libc::timespec {
+            tv_sec: 0,
+            tv_nsec: libc::UTIME_NOW,
+        },
+        libc::timespec {
+            tv_sec: 0,
+            tv_nsec: libc::UTIME_NOW,
+        },
+    ];
+    // SAFETY: `c_path` is a valid NUL-terminated string and `times` has two initialized entries.
+    let rc = unsafe { libc::utimensat(libc::AT_FDCWD, c_path.as_ptr(), times.as_ptr(), 0) };
+    if rc == 0 {
+        return Ok(true);
+    }
+    let err = io::Error::last_os_error();
+    match err.raw_os_error() {
+        Some(libc::ENOENT | libc::ENOTDIR) => Ok(false),
+        Some(libc::EPERM | libc::EACCES | libc::EROFS) => Ok(true),
+        _ => Err(err),
+    }
 }
 
 #[cfg(unix)]
@@ -952,6 +1078,65 @@ mod tests {
         assert!(dc.path(Store::Cas, &d3.hash).exists());
         assert!(tmp_file.exists(), "tmp/ files must be skipped by GC");
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn gc_with_many_entries_evicts_the_oldest_exactly() {
+        // Enough entries to exercise the concurrent listing and deletion paths.
+        let root = tmpdir("gc-many");
+        let dc = DiskCache::open(&root, DigestFn::Sha256, true).unwrap();
+        let mut digests = Vec::new();
+        for i in 0..300u32 {
+            let b = format!("blob-{i:04}-{}", "x".repeat(90)).into_bytes();
+            let d = DigestFn::Sha256.digest(&b);
+            dc.put_blob(&d, &b).unwrap();
+            // Higher index = newer.
+            set_age(
+                &dc.path(Store::Cas, &d.hash),
+                Duration::from_secs(10_000 - u64::from(i)),
+            );
+            digests.push((d, b.len() as u64));
+        }
+        let keep = 100usize;
+        let max_size: u64 = digests[300 - keep..].iter().map(|(_, n)| n).sum();
+        let stats = dc
+            .garbage_collect(&DiskCacheGcPolicy {
+                max_size,
+                max_age: None,
+            })
+            .unwrap();
+        assert_eq!(stats.deleted_entries, 200);
+        assert_eq!(stats.remaining_entries, 100);
+        for (i, (d, _)) in digests.iter().enumerate() {
+            assert_eq!(dc.path(Store::Cas, &d.hash).exists(), i >= 200, "entry {i}");
+        }
+        // Age-based eviction over the same many entries.
+        let stats = dc
+            .garbage_collect(&DiskCacheGcPolicy {
+                max_size: 0,
+                max_age: Some(Duration::from_millis(9_750_500)),
+            })
+            .unwrap();
+        assert_eq!(stats.deleted_entries, 50);
+        assert_eq!(stats.remaining_entries, 50);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn copy_blob_to_treats_a_wrong_size_entry_as_corrupt_and_misses_absent_ones() {
+        let root = tmpdir("copy-size");
+        let dc = DiskCache::open(&root, DigestFn::Sha256, true).unwrap();
+        let d = DigestFn::Sha256.digest(b"content");
+        let out = root.join("o/x.bin");
+        assert!(!dc.copy_blob_to(&d, &out, false).unwrap());
+        dc.put_blob(&d, b"content").unwrap();
+        std::fs::write(dc.path(Store::Cas, &d.hash), b"short").unwrap();
+        assert!(!dc.copy_blob_to(&d, &out, false).unwrap());
+        assert!(
+            !dc.path(Store::Cas, &d.hash).exists(),
+            "corrupt entry evicted"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
