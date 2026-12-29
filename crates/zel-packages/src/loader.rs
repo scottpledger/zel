@@ -385,6 +385,99 @@ impl LoaderCaches {
     }
 }
 
+/// Single-flight state for `.bzl` evaluation: the owner thread of each module being evaluated, and
+/// the module each blocked thread waits for (to refuse a wait that would deadlock).
+#[derive(Default)]
+struct BzlInflight {
+    state: Mutex<BzlInflightState>,
+    cv: std::sync::Condvar,
+}
+
+#[derive(Default)]
+struct BzlInflightState {
+    owners: HashMap<String, std::thread::ThreadId>,
+    waiting: HashMap<std::thread::ThreadId, String>,
+}
+
+/// Releases a module's single-flight claim (and wakes its waiters) when evaluation ends, however it ends.
+struct BzlClaim<'a> {
+    inflight: &'a BzlInflight,
+    key: String,
+}
+
+impl Drop for BzlClaim<'_> {
+    fn drop(&mut self) {
+        self.inflight.state.lock().unwrap().owners.remove(&self.key);
+        self.inflight.cv.notify_all();
+    }
+}
+
+enum BzlClaimResult<'a> {
+    /// This thread evaluates the module and holds the claim until it drops it.
+    Owned(BzlClaim<'a>),
+    /// Another thread finished evaluating it while this one waited: read the cache again.
+    Retry,
+    /// Waiting could deadlock or took too long: evaluate here without a claim.
+    Unclaimed,
+}
+
+impl BzlInflight {
+    /// Claims `key` for the current thread. Returns `None` when another thread evaluated it while
+    /// this one waited (the caller should re-read the cache), or the claim when this thread should
+    /// evaluate it. A wait that could deadlock (the owner transitively waits on this thread) or
+    /// that lasts too long falls back to evaluating the module here.
+    fn claim_or_wait(&self, key: &str) -> BzlClaimResult<'_> {
+        let me = std::thread::current().id();
+        let mut st = self.state.lock().unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        let mut waited = false;
+        loop {
+            match st.owners.get(key).copied() {
+                None => {
+                    st.waiting.remove(&me);
+                    if waited {
+                        return BzlClaimResult::Retry;
+                    }
+                    st.owners.insert(key.to_string(), me);
+                    return BzlClaimResult::Owned(BzlClaim {
+                        inflight: self,
+                        key: key.to_string(),
+                    });
+                }
+                Some(owner) => {
+                    // Follow who the owner is waiting for; reaching this thread would be a deadlock.
+                    let mut t = owner;
+                    let mut cycle = owner == me;
+                    let mut hops = 0;
+                    while !cycle {
+                        let Some(k) = st.waiting.get(&t) else { break };
+                        let Some(next) = st.owners.get(k).copied() else {
+                            break;
+                        };
+                        if next == me {
+                            cycle = true;
+                        }
+                        t = next;
+                        hops += 1;
+                        if hops > 1024 {
+                            cycle = true;
+                        }
+                    }
+                    let now = std::time::Instant::now();
+                    if cycle || now >= deadline {
+                        st.waiting.remove(&me);
+                        return BzlClaimResult::Unclaimed;
+                    }
+                    st.waiting.insert(me, key.to_string());
+                    waited = true;
+                    let (guard, _) = self.cv.wait_timeout(st, deadline - now).unwrap();
+                    st = guard;
+                }
+            }
+        }
+    }
+}
+
 /// `(epoch, valid, one label per distinct location to re-check)`.
 type ClosureMemo = (u64, bool, Vec<Label>);
 
@@ -404,6 +497,10 @@ pub struct LoaderCaches {
     stale_reloads: std::sync::atomic::AtomicU64,
     registry: Mutex<Registry>,
     bzl_cache: Mutex<HashMap<String, BzlResult>>,
+    /// Modules being evaluated right now, so concurrent loads of one module wait for a single
+    /// evaluation (Skyframe evaluates a `BzlLoadValue` once) instead of each creating its own
+    /// copy of the module's rules, providers and subrules.
+    bzl_inflight: BzlInflight,
     /// SHA-256 of files already hashed by `bzl_entry_fresh`, keyed by path and validated by stat.
     observed_digest_memo: Mutex<HashMap<PathFragment, ObservedDigest>>,
     /// Current validation epoch and the epoch in which each `bzl_cache` entry was last validated.
@@ -2402,6 +2499,11 @@ impl PackageLoader {
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
         }
+        let _claim = match self.caches.bzl_inflight.claim_or_wait(&key) {
+            BzlClaimResult::Owned(c) => Some(c),
+            BzlClaimResult::Retry => return self.load_bzl(label, chain),
+            BzlClaimResult::Unclaimed => None,
+        };
         let result = self.load_bzl_uncached(label, chain);
         // A load-cycle report names the BUILD file and the load path that led into the cycle, so
         // it is specific to this request and must not be replayed for another package.
