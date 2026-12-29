@@ -413,6 +413,8 @@ pub struct LoaderCaches {
     bzl_validated: Mutex<HashMap<String, u64>>,
     /// `exported_toplevels` of `@_builtins//:exports.bzl` (computed on first use).
     builtin_toplevels: Mutex<BuiltinToplevels>,
+    /// Wakes threads waiting for another thread's `builtin_toplevels` evaluation.
+    builtin_toplevels_cv: std::sync::Condvar,
     /// Lazily loaded autoloaded symbol values from external ruleset repositories.
     autoload_values: Mutex<AutoloadValues>,
     /// Notifies concurrent threads waiting on an in-flight `autoload_values` load.
@@ -425,13 +427,80 @@ pub struct LoaderCaches {
 /// Key under which `exported_rules` are stored in the builtins map (not a valid identifier).
 const EXPORTED_RULES_KEY: &str = "<exported_rules>";
 
+/// Resets `Loading` to `Unloaded` and wakes waiters if the thread that set it unwinds.
+struct BuiltinsLoadGuard<'a> {
+    caches: &'a LoaderCaches,
+    armed: bool,
+}
+
+impl Drop for BuiltinsLoadGuard<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let mut st = self
+            .caches
+            .builtin_toplevels
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if matches!(&*st, BuiltinToplevels::Loading(Some(_))) {
+            *st = BuiltinToplevels::Unloaded;
+        }
+        drop(st);
+        self.caches.builtin_toplevels_cv.notify_all();
+    }
+}
+
 #[derive(Default)]
 enum BuiltinToplevels {
     #[default]
     Unloaded,
-    Loading,
-    Ready(BTreeMap<String, Value>),
+    /// Being evaluated by that thread (`None`: never waited for, see `cached_embedded_builtins`).
+    Loading(Option<std::thread::ThreadId>),
+    Ready(Arc<BTreeMap<String, Value>>),
     Failed(String),
+}
+
+/// What a thread entering `inject_builtin_toplevels` must do.
+enum BuiltinsClaim {
+    /// The builtins are ready: copy them into the context.
+    Ready(Arc<BTreeMap<String, Value>>),
+    /// Run without them (they failed, or this very thread is evaluating them).
+    Skip,
+    /// This thread claimed the evaluation (the state is now `Loading(Some(this thread))`).
+    Load,
+}
+
+/// Claims the builtins evaluation, or waits for the thread that holds it. A thread that returned
+/// early while another was still evaluating would build its package with the placeholder
+/// `java_common`/`cc_common` structs and fail with "has no method 'internal_DO_NOT_USE'".
+fn claim_builtins_load(caches: &LoaderCaches) -> BuiltinsClaim {
+    let me = std::thread::current().id();
+    let mut st = caches
+        .builtin_toplevels
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    loop {
+        match &*st {
+            BuiltinToplevels::Ready(m) => return BuiltinsClaim::Ready(Arc::clone(m)),
+            BuiltinToplevels::Failed(_) => return BuiltinsClaim::Skip,
+            // The evaluating thread itself (the builtins' own `.bzl` files) runs without
+            // builtins; any other thread waits for them, since a package evaluated before they are
+            // ready would be missing them.
+            BuiltinToplevels::Loading(None) => return BuiltinsClaim::Skip,
+            BuiltinToplevels::Loading(Some(owner)) if *owner == me => return BuiltinsClaim::Skip,
+            BuiltinToplevels::Loading(Some(_)) => {
+                st = caches
+                    .builtin_toplevels_cv
+                    .wait(st)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+            }
+            BuiltinToplevels::Unloaded => {
+                *st = BuiltinToplevels::Loading(Some(me));
+                return BuiltinsClaim::Load;
+            }
+        }
+    }
 }
 
 #[derive(Default)]
@@ -2511,7 +2580,7 @@ impl PackageLoader {
                 root,
             });
             let caches = Arc::new(LoaderCaches::default());
-            *caches.builtin_toplevels.lock().unwrap() = BuiltinToplevels::Loading;
+            *caches.builtin_toplevels.lock().unwrap() = BuiltinToplevels::Loading(None);
             let template = Arc::new(Self {
                 builtins_materialize_error: None,
                 autoload_symbols: Ok(crate::autoload::AutoloadSymbols::empty()),
@@ -2542,17 +2611,22 @@ impl PackageLoader {
             *self.caches.builtin_toplevels.lock().unwrap() = BuiltinToplevels::Failed(e.clone());
             return;
         }
-        {
-            let mut st = self.caches.builtin_toplevels.lock().unwrap();
-            match &*st {
-                BuiltinToplevels::Ready(m) => {
-                    self.apply_builtin_map(ctx, m, is_build);
-                    return;
-                }
-                BuiltinToplevels::Failed(_) | BuiltinToplevels::Loading => return,
-                BuiltinToplevels::Unloaded => *st = BuiltinToplevels::Loading,
-            }
+        let ready = match claim_builtins_load(&self.caches) {
+            BuiltinsClaim::Skip => return,
+            BuiltinsClaim::Ready(m) => Some(m),
+            BuiltinsClaim::Load => None,
+        };
+        // Copying the builtins into the context needs no lock, so parallel loads do not queue on it.
+        if let Some(m) = ready {
+            self.apply_builtin_map(ctx, &m, is_build);
+            return;
         }
+        // If evaluating the builtins unwinds, put the state back so waiting threads (and later
+        // loads) are woken and can try again instead of blocking on `Loading` forever.
+        let mut load_guard = BuiltinsLoadGuard {
+            caches: &self.caches,
+            armed: true,
+        };
         let can_use_cached = self.cfg.semantics.experimental_builtins_bzl_path == "%bundled%"
             && self.cfg.incompatible_enable_deprecated_label_apis
             && self.cfg.bzl_override.is_none()
@@ -2600,14 +2674,17 @@ impl PackageLoader {
         } else {
             self.eval_builtin_toplevels_uncached()
         };
+        load_guard.armed = false;
         let mut st = self.caches.builtin_toplevels.lock().unwrap();
         match result {
             Ok(m) => {
                 self.apply_builtin_map(ctx, &m, is_build);
-                *st = BuiltinToplevels::Ready(m);
+                *st = BuiltinToplevels::Ready(Arc::new(m));
             }
             Err(e) => *st = BuiltinToplevels::Failed(e),
         }
+        drop(st);
+        self.caches.builtin_toplevels_cv.notify_all();
     }
 
     fn builtin_symbol<'a>(&self, name: &'a str) -> Option<&'a str> {
@@ -2723,7 +2800,7 @@ impl PackageLoader {
             names.insert(rc.clone());
         }
         if let BuiltinToplevels::Ready(m) = &*self.caches.builtin_toplevels.lock().unwrap() {
-            for (k, v) in m {
+            for (k, v) in m.iter() {
                 if k == EXPORTED_RULES_KEY {
                     if let Value::Dict(d) = v {
                         for (rk, rv) in &d.lock().unwrap().entries {
@@ -4076,5 +4153,68 @@ mod args_error_tests {
                 .to_string(),
             "glob() got multiple values for parameter 'include'"
         );
+    }
+}
+
+#[cfg(test)]
+mod builtins_claim_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    fn other_thread_id() -> std::thread::ThreadId {
+        std::thread::spawn(|| std::thread::current().id())
+            .join()
+            .unwrap()
+    }
+
+    #[test]
+    fn a_second_load_waits_for_the_builtins_instead_of_running_without_them() {
+        let caches = Arc::new(LoaderCaches::default());
+        *caches.builtin_toplevels.lock().unwrap() =
+            BuiltinToplevels::Loading(Some(other_thread_id()));
+        let done = Arc::new(AtomicBool::new(false));
+        let waiter = {
+            let (caches, done) = (Arc::clone(&caches), Arc::clone(&done));
+            std::thread::spawn(move || {
+                let claim = claim_builtins_load(&caches);
+                done.store(true, Ordering::SeqCst);
+                matches!(claim, BuiltinsClaim::Ready(_))
+            })
+        };
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert!(
+            !done.load(Ordering::SeqCst),
+            "a load that starts while the builtins are being evaluated must wait for them"
+        );
+        *caches.builtin_toplevels.lock().unwrap() =
+            BuiltinToplevels::Ready(Arc::new(BTreeMap::new()));
+        caches.builtin_toplevels_cv.notify_all();
+        assert!(
+            waiter.join().unwrap(),
+            "the waiter must see the finished builtins"
+        );
+    }
+
+    #[test]
+    fn the_evaluating_thread_does_not_wait_for_itself() {
+        let caches = LoaderCaches::default();
+        assert!(matches!(claim_builtins_load(&caches), BuiltinsClaim::Load));
+        // Re-entered from the builtins' own `.bzl` files on the same thread: must not deadlock.
+        assert!(matches!(claim_builtins_load(&caches), BuiltinsClaim::Skip));
+    }
+
+    #[test]
+    fn a_waiter_retries_when_the_evaluating_thread_gives_up() {
+        let caches = Arc::new(LoaderCaches::default());
+        *caches.builtin_toplevels.lock().unwrap() =
+            BuiltinToplevels::Loading(Some(other_thread_id()));
+        let waiter = {
+            let caches = Arc::clone(&caches);
+            std::thread::spawn(move || matches!(claim_builtins_load(&caches), BuiltinsClaim::Load))
+        };
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        *caches.builtin_toplevels.lock().unwrap() = BuiltinToplevels::Unloaded;
+        caches.builtin_toplevels_cv.notify_all();
+        assert!(waiter.join().unwrap());
     }
 }
