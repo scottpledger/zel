@@ -2584,6 +2584,9 @@ impl PackageLoader {
             .load(std::sync::atomic::Ordering::SeqCst);
         let cached = self.caches.bzl_cache.lock().unwrap().get(&key).cloned();
         let had_cached_entry = cached.is_some();
+        // The finished copy this load found unusable, if any: the only one it may replace.
+        let seen_module: Option<Arc<BzlModule>> =
+            cached.as_ref().and_then(|r| r.as_ref().ok().cloned());
         if let Some(r) = cached {
             let validated = self.caches.bzl_validated.lock().unwrap().get(&key) == Some(&epoch);
             if validated {
@@ -2662,10 +2665,6 @@ impl PackageLoader {
             drop(flight);
             return self.load_bzl(label, chain);
         }
-        // Whether this evaluation replaces an entry that was already trusted this epoch (its
-        // location became invalid); then no other thread's finished copy is the one to keep.
-        let replacing_validated =
-            self.caches.bzl_validated.lock().unwrap().get(&key) == Some(&epoch);
         let skipped_before = skipped_prereqs();
         self.caches
             .bzl_evaluations
@@ -2710,8 +2709,18 @@ impl PackageLoader {
         {
             let mut validated = self.caches.bzl_validated.lock().unwrap();
             let mut cache = self.caches.bzl_cache.lock().unwrap();
-            if !replacing_validated && validated.get(&key) == Some(&epoch) {
-                if let Some(first) = cache.get(&key).filter(|r| r.is_ok()).cloned() {
+            // A finished copy stored this epoch wins unless it is the very one this load found
+            // unusable (identity, not epoch: a replacement made by another thread must be kept).
+            if validated.get(&key) == Some(&epoch) {
+                if let Some(first) = cache
+                    .get(&key)
+                    .filter(|r| match (r, &seen_module) {
+                        (Ok(a), Some(b)) => !Arc::ptr_eq(a, b),
+                        (Ok(_), None) => true,
+                        _ => false,
+                    })
+                    .cloned()
+                {
                     return first;
                 }
             }
