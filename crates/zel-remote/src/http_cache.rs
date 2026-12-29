@@ -820,19 +820,21 @@ impl HttpCacheClient {
     }
 
     pub fn ensure_blobs_present(&self, blobs: &BTreeMap<Digest, BlobSource>) -> Result<usize> {
-        let mut uploaded = 0usize;
-        for (d, src) in blobs {
-            if d.size_bytes <= 0 {
-                continue;
-            }
-            if self.present_digests.lock().unwrap().contains(d) {
-                continue;
-            }
+        let pending: Vec<(&Digest, &BlobSource)> = {
+            let present = self.present_digests.lock().unwrap();
+            blobs
+                .iter()
+                .filter(|(d, _)| d.size_bytes > 0 && !present.contains(*d))
+                .collect()
+        };
+        // Independent PUTs run concurrently, bounded by `--remote_max_connections`; each worker
+        // holds one blob in memory at a time.
+        let limit = crate::reapi_client::transfer_parallelism(self.cfg.max_connections, 1);
+        crate::reapi_client::run_transfers(&pending, limit, |(d, src)| {
             let data = src.read()?;
-            self.upload_blob(d, &data)?;
-            uploaded += 1;
-        }
-        Ok(uploaded)
+            self.upload_blob(d, &data)
+        })
+        .map(|done| done.len())
     }
 }
 

@@ -676,8 +676,8 @@ pub struct ReapiClient {
     pub cache: Arc<Channel>,
     pub executor: Option<Arc<Channel>>,
     pub cfg: ReapiConfig,
-    cache_caps: Mutex<Option<ServerCapabilities>>,
-    exec_caps: Mutex<Option<ServerCapabilities>>,
+    cache_caps: Mutex<Option<Arc<ServerCapabilities>>>,
+    exec_caps: Mutex<Option<Arc<ServerCapabilities>>>,
     warnings: Mutex<Vec<String>>,
     uploads: Mutex<UploadTracker>,
     upload_cv: Condvar,
@@ -804,22 +804,22 @@ impl ReapiClient {
     }
 
     /// Queries and caches capabilities for the cache channel.
-    pub fn cache_capabilities(&self) -> Result<ServerCapabilities> {
+    pub fn cache_capabilities(&self) -> Result<Arc<ServerCapabilities>> {
         if let Some(c) = self.cache_caps.lock().unwrap().clone() {
             return Ok(c);
         }
-        let caps = self.fetch_caps(&self.cache)?;
+        let caps = Arc::new(self.fetch_caps(&self.cache)?);
         if let Some(ex) = &self.executor {
             if Arc::ptr_eq(&self.cache, ex) {
-                *self.exec_caps.lock().unwrap() = Some(caps.clone());
+                *self.exec_caps.lock().unwrap() = Some(Arc::clone(&caps));
             }
         }
-        *self.cache_caps.lock().unwrap() = Some(caps.clone());
+        *self.cache_caps.lock().unwrap() = Some(Arc::clone(&caps));
         Ok(caps)
     }
 
     /// Queries and caches capabilities for the executor channel (or cache channel when unset).
-    pub fn capabilities(&self) -> Result<ServerCapabilities> {
+    pub fn capabilities(&self) -> Result<Arc<ServerCapabilities>> {
         if let Some(ex) = &self.executor {
             if Arc::ptr_eq(&self.cache, ex) {
                 return self.cache_capabilities();
@@ -827,8 +827,8 @@ impl ReapiClient {
             if let Some(c) = self.exec_caps.lock().unwrap().clone() {
                 return Ok(c);
             }
-            let caps = self.fetch_caps(ex)?;
-            *self.exec_caps.lock().unwrap() = Some(caps.clone());
+            let caps = Arc::new(self.fetch_caps(ex)?);
+            *self.exec_caps.lock().unwrap() = Some(Arc::clone(&caps));
             Ok(caps)
         } else {
             self.cache_capabilities()
@@ -961,17 +961,24 @@ impl ReapiClient {
             .unwrap()
             .clone()
             .or_else(|| self.cache_capabilities().ok());
-        caps.and_then(|c| c.cache_capabilities)
-            .and_then(|c| c.action_cache_update_capabilities)
-            .map(|u| u.update_enabled)
-            .unwrap_or(false)
+        caps.and_then(|c| {
+            c.cache_capabilities
+                .as_ref()?
+                .action_cache_update_capabilities
+                .as_ref()
+                .map(|u| u.update_enabled)
+        })
+        .unwrap_or(false)
     }
 
     pub fn allows_absolute_symlinks(&self) -> bool {
         self.cache_capabilities()
             .ok()
-            .and_then(|c| c.cache_capabilities)
-            .map(|c| c.symlink_absolute_path_strategy == symlink_absolute_path_strategy::ALLOWED)
+            .and_then(|c| {
+                c.cache_capabilities.as_ref().map(|c| {
+                    c.symlink_absolute_path_strategy == symlink_absolute_path_strategy::ALLOWED
+                })
+            })
             .unwrap_or(false)
     }
 
@@ -991,8 +998,11 @@ impl ReapiClient {
         let m = self
             .cache_capabilities()
             .ok()
-            .and_then(|c| c.cache_capabilities)
-            .map(|c| c.max_batch_total_size_bytes)
+            .and_then(|c| {
+                c.cache_capabilities
+                    .as_ref()
+                    .map(|c| c.max_batch_total_size_bytes)
+            })
             .unwrap_or(0);
         if m > 0 {
             m
@@ -1077,11 +1087,16 @@ impl ReapiClient {
         if non_empty.is_empty() {
             return Ok(Vec::new());
         }
-        let mut missing: Vec<Digest> = Vec::new();
-        for chunk in split_by_encoded_size(
+        let chunks: Vec<&[Digest]> = split_by_encoded_size(
             &non_empty,
             MAX_OUTBOUND_MESSAGE_SIZE.saturating_sub(self.cfg.instance_name.len() + 64),
-        ) {
+        );
+        let limit = transfer_parallelism(
+            self.cfg.max_connections,
+            self.cfg.max_concurrency_per_connection,
+        );
+        // Chunks are independent queries; results come back in chunk order.
+        let per_chunk = run_transfers(&chunks, limit, |chunk| {
             let req = FindMissingBlobsRequest {
                 instance_name: self.cfg.instance_name.clone(),
                 blob_digests: chunk.to_vec(),
@@ -1091,13 +1106,16 @@ impl ReapiClient {
                 self.unary(&self.cache, &format!("{CAS}FindMissingBlobs"), &req, meta)?;
             // Only trust responses naming digests that were actually queried in this chunk.
             let mut queried: HashSet<&Digest> = chunk.iter().collect();
+            let mut missing = Vec::new();
             for d in r.missing_blob_digests {
                 // `remove` also drops duplicate entries in the response.
                 if queried.remove(&d) {
                     missing.push(d);
                 }
             }
-        }
+            Ok(missing)
+        })?;
+        let missing: Vec<Digest> = per_chunk.into_iter().flatten().collect();
         // Any queried digest NOT reported missing is currently present on the server.
         let missing_set: HashSet<&Digest> = missing.iter().collect();
         let mut trk = self.uploads.lock().unwrap();
@@ -1181,7 +1199,13 @@ impl ReapiClient {
         } else {
             vec![]
         };
-        for chunk in non_empty.chunks(FIND_MISSING_CHUNK) {
+        let chunks: Vec<&[Digest]> = non_empty.chunks(FIND_MISSING_CHUNK).collect();
+        let limit = transfer_parallelism(
+            self.cfg.max_connections,
+            self.cfg.max_concurrency_per_connection,
+        );
+        let per_chunk = run_transfers(&chunks, limit, |chunk| {
+            let mut got = Vec::with_capacity(chunk.len());
             let req = BatchReadBlobsRequest {
                 instance_name: self.cfg.instance_name.clone(),
                 digests: chunk.to_vec(),
@@ -1210,9 +1234,11 @@ impl ReapiClient {
                     item.data
                 };
                 self.verify(&d, &raw)?;
-                out.insert(d, raw);
+                got.push((d, raw));
             }
-        }
+            Ok(got)
+        })?;
+        out.extend(per_chunk.into_iter().flatten());
         Ok(out)
     }
 
@@ -1504,6 +1530,7 @@ impl ReapiClient {
         let caps = self
             .cache_capabilities()?
             .cache_capabilities
+            .clone()
             .unwrap_or_default();
         if if upload {
             !caps.splice_blob_support
@@ -1825,9 +1852,16 @@ impl ReapiClient {
         meta: &ActionMeta,
     ) -> Result<()> {
         let max_batch = self.max_batch_size();
-        let mut batch: Vec<(Digest, Vec<u8>)> = Vec::new();
+        // Small blobs are grouped into batches that fit the server's limit; batches and large
+        // blobs are then transferred concurrently. Batch contents are read inside the worker so
+        // memory stays bounded by the number of transfers in flight.
+        enum Work {
+            Batch(Vec<(Digest, BlobSource)>),
+            Large(Digest, BlobSource),
+        }
+        let mut work: Vec<Work> = Vec::new();
+        let mut batch: Vec<(Digest, BlobSource)> = Vec::new();
         let mut batch_bytes = 0i64;
-        let mut large: Vec<(Digest, BlobSource)> = Vec::new();
         for d in digests {
             if d.size_bytes <= 0 {
                 continue;
@@ -1849,27 +1883,34 @@ impl ReapiClient {
                 }
             }
             if d.size_bytes >= max_batch {
-                large.push((d.clone(), src.clone()));
+                work.push(Work::Large(d.clone(), src.clone()));
                 continue;
             }
-            let data = src.read()?;
             if batch_bytes + d.size_bytes > max_batch && !batch.is_empty() {
-                self.batch_update_blobs(&batch, meta)?;
-                batch.clear();
+                work.push(Work::Batch(std::mem::take(&mut batch)));
                 batch_bytes = 0;
             }
             batch_bytes += d.size_bytes;
-            batch.push((d.clone(), data));
+            batch.push((d.clone(), src.clone()));
         }
-        self.batch_update_blobs(&batch, meta)?;
-        // Every large upload is attempted; failures are aggregated (`BulkTransferException`)
+        if !batch.is_empty() {
+            work.push(Work::Batch(batch));
+        }
+        // Every transfer is attempted; failures are aggregated (`BulkTransferException`)
         // instead of stopping at the first one.
         let limit = transfer_parallelism(
             self.cfg.max_connections,
             self.cfg.max_concurrency_per_connection,
         );
-        run_transfers(&large, limit, |(d, src)| {
-            self.write_source_bytestream(d, src, meta)
+        run_transfers(&work, limit, |w| match w {
+            Work::Batch(items) => {
+                let mut loaded = Vec::with_capacity(items.len());
+                for (d, src) in items {
+                    loaded.push((d.clone(), src.read()?));
+                }
+                self.batch_update_blobs(&loaded, meta)
+            }
+            Work::Large(d, src) => self.write_source_bytestream(d, src, meta),
         })
         .map(|_| ())
     }
@@ -2619,7 +2660,7 @@ mod tests {
         let s = FakeReapiServer::new();
         let c = client_for(&s, true);
         let caps = c.capabilities().unwrap();
-        assert!(caps.execution_capabilities.unwrap().exec_enabled);
+        assert!(caps.execution_capabilities.as_ref().unwrap().exec_enabled);
         c.check_compatibility(true).unwrap();
         assert!(c.supports_output_paths());
         assert_eq!(c.max_batch_size(), 4 << 20);

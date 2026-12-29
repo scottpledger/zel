@@ -1258,48 +1258,81 @@ fn encode_block(chunk: &[u8]) -> EncodedBlock {
 /// Inputs below this size are compressed on the calling thread; thread startup would dominate.
 const PARALLEL_MIN_BYTES: usize = 1 << 20;
 
+/// Process-wide count of helper threads currently compressing.
+static ACTIVE_HELPERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Reserved helper-thread slots, released on drop.
+struct HelperBudget(usize);
+
+impl HelperBudget {
+    /// Reserves up to `want` helper slots, never letting the process-wide total exceed the
+    /// number of cores (the compressing caller itself is not counted).
+    fn reserve(want: usize) -> Self {
+        use std::sync::atomic::Ordering::Relaxed;
+        let cap = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+        let mut cur = ACTIVE_HELPERS.load(Relaxed);
+        loop {
+            let grant = want.min(cap.saturating_sub(cur));
+            if grant == 0 {
+                return Self(0);
+            }
+            match ACTIVE_HELPERS.compare_exchange_weak(cur, cur + grant, Relaxed, Relaxed) {
+                Ok(_) => return Self(grant),
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+}
+
+impl Drop for HelperBudget {
+    fn drop(&mut self) {
+        ACTIVE_HELPERS.fetch_sub(self.0, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 /// Encodes every block independently (blocks never reference earlier blocks), spreading the
-/// work over the available cores for large inputs. The result is identical to a serial pass.
+/// work over spare cores for large inputs. The result is identical to a serial pass.
 fn encode_blocks(data: &[u8], total_blocks: usize) -> Vec<EncodedBlock> {
-    let workers = if data.len() >= PARALLEL_MIN_BYTES {
-        std::thread::available_parallelism()
-            .map_or(1, std::num::NonZero::get)
-            .min(total_blocks)
-            .min(16)
+    let want = if data.len() >= PARALLEL_MIN_BYTES {
+        total_blocks.min(16)
     } else {
         1
     };
-    if workers <= 1 {
+    let helpers = HelperBudget::reserve(want.saturating_sub(1));
+    if helpers.0 == 0 {
         return data.chunks(BLOCK_MAX).map(encode_block).collect();
     }
     let next = std::sync::atomic::AtomicUsize::new(0);
     let mut slots: Vec<Option<EncodedBlock>> = (0..total_blocks).map(|_| None).collect();
     let results = std::sync::Mutex::new(&mut slots);
-    std::thread::scope(|scope| {
-        for _ in 0..workers {
-            scope.spawn(|| {
-                // Claim runs of blocks to keep the lock rare.
-                const RUN: usize = 8;
-                loop {
-                    let start = next.fetch_add(RUN, std::sync::atomic::Ordering::Relaxed);
-                    if start >= total_blocks {
-                        break;
-                    }
-                    let end = (start + RUN).min(total_blocks);
-                    let done: Vec<EncodedBlock> = (start..end)
-                        .map(|i| {
-                            let lo = i * BLOCK_MAX;
-                            encode_block(&data[lo..(lo + BLOCK_MAX).min(data.len())])
-                        })
-                        .collect();
-                    let mut guard = results.lock().unwrap();
-                    for (k, b) in done.into_iter().enumerate() {
-                        guard[start + k] = Some(b);
-                    }
-                }
-            });
+    let work = || {
+        // Claim runs of blocks to keep the lock rare.
+        const RUN: usize = 8;
+        loop {
+            let start = next.fetch_add(RUN, std::sync::atomic::Ordering::Relaxed);
+            if start >= total_blocks {
+                break;
+            }
+            let end = (start + RUN).min(total_blocks);
+            let done: Vec<EncodedBlock> = (start..end)
+                .map(|i| {
+                    let lo = i * BLOCK_MAX;
+                    encode_block(&data[lo..(lo + BLOCK_MAX).min(data.len())])
+                })
+                .collect();
+            let mut guard = results.lock().unwrap();
+            for (k, b) in done.into_iter().enumerate() {
+                guard[start + k] = Some(b);
+            }
         }
+    };
+    std::thread::scope(|scope| {
+        for _ in 0..helpers.0 {
+            scope.spawn(work);
+        }
+        work();
     });
+    drop(helpers);
     slots.into_iter().map(|b| b.unwrap()).collect()
 }
 
@@ -1551,5 +1584,25 @@ mod parallel_tests {
             }
         }
         assert_eq!(decompress(&compress(&data)).unwrap(), data);
+    }
+}
+
+#[cfg(test)]
+mod budget_tests {
+    use super::*;
+
+    #[test]
+    fn concurrent_compressions_stay_within_the_helper_budget() {
+        let data: Vec<u8> = (0..(3u32 << 20)).map(|i| (i % 97) as u8).collect();
+        let cap = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                s.spawn(|| {
+                    assert!(ACTIVE_HELPERS.load(std::sync::atomic::Ordering::Relaxed) <= cap);
+                    assert_eq!(decompress(&compress(&data)).unwrap(), data);
+                });
+            }
+        });
+        assert_eq!(ACTIVE_HELPERS.load(std::sync::atomic::Ordering::Relaxed), 0);
     }
 }
