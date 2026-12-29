@@ -568,16 +568,33 @@ impl LoaderCaches {
             });
         }
         st.waiting.insert(me, key.to_string());
+        // The wait graph knows about module and builtins/autoload waits but not repository
+        // fetches, so a last-resort bound keeps an unmodelled wait from hanging the command. The
+        // fallback evaluates without a claim and the copy that finishes first is the one kept.
+        let deadline = std::time::Instant::now() + BZL_FLIGHT_WAIT_LIMIT;
         while st.owners.contains_key(key) {
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                st.waiting.remove(&me);
+                return Ok(BzlFlightGuard {
+                    caches: self,
+                    key: None,
+                });
+            }
             st = self
                 .bzl_flights_cv
-                .wait(st)
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                .wait_timeout(st, deadline - now)
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .0;
         }
         st.waiting.remove(&me);
         Err(())
     }
 }
+
+/// Longest a thread waits for another thread's evaluation of one module before evaluating it
+/// itself (see `begin_bzl_flight`).
+const BZL_FLIGHT_WAIT_LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// Key under which `exported_rules` are stored in the builtins map (not a valid identifier).
 const EXPORTED_RULES_KEY: &str = "<exported_rules>";
@@ -1109,7 +1126,7 @@ impl PackageLoader {
     /// Loads the `.bzl` file `label` and returns its public global `name` (e.g. the aspect
     /// behind `--aspects=//pkg:defs.bzl%my_aspect`).
     pub fn load_bzl_export(self: &Arc<Self>, label: &Label, name: &str) -> Result<Value, String> {
-        let m = self.load_bzl(label, &[]).map_err(|e| {
+        let m = self.load_bzl_with_prereqs(label).map_err(|e| {
             let mut lines: Vec<String> = e
                 .events
                 .iter()
@@ -1142,7 +1159,7 @@ impl PackageLoader {
         self: &Arc<Self>,
         label: &Label,
     ) -> Result<(BTreeMap<String, Value>, Vec<String>), String> {
-        let m = self.load_bzl(label, &[]).map_err(|e| {
+        let m = self.load_bzl_with_prereqs(label).map_err(|e| {
             let mut lines: Vec<String> = e
                 .events
                 .iter()
@@ -1154,6 +1171,24 @@ impl PackageLoader {
         let mut modules = vec![label.canonical_form()];
         modules.extend(m.transitive_loads.iter().cloned());
         Ok((m.exports.clone(), modules))
+    }
+
+    /// `load_bzl` from outside a package load: an evaluation that had to skip builtins/autoloads
+    /// (to avoid a wait cycle) is not cached, so it is repeated until it has them.
+    fn load_bzl_with_prereqs(self: &Arc<Self>, label: &Label) -> BzlResult {
+        let mut attempts = 0;
+        loop {
+            let before = skipped_prereqs();
+            let result = self.load_bzl(label, &[]);
+            attempts += 1;
+            if skipped_prereqs() == before
+                || zel_util::cancel::global_cancel_requested()
+                || attempts >= MAX_SKIP_RETRIES
+            {
+                return result;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
     }
 
     pub fn invalidate_bzl_cache(&self) {
@@ -1331,10 +1366,19 @@ impl PackageLoader {
             let before = skipped_prereqs();
             let result = self.load_package_uncached_once(id, target_name);
             attempts += 1;
-            if skipped_prereqs() == before
-                || zel_util::cancel::global_cancel_requested()
-                || attempts >= MAX_SKIP_RETRIES
-            {
+            if skipped_prereqs() == before {
+                return result;
+            }
+            // A package evaluated without builtins/autoloads must not be returned (and cached) as
+            // the package's result: report the interruption, or the failure to get them, instead.
+            if zel_util::cancel::global_cancel_requested() {
+                return Err(PackageLoadError {
+                    message: zel_util::cancel::INTERRUPTED_MESSAGE.to_string(),
+                    events: Vec::new(),
+                    repo_fetch_error: None,
+                });
+            }
+            if attempts >= MAX_SKIP_RETRIES {
                 return result;
             }
             // The skip was to avoid a wait cycle with another thread's initialization of the
@@ -2626,8 +2670,14 @@ impl PackageLoader {
         // An evaluation that went on without builtins/autoloads to avoid a wait cycle is not
         // stored: it may differ from one made with them.
         if skipped_prereqs() != skipped_before {
-            self.caches.bzl_cache.lock().unwrap().remove(&key);
-            self.caches.bzl_validated.lock().unwrap().remove(&key);
+            // Drop an older entry only if it is not one another thread has completed this epoch.
+            if self.caches.bzl_validated.lock().unwrap().get(&key) != Some(&epoch) {
+                self.caches.bzl_cache.lock().unwrap().remove(&key);
+                self.caches.bzl_validated.lock().unwrap().remove(&key);
+                self.caches
+                    .bzl_generation
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
             return result;
         }
         // A load-cycle report names the BUILD file and the load path that led into the cycle, so
@@ -2657,7 +2707,7 @@ impl PackageLoader {
                 .unwrap()
                 .get(&key)
                 .cloned()
-                .filter(|r| r.is_ok());
+                .filter(Result::is_ok);
             if let Some(first) = finished {
                 if self.caches.bzl_validated.lock().unwrap().get(&key) == Some(&epoch) {
                     return first;
