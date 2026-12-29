@@ -2722,7 +2722,9 @@ impl SandboxRunner {
                 dirs_to_create.insert(d);
             }
         }
-        let record_wanted = self.options.inmemory_sandbox_stashes && self.reuse_enabled();
+        // The record relies on change times, which only Unix provides.
+        let record_wanted =
+            cfg!(unix) && self.options.inmemory_sandbox_stashes && self.reuse_enabled();
         // The directories the setup creates, for the record kept for the next reuse.
         let created_dirs: BTreeSet<PathFragment> = if record_wanted {
             dirs_to_create.clone()
@@ -4333,6 +4335,7 @@ mod tests {
         assert!(!base.join("sandbox_stash").exists());
     }
 
+    #[cfg(unix)]
     fn inmemory_runner(root: &Path) -> (SandboxRunner, PathBuf) {
         let er = root.join("execroot/ws");
         std::fs::create_dir_all(er.join("pkg")).unwrap();
@@ -4356,6 +4359,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn inmemory_stash_is_published_after_its_update_and_reused_without_a_scan() {
         let root = tmp("reuse-mem");
         let (r, base) = inmemory_runner(&root);
@@ -4450,6 +4454,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn inmemory_stash_without_a_record_is_cleaned_from_disk() {
         let root = tmp("reuse-mem-fallback");
         let (r, _base) = inmemory_runner(&root);
