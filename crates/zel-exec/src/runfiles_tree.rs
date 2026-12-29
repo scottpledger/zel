@@ -1080,10 +1080,12 @@ pub fn remember_built_tree(
     entries: &BTreeMap<String, String>,
     unresolved_symlink_paths: &std::collections::BTreeSet<String>,
 ) {
+    // A tree that links to an unresolved symlink bakes in that symlink's target as read now, so
+    // a later change of the source would go unseen: such trees are always rebuilt.
     let complete = entries.values().all(|src| {
         src.is_empty()
-            || unresolved_symlink_paths.contains(src)
-            || std::fs::symlink_metadata(exec_root.join(src)).is_ok()
+            || (!unresolved_symlink_paths.contains(src)
+                && std::fs::symlink_metadata(exec_root.join(src)).is_ok())
     });
     if !complete {
         BUILT_TREES
@@ -1153,8 +1155,7 @@ mod built_tree_tests {
         forget_built_tree(&exe);
         assert!(!tree_built_from(&exe, h));
 
-        // An unresolved-symlink source that is missing on disk is fine; other missing ones are not
-        // (the set holds source paths, not runfiles keys).
+        // Unresolved-symlink sources are never trusted (the set holds source paths, not keys).
         let mut dangling = entries.clone();
         dangling.insert("_main/pkg/gone.txt".to_string(), "pkg/gone.txt".to_string());
         let hd = spec_hash("_main", &dangling, &opts);
@@ -1169,7 +1170,19 @@ mod built_tree_tests {
         let by_source: std::collections::BTreeSet<String> =
             ["pkg/gone.txt".to_string()].into_iter().collect();
         remember_built_tree(&d, &exe, hd, &dangling, &by_source);
-        assert!(tree_built_from(&exe, hd));
+        assert!(
+            !tree_built_from(&exe, hd),
+            "a tree linking an unresolved symlink bakes in its target and is always rebuilt"
+        );
+        // Even when that symlink exists now: its target could change later.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("/elsewhere", d.join("pkg/gone.txt")).unwrap();
+            build_runfiles_tree(&d, &exe, "_main", &dangling, &opts).unwrap();
+            remember_built_tree(&d, &exe, hd, &dangling, &by_source);
+            assert!(!tree_built_from(&exe, hd));
+            std::fs::remove_file(d.join("pkg/gone.txt")).unwrap();
+        }
 
         // The tree's MANIFEST disappearing (output tree cleaned) invalidates it too.
         build_runfiles_tree(&d, &exe, "_main", &entries, &opts).unwrap();
