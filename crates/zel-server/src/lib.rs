@@ -220,6 +220,7 @@ impl Drop for ModuleGcGuard {
         drop(self.0.take());
         // A command that panicked while holding the shared lock leaves it fine, but be robust to
         // poisoning anyway: collection must not silently stop for the life of the daemon.
+        let gc_started = std::time::Instant::now();
         match MODULE_GC_GATE.try_write() {
             Ok(_exclusive) => {
                 zel_starlark::gc::collect_unreachable_modules();
@@ -230,9 +231,19 @@ impl Drop for ModuleGcGuard {
             }
             Err(std::sync::TryLockError::WouldBlock) => {}
         }
+        let gc_elapsed = gc_started.elapsed();
         // The last thing a command does: its evaluation state and modules are gone now.
         #[cfg(target_os = "macos")]
         return_freed_memory_to_os();
+        // `ZEL_ANALYSIS_TIMING`: what the end of the command costs, in the server's log (the
+        // tables are printed before it runs).
+        if zel_util::phase_timing::enabled() {
+            eprintln!(
+                "[zel-timing] end of command: module gc {:.1} ms, freed memory returned {:.1} ms",
+                gc_elapsed.as_secs_f64() * 1000.0,
+                (gc_started.elapsed() - gc_elapsed).as_secs_f64() * 1000.0
+            );
+        }
     }
 }
 
@@ -2865,7 +2876,15 @@ impl ServerRuntime {
             writeln_bytes(stderr, "ERROR: Build did NOT complete successfully");
             return ExitCode::BUILD_FAILURE;
         }
-        let (order, _errors) = resolver.load_transitive_closure(&resolved_targets);
+        // Bazel loads a target's dependencies while analyzing it, and only those a `select()`
+        // picks; this walk loads every package any branch refers to (and fetches their
+        // repositories) before analysis starts. `ZEL_SKIP_CLOSURE_PRELOAD` (experiment, for
+        // timing) leaves that to analysis.
+        let order = if std::env::var_os("ZEL_SKIP_CLOSURE_PRELOAD").is_some() {
+            resolved_targets.clone()
+        } else {
+            resolver.load_transitive_closure(&resolved_targets).0
+        };
         Self::report_events(stderr, &resolver.drain_new_events());
         if self.repo_resolver.has_errors() && !parsed.keep_going {
             for m in self.repo_resolver.take_messages() {
