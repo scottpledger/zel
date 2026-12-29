@@ -1100,7 +1100,7 @@ mod tests {
             // Higher index = newer.
             set_age(
                 &dc.path(Store::Cas, &d.hash),
-                Duration::from_secs(10_000 - u64::from(i)),
+                Duration::from_secs(100_000 - 100 * u64::from(i)),
             );
             digests.push((d, b.len() as u64));
         }
@@ -1121,7 +1121,8 @@ mod tests {
         let stats = dc
             .garbage_collect(&DiskCacheGcPolicy {
                 max_size: 0,
-                max_age: Some(Duration::from_millis(9_750_500)),
+                // Entries 250.. are younger than 75_000 s + slack; 200..250 are older.
+                max_age: Some(Duration::from_secs(75_050)),
             })
             .unwrap();
         assert_eq!(stats.deleted_entries, 50);
