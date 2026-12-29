@@ -6569,9 +6569,13 @@ fn execute_action_inner(
                     }
                 }
             }
+            // Built once: `declared_inputs` is a Vec, and each discovered header is checked below.
+            let declared_set: std::collections::HashSet<&str> =
+                declared_inputs.iter().map(String::as_str).collect();
             for hdr in &show_includes_headers {
                 if let Some(rel) = normalize_discovered_header(hdr, execroot.path_string()) {
-                    if !declared_inputs.contains(&rel) && !pruned_unused_inputs.contains(&rel) {
+                    if !declared_set.contains(rel.as_str()) && !pruned_unused_inputs.contains(&rel)
+                    {
                         discovered.push(rel);
                     }
                 }
@@ -6592,7 +6596,7 @@ fn execute_action_inner(
                             if let Some(rel) =
                                 normalize_discovered_header(&dep, execroot.path_string())
                             {
-                                if !declared_inputs.contains(&rel)
+                                if !declared_set.contains(rel.as_str())
                                     && !pruned_unused_inputs.contains(&rel)
                                 {
                                     discovered.push(rel);
