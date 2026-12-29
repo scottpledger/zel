@@ -221,19 +221,19 @@ fn get_varint(b: &[u8], pos: &mut usize) -> Option<u64> {
     }
 }
 
-struct Indexer {
-    ids: BTreeMap<String, u64>,
-    list: Vec<String>,
+struct Indexer<'a> {
+    ids: std::collections::HashMap<&'a str, u64>,
+    list: Vec<&'a str>,
 }
 
-impl Indexer {
-    fn id(&mut self, s: &str) -> u64 {
+impl<'a> Indexer<'a> {
+    fn id(&mut self, s: &'a str) -> u64 {
         if let Some(i) = self.ids.get(s) {
             return *i;
         }
         let i = self.list.len() as u64;
-        self.ids.insert(s.to_string(), i);
-        self.list.push(s.to_string());
+        self.ids.insert(s, i);
+        self.list.push(s);
         i
     }
 }
@@ -394,7 +394,7 @@ impl CompactPersistentActionCache {
     pub fn encode(&self) -> Vec<u8> {
         let entries = self.entries.lock().unwrap();
         let mut ix = Indexer {
-            ids: BTreeMap::new(),
+            ids: std::collections::HashMap::new(),
             list: Vec::new(),
         };
         let mut body = Vec::new();
