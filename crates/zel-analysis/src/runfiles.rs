@@ -23,7 +23,7 @@ use std::collections::{BTreeMap, BTreeSet};
 /// * `symlinks`: explicit `path -> file` entries relative to `<workspace>/`.
 /// * `root_symlinks`: explicit entries relative to the runfiles root.
 /// * `empty_filenames`: empty files created in the tree (e.g. python `__init__.py`).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub struct Runfiles {
     pub artifacts: Vec<Artifact>,
     pub symlinks: BTreeMap<String, Artifact>,
