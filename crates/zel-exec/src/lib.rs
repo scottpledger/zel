@@ -4224,24 +4224,30 @@ fn execute_action_inner(
                 )]);
             }
         }
-        let mut all: Vec<(String, Option<String>)> = Vec::new();
-        let base_inputs = declared_inputs.iter().filter(|path| {
-            if has_unused_inputs_list {
-                return false;
+        // Borrow paths instead of cloning them; build each `PathFragment` once per input.
+        let mut all: Vec<(&str, Option<String>)> =
+            Vec::with_capacity(declared_inputs.len() + discovered.len() + tool_rf_entries.len());
+        if !has_unused_inputs_list {
+            for p in &declared_inputs {
+                if let Some(reachable) = &include_scan_reachable {
+                    let frag = PathFragment::create(p);
+                    if include_scanning::is_prunable_header(&frag) && !reachable.contains(&frag) {
+                        continue;
+                    }
+                }
+                all.push((p.as_str(), input_digest_with(p, check_ttl)));
             }
-            include_scan_reachable.as_ref().is_none_or(|reachable| {
-                !include_scanning::is_prunable_header(&PathFragment::create(path))
-                    || reachable.contains(&PathFragment::create(path))
-            })
-        });
-        for p in base_inputs.chain(discovered.iter()) {
-            all.push((p.clone(), input_digest_with(p, check_ttl)));
         }
-        all.extend(tool_rf_entries.iter().cloned());
+        for p in discovered {
+            all.push((p.as_str(), input_digest_with(p, check_ttl)));
+        }
+        for (p, d) in &tool_rf_entries {
+            all.push((p.as_str(), d.clone()));
+        }
         let _combine = zel_util::phase_timing::span("ac.md_combine");
         all.sort();
         all.dedup();
-        action_cache.compute_md_digest(&all)
+        action_cache.compute_md_digest_sorted(all.iter().map(|(p, d)| (*p, d.as_deref())))
     };
     let md_digest_of = |discovered: &[String]| -> String { md_digest_with(discovered, true) };
 
