@@ -1803,7 +1803,13 @@ pub fn run_fetch(cfg: BzlmodConfig, parsed: &ParsedCommandOptions) -> CmdOutput 
         // `FetchCommand.fetchAll` evaluates every repo in one Skyframe evaluation with
         // `--loading_phase_threads` threads. All extensions were evaluated above, so no module
         // context is active while repo rules run here.
-        let threads = fetch_threads(parsed.get_str("loading_phase_threads"));
+        let threads = fetch_threads(
+            parsed
+                .get_int("loading_phase_threads")
+                .map(|n| n.to_string())
+                .or_else(|| parsed.get_str("loading_phase_threads").map(str::to_string))
+                .as_deref(),
+        );
         fetch_repos_in_parallel(&rt, &names, threads, configure, force_configure_only)
             .map_err(|e| (EXIT_FETCH_FAILED, e))?;
         Ok("All external dependencies fetched successfully.".into())
@@ -2918,12 +2924,28 @@ mod allow_yanked_tests {
     }
 }
 
-/// `--loading_phase_threads`: a positive number, or the host CPU count (`auto`, the default).
+/// `--loading_phase_threads`: a number or a `HOST_CPUS` expression; `auto` (the default) is the
+/// host CPU count.
 fn fetch_threads(flag: Option<&str>) -> usize {
-    let cpus = std::thread::available_parallelism().map_or(4, std::num::NonZero::get);
-    flag.and_then(|f| f.trim().parse::<usize>().ok())
-        .filter(|n| *n > 0)
-        .unwrap_or(cpus)
+    use zel_util::resource_converter::IntegerSpec;
+    let spec = IntegerSpec::THREADS_MIN1;
+    flag.and_then(|f| spec.convert_detected(f).ok())
+        .or_else(|| spec.convert_detected("auto").ok())
+        .map_or(1, |n| n.max(1) as usize)
+}
+
+#[cfg(test)]
+mod fetch_thread_tests {
+    use super::fetch_threads;
+
+    #[test]
+    fn loading_phase_threads_sizes_the_fetch_pool() {
+        assert_eq!(fetch_threads(Some("1")), 1);
+        assert_eq!(fetch_threads(Some("3")), 3);
+        assert!(fetch_threads(None) >= 1);
+        assert!(fetch_threads(Some("auto")) >= 1);
+        assert!(fetch_threads(Some("HOST_CPUS*.5")) >= 1);
+    }
 }
 
 /// Fetches `names` on up to `threads` threads. Repo fetches are single-flight per repo, so repos
