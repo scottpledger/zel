@@ -958,6 +958,110 @@ impl RuntimeError {
     }
 }
 
+/// The `--remote_*` options as the execution phase uses them: workspace-relative paths resolved
+/// and the build request id filled in.
+fn adjust_remote_options(
+    remote: &mut RemoteOptions,
+    workspace_dir: &PathFragment,
+    build_request_id: Option<String>,
+) {
+    remote.workspace = Some(PathBuf::from(workspace_dir.path_string()));
+    if remote.build_request_id.is_none() {
+        remote.build_request_id = build_request_id;
+    }
+    if let Some(dc) = &mut remote.disk_cache {
+        if !std::path::Path::new(dc).is_absolute() {
+            *dc = std::path::Path::new(workspace_dir.path_string())
+                .join(&*dc)
+                .to_string_lossy()
+                .into_owned();
+        }
+    }
+}
+
+/// The invocation id sent to the remote server (a command without one gets a fresh uuid).
+fn effective_remote_invocation_id(invocation_id: &str) -> String {
+    if invocation_id.is_empty() || invocation_id == "cmd-0" {
+        crate::observability::uuid_like()
+    } else {
+        invocation_id.to_string()
+    }
+}
+
+/// A remote cache connection being set up while the command still evaluates its target patterns
+/// (see [`start_remote_setup_early`]).
+struct EarlyRemote {
+    /// The options it was built from; `build_runtime` takes it only for identical options.
+    options: String,
+    invocation_id: String,
+    effective_invocation_id: String,
+    handle: std::thread::JoinHandle<Result<RemoteSpawnRunner, String>>,
+}
+
+static EARLY_REMOTE: Mutex<Option<EarlyRemote>> = Mutex::new(None);
+
+/// Starts connecting to the remote cache and checking its capabilities on a thread of its own,
+/// so the round trips overlap with the command's pattern evaluation and configuration instead of
+/// delaying the start of analysis. `build_runtime` picks the result up (or builds its own
+/// when anything it needs differs).
+pub(crate) fn start_remote_setup_early(
+    parsed: &ParsedCommandOptions,
+    workspace_dir: &PathFragment,
+    reporter: &Reporter,
+    client_env: &BTreeMap<String, String>,
+) {
+    let Ok(mut cfg) = exec_config_with_env(parsed, Some(client_env)) else {
+        return;
+    };
+    adjust_remote_options(&mut cfg.remote, workspace_dir, reporter.build_request_id());
+    if !cfg.remote.has_remote_cache() {
+        return;
+    }
+    spawn_early_remote(cfg.remote, reporter.invocation_id());
+}
+
+fn spawn_early_remote(remote: RemoteOptions, invocation_id: String) {
+    let effective = effective_remote_invocation_id(&invocation_id);
+    let options = format!("{remote:?}");
+    let id = effective.clone();
+    let spawned = std::thread::Builder::new()
+        .name("remote-setup".into())
+        .spawn(move || RemoteSpawnRunner::from_options(remote, &id, Arc::new(LocalSpawnRunner)));
+    if let Ok(handle) = spawned {
+        *EARLY_REMOTE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(EarlyRemote {
+            options,
+            invocation_id,
+            effective_invocation_id: effective,
+            handle,
+        });
+    }
+}
+
+/// The runner `start_remote_setup_early` built for these options, if there is one.
+fn take_early_remote(
+    remote: &RemoteOptions,
+    invocation_id: &str,
+) -> Option<(String, Result<RemoteSpawnRunner, String>)> {
+    let mut slot = EARLY_REMOTE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let matches = slot
+        .as_ref()
+        .is_some_and(|e| e.invocation_id == invocation_id && e.options == format!("{remote:?}"));
+    if !matches {
+        return None;
+    }
+    let early = slot.take()?;
+    drop(slot);
+    let runner = early
+        .handle
+        .join()
+        .unwrap_or_else(|_| Err("remote setup thread panicked".to_string()));
+    Some((early.effective_invocation_id, runner))
+}
+
 pub(crate) fn build_runtime(
     mut cfg: ExecConfig,
     execroot: &PathFragment,
@@ -1115,20 +1219,22 @@ pub(crate) fn build_runtime(
     // `RemoteModule.beforeCommand`: connect to the cache / executor and check its capabilities.
     let mut remote_setup_error: Option<String> = None;
     let remote = if cfg.remote.has_remote_cache() || cfg.remote.disk_cache.is_some() {
-        let fallback_id;
-        let effective_invocation_id = if invocation_id.is_empty() || invocation_id == "cmd-0" {
-            fallback_id = crate::observability::uuid_like();
-            fallback_id.as_str()
-        } else {
-            invocation_id
+        let early = take_early_remote(&cfg.remote, invocation_id);
+        let effective_invocation_id = match &early {
+            Some((id, _)) => id.clone(),
+            None => effective_remote_invocation_id(invocation_id),
         };
+        let effective_invocation_id = effective_invocation_id.as_str();
         let created = {
             let _span = zel_util::phase_timing::span("build_runtime:remote_from_options");
-            RemoteSpawnRunner::from_options(
-                cfg.remote.clone(),
-                effective_invocation_id,
-                Arc::new(LocalSpawnRunner),
-            )
+            match early {
+                Some((_, runner)) => runner,
+                None => RemoteSpawnRunner::from_options(
+                    cfg.remote.clone(),
+                    effective_invocation_id,
+                    Arc::new(LocalSpawnRunner),
+                ),
+            }
         };
         match created {
             Ok(runner) => {
@@ -1548,18 +1654,7 @@ pub(crate) fn prepare_execution(
     let (jobs, runtime, quit_workers) = match exec_config_with_env(parsed, Some(client_env))
         .map_err(RuntimeError::Config)
         .and_then(|mut cfg| {
-            cfg.remote.workspace = Some(PathBuf::from(workspace_dir.path_string()));
-            if cfg.remote.build_request_id.is_none() {
-                cfg.remote.build_request_id = build_request_id.clone();
-            }
-            if let Some(dc) = &mut cfg.remote.disk_cache {
-                if !std::path::Path::new(dc).is_absolute() {
-                    *dc = std::path::Path::new(workspace_dir.path_string())
-                        .join(&*dc)
-                        .to_string_lossy()
-                        .into_owned();
-                }
-            }
+            adjust_remote_options(&mut cfg.remote, workspace_dir, build_request_id.clone());
             let quit = cfg.worker.quit_after_build;
             let jobs = cfg.jobs;
             // `BuildRequestOptions`: tests cannot run more concurrently than actions in total.
@@ -7181,5 +7276,46 @@ mod issue102_tests {
                 vec![w.to_string()]
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod early_remote_tests {
+    use super::*;
+
+    #[test]
+    fn the_early_remote_setup_is_taken_only_by_the_command_it_was_started_for() {
+        use zel_remote::fake_server::FakeReapiServer;
+        let listener = match std::net::TcpListener::bind("127.0.0.1:0") {
+            Ok(l) => l,
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                eprintln!("SKIPPED: loopback sockets not permitted ({e})");
+                return;
+            }
+            Err(e) => panic!("{e}"),
+        };
+        let port = listener.local_addr().unwrap().port();
+        if std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
+            eprintln!("SKIPPED: loopback connect not permitted");
+            return;
+        }
+        FakeReapiServer::new().serve_tcp(listener);
+        let parsed = ParsedCommandOptions::parse_for_command(
+            "build",
+            &[format!("--remote_cache=grpc://127.0.0.1:{port}")],
+        )
+        .unwrap();
+        let remote = exec_config(&parsed).unwrap().remote;
+        let id = "11111111-2222-4333-8444-555555555555";
+        spawn_early_remote(remote.clone(), id.to_string());
+        // Another command (or other options) neither takes nor drops it.
+        assert!(take_early_remote(&remote, "another-invocation").is_none());
+        let mut changed = remote.clone();
+        changed.timeout = std::time::Duration::from_secs(7);
+        assert!(take_early_remote(&changed, id).is_none());
+        let (effective, runner) = take_early_remote(&remote, id).expect("matching command");
+        assert_eq!(effective, id);
+        assert!(runner.is_ok());
+        assert!(take_early_remote(&remote, id).is_none(), "taken once");
     }
 }
