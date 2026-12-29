@@ -85,6 +85,11 @@ pub fn record_builtin_sample(thread: &StarlarkThread, name: &str, loc: &crate::L
 }
 
 fn record_sample_with_leaf(thread: &StarlarkThread, leaf: Option<(String, String, u32)>) {
+    // Called for every statement: bail out on the lock-free flag before touching the global
+    // mutex, so threads loading packages in parallel do not serialize when profiling is off.
+    if !is_active() {
+        return;
+    }
     let mut guard = global_profiler().lock().unwrap();
     let Some(ref mut state) = *guard else {
         return;

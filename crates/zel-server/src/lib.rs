@@ -2609,7 +2609,13 @@ impl ServerRuntime {
         }
         if command == "test" || command == "coverage" {
             let expand_suites = exec_phase::opt_bool(&parsed, "expand_test_suites", true);
-            if expand_suites {
+            // Only a `test_suite` among the resolved targets makes the pattern scan below matter
+            // (negative patterns only exclude tests of suites), so skip the per-pattern
+            // re-resolution for the common suite-free `test //...`.
+            let has_suite = resolved_targets.iter().any(
+                |rt| matches!(rt, zel_packages::Target::Rule(r) if r.rule_class == "test_suite"),
+            );
+            if expand_suites && has_suite {
                 let mut seen_suite = false;
                 for p in &patterns {
                     if let Some(neg) = p.strip_prefix('-') {

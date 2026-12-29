@@ -505,11 +505,17 @@ impl PatternResolver {
     }
 
     pub fn rules_or_all(pkg: &Package, include_files: bool) -> Vec<Target> {
-        pkg.targets
-            .values()
-            .filter(|t| include_files || matches!(t, Target::Rule(_)))
+        Self::rules_or_all_iter(pkg, include_files)
             .cloned()
             .collect()
+    }
+
+    /// [`rules_or_all`](Self::rules_or_all) without copying the targets, for callers that only
+    /// read them (e.g. `//dir/...` in query only needs their labels).
+    pub fn rules_or_all_iter(pkg: &Package, include_files: bool) -> impl Iterator<Item = &Target> {
+        pkg.targets
+            .values()
+            .filter(move |t| include_files || matches!(t, Target::Rule(_)))
     }
 
     /// Expands one parsed pattern to targets.
@@ -613,6 +619,9 @@ impl PatternResolver {
             &mut pkgs,
             events,
         )?;
+        // Load the packages in parallel (as `PrepareDepsOfTargetsUnderDirectory` does); the loop
+        // below consumes them in order, so results and events are reported as before.
+        self.prefetch(&pkgs);
         let mut pkg_failures: Vec<ExpandError> = Vec::new();
         let mut pkg_err_events = Vec::new();
         for id in pkgs {

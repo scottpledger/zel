@@ -483,15 +483,23 @@ fn apply_fuzzy_to_at(
     fuzz: i64,
     position: i64,
 ) -> Result<(), String> {
+    // Equivalent to removing and inserting one line at a time (as `List.remove`/`List.add` do in
+    // Bazel), done with one `drain` and one `splice` so a hunk costs one shift of the tail
+    // instead of one per line. The index checks are the ones the per-line loops made: the
+    // position is the same for every removal, and for every insertion it moves with the length.
     let size = d.source.len() as i64;
-    let mut i = fuzz;
-    while i < size - fuzz {
-        let idx = position + fuzz;
+    let removals = (size - 2 * fuzz).max(0);
+    let idx = position + fuzz;
+    if removals > 0 {
         if idx < 0 || idx >= target.len() as i64 {
             return Err(ioobe(idx, target.len()));
         }
-        target.remove(idx as usize);
-        i += 1;
+        let available = target.len() as i64 - idx;
+        let n = removals.min(available);
+        target.drain(idx as usize..(idx + n) as usize);
+        if removals > available {
+            return Err(ioobe(idx, target.len()));
+        }
     }
     let tsize = d.target.len() as i64;
     let (from, to) = (fuzz, tsize - fuzz);
@@ -504,12 +512,14 @@ fn apply_fuzzy_to_at(
     if from > to {
         return Err(format!("fromIndex({from}) > toIndex({to})"));
     }
-    for (i, line) in (fuzz..).zip(&d.target[from as usize..to as usize]) {
-        let idx = position + i;
+    if from < to {
         if idx < 0 || idx > target.len() as i64 {
             return Err(format!("Index: {idx}, Size: {}", target.len()));
         }
-        target.insert(idx as usize, line.clone());
+        target.splice(
+            idx as usize..idx as usize,
+            d.target[from as usize..to as usize].iter().cloned(),
+        );
     }
     Ok(())
 }

@@ -30,6 +30,19 @@ use zel_starlark::{StarlarkError, Value};
 
 pub type Kwargs = BTreeMap<String, Value>;
 
+/// Whether [`call`] handles `name`; lets callers skip cloning their arguments for names that
+/// belong to another host.
+pub fn handles(name: &str) -> bool {
+    name.starts_with("cc_internal.")
+        || name.starts_with("builtins.")
+        || name == "cc_common.internal_DO_NOT_USE"
+        || name.starts_with("method:cc_toolchain_features.")
+        || name.starts_with("method:FeatureConfiguration.")
+        || name.starts_with("method:dotted_version.")
+        || name.starts_with("attr:dotted_version.")
+        || name.starts_with("attr:HeaderInfo.")
+}
+
 /// Dispatches `name` (e.g. `cc_internal.freeze`). `None` if `name` is not a builtin of this crate.
 pub fn call(name: &str, pos: Vec<Value>, kw: Kwargs) -> Option<Result<Value, StarlarkError>> {
     if let Some(f) = name.strip_prefix("cc_internal.") {
