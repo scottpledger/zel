@@ -3340,16 +3340,18 @@ impl ServerRuntime {
         // Roots rewritten by test-suite expansion or `--compile_one_dependency` are not in
         // `resolved_targets`; load them so `TargetConfigured` can report their attributes.
         let mut bep_targets = resolved_targets.clone();
+        // Hashed membership: a linear scan per configured target is quadratic on wide builds.
+        let mut bep_labels: std::collections::HashSet<zel_cmdline::Label> =
+            bep_targets.iter().map(|t| t.label().clone()).collect();
         for ct in &analysis.configured {
-            if root_labels.contains(&ct.label.canonical_form())
-                && !bep_targets.iter().any(|t| t.label() == &ct.label)
-            {
+            if root_labels.contains(&ct.label.canonical_form()) && !bep_labels.contains(&ct.label) {
                 if let Some(t) = resolver
                     .resolve_patterns(&[ct.label.canonical_form()])
                     .targets
                     .into_iter()
                     .next()
                 {
+                    bep_labels.insert(t.label().clone());
                     bep_targets.push(t);
                 }
             }
