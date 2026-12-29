@@ -419,19 +419,20 @@ pub fn compute_runfiles_artifact_map(
 }
 
 /// The tree paths (as [`build_runfiles_tree`] makes them, `--legacy_external_runfiles` aliases
-/// included) whose source is one of `unresolved_symlink_paths`: those stay symlinks as spawn inputs.
-pub fn unresolved_symlink_tree_keys(
+/// included) whose source is one of `unresolved_symlink_paths`, with that source: those stay
+/// symlinks as spawn inputs, read from the source artifact.
+pub fn unresolved_symlink_tree_sources(
     entries: &BTreeMap<String, String>,
     unresolved_symlink_paths: &BTreeSet<String>,
     workspace_name: &str,
     legacy_external_runfiles: bool,
-) -> BTreeSet<String> {
-    let mut keys = BTreeSet::new();
+) -> BTreeMap<String, String> {
+    let mut keys = BTreeMap::new();
     for (k, v) in entries {
         if !unresolved_symlink_paths.contains(v) {
             continue;
         }
-        keys.insert(k.clone());
+        keys.insert(k.clone(), v.clone());
         if legacy_external_runfiles
             && !workspace_name.is_empty()
             && !k.starts_with(&format!("{workspace_name}/"))
@@ -441,12 +442,29 @@ pub fn unresolved_symlink_tree_keys(
                 // `resolve_manifest_entries_with` keeps an existing entry over the alias.
                 let alias = format!("{workspace_name}/external/{repo}/{rest}");
                 if !entries.contains_key(&alias) {
-                    keys.insert(alias);
+                    keys.insert(alias, v.clone());
                 }
             }
         }
     }
     keys
+}
+
+/// The tree paths of [`unresolved_symlink_tree_sources`].
+pub fn unresolved_symlink_tree_keys(
+    entries: &BTreeMap<String, String>,
+    unresolved_symlink_paths: &BTreeSet<String>,
+    workspace_name: &str,
+    legacy_external_runfiles: bool,
+) -> BTreeSet<String> {
+    unresolved_symlink_tree_sources(
+        entries,
+        unresolved_symlink_paths,
+        workspace_name,
+        legacy_external_runfiles,
+    )
+    .into_keys()
+    .collect()
 }
 
 /// The spawn inputs of an action that runs `tool_exe`, with the tool's runfiles expressed the way

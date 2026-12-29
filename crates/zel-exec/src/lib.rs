@@ -5440,6 +5440,12 @@ fn execute_action_inner(
                                 &spec.unresolved_symlink_paths,
                             );
                         } else {
+                            if let Err(e) = &built {
+                                eprintln!(
+                                    "WARNING: failed to build the runfiles tree of {}: {e}",
+                                    exe_abs.display()
+                                );
+                            }
                             crate::runfiles_tree::forget_built_tree(&exe_abs);
                         }
                     }
@@ -5460,6 +5466,10 @@ fn execute_action_inner(
                     .filter(|a| a.is_unresolved_symlink)
                     .map(|a| a.exec_path.clone().into_fragment())
                     .collect();
+                let mut symlink_input_sources: std::collections::BTreeMap<
+                    PathFragment,
+                    PathFragment,
+                > = std::collections::BTreeMap::new();
                 let mut spawn_execution_info = execution_info.clone();
                 if force_rewind {
                     spawn_execution_info.insert("zel-rewind".to_string(), String::new());
@@ -5517,13 +5527,16 @@ fn execute_action_inner(
                     let rf_prefix = format!("{}.runfiles/", tp.exec_path.path_string());
                     // Tree entries that are unresolved symlinks stay symlinks, as the source
                     // artifacts they replace did.
-                    for key in runfiles_tree::unresolved_symlink_tree_keys(
+                    for (key, source) in runfiles_tree::unresolved_symlink_tree_sources(
                         &spec.entries,
                         &spec.unresolved_symlink_paths,
                         &spec.workspace_name,
                         spec.legacy_external_runfiles,
                     ) {
                         let path = PathFragment::create(&format!("{rf_prefix}{key}"));
+                        // The link is read from the artifact itself (as Bazel does), since the
+                        // tree entry may not exist when the sandbox is prepared.
+                        symlink_input_sources.insert(path.clone(), PathFragment::create(&source));
                         if !symlink_inputs.contains(&path) {
                             symlink_inputs.push(path);
                         }
@@ -5570,6 +5583,7 @@ fn execute_action_inner(
                     kill_delay: opts.runtime.as_ref().and_then(|r| r.kill_delay),
                     tool_inputs,
                     symlink_inputs,
+                    symlink_input_sources,
                     client_env: Some(opts.client_env.clone()),
                     execution_platform: execution_platform.clone(),
                     ..Default::default()
