@@ -1617,6 +1617,90 @@ fn shards_of_one_test_run_concurrently() {
 }
 
 #[test]
+fn runs_of_one_test_run_concurrently() {
+    use std::os::unix::fs::PermissionsExt;
+    use zel_exec::test_runner::{
+        install_test_setup, run_test_in, TestBaseEnv, TestExec, TestSpec, TestStatus,
+    };
+
+    let w = ws("concurrent-runs");
+    let er = std::path::Path::new(w.execroot.path_string());
+    std::fs::create_dir_all(er.join("bin/rendezvous.runfiles/_main")).unwrap();
+    let exe = er.join("bin/rendezvous");
+    let dir = er.join("rendezvous_dir");
+    std::fs::create_dir_all(&dir).unwrap();
+    // Each run announces itself and then waits for the other: only concurrent runs can both see
+    // the other's marker (sequential runs would time out waiting).
+    let script = format!(
+        "#!/bin/sh\nd='{}'\ntouch \"$d/run_$$\"\ni=0\nwhile [ \"$(ls \"$d\" | wc -l)\" -lt 2 ]; do\n  i=$((i + 1))\n  [ $i -gt 400 ] && exit 3\n  sleep 0.025\ndone\nexit 0\n",
+        dir.display()
+    );
+    std::fs::write(&exe, script).unwrap();
+    std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let setup = er.join("test-setup.sh");
+    install_test_setup(&setup).unwrap();
+    let rt = runtime(
+        &w,
+        StrategyOptions::from_raw(&["local".into()], &[], &[], &[]).unwrap(),
+        4.0,
+    );
+    let spec = TestSpec {
+        label: "//pkg:rendezvous".into(),
+        exe_runfiles_path: exe.to_string_lossy().into_owned(),
+        exe_path: exe,
+        runfiles_dir: er.join("bin/rendezvous.runfiles"),
+        exec_root: er.to_path_buf(),
+        workspace_name: "_main".into(),
+        test_log_dir: er.join("testlogs/pkg/rendezvous"),
+        size: "small".into(),
+        timeout_secs: 30,
+        shard_count: 1,
+        runs_per_test: 2,
+        flaky_attempts: 1,
+        runs_per_test_detects_flakes: false,
+        cancel_concurrent_tests: zel_exec::test_runner::CancelConcurrentTests::Never,
+        run_under: None,
+        args: vec![],
+        env: BTreeMap::new(),
+        base_env: TestBaseEnv {
+            action_env: zel_util::action_env::EnvConfig::default().action_environment(false),
+            ..Default::default()
+        },
+        test_filter: None,
+        coverage: false,
+        coverage_script: None,
+        lcov_merger: None,
+        coverage_manifest: None,
+        zip_undeclared_outputs: false,
+        setup_script: setup,
+        kill_delay_ms: Some(200),
+        test_tmpdir: None,
+        check_sharding_support: false,
+        test_runner_fail_fast: false,
+        unresolved_symlink_inputs: Default::default(),
+    };
+    let rep = Reporter::new();
+    let te = TestExec {
+        runtime: &rt,
+        reporter: &rep,
+        inputs: vec![],
+        execution_info: BTreeMap::new(),
+        resources: zel_exec::resources::ResourceSet::default(),
+        announce_subcommands: false,
+        config_checksum: "deadbeef".into(),
+        cache_results: false,
+        exclusive: false,
+        xml_generator: None,
+        rule_class: String::new(),
+        execution_platform: None,
+        streamed_out: None,
+    };
+    let res = run_test_in(&spec, Some(&te)).unwrap();
+    assert_eq!(res.status, TestStatus::Passed);
+    assert_eq!(res.attempts.len(), 2);
+}
+
+#[test]
 fn missing_test_xml_is_produced_by_spawned_generator() {
     use std::os::unix::fs::PermissionsExt;
     use zel_exec::test_runner::{
