@@ -254,22 +254,23 @@ pub fn resolve_manifest_entries(
 fn write_replacing(path: &Path, bytes: &[u8]) -> io::Result<()> {
     match std::fs::write(path, bytes) {
         Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+            // Either the file is read-only or its directory is: make the directory writable
+            // (a no-op if it is), delete the file (it may not exist) and write it anew.
+            #[cfg(unix)]
+            if let Some(parent) = path.parent() {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = std::fs::metadata(parent)?.permissions().mode();
+                if mode & 0o700 != 0o700 {
+                    std::fs::set_permissions(
+                        parent,
+                        std::fs::Permissions::from_mode(mode | 0o700),
+                    )?;
+                }
+            }
             match std::fs::remove_file(path) {
                 Ok(()) => {}
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                Err(_) => {
-                    // A read-only parent blocks the unlink.
-                    #[cfg(unix)]
-                    if let Some(parent) = path.parent() {
-                        use std::os::unix::fs::PermissionsExt;
-                        let mode = std::fs::metadata(parent)?.permissions().mode();
-                        std::fs::set_permissions(
-                            parent,
-                            std::fs::Permissions::from_mode(mode | 0o700),
-                        )?;
-                    }
-                    std::fs::remove_file(path)?;
-                }
+                Err(e) => return Err(e),
             }
             std::fs::write(path, bytes)
         }
@@ -581,6 +582,15 @@ mod tests {
         std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
         r.unwrap();
         assert!(bin.join("t.runfiles/_main/pkg/data.txt").exists());
+        // No manifest at all, in a read-only directory.
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::remove_dir_all(bin.join("t.runfiles")).unwrap();
+        std::fs::remove_file(&manifest).unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let r = build_runfiles_tree(&root, &exe, "_main", &entries, &opts);
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        r.unwrap();
+        assert!(manifest.exists());
         let _ = std::fs::remove_dir_all(&root);
     }
 
