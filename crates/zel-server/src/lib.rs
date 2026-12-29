@@ -2876,7 +2876,15 @@ impl ServerRuntime {
             writeln_bytes(stderr, "ERROR: Build did NOT complete successfully");
             return ExitCode::BUILD_FAILURE;
         }
-        let (order, _errors) = resolver.load_transitive_closure(&resolved_targets);
+        // Bazel loads a target's dependencies while analyzing it, and only those a `select()`
+        // picks; this walk loads every package any branch refers to (and fetches their
+        // repositories) before analysis starts. `ZEL_SKIP_CLOSURE_PRELOAD` (experiment, for
+        // timing) leaves that to analysis.
+        let order = if std::env::var_os("ZEL_SKIP_CLOSURE_PRELOAD").is_some() {
+            resolved_targets.clone()
+        } else {
+            resolver.load_transitive_closure(&resolved_targets).0
+        };
         Self::report_events(stderr, &resolver.drain_new_events());
         if self.repo_resolver.has_errors() && !parsed.keep_going {
             for m in self.repo_resolver.take_messages() {
