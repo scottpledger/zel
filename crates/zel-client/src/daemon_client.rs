@@ -2207,8 +2207,9 @@ mod tests {
                 state.cancel_entered.wait_timeout(Duration::from_secs(4)),
                 "Cancel RPC must not wait behind hung UpdateTerminalSize RPC"
             );
-            let outcome = client.join().unwrap();
+            // Measured when `Cancel` arrived, before waiting for the run to wind down.
             let elapsed = t0.elapsed();
+            let outcome = client.join().unwrap();
             assert!(outcome.abrupt.is_none(), "{:?}", outcome.abrupt);
             assert_eq!(outcome.response.exit_code, 8);
             assert!(
