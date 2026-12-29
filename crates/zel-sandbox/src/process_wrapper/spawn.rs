@@ -39,6 +39,7 @@ use std::fs::File;
 use std::io::PipeReader;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
+use std::path::Path;
 use std::sync::OnceLock;
 
 /// What to connect to one of the child's output descriptors.
@@ -212,7 +213,17 @@ pub(super) fn spawn_session_leader(
             })
             .collect::<std::io::Result<_>>()?,
     };
-    let cwd = cwd.map(|c| cstring(OsStr::new(c))).transpose()?;
+    // A relative program path is resolved against the child's cwd after the chdir file action.
+    // macOS has a bug where `posix_spawn` with `addchdir_np` and a relative program path starts
+    // the program but returns `ENOENT`, so leave that combination to `Command`. The path is
+    // passed as written elsewhere so a script's `$0` matches what `exec` would give it.
+    if cfg!(target_os = "macos") && cwd.is_some() && !Path::new(program).is_absolute() {
+        return Ok(None);
+    }
+    let exe = cstring(OsStr::new(program))?;
+    let cwd = cwd
+        .map(|c| cstring(std::path::absolute(c)?.as_os_str()))
+        .transpose()?;
     let null_path = cstring(OsStr::new("/dev/null"))?;
 
     let mut argv_ptrs: Vec<*mut libc::c_char> = argv.iter().map(|a| a.as_ptr() as *mut _).collect();
@@ -294,7 +305,7 @@ pub(super) fn spawn_session_leader(
     let rc = unsafe {
         libc::posix_spawn(
             &mut pid,
-            argv[0].as_ptr(),
+            exe.as_ptr(),
             &actions.0,
             &attr.0,
             argv_ptrs.as_ptr(),

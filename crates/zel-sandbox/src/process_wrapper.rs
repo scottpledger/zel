@@ -2371,6 +2371,29 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn relative_program_paths_resolve_against_the_child_cwd() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = std::env::temp_dir().join(format!("zel-pw-rel-{}", std::process::id()));
+        std::fs::create_dir_all(d.join("bin")).unwrap();
+        let tool = d.join("bin/tool");
+        std::fs::write(&tool, "#!/bin/sh\necho rel-ok\n").unwrap();
+        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // The program path is relative to `cwd`, not to the daemon's directory (macOS
+        // `posix_spawn` misreports a relative path combined with a chdir as `ENOENT`).
+        for prog in ["./bin/tool", "bin/tool", "bin/../bin/tool"] {
+            let o = ProcessWrapperOptions {
+                args: s(&[prog]),
+                ..Default::default()
+            };
+            let r = run(&o, None, Some(d.to_str().unwrap())).unwrap();
+            assert_eq!(r.termination, Termination::Exited(0), "{prog}");
+            assert_eq!(r.stdout, b"rel-ok\n", "{prog}");
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn spawn_paths_redirect_one_stream_and_pipe_the_other() {
         let d = std::env::temp_dir().join(format!("zel-pw-mix-{}", std::process::id()));
         std::fs::create_dir_all(&d).unwrap();
