@@ -1800,19 +1800,12 @@ pub fn run_fetch(cfg: BzlmodConfig, parsed: &ParsedCommandOptions) -> CmdOutput 
             }
         }
         let names = rt.all_repo_names().map_err(|e| (EXIT_FETCH_FAILED, e))?;
-        for n in names {
-            if configure
-                && !rt
-                    .is_configure_repo(&n)
-                    .map_err(|e| (EXIT_FETCH_FAILED, e))?
-            {
-                continue;
-            }
-            if force_configure_only {
-                let _ = std::fs::remove_file(rt.external_dir().join(format!("@{n}.marker")));
-            }
-            rt.fetch_repo(&n).map_err(|e| (EXIT_FETCH_FAILED, e))?;
-        }
+        // `FetchCommand.fetchAll` evaluates every repo in one Skyframe evaluation with
+        // `--loading_phase_threads` threads. All extensions were evaluated above, so no module
+        // context is active while repo rules run here.
+        let threads = fetch_threads(parsed.get_str("loading_phase_threads"));
+        fetch_repos_in_parallel(&rt, &names, threads, configure, force_configure_only)
+            .map_err(|e| (EXIT_FETCH_FAILED, e))?;
         Ok("All external dependencies fetched successfully.".into())
     })();
     for l in rt.take_log() {
@@ -2922,5 +2915,62 @@ mod allow_yanked_tests {
         // Whitespace is not trimmed.
         assert!(parse(None, &flags(&["a@1.0, b@2.0"])).is_err());
         assert!(parse(None, &flags(&[" a@1.0"])).is_err());
+    }
+}
+
+/// `--loading_phase_threads`: a positive number, or the host CPU count (`auto`, the default).
+fn fetch_threads(flag: Option<&str>) -> usize {
+    let cpus = std::thread::available_parallelism().map_or(4, std::num::NonZero::get);
+    flag.and_then(|f| f.trim().parse::<usize>().ok())
+        .filter(|n| *n > 0)
+        .unwrap_or(cpus)
+}
+
+/// Fetches `names` on up to `threads` threads. Repo fetches are single-flight per repo, so repos
+/// that need each other wait for the other fetch. After the first failure no new repo is started,
+/// and the error of the earliest failing repo in `names` order is returned.
+fn fetch_repos_in_parallel(
+    rt: &Arc<crate::rt::Rt>,
+    names: &[String],
+    threads: usize,
+    configure: bool,
+    force_configure_only: bool,
+) -> Result<(), String> {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    let fetch_one = |n: &String| -> Result<(), String> {
+        if configure && !rt.is_configure_repo(n)? {
+            return Ok(());
+        }
+        if force_configure_only {
+            let _ = std::fs::remove_file(rt.external_dir().join(format!("@{n}.marker")));
+        }
+        rt.fetch_repo(n).map(|_| ())
+    };
+    let threads = threads.min(names.len());
+    if threads <= 1 {
+        return names.iter().try_for_each(fetch_one);
+    }
+    let next = AtomicUsize::new(0);
+    let failed = AtomicBool::new(false);
+    let errors: std::sync::Mutex<Vec<(usize, String)>> = std::sync::Mutex::new(Vec::new());
+    std::thread::scope(|scope| {
+        for _ in 0..threads {
+            scope.spawn(|| {
+                while !failed.load(Ordering::Relaxed) {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(n) = names.get(i) else { break };
+                    if let Err(e) = fetch_one(n) {
+                        failed.store(true, Ordering::Relaxed);
+                        errors.lock().unwrap().push((i, e));
+                    }
+                }
+            });
+        }
+    });
+    let mut errors = errors.into_inner().unwrap();
+    errors.sort_by_key(|(i, _)| *i);
+    match errors.into_iter().next() {
+        Some((_, e)) => Err(e),
+        None => Ok(()),
     }
 }
