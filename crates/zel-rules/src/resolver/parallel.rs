@@ -620,6 +620,33 @@ impl Drop for TraceEnd {
     }
 }
 
+/// Gives up the running slot of a pool worker while it waits in a package load, which can block on
+/// a repository fetch or on other loads rather than compute. Without it a few workers stuck behind
+/// fetches fill every slot and the dependencies queued behind them wait for no reason; the slot is
+/// taken back, without waiting, when the guard is dropped.
+pub(super) struct LoadSlot<'a> {
+    resolver: &'a TargetResolver,
+    released: bool,
+}
+
+impl<'a> LoadSlot<'a> {
+    pub(super) fn release(resolver: &'a TargetResolver) -> Self {
+        let released = TargetResolver::is_worker();
+        if released {
+            resolver.release_slot();
+        }
+        Self { resolver, released }
+    }
+}
+
+impl Drop for LoadSlot<'_> {
+    fn drop(&mut self) {
+        if self.released {
+            self.resolver.par.pool.running.fetch_add(1, SeqCst);
+        }
+    }
+}
+
 /// The outcome of [`TargetResolver::claim_inflight`].
 pub(super) enum Claim {
     /// This thread analyzes the key and must release it (`InflightClaim`).
@@ -680,6 +707,29 @@ mod inflight_tests {
             }
         }
         panic!("no two keys in different shards");
+    }
+
+    #[test]
+    fn a_worker_in_a_package_load_gives_up_its_running_slot_and_takes_it_back() {
+        let r = resolver();
+        let running = || r.par.pool.running.load(SeqCst);
+        // A worker holds a slot while it analyzes.
+        r.par.pool.running.store(1, SeqCst);
+        TargetResolver::as_worker(|| {
+            let slot = LoadSlot::release(&r);
+            assert_eq!(
+                running(),
+                0,
+                "the slot is free while the worker waits in the load"
+            );
+            drop(slot);
+            assert_eq!(running(), 1);
+        });
+        // Any other thread keeps no slot, so it neither gives one up nor takes one.
+        let slot = LoadSlot::release(&r);
+        assert_eq!(running(), 1);
+        drop(slot);
+        assert_eq!(running(), 1);
     }
 
     #[test]
