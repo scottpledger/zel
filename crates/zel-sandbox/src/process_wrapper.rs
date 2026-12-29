@@ -1389,7 +1389,7 @@ pub fn run_standalone(opt: &ProcessWrapperOptions) -> std::io::Result<(Terminati
         let mut ru = Rusage::default();
         loop {
             #[cfg(target_os = "macos")]
-            if darwin_child_exited(&mut exit_watcher, pid)? {
+            if darwin_child_exited(&mut exit_watcher, pid, Duration::from_micros(500))? {
                 break;
             }
             #[cfg(not(target_os = "macos"))]
