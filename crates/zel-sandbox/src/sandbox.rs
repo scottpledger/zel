@@ -1165,7 +1165,11 @@ impl SandboxHelpers {
                     empty_dirs.insert(path.clone());
                 }
                 ExpandedInput::Virtual(v) => {
-                    let digest = v.atomically_write_relative_to(exec_root)?;
+                    let digest = io_context(
+                        v.atomically_write_relative_to(exec_root),
+                        "preparing virtual input (reading its source or writing it)",
+                        &exec_root.join(v.exec_path().path_string()),
+                    )?;
                     virtual_inputs.insert(v.exec_path().clone(), digest);
                     last_file = Some(path.clone());
                     files.insert(
@@ -1184,7 +1188,8 @@ impl SandboxHelpers {
                     let src = exec_root.join(exec_path.path_string());
                     if *is_symlink {
                         last_file = None;
-                        let target = std::fs::read_link(&src)?;
+                        let target =
+                            io_context(std::fs::read_link(&src), "reading symlink input", &src)?;
                         symlinks.insert(
                             path.clone(),
                             PathFragment::create(&target.to_string_lossy()),
@@ -3648,6 +3653,24 @@ mod tests {
             0
         );
         d.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_missing_symlink_input_is_named_in_the_error() {
+        let root = tmp("missing-symlink-input");
+        let mut map = BTreeMap::new();
+        map.insert(
+            HierarchicalPath(PathFragment::create("pkg/l")),
+            ExpandedInput::File {
+                exec_path: PathFragment::create("pkg/l"),
+                is_symlink: true,
+            },
+        );
+        let err = SandboxHelpers::process_input_files(&map, &root, None).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        assert!(err.to_string().contains("pkg/l"), "{err}");
         let _ = std::fs::remove_dir_all(&root);
     }
 
