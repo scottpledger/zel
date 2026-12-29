@@ -1251,23 +1251,26 @@ impl CompiledOutputFilter {
 /// runfiles) are registered as each top-level target finishes analysis, before its actions are
 /// submitted.
 #[derive(Debug)]
-pub struct SharedMap<V>(Arc<std::sync::RwLock<BTreeMap<String, V>>>);
+pub struct SharedMap<V>(
+    Arc<std::sync::RwLock<BTreeMap<String, V>>>,
+    Arc<std::sync::atomic::AtomicU64>,
+);
 
 impl<V> Clone for SharedMap<V> {
     fn clone(&self) -> Self {
-        Self(Arc::clone(&self.0))
+        Self(Arc::clone(&self.0), Arc::clone(&self.1))
     }
 }
 
 impl<V> Default for SharedMap<V> {
     fn default() -> Self {
-        Self(Arc::default())
+        Self(Arc::default(), Arc::default())
     }
 }
 
 impl<V> From<BTreeMap<String, V>> for SharedMap<V> {
     fn from(map: BTreeMap<String, V>) -> Self {
-        Self(Arc::new(std::sync::RwLock::new(map)))
+        Self(Arc::new(std::sync::RwLock::new(map)), Arc::default())
     }
 }
 
@@ -1286,23 +1289,33 @@ impl<V: Clone> SharedMap<V> {
             .cloned()
     }
 
+    /// Bumped by every `insert` and `update`, so a memo derived from entries can tell they changed.
+    pub fn generation(&self) -> u64 {
+        self.1.load(std::sync::atomic::Ordering::Acquire)
+    }
+
     pub fn insert(&self, key: String, value: V) {
-        self.0
+        let mut map = self
+            .0
             .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(key, value);
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        map.insert(key, value);
+        // Bump after the change, still under the write lock: a reader that sees the old
+        // generation can only read the old state, and one that sees the new one blocks until
+        // this lock is released.
+        self.1.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     }
 
     /// Edits the entry for `key` in place, if present.
     pub fn update(&self, key: &str, f: impl FnOnce(&mut V)) {
-        if let Some(v) = self
+        let mut map = self
             .0
             .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get_mut(key)
-        {
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(v) = map.get_mut(key) {
             f(v);
         }
+        self.1.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     }
 
     pub fn len(&self) -> usize {
@@ -1846,8 +1859,14 @@ fn release_digest_gate(
         .shard(key)
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    // The map holds one reference and `gate` another; more means a waiter still needs the lock.
-    if std::sync::Arc::strong_count(&gate) <= 2 {
+    // Drop this thread's reference while the shard is locked: every release does so, so the
+    // last one to run sees only the map's reference. Dropping it after unlocking let two
+    // concurrent releases each still count the other's reference and both leave the entry.
+    drop(gate);
+    // The map holds one reference; more means a waiter still needs the lock.
+    if m.get(key)
+        .is_some_and(|g| std::sync::Arc::strong_count(g) <= 1)
+    {
         m.remove(key);
     }
 }
@@ -2197,8 +2216,16 @@ where
                 format!("{apparent_rel}/{clean_name}")
             };
             let child_abs = cur_abs.get_relative_str(&e.name);
+            // Keep the `lstat`: `readdir` names are lossy for non-UTF-8 entries, so the stat is also
+            // the existence check for `child_abs`.
             let lst = fs.stat(&child_abs, false)?;
-            if e.dirent_type == zel_vfs::DirentType::Symlink || lst.is_symlink {
+            let (lst_is_symlink, lst_is_special, lst_is_file, lst_is_dir) = (
+                lst.is_symlink,
+                lst.is_special_file,
+                lst.is_file,
+                lst.is_directory,
+            );
+            if e.dirent_type == zel_vfs::DirentType::Symlink || lst_is_symlink {
                 let real_target = resolve_symlink_path(fs, &child_abs)?;
                 record_dep(&real_target);
                 let Some(target_st) = fs.stat_if_found(&real_target, false)? else {
@@ -2230,15 +2257,17 @@ where
                     ));
                 }
             } else if e.dirent_type == zel_vfs::DirentType::Unknown
-                || lst.is_special_file
-                || (!lst.is_file && !lst.is_directory)
+                || lst_is_special
+                || (!lst_is_file && !lst_is_dir)
             {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     format!("child {rel} has an unsupported type"),
                 ));
-            } else if lst.is_directory {
-                let real_dir = resolve_symlink_path(fs, &child_abs)?;
+            } else if lst_is_dir {
+                // `cur_abs` is already fully resolved and `child_abs` is a plain directory (not a
+                // link), so it is its own real path; no per-subdirectory resolution is needed.
+                let real_dir = child_abs.clone();
                 record_dep(&real_dir);
                 let inserted = active_dirs.insert(real_dir.clone());
                 on_entry(&rel, TreeVisitEvent::EnterDir)?;
@@ -3752,7 +3781,7 @@ pub(crate) fn execute_action_with_rewind(
             .outputs()
             .first()
             .and_then(|primary| action_cache.get_entry(primary.exec_path.path_string()))
-            .map(|e| e.discovered_inputs)
+            .map(|e| e.discovered_inputs.clone())
             .unwrap_or_default();
         action_verdicts::finish(
             verdict_mark,
@@ -4224,24 +4253,30 @@ fn execute_action_inner(
                 )]);
             }
         }
-        let mut all: Vec<(String, Option<String>)> = Vec::new();
-        let base_inputs = declared_inputs.iter().filter(|path| {
-            if has_unused_inputs_list {
-                return false;
+        // Borrow paths instead of cloning them; build each `PathFragment` once per input.
+        let mut all: Vec<(&str, Option<String>)> =
+            Vec::with_capacity(declared_inputs.len() + discovered.len() + tool_rf_entries.len());
+        if !has_unused_inputs_list {
+            for p in &declared_inputs {
+                if let Some(reachable) = &include_scan_reachable {
+                    let frag = PathFragment::create(p);
+                    if include_scanning::is_prunable_header(&frag) && !reachable.contains(&frag) {
+                        continue;
+                    }
+                }
+                all.push((p.as_str(), input_digest_with(p, check_ttl)));
             }
-            include_scan_reachable.as_ref().is_none_or(|reachable| {
-                !include_scanning::is_prunable_header(&PathFragment::create(path))
-                    || reachable.contains(&PathFragment::create(path))
-            })
-        });
-        for p in base_inputs.chain(discovered.iter()) {
-            all.push((p.clone(), input_digest_with(p, check_ttl)));
         }
-        all.extend(tool_rf_entries.iter().cloned());
+        for p in discovered {
+            all.push((p.as_str(), input_digest_with(p, check_ttl)));
+        }
+        for (p, d) in &tool_rf_entries {
+            all.push((p.as_str(), d.clone()));
+        }
         let _combine = zel_util::phase_timing::span("ac.md_combine");
         all.sort();
         all.dedup();
-        action_cache.compute_md_digest(&all)
+        action_cache.compute_md_digest_sorted(all.iter().map(|(p, d)| (*p, d.as_deref())))
     };
     let md_digest_of = |discovered: &[String]| -> String { md_digest_with(discovered, true) };
 
@@ -4414,7 +4449,10 @@ fn execute_action_inner(
             // Leases extended since the entry was written are persisted with it
             // (`RemoteLeaseExtension.extendLeaseForAction` updating the action cache).
             if let Some(r) = remote_runner {
-                if let Some(mut e) = action_cache.get_entry(primary.exec_path.path_string()) {
+                if let Some(mut e) = action_cache
+                    .get_entry(primary.exec_path.path_string())
+                    .map(|e| (*e).clone())
+                {
                     if !e.remote_outputs.is_empty() {
                         let fresh = r.persisted_remote_outputs(
                             outputs.iter().map(|o| o.exec_path.path_string()),
@@ -4712,11 +4750,10 @@ fn execute_action_inner(
     let pre_exec_inputs: BTreeMap<String, Option<String>> = declared_inputs
         .iter()
         .filter(|p| p.as_str() != "bazel-out/volatile-status.txt")
-        .map(|p| {
-            let abs_in = execroot.get_relative_str(p);
-            invalidate_computed_digest(abs_in.path_string());
-            (p.clone(), input_digest_with(p, false))
-        })
+        // The computed digest cache is validated by (inode, size, mtime, ctime) and skips files
+        // inside the racy window, so a stale entry cannot be returned. Inputs are not changed by
+        // executing the action (only its outputs are), so their entries stay for the next build.
+        .map(|p| (p.clone(), input_digest_with(p, false)))
         .collect();
     let mut pruned_unused_inputs: std::collections::HashSet<String> =
         std::collections::HashSet::new();
@@ -5372,16 +5409,39 @@ fn execute_action_inner(
                             repo_mapping: spec.repo_mapping.clone(),
                             unresolved_symlink_paths: spec.unresolved_symlink_paths.clone(),
                         };
+                        let hash = crate::runfiles_tree::spec_hash(
+                            &spec.workspace_name,
+                            &spec.entries,
+                            &rf_opts,
+                        );
+                        if crate::runfiles_tree::tree_built_from(&exe_abs, hash) {
+                            continue;
+                        }
                         let _rf_guard = zel_sandbox::TOOL_RUNFILES_LOCK
                             .write()
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        let _ = crate::runfiles_tree::build_runfiles_tree(
+                        // Another action may have built it while this one waited for the lock.
+                        if crate::runfiles_tree::tree_built_from(&exe_abs, hash) {
+                            continue;
+                        }
+                        let built = crate::runfiles_tree::build_runfiles_tree(
                             er_path,
                             &exe_abs,
                             &spec.workspace_name,
                             &spec.entries,
                             &rf_opts,
                         );
+                        if built.is_ok() {
+                            crate::runfiles_tree::remember_built_tree(
+                                er_path,
+                                &exe_abs,
+                                hash,
+                                &spec.entries,
+                                &spec.unresolved_symlink_paths,
+                            );
+                        } else {
+                            crate::runfiles_tree::forget_built_tree(&exe_abs);
+                        }
                     }
                 }
                 let exe_arg = argv_expanded.first().map(String::as_str).unwrap_or("");
@@ -6527,9 +6587,13 @@ fn execute_action_inner(
                     }
                 }
             }
+            // Built once: `declared_inputs` is a Vec, and each discovered header is checked below.
+            let declared_set: std::collections::HashSet<&str> =
+                declared_inputs.iter().map(String::as_str).collect();
             for hdr in &show_includes_headers {
                 if let Some(rel) = normalize_discovered_header(hdr, execroot.path_string()) {
-                    if !declared_inputs.contains(&rel) && !pruned_unused_inputs.contains(&rel) {
+                    if !declared_set.contains(rel.as_str()) && !pruned_unused_inputs.contains(&rel)
+                    {
                         discovered.push(rel);
                     }
                 }
@@ -6550,7 +6614,7 @@ fn execute_action_inner(
                             if let Some(rel) =
                                 normalize_discovered_header(&dep, execroot.path_string())
                             {
-                                if !declared_inputs.contains(&rel)
+                                if !declared_set.contains(rel.as_str())
                                     && !pruned_unused_inputs.contains(&rel)
                                 {
                                     discovered.push(rel);
@@ -6925,6 +6989,17 @@ fn execute_builtin_ijar(
 
 #[cfg(test)]
 mod tests {
+    /// Tests that start a build of the process-wide computed digest cache (which drops entries
+    /// the last two builds did not use), or that rely on an entry staying in it, take this lock:
+    /// run side by side they evict each other's entries.
+    static COMPUTED_DIGEST_CACHE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn computed_digest_cache_test_guard() -> std::sync::MutexGuard<'static, ()> {
+        COMPUTED_DIGEST_CACHE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     fn digest_entry(n: u64) -> DigestEntry {
         (n, 1, 1, 1, vec![n as u8])
     }
@@ -7427,6 +7502,7 @@ mod tests {
     #[test]
     #[ignore = "timing probe, run by hand"]
     fn probe_repeated_builds_over_many_directory_inputs() {
+        let _digest_cache = computed_digest_cache_test_guard();
         use zel_remote::options::{options_from_args, RemoteOptions};
         use zel_remote::spawn_runner::{
             LocalSpawnRunner, PersistedRemoteOutput, RemoteSpawnRunner,
@@ -7597,6 +7673,7 @@ mod tests {
     #[test]
     #[ignore]
     fn bench_no_change_inputs() {
+        let _digest_cache = computed_digest_cache_test_guard();
         use zel_remote::options::{options_from_args, RemoteOptions};
         use zel_remote::spawn_runner::{
             LocalSpawnRunner, PersistedRemoteOutput, RemoteSpawnRunner,
@@ -8259,6 +8336,7 @@ mod tests {
 
     #[test]
     fn skipping_treats_an_unchanged_action_as_up_to_date_without_the_cache_check() {
+        let _digest_cache = computed_digest_cache_test_guard();
         action_verdicts::TEST_SKIP.with(|c| c.set(Some(true)));
         let dir = std::env::temp_dir().join(format!("zel-skip-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -8307,7 +8385,7 @@ mod tests {
         // From here the verdict holds. An entry that the full check would reject (its recorded
         // output digests differ) is still a hit, which shows that the check was skipped.
         let primary = "bazel-out/k8-fastbuild/bin/pkg/skip.params";
-        let mut entry = cache.get_entry(primary).unwrap();
+        let mut entry = (*cache.get_entry(primary).unwrap()).clone();
         entry.files.clear();
         cache.put_entry(primary, entry);
         assert!(run(&cache).cache_hit);
@@ -8323,7 +8401,74 @@ mod tests {
     }
 
     #[test]
+    fn executing_an_action_keeps_the_computed_digest_of_its_inputs_cached() {
+        let _digest_cache = computed_digest_cache_test_guard();
+        let dir =
+            std::env::temp_dir().join(format!("zel-keep-input-digest-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("pkg")).unwrap();
+        let fs = zel_vfs::LocalFileSystem::new(zel_vfs::DigestHashFunction::Sha256);
+        let execroot = PathFragment::create(&dir.to_string_lossy());
+        let lbl = Label::parse_canonical("//pkg:w").unwrap();
+        let in_art = Artifact::source(PathFragment::create("pkg/in.txt"), lbl.clone());
+        let out_art = Artifact::derived(
+            "k8-fastbuild",
+            PathFragment::create("pkg/o.txt"),
+            lbl.clone(),
+        );
+        let in_file = dir.join("pkg/in.txt");
+        std::fs::write(&in_file, "input").unwrap();
+        // Old enough to be outside the racy window, so its digest is cacheable.
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        std::fs::File::options()
+            .write(true)
+            .open(&in_file)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        let in_path = execroot.get_relative(&in_art.exec_path);
+        let key = (DigestFunction::Sha256, in_path.path_string().to_string());
+        // A marker in place of the real digest shows whether the entry is used or recomputed.
+        let marker = vec![0xAB; 32];
+        let cached_digest = || {
+            COMPUTED_DIGEST_CACHE
+                .shard(&key)
+                .read()
+                .unwrap()
+                .peek(&key)
+                .map(|e| e.4.clone())
+        };
+        assert!(path_digest(DigestFunction::Sha256, &fs, &in_path).is_some());
+        {
+            let mut shard = COMPUTED_DIGEST_CACHE.shard(&key).write().unwrap();
+            let mut entry = shard.peek(&key).expect("digest should be cached").clone();
+            entry.4 = marker.clone();
+            shard.insert(key.clone(), entry);
+        }
+        let act = ActionAnalysisMetadata::FileWriteAction {
+            owner: lbl,
+            output: out_art,
+            content: b"x".to_vec(),
+            is_executable: false,
+            inputs: vec![in_art],
+            param_file_spec: None,
+        };
+        let cache = CompactPersistentActionCache::new();
+        let reporter = Reporter::new();
+        let res = execute_action(&act, &execroot, &fs, &cache, &reporter, false).unwrap();
+        assert!(res.succeeded(), "{:?}", res.failure);
+        assert!(!res.cache_hit);
+        assert_eq!(
+            cached_digest(),
+            Some(marker),
+            "executing the action must neither evict nor rehash its input"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn file_write_tree_artifact_expands_via_in_memory_fs_and_tracks_cache_inputs() {
+        let _digest_cache = computed_digest_cache_test_guard();
         let fs = InMemoryFileSystem::default();
         let execroot = PathFragment::create("/mem/execroot/_main");
         let lbl = Label::parse_canonical("//pkg:writer").unwrap();
@@ -8518,6 +8663,48 @@ mod tests {
         assert!(cache.get_entry("o/a").is_none());
         assert!(cache.get_entry("o/b").is_none());
         assert!(cache.get_entry("o/c").is_some());
+    }
+
+    #[test]
+    fn visit_tree_artifact_nested_dirs_report_sorted_events_and_ignore_plain_subdir_resolution() {
+        let fs = InMemoryFileSystem::default();
+        let root = PathFragment::create("/execroot/nested_tree");
+        fs.create_directory_and_parents(&root.get_relative_str("b/c"))
+            .unwrap();
+        fs.create_directory_and_parents(&root.get_relative_str("a"))
+            .unwrap();
+        fs.write_file(&root.get_relative_str("z.txt"), b"z")
+            .unwrap();
+        fs.write_file(&root.get_relative_str("b/c/d.txt"), b"d")
+            .unwrap();
+        fs.write_file(&root.get_relative_str("a/x.txt"), b"x")
+            .unwrap();
+        let mut events = Vec::new();
+        visit_tree_artifact(&fs, &root, |rel, ev| {
+            let kind = match ev {
+                TreeVisitEvent::File(p) => format!("file {rel} -> {p}"),
+                TreeVisitEvent::EnterDir => format!("enter {rel}"),
+                TreeVisitEvent::ExitDir => format!("exit {rel}"),
+            };
+            events.push(kind);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            events,
+            vec![
+                "enter a".to_string(),
+                "file a/x.txt -> /execroot/nested_tree/a/x.txt".to_string(),
+                "exit a".to_string(),
+                "enter b".to_string(),
+                "enter b/c".to_string(),
+                "file b/c/d.txt -> /execroot/nested_tree/b/c/d.txt".to_string(),
+                "exit b/c".to_string(),
+                "exit b".to_string(),
+                "file z.txt -> /execroot/nested_tree/z.txt".to_string(),
+            ]
+        );
+        assert!(path_digest(DigestFunction::Sha256, &fs, &root).is_some());
     }
 
     #[test]

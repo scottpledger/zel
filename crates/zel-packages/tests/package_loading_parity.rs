@@ -288,6 +288,7 @@ fn glob_respects_bazelignore_and_repo_ignore_directories() {
         subpackage_memo: Default::default(),
     };
     let gctx = GlobContext {
+        cache: None,
         cost: None,
         fs: fs.as_ref(),
         package_dir: &root,
@@ -1089,6 +1090,7 @@ fn testing_execution_info_defaults_exec_group_and_glob_rejects_question_mark() {
     );
 
     let gctx = GlobContext {
+        cache: None,
         cost: None,
         fs: fs.as_ref(),
         package_dir: &root,

@@ -2157,6 +2157,16 @@ impl TargetResolver {
         std::mem::take(&mut *self.warnings.lock().unwrap())
     }
 
+    /// Changes whenever the analysed set may have changed (targets pushed, aspect entries replaced, order
+    /// pruned), so callers can cache `analyzed_targets()` without cloning it to check. Every mutation of
+    /// `order`/`aspects` bumps the reach epoch; the lengths are included as a cheap second guard.
+    pub fn analyzed_version(&self) -> (u64, usize) {
+        (
+            self.reach_epoch.load(std::sync::atomic::Ordering::SeqCst),
+            self.order.lock().unwrap().len() + self.aspects.lock().unwrap().len(),
+        )
+    }
+
     pub fn analyzed_targets(&self) -> Vec<Arc<ConfiguredTarget>> {
         let mut v = self.order.lock().unwrap().clone();
         // Targets decorated by aspects applied along dependency edges carry the aspects' actions

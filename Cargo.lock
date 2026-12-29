@@ -2158,6 +2158,7 @@ name = "zel-sandbox"
 version = "0.0.1"
 dependencies = [
  "base64",
+ "libc",
  "thiserror",
  "zel-proto",
  "zel-util",

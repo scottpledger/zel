@@ -1612,15 +1612,17 @@ impl PackageLoader {
         op: GlobOp,
         allow_empty: bool,
     ) -> Result<Vec<String>, StarlarkError> {
-        let (pkg_id, pkg_dir, cost_holder) = {
+        let (pkg_id, pkg_dir, cost_holder, cache_holder) = {
             let s = st.lock().unwrap();
             (
                 s.id.clone(),
                 s.pkg_dir.clone(),
                 Arc::clone(&s.glob_cost),
+                Arc::clone(&s.glob_cache),
             )
         };
         let gctx = GlobContext {
+            cache: Some(&*cache_holder),
             cost: Some(&*cost_holder),
             fs: self.fs(),
             package_dir: &pkg_dir,

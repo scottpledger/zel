@@ -2288,6 +2288,8 @@ impl<'a> TargetEnv<'a> {
             if pkgs.len() > 1 && pkgs[0].package_fragment().is_empty() {
                 // Keep pkgs in find_packages_below order for query/aquery
             }
+            // Load the packages in parallel; the loops below read them back in order.
+            self.resolver.prefetch(&pkgs);
             let mut nodes: Vec<Node> = Vec::new();
             let mut errors: Vec<String> = Vec::new();
             // Without `--keep_going`, a package that cannot be loaded at all (`NoSuchPackageException`,
@@ -2348,8 +2350,7 @@ impl<'a> TargetEnv<'a> {
                             });
                         }
                         nodes.extend(
-                            zel_packages::PatternResolver::rules_or_all(&pkg, include_files)
-                                .iter()
+                            zel_packages::PatternResolver::rules_or_all_iter(&pkg, include_files)
                                 .filter(|t| {
                                     !(self.filter_manual_on_wildcards && t.has_tag("manual"))
                                 })
@@ -2407,9 +2408,11 @@ impl<'a> TargetEnv<'a> {
                         ));
                     if let Ok(pkg) = self.resolver.package(&pe.package) {
                         nodes.extend(
-                            zel_packages::PatternResolver::rules_or_all(&pkg, pe.include_files)
-                                .iter()
-                                .map(|t| node(t.label())),
+                            zel_packages::PatternResolver::rules_or_all_iter(
+                                &pkg,
+                                pe.include_files,
+                            )
+                            .map(|t| node(t.label())),
                         );
                     }
                     errors.push(String::new());
@@ -2669,6 +2672,7 @@ impl QueryEnv for TargetEnv<'_> {
     ) -> Result<Vec<Node>, QueryError> {
         let pats = self.universe_patterns(patterns);
         let mut roots = Vec::new();
+        let mut roots_seen: HashSet<Node> = HashSet::new();
         if pats.is_empty() {
             return Ok(roots);
         }
@@ -2697,7 +2701,7 @@ impl QueryEnv for TargetEnv<'_> {
                 }
             }
             for n in nodes {
-                if !roots.contains(&n) {
+                if roots_seen.insert(n.clone()) {
                     roots.push(n);
                 }
             }

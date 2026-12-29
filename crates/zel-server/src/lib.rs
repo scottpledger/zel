@@ -314,6 +314,12 @@ pub struct ServerRuntime {
     pub command_seq: std::sync::atomic::AtomicU64,
     pub(crate) synced_command: Mutex<Option<(u64, String)>>,
     pub(crate) last_sync_option_parts: Mutex<Option<Vec<String>>>,
+    /// Instance keys of the actions whose outputs were last checked and found conflict-free
+    /// (each `Action::new` has a fresh key, so equal keys mean the very same actions).
+    pub(crate) conflict_free_actions: Mutex<Option<Vec<u64>>>,
+    /// `loading_signature` computed for the current command and option parts, so the several
+    /// syncs of one command hash the root files once. Dropped when the lockfile is flushed.
+    pub(crate) signature_memo: Mutex<Option<(u64, Vec<String>, String)>>,
     /// `.bzl` evaluation caches kept across commands, keyed by loading signature.
     pub(crate) loader_caches: Mutex<Vec<(String, Arc<zel_packages::LoaderCaches>)>>,
     pub action_cache: Arc<CompactPersistentActionCache>,
@@ -717,6 +723,8 @@ impl ServerRuntime {
             fsvc_threads: std::sync::atomic::AtomicUsize::new(0),
             command_seq: std::sync::atomic::AtomicU64::new(0),
             synced_command: Mutex::new(None),
+            conflict_free_actions: Mutex::new(None),
+            signature_memo: Mutex::new(None),
             last_sync_option_parts: Mutex::new(None),
             loader_caches: Mutex::new(Vec::new()),
             action_cache: Arc::new(action_cache),
@@ -2427,6 +2435,14 @@ impl ServerRuntime {
                 return ExitCode::COMMAND_LINE_ERROR;
             }
         }
+        let _early_remote = matches!(command, "build" | "test" | "run" | "coverage").then(|| {
+            exec_phase::start_remote_setup_early(
+                &parsed,
+                &self.dirs.workspace_dir,
+                &obs.reporter,
+                &self.client_env(),
+            )
+        });
         let patterns = match self.command_patterns(&parsed) {
             Ok(p) => p,
             Err(e) => {
@@ -2609,7 +2625,13 @@ impl ServerRuntime {
         }
         if command == "test" || command == "coverage" {
             let expand_suites = exec_phase::opt_bool(&parsed, "expand_test_suites", true);
-            if expand_suites {
+            // Only a `test_suite` among the resolved targets makes the pattern scan below matter
+            // (negative patterns only exclude tests of suites), so skip the per-pattern
+            // re-resolution for the common suite-free `test //...`.
+            let has_suite = resolved_targets.iter().any(
+                |rt| matches!(rt, zel_packages::Target::Rule(r) if r.rule_class == "test_suite"),
+            );
+            if expand_suites && has_suite {
                 let mut seen_suite = false;
                 for p in &patterns {
                     if let Some(neg) = p.strip_prefix('-') {
