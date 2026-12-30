@@ -2311,8 +2311,8 @@ r = rule(implementation = _impl, attrs = {
         "pkg/BUILD",
         "load(':defs.bzl', 'r')\nr(name = 'x')\n",
     );
-    let resolver = SimpleRepoResolver::new(root.clone());
-    let mut cfg = LoaderConfig::new(fs.clone(), Arc::new(resolver));
+    let resolver = SimpleRepoResolver::new(root);
+    let mut cfg = LoaderConfig::new(fs, Arc::new(resolver));
     cfg.use_prelude = false;
     let loader = PackageLoader::new(cfg);
     let pkg = loader
