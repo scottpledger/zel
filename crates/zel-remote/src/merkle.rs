@@ -369,6 +369,17 @@ impl MerkleTreeComputer {
             return;
         };
         let mut spellings = vec![join_key(&dir, name)];
+        // Keys built from a parent can keep the spelling a path was declared with (case, short
+        // names), while links are recorded fully resolved: forget that spelling too.
+        if let Some(full) = std::fs::canonicalize(parent)
+            .ok()
+            .and_then(|c| memo_key(&c))
+            .map(|c| join_key(&c, name))
+        {
+            if !spellings.contains(&full) {
+                spellings.push(full);
+            }
+        }
         // On a case-insensitive filesystem the name as declared can differ from the one found on
         // disk (and used in the keys): a file that exists and is not a link has a resolved
         // spelling of its own.
