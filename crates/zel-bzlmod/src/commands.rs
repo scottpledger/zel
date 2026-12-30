@@ -738,6 +738,43 @@ mod tests {
     }
 
     #[test]
+    fn bzl_with_repository_rule_can_use_config_common_toolchain_type() {
+        // rules_rust's `crates_vendor.bzl` defines a `rule` with
+        // `config_common.toolchain_type(...)` next to a `repository_rule`, so it is evaluated by the
+        // external-repository runtime and not by the package loader.
+        let f = fixture(
+            "ext_config_common",
+            r#"
+module(name = "root", version = "0.1")
+e = use_extension("//:e.bzl", "ext")
+use_repo(e, "p0")
+"#,
+        );
+        write(&f.ws, "BUILD.bazel", "");
+        write(
+            &f.ws,
+            "vendor.bzl",
+            "def _impl(ctx):\n    pass\nv = rule(\n    implementation = _impl,\n    toolchains = [\n        '//:tt',\n        config_common.toolchain_type('//:other', mandatory = False),\n    ],\n)\ndef _r(rctx):\n    rctx.file('BUILD.bazel', '')\nvr = repository_rule(implementation = _r)\n",
+        );
+        write(
+            &f.ws,
+            "e.bzl",
+            "load('//:vendor.bzl', 'v', 'vr')\ndef _impl(mctx):\n    vr(name = 'p0')\next = module_extension(implementation = _impl)\n",
+        );
+        let out = run(&f, "fetch", &["--all"]);
+        assert_eq!(out.exit_code, 0, "{}", out.stderr);
+        // A predeclared builtin is not an export of the module that uses it.
+        write(
+            &f.ws,
+            "e.bzl",
+            "load('//:vendor.bzl', 'vr', 'config_common')\ndef _impl(mctx):\n    vr(name = 'p0')\next = module_extension(implementation = _impl)\n",
+        );
+        let out = run(&f, "fetch", &["--all"]);
+        assert_ne!(out.exit_code, 0, "{}", out.stderr);
+        assert!(out.stderr.contains("config_common"), "{}", out.stderr);
+    }
+
+    #[test]
     fn check_direct_dependencies_flag_and_unknown_registry_module() {
         let f = fixture("cmd4", "module(name='root')\nbazel_dep(name='a', version='1.0')\nbazel_dep(name='b', version='1.0')\nbazel_dep(name='c', version='1.0')\n");
         let mut a = vec![

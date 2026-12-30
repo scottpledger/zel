@@ -1311,6 +1311,7 @@ impl Rt {
             Value::Struct(Arc::new(StructValue::new_native(native_fields))),
         );
         zel_packages::loader::install_platform_common(&mut ctx);
+        zel_packages::loader::install_config_common(&mut ctx);
         for n in ["AnalysisFailureInfo", "AnalysisTestResultInfo"] {
             ctx.globals
                 .entry(n.to_string())
@@ -1684,6 +1685,7 @@ impl Rt {
                     | "rule"
                     | "provider"
                     | "platform_common"
+                    | "config_common"
             ) && matches!(v, Value::BuiltinFunction(_) | Value::Struct(_));
             if predeclared
                 && pristine
