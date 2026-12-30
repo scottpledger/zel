@@ -3388,7 +3388,9 @@ fn expand_dir(
         if lazy.contains_key(&child_rel) {
             continue;
         }
-        if e.file_type().is_ok_and(|t| t.is_symlink()) {
+        // Junctions and other reparse points on Windows are not `is_symlink` to the standard
+        // library but are followed all the same.
+        if e.file_type().is_ok_and(|t| t.is_symlink()) || zel_vfs::is_junction_or_symlink(&p) {
             ancestors.saw_link = true;
         }
         match std::fs::metadata(&p) {
