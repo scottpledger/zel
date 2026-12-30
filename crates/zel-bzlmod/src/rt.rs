@@ -1685,6 +1685,7 @@ impl Rt {
                     | "rule"
                     | "provider"
                     | "platform_common"
+                    | "config_common"
             ) && matches!(v, Value::BuiltinFunction(_) | Value::Struct(_));
             if predeclared
                 && pristine

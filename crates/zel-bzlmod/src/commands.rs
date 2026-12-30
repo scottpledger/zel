@@ -763,6 +763,15 @@ use_repo(e, "p0")
         );
         let out = run(&f, "fetch", &["--all"]);
         assert_eq!(out.exit_code, 0, "{}", out.stderr);
+        // A predeclared builtin is not an export of the module that uses it.
+        write(
+            &f.ws,
+            "e.bzl",
+            "load('//:vendor.bzl', 'vr', 'config_common')\ndef _impl(mctx):\n    vr(name = 'p0')\next = module_extension(implementation = _impl)\n",
+        );
+        let out = run(&f, "fetch", &["--all"]);
+        assert_ne!(out.exit_code, 0, "{}", out.stderr);
+        assert!(out.stderr.contains("config_common"), "{}", out.stderr);
     }
 
     #[test]
