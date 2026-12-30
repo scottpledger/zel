@@ -206,6 +206,7 @@ fn dispatch(
                     if !crate::fragments::in_default_builtin_allowlist(
                         pkg.repository().name(),
                         pkg.package_fragment().path_string(),
+                        st.inputs.resolver.root_module_repo_name().as_deref(),
                     ) {
                         return err(format!("Rule in '{pkg}' cannot use private API"));
                     }

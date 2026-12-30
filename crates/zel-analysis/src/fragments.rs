@@ -2624,10 +2624,11 @@ const INTERNAL_STARLARK_API_ALLOWLIST: &[(&str, &str)] = &[
 
 /// `BuiltinRestriction.isNotAllowed(label, repoMapping, INTERNAL_STARLARK_API_ALLOWLIST)` negated:
 /// whether a `.bzl` file in canonical repository `repo` (empty for the main repository) and package
-/// `package` may use APIs guarded by `failIfCalledOutsideDefaultAllowlist`. An allowed module name
+/// `package` (`root_module`: the root module's name) may use APIs guarded by
+/// `failIfCalledOutsideDefaultAllowlist`. An allowed module name
 /// covers every version of it (`rules_cc+`, `rules_cc+ext+x`) and the bare name for repositories
 /// defined without Bzlmod.
-pub fn in_default_builtin_allowlist(repo: &str, package: &str) -> bool {
+pub fn in_default_builtin_allowlist(repo: &str, package: &str, root_module: Option<&str>) -> bool {
     if repo == "_builtins" {
         return true;
     }
@@ -2636,6 +2637,10 @@ pub fn in_default_builtin_allowlist(repo: &str, package: &str) -> bool {
         .any(|(entry_repo, prefix)| {
             let repo_matches = if entry_repo.is_empty() {
                 repo.is_empty()
+            } else if repo.is_empty() {
+                // The main repository may itself be an allowlisted ruleset
+                // (`AllowlistEntry.reposMatch`).
+                root_module == Some(*entry_repo)
             } else if repo == "bazel_tools" {
                 *entry_repo == "bazel_tools"
             } else {
@@ -2652,7 +2657,11 @@ pub fn in_default_builtin_allowlist(repo: &str, package: &str) -> bool {
 
 #[cfg(test)]
 mod default_allowlist_tests {
-    use super::in_default_builtin_allowlist as allowed;
+    use super::in_default_builtin_allowlist;
+
+    fn allowed(repo: &str, package: &str) -> bool {
+        in_default_builtin_allowlist(repo, package, None)
+    }
 
     #[test]
     fn matches_bazel_default_allowlist() {
@@ -2671,5 +2680,9 @@ mod default_allowlist_tests {
         assert!(!allowed("glfw+", ""));
         assert!(!allowed("rules_cc_extra+", ""));
         assert!(!allowed("apple_support+", "crosstool"));
+        // The main repository is allowlisted when it is the root module of an allowlisted ruleset.
+        assert!(in_default_builtin_allowlist("", "cc", Some("rules_cc")));
+        assert!(!in_default_builtin_allowlist("", "cc", Some("mujoco")));
+        assert!(!in_default_builtin_allowlist("", "cc", None));
     }
 }
