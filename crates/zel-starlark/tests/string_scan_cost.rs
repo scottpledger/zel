@@ -82,3 +82,14 @@ r = repr([ord(s[0]), ord(s[1]), len(s[0]), len(s)])
     let r = format!("{:?}", c.globals["r"]);
     assert!(r.starts_with(r#"String("[195, 169, "#), "got {r}");
 }
+
+#[test]
+fn find_with_a_range_inside_one_multibyte_character_does_not_panic() {
+    let c = run(r#"
+r = repr(["€".find("x", 1, 2), "😀".rfind("x", 1, 3), "€a".find("a", 1), "€a".find("a", 2, 3), "😀".find("x", 2)])
+"#);
+    assert_eq!(
+        format!("{:?}", c.globals["r"]),
+        r#"String("[-1, -1, 3, -1, -1]")"#
+    );
+}

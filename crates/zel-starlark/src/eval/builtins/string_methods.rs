@@ -983,6 +983,9 @@ fn find_in_range_bytes(
     while b1 > b0 && !s.is_char_boundary(b1) {
         b1 -= 1;
     }
+    if b0 >= b1 {
+        return Ok(None);
+    }
     let slice = &s[b0..b1];
     let pos = if reverse {
         slice.rfind(sub)
