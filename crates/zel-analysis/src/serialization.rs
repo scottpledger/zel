@@ -370,7 +370,8 @@ zel_util::auto_codec!(RunfilesSupport {
     manifest,
     workspace_name,
     repo_mapping,
-    repo_mapping_manifest
+    repo_mapping_manifest,
+    args
 });
 
 impl Encode for ActionAnalysisMetadata {

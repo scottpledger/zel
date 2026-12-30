@@ -1706,6 +1706,8 @@ fn finish_target(
         test_execution_platform = st.inputs.exec_group_platforms.get(&grp).cloned();
         test_exec_group = Some(grp);
     }
+    // `RunfilesSupport.computeArgs`: expanded `args` of an executable or test rule.
+    let rule_args = if rc.is_executable || rc.is_test { expand_rule_args(&st) } else { None };
     if !st.rule_errors.lock().unwrap().is_empty() {
         return Err(st.rule_errors.lock().unwrap().join("\n"));
     }
@@ -1982,6 +1984,7 @@ fn finish_target(
             executable: exe,
             manifest,
             workspace_name: st.inputs.workspace_name.clone(),
+            args: rule_args,
         });
     }
 
