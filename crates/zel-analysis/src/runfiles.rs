@@ -384,9 +384,6 @@ pub struct RunfilesSupport {
     pub repo_mapping: Vec<(String, String, String)>,
     /// The `<executable>.repo_mapping` file.
     pub repo_mapping_manifest: Option<Artifact>,
-    /// `RunfilesSupport.getArgs()`: the rule's `args` after `$(location)`/Make-variable
-    /// expansion and shell tokenization; `None` when the rule has no `args` attribute.
-    pub args: Option<Vec<String>>,
 }
 
 impl RunfilesSupport {

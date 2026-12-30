@@ -4107,12 +4107,9 @@ pub(crate) fn run_tests(
             }
         }
         // `RunfilesSupport.getArgs()` (the rule's `args`, location- and variable-expanded) come
-        // first, then `--test_arg`s; rules without runfiles support keep the raw attribute.
-        let mut args = ct
-            .runfiles_support
-            .as_ref()
-            .and_then(|r| r.args.clone())
-            .unwrap_or_else(|| attrs.args.clone());
+        // first, then `--test_arg`s; rules not analyzed by the Starlark rule driver keep the raw
+        // attribute.
+        let mut args = ct.rule_args.clone().unwrap_or_else(|| attrs.args.clone());
         args.extend(test_args.iter().cloned());
         let runs_per_test = target_runs_per_test(&label, parsed);
         let flaky_attempts = flaky_attempts_for(&flaky_attempt_specs, &label, attrs.flaky);

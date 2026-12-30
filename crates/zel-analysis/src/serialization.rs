@@ -370,8 +370,7 @@ zel_util::auto_codec!(RunfilesSupport {
     manifest,
     workspace_name,
     repo_mapping,
-    repo_mapping_manifest,
-    args
+    repo_mapping_manifest
 });
 
 impl Encode for ActionAnalysisMetadata {
@@ -568,6 +567,7 @@ impl Encode for ConfiguredTarget {
         self.providers.encode(w)?;
         self.runfiles_support.encode(w)?;
         self.collect_cc_coverage.encode(w)?;
+        self.rule_args.encode(w)?;
         self.testonly.encode(w)?;
         self.visibility.encode(w)?;
         self.run_environment.encode(w)?;
@@ -678,6 +678,7 @@ impl Decode for ConfiguredTarget {
             providers: Decode::decode(r)?,
             runfiles_support: Decode::decode(r)?,
             collect_cc_coverage: Decode::decode(r)?,
+            rule_args: Decode::decode(r)?,
             testonly: Decode::decode(r)?,
             visibility: Decode::decode(r)?,
             run_environment: Decode::decode(r)?,

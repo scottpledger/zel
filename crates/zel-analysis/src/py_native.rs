@@ -222,7 +222,7 @@ fn add_data_location_entries(st: &Arc<CtxState>, map: &mut BTreeMap<Label, Vec<A
 /// `getExpander().withDataLocations().tokenized("args")` (`$(location ...)`, Make variables, then
 /// shell tokenization of every expanded string). `Ok(None)` when the rule has no `args` attribute;
 /// expansion errors are reported as rule errors like any other attribute error.
-pub(crate) fn expand_rule_args(st: &Arc<CtxState>) -> Option<Vec<String>> {
+fn expand_rule_args(st: &Arc<CtxState>) -> Option<Vec<String>> {
     let Some(zel_packages::AttrValue::StrList(raw)) = st.rule.attr_or_default("args") else {
         return None;
     };

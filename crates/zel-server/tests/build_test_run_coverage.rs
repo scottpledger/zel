@@ -4566,4 +4566,13 @@ fn test_rule_args_expand_locations() {
     );
     let res = w.run(&["test", "--test_output=errors", "//pkg:t"]);
     assert_eq!(res.code, 0, "{}\n{}", res.out, res.err);
+    // The expanded args do not depend on the runfiles manifests being built.
+    let res = w.run(&[
+        "test",
+        "--test_output=errors",
+        "--nobuild_runfile_manifests",
+        "--nocache_test_results",
+        "//pkg:t",
+    ]);
+    assert_eq!(res.code, 0, "{}\n{}", res.out, res.err);
 }
