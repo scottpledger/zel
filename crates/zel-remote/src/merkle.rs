@@ -248,6 +248,15 @@ fn memo_key(path: &Path) -> Option<String> {
     })
 }
 
+/// `dir` and a name below it, with one separator (a root already ends in one).
+fn join_key(dir: &str, name: &str) -> String {
+    if dir.ends_with('/') {
+        format!("{dir}{name}")
+    } else {
+        format!("{dir}/{name}")
+    }
+}
+
 impl MerkleTreeComputer {
     pub fn new(digest_fn: DigestFn) -> Self {
         Self {
@@ -278,7 +287,7 @@ impl MerkleTreeComputer {
                 let dir = self.real_key(parent)?;
                 let meta = std::fs::symlink_metadata(path).ok()?;
                 (!meta.file_type().is_symlink() && !zel_vfs::is_junction_or_symlink(path))
-                    .then(|| format!("{dir}/{name}"))
+                    .then(|| join_key(&dir, name))
             });
         let real = match from_parent {
             Some(k) => k,
@@ -352,7 +361,7 @@ impl MerkleTreeComputer {
         let (Some(dir), Some(name)) = (self.real_key(parent), name.to_str()) else {
             return;
         };
-        let mut spellings = vec![format!("{dir}/{name}")];
+        let mut spellings = vec![join_key(&dir, name)];
         // On a case-insensitive filesystem the name as declared can differ from the one found on
         // disk (and used in the keys): a file that exists and is not a link has a resolved
         // spelling of its own.
