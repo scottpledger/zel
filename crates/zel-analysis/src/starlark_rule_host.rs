@@ -202,11 +202,11 @@ fn dispatch(
             }
             "objc.target_should_alwayslink" => {
                 if let Some((pkg, _)) = ctx.current_label_ctx() {
-                    let repo = pkg.repository().name();
-                    if repo != "_builtins"
-                        && !repo.starts_with("apple_support")
-                        && !repo.starts_with("build_bazel_rules_apple")
-                    {
+                    // `BuiltinRestriction.failIfCalledOutsideDefaultAllowlist`.
+                    if !crate::fragments::in_default_builtin_allowlist(
+                        pkg.repository().name(),
+                        pkg.package_fragment().path_string(),
+                    ) {
                         return err(format!("Rule in '{pkg}' cannot use private API"));
                     }
                 }
