@@ -222,6 +222,13 @@ pub struct MerkleTreeComputer {
     cache: Mutex<HashMap<FileKey, Digest>>,
     /// Files being hashed right now: concurrent requests for one file wait for the first.
     in_flight: Mutex<HashMap<FileKey, std::sync::Arc<Mutex<()>>>>,
+    /// Digests of files already read by this computer, trusted without looking at the file again
+    /// (Bazel stats an input once per build, `SingleBuildFileCache`). One computer serves one
+    /// command; the files a spawn writes are forgotten when it ends ([`Self::forget_under`]).
+    trusted: std::sync::RwLock<std::collections::BTreeMap<String, Digest>>,
+    /// Expansions of directory inputs (their files, with the executable bit), by directory.
+    dir_inputs:
+        std::sync::RwLock<std::collections::BTreeMap<String, std::sync::Arc<Vec<MerkleInput>>>>,
 }
 
 type FileKey = (PathBuf, u64, u128);
@@ -232,10 +239,73 @@ impl MerkleTreeComputer {
             digest_fn,
             cache: Mutex::new(HashMap::new()),
             in_flight: Mutex::new(HashMap::new()),
+            trusted: Default::default(),
+            dir_inputs: Default::default(),
         }
     }
 
+    /// Whether this computer already read `path` as a regular file.
+    pub fn is_trusted_file(&self, path: &Path) -> bool {
+        path.to_str()
+            .is_some_and(|p| self.trusted.read().unwrap().contains_key(p))
+    }
+
+    /// The files found under directory `dir` the last time it was walked, if it was and nothing
+    /// that could change them has run since.
+    pub fn cached_dir_files(&self, dir: &Path) -> Option<std::sync::Arc<Vec<MerkleInput>>> {
+        self.dir_inputs.read().unwrap().get(dir.to_str()?).cloned()
+    }
+
+    pub fn remember_dir_files(&self, dir: &Path, files: Vec<MerkleInput>) {
+        if let Some(d) = dir.to_str() {
+            self.dir_inputs
+                .write()
+                .unwrap()
+                .insert(d.to_string(), std::sync::Arc::new(files));
+        }
+    }
+
+    /// Forgets what is known about `path` and everything below it, and about the directories that
+    /// contain it: something rewrote it.
+    pub fn forget_under(&self, path: &Path) {
+        // Keys are paths with `/` separators, so a prefix of the string covers everything below
+        // (and, harmlessly, siblings that share the spelling).
+        fn purge<V>(map: &mut std::collections::BTreeMap<String, V>, path: &str, ancestors: bool) {
+            let doomed: Vec<String> = map
+                .range::<String, _>(path.to_string()..)
+                .take_while(|(k, _)| k.starts_with(path))
+                .map(|(k, _)| k.clone())
+                .collect();
+            for k in doomed {
+                map.remove(&k);
+            }
+            if ancestors {
+                for (i, _) in path.match_indices('/') {
+                    map.remove(&path[..i]);
+                }
+            }
+        }
+        let Some(p) = path.to_str() else { return };
+        purge(&mut self.trusted.write().unwrap(), p, false);
+        purge(&mut self.dir_inputs.write().unwrap(), p, true);
+    }
+
     fn file_digest(&self, path: &PathBuf) -> io::Result<Digest> {
+        let key = path.to_str();
+        if let Some(d) = key.and_then(|k| self.trusted.read().unwrap().get(k).cloned()) {
+            return Ok(d);
+        }
+        let d = self.file_digest_checked(path)?;
+        if let Some(k) = key {
+            self.trusted
+                .write()
+                .unwrap()
+                .insert(k.to_string(), d.clone());
+        }
+        Ok(d)
+    }
+
+    fn file_digest_checked(&self, path: &PathBuf) -> io::Result<Digest> {
         let md = std::fs::metadata(path)?;
         let mtime = md
             .modified()
@@ -287,13 +357,20 @@ impl MerkleTreeComputer {
     /// `availableProcessors()` threads. Errors are left for the sequential pass to report.
     fn prime_file_digests(&self, inputs: &[MerkleInput]) {
         const MIN_PARALLEL_FILES: usize = 8;
-        let files: Vec<&PathBuf> = inputs
-            .iter()
-            .filter_map(|i| match &i.kind {
-                InputKind::File { local, .. } => Some(local),
-                _ => None,
-            })
-            .collect();
+        let files: Vec<&PathBuf> = {
+            let trusted = self.trusted.read().unwrap();
+            inputs
+                .iter()
+                .filter_map(|i| match &i.kind {
+                    InputKind::File { local, .. }
+                        if !local.to_str().is_some_and(|p| trusted.contains_key(p)) =>
+                    {
+                        Some(local)
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
         if files.len() < MIN_PARALLEL_FILES {
             return;
         }

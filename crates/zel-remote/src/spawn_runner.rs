@@ -671,7 +671,7 @@ pub struct RemoteSpawnRunner {
     client: Option<Arc<ReapiClient>>,
     http_cache: Option<Arc<HttpCacheClient>>,
     disk: Option<DiskCache>,
-    merkle: MerkleTreeComputer,
+    pub(crate) merkle: MerkleTreeComputer,
     scrubber: Scrubber,
     download_regexes: Vec<Regex>,
     fallback: Arc<dyn SpawnRunner>,
@@ -1296,12 +1296,32 @@ impl RemoteSpawnRunner {
                     }
                 }
             }
+            if self.merkle.is_trusted_file(&full) {
+                out.push(MerkleInput::file(&rel, full, INPUT_FILES_ARE_EXECUTABLE));
+                continue;
+            }
+            // A directory walked before, with nothing since that could have changed it.
+            let reusable = scrub_rule.is_none() && !had_nested;
+            if reusable {
+                if let Some(files) = self.merkle.cached_dir_files(&full) {
+                    out.extend(files.iter().cloned());
+                    continue;
+                }
+            }
             match std::fs::metadata(&full) {
                 Ok(md) if md.is_dir() => {
                     let mut ancestors = crate::merkle::AncestorDirs::for_root(&full)
                         .map_err(ActionBuildError::Io)?;
+                    let first = out.len();
                     expand_dir(&full, &rel, &mut out, &lazy, scrub_rule, &mut ancestors)
                         .map_err(ActionBuildError::Io)?;
+                    if reusable
+                        && crate::action_filesystem::entries_under(&lazy, &format!("{rel}/"))
+                            .next()
+                            .is_none()
+                    {
+                        self.merkle.remember_dir_files(&full, out[first..].to_vec());
+                    }
                 }
                 Ok(_) => {
                     out.push(MerkleInput::file(&rel, full, INPUT_FILES_ARE_EXECUTABLE));
@@ -2337,6 +2357,11 @@ impl RemoteSpawnRunner {
     }
 
     fn materialize_inputs(&self, spawn: &Spawn, execroot: &Path) -> Result<(), MaterializeError> {
+        // Without remote metadata there is nothing to fetch, and looking at every component of
+        // every input (for links to resolve) is a lot of system calls for a spawn with many inputs.
+        if self.lazy.read().unwrap().is_empty() {
+            return Ok(());
+        }
         let paths: Vec<String> = spawn
             .inputs
             .iter()
@@ -2755,8 +2780,15 @@ impl RemoteSpawnRunner {
     ) -> io::Result<SpawnResult> {
         let deduplicated = std::cell::Cell::new(false);
         let in_flight = std::cell::RefCell::new(None);
-        let mut result =
-            self.exec_ext_impl(spawn, execroot, fs, mode, &deduplicated, &in_flight)?;
+        let result = self.exec_ext_impl(spawn, execroot, fs, mode, &deduplicated, &in_flight);
+        // Whatever the spawn wrote is no longer what later spawns saw before it ran.
+        {
+            let root = std::path::Path::new(execroot.path_string());
+            for o in spawn.outputs.iter().chain(&spawn.output_dirs) {
+                self.merkle.forget_under(&root.join(o.path_string()));
+            }
+        }
+        let mut result = result?;
         // The spawn really executed (and uploads its result) unless it was served from a
         // cache; only then may waiters reuse it as `deduplicated`.
         if let Some(g) = in_flight.borrow_mut().take() {
