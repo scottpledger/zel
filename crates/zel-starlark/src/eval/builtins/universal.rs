@@ -898,20 +898,7 @@ pub fn eval_universal_function_with_semantics(
         "len" => {
             let x = bind_1pos("len", "x", pos_args, kw_args, false)?.unwrap();
             let len = match x {
-                Value::String(s) if semantics.internal_starlark_utf_8_byte_strings => {
-                    // A raw non-UTF-8 byte is stored as a 3-byte marker char but counts as 1 byte.
-                    let b = s.as_bytes();
-                    let mut n = b.len();
-                    let mut i = 0;
-                    while let Some(p) = b[i..].iter().position(|&x| x == 0xEF) {
-                        let at = i + p;
-                        if b.get(at + 1).is_some_and(|&c| (0x9C..=0x9F).contains(&c)) {
-                            n -= 2;
-                        }
-                        i = at + 1;
-                    }
-                    n
-                }
+                Value::String(s) if semantics.internal_starlark_utf_8_byte_strings => s.len(),
                 Value::String(s) => s.encode_utf16().count(),
                 Value::List(l) => l.lock().unwrap().elements.len(),
                 Value::Tuple(t) => t.len(),
@@ -1211,7 +1198,17 @@ pub fn eval_universal_function_with_semantics(
                     s.encode_utf16().count()
                 )));
             };
-            Ok(Some(Value::Int(BigInt::from_u64(c as u64))))
+            let cp = c as u32;
+            // A single byte split out of a character (or read from a binary file) is stored as a
+            // `U+F700 + byte` marker; `ord` yields the byte, as `elems()` does.
+            let cp = if semantics.internal_starlark_utf_8_byte_strings
+                && (0xF780..=0xF7FF).contains(&cp)
+            {
+                cp - 0xF700
+            } else {
+                cp
+            };
+            Ok(Some(Value::Int(BigInt::from_u64(u64::from(cp)))))
         }
         _ => Ok(None),
     }

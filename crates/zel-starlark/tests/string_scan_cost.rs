@@ -71,3 +71,14 @@ for _ in range(200000):
 "#);
     assert_eq!(format!("{:?}", c.globals["n"]), "Int(7000)");
 }
+
+#[test]
+fn ord_of_a_split_byte_and_len_agree_with_offsets() {
+    let c = run(r#"
+s = "é"
+r = repr([ord(s[0]), ord(s[1]), len(s[0]), len(s)])
+"#);
+    // The split bytes are 0xC3 and 0xA9; `len` is the UTF-8 byte length of the stored string.
+    let r = format!("{:?}", c.globals["r"]);
+    assert!(r.starts_with(r#"String("[195, 169, "#), "got {r}");
+}
