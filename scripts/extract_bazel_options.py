@@ -1109,6 +1109,7 @@ ENUM_SPEC_OPTIONS = {
     "experimental_convenience_symlinks": ("ENUM_SPEC_EXPERIMENTAL_CONVENIENCE_SYMLINKS", "convenience symlinks mode",
                                           ["normal", "clean", "ignore", "log_only"], "normal", "ignore"),
     "strict_proto_deps": ("ENUM_SPEC_STRICT_PROTO_DEPS", "strict dependency checking level", ["off", "warn", "error", "strict", "default"], None, None),
+    "strict_public_imports": ("ENUM_SPEC_STRICT_PUBLIC_IMPORTS", "strict dependency checking level", ["off", "warn", "error", "strict", "default"], None, None),
     "order_output": ("ENUM_SPEC_ORDER_OUTPUT", "Order output setting", ["no", "deps", "auto", "full"], None, None),
 }
 
@@ -1127,6 +1128,7 @@ ENUM_JAVA_SOURCES = {
     "info_output_type": ("runtime/commands/info/InfoItemHandler.java", "InfoItemOutputType"),
     "experimental_convenience_symlinks": ("buildtool/BuildRequestOptions.java", "ConvenienceSymlinksMode"),
     "strict_proto_deps": ("analysis/config/CoreOptionConverters.java", "StrictDepsMode"),
+    "strict_public_imports": ("analysis/config/CoreOptionConverters.java", "StrictDepsMode"),
     "order_output": ("query2/query/output/QueryOptions.java", "OrderOutput"),
 }
 
