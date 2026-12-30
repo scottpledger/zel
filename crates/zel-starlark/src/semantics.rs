@@ -135,7 +135,7 @@ impl Default for StarlarkSemantics {
             experimental_starlark_types_allowed_paths: Vec::new(),
             experimental_enable_starlark_set: true,
             incompatible_enforce_starlark_utf8: Utf8EnforcementMode::Warning,
-            internal_starlark_utf_8_byte_strings: false,
+            internal_starlark_utf_8_byte_strings: true,
             max_computation_steps: 0,
             force_starlark_stack_trace: false,
 

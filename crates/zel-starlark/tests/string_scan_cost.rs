@@ -38,7 +38,36 @@ r = repr(a)
 "#);
     assert_eq!(
         format!("{:?}", c.globals["r"]),
-        r#"String("[4, -1, 4, 3, True, True]")"#
+        r#"String("[5, 5, 5, 3, True, True]")"#
     );
     assert_eq!(format!("{:?}", c.globals["b"]), "Int(2)");
+}
+
+#[test]
+fn strings_are_utf8_byte_strings_like_bazel() {
+    let c = run(r#"
+s = "aé😀b"
+r = repr([len("é"), len("😀"), len(s), s.find("b"), s.rfind("é"), s[1:3] == "é", len(s[1:]), s[0], s[-1], s.count("b"), s.endswith("b", 7)])
+"#);
+    assert_eq!(
+        format!("{:?}", c.globals["r"]),
+        r#"String("[2, 4, 8, 7, 1, True, 7, \"a\", \"b\", 1, True]")"#
+    );
+}
+
+#[test]
+fn find_and_slice_loop_over_a_large_non_ascii_string() {
+    let c = run(r#"
+text = ("é" * 2000 + "<a href>\n") * 1000
+n = 0
+cursor = 0
+for _ in range(200000):
+    a = text.find("<a ", cursor)
+    if a < 0:
+        break
+    b = text.find(">", a)
+    n += len(text[a:b])
+    cursor = b + 1
+"#);
+    assert_eq!(format!("{:?}", c.globals["n"]), "Int(7000)");
 }

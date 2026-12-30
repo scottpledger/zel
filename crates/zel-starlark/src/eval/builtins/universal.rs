@@ -898,6 +898,20 @@ pub fn eval_universal_function_with_semantics(
         "len" => {
             let x = bind_1pos("len", "x", pos_args, kw_args, false)?.unwrap();
             let len = match x {
+                Value::String(s) if semantics.internal_starlark_utf_8_byte_strings => {
+                    // A raw non-UTF-8 byte is stored as a 3-byte marker char but counts as 1 byte.
+                    let b = s.as_bytes();
+                    let mut n = b.len();
+                    let mut i = 0;
+                    while let Some(p) = b[i..].iter().position(|&x| x == 0xEF) {
+                        let at = i + p;
+                        if b.get(at + 1).is_some_and(|&c| (0x9C..=0x9F).contains(&c)) {
+                            n -= 2;
+                        }
+                        i = at + 1;
+                    }
+                    n
+                }
                 Value::String(s) => s.encode_utf16().count(),
                 Value::List(l) => l.lock().unwrap().elements.len(),
                 Value::Tuple(t) => t.len(),

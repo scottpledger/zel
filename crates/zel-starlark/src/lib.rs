@@ -1911,6 +1911,25 @@ impl EvalContext {
                             )))
                         }
                     }
+                    (Value::String(s), iv @ Value::Int(_))
+                        if self.semantics.internal_starlark_utf_8_byte_strings =>
+                    {
+                        let idx = to_int32(&iv, "index").map_err(|e| with_loc(e, loc))? as i64;
+                        let bytes = s.as_bytes();
+                        let len = bytes.len() as i64;
+                        let actual = if idx < 0 { len + idx } else { idx };
+                        if actual >= 0 && actual < len {
+                            Ok(Value::String(
+                                eval::builtins::string_methods_bytes_to_string(
+                                    &bytes[actual as usize..=actual as usize],
+                                ),
+                            ))
+                        } else {
+                            Err(StarlarkError(format!(
+                                "{loc}: index out of range (index is {idx}, but sequence has {len} elements)"
+                            )))
+                        }
+                    }
                     (Value::String(s), iv @ Value::Int(_)) => {
                         let idx = to_int32(&iv, "index").map_err(|e| with_loc(e, loc))? as i64;
                         let units: Vec<u16> = s.encode_utf16().collect();
@@ -1993,7 +2012,24 @@ impl EvalContext {
                 step,
                 location: loc,
             } => {
-                let recv = self.eval_expr(target)?;
+                // Byte-string mode: slicing a string variable borrows it instead of cloning it.
+                let borrowed_name = match &**target {
+                    Expr::Ident(name, _)
+                        if self.semantics.internal_starlark_utf_8_byte_strings
+                            && self.with_bound_value(name, |v| matches!(v, Value::String(_)))
+                                == Some(true) =>
+                    {
+                        Some(name.as_str())
+                    }
+                    _ => None,
+                };
+                let recv = if borrowed_name.is_some() {
+                    self.thread
+                        .check_step(self.semantics.max_computation_steps)?;
+                    Value::None
+                } else {
+                    self.eval_expr(target)?
+                };
                 let s_val = start.as_ref().map(|e| self.eval_expr(e)).transpose()?;
                 let e_val = end.as_ref().map(|e| self.eval_expr(e)).transpose()?;
                 let st_val = step.as_ref().map(|e| self.eval_expr(e)).transpose()?;
@@ -2012,7 +2048,32 @@ impl EvalContext {
                     None => 1,
                 };
 
+                let recv = match borrowed_name {
+                    Some(name) => {
+                        let sliced = self.with_bound_value(name, |v| match v {
+                            Value::String(s) => {
+                                let bytes =
+                                    slice_sequence_i64(s.as_bytes(), s_idx, e_idx, step_num);
+                                Some(Value::String(
+                                    eval::builtins::string_methods_bytes_to_string(&bytes),
+                                ))
+                            }
+                            _ => None,
+                        });
+                        match sliced {
+                            Some(Some(v)) => return Ok(v),
+                            _ => self.eval_expr(target)?,
+                        }
+                    }
+                    None => recv,
+                };
                 match recv {
+                    Value::String(s) if self.semantics.internal_starlark_utf_8_byte_strings => {
+                        let bytes = slice_sequence_i64(s.as_bytes(), s_idx, e_idx, step_num);
+                        Ok(Value::String(
+                            eval::builtins::string_methods_bytes_to_string(&bytes),
+                        ))
+                    }
                     Value::String(s) => {
                         let units: Vec<u16> = s.encode_utf16().collect();
                         let sliced = slice_sequence_i64(&units, s_idx, e_idx, step_num);
@@ -2935,6 +2996,7 @@ impl EvalContext {
             if let Some(name) = borrowed_str_recv {
                 if self.pending_dup_kw.is_none() {
                     let mutability = Arc::clone(&self.mutability);
+                    let byte_strings = self.semantics.internal_starlark_utf_8_byte_strings;
                     let borrowed = self.with_bound_value(name, |v| match v {
                         Value::String(s) => Some(eval::builtins::eval_string_method_in(
                             s,
@@ -2942,6 +3004,7 @@ impl EvalContext {
                             &eval_pos,
                             &eval_kw,
                             &mutability,
+                            byte_strings,
                         )),
                         _ => None,
                     });
@@ -4197,6 +4260,7 @@ impl EvalContext {
                 pos_args,
                 kw_args,
                 &self.mutability,
+                self.semantics.internal_starlark_utf_8_byte_strings,
             ),
             Value::Label(l) => match method {
                 "same_package_label" => {

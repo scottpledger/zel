@@ -29,7 +29,42 @@ pub fn eval_string_method(
     pos_args: &[Value],
     kw_args: &BTreeMap<String, Value>,
 ) -> Result<Value, StarlarkError> {
-    eval_string_method_in(s, method, pos_args, kw_args, &Mutability::create())
+    eval_string_method_in(
+        s,
+        method,
+        pos_args,
+        kw_args,
+        &Mutability::create(),
+        crate::semantics::StarlarkSemantics::default().internal_starlark_utf_8_byte_strings,
+    )
+}
+
+/// Converts raw bytes (a slice of a UTF-8 string, possibly cut inside a character) to a string.
+/// Bytes that are not valid UTF-8 become the `RAW_BYTE_BASE + byte` markers `rctx.read()` uses for
+/// raw file bytes, which `elems()` maps back to the single byte.
+pub fn bytes_to_string(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len());
+    let mut rest = bytes;
+    loop {
+        match std::str::from_utf8(rest) {
+            Ok(valid) => {
+                out.push_str(valid);
+                return out;
+            }
+            Err(e) => {
+                let good = e.valid_up_to();
+                out.push_str(std::str::from_utf8(&rest[..good]).unwrap_or_default());
+                let bad = e.error_len().unwrap_or(rest.len() - good);
+                for &b in &rest[good..good + bad] {
+                    out.push(char::from_u32(RAW_BYTE_BASE + u32::from(b)).unwrap_or('\u{fffd}'));
+                }
+                rest = &rest[good + bad..];
+                if rest.is_empty() {
+                    return out;
+                }
+            }
+        }
+    }
 }
 
 pub fn eval_string_method_in(
@@ -38,6 +73,7 @@ pub fn eval_string_method_in(
     pos_args: &[Value],
     kw_args: &BTreeMap<String, Value>,
     mutability: &Arc<Mutability>,
+    byte_strings: bool,
 ) -> Result<Value, StarlarkError> {
     match method {
         "capitalize" => {
@@ -57,6 +93,22 @@ pub fn eval_string_method_in(
                 .first()
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| StarlarkError("count() requires sub string".to_string()))?;
+            if byte_strings {
+                let (a, b) = offsets_for_len(s.len(), pos_args.get(1), pos_args.get(2))?;
+                let hay = &s.as_bytes()[a..b];
+                if sub.is_empty() {
+                    return Ok(Value::Int(crate::bigint::BigInt::from_u64(
+                        (hay.len() + 1) as u64,
+                    )));
+                }
+                let needle = sub.as_bytes();
+                let (mut cnt, mut i) = (0u64, 0usize);
+                while let Some(p) = find_bytes(&hay[i..], needle) {
+                    cnt += 1;
+                    i += p + needle.len();
+                }
+                return Ok(Value::Int(crate::bigint::BigInt::from_u64(cnt)));
+            }
             let slice = get_slice_utf16(s, pos_args.get(1), pos_args.get(2))?;
             if sub.is_empty() {
                 Ok(Value::Int(crate::bigint::BigInt::from_u64(
@@ -103,12 +155,23 @@ pub fn eval_string_method_in(
         }
         "endswith" => {
             let (start, end) = (pos_args.get(1), pos_args.get(2));
-            let slice = get_slice_utf16(s, start, end)?;
+            let byte_slice = if byte_strings {
+                let (a, b) = offsets_for_len(s.len(), start, end)?;
+                Some(&s.as_bytes()[a..b])
+            } else {
+                None
+            };
+            let slice = if byte_slice.is_some() {
+                Vec::new()
+            } else {
+                get_slice_utf16(s, start, end)?
+            };
+            let ends = |suf: &str| match byte_slice {
+                Some(bs) => bs.ends_with(suf.as_bytes()),
+                None => slice.ends_with(&suf.encode_utf16().collect::<Vec<u16>>()),
+            };
             match pos_args.first() {
-                Some(Value::String(suffix)) => {
-                    let suf_u16: Vec<u16> = suffix.encode_utf16().collect();
-                    Ok(Value::Bool(slice.ends_with(&suf_u16)))
-                }
+                Some(Value::String(suffix)) => Ok(Value::Bool(ends(suffix))),
                 Some(Value::Tuple(suffixes)) => {
                     for (i, suf) in suffixes.iter().enumerate() {
                         if !matches!(suf, Value::String(_)) {
@@ -119,8 +182,7 @@ pub fn eval_string_method_in(
                         }
                     }
                     for suf in suffixes {
-                        let suf_u16: Vec<u16> = suf.as_str().unwrap().encode_utf16().collect();
-                        if slice.ends_with(&suf_u16) {
+                        if ends(suf.as_str().unwrap()) {
                             return Ok(Value::Bool(true));
                         }
                     }
@@ -136,7 +198,14 @@ pub fn eval_string_method_in(
                 .first()
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| StarlarkError("find() requires sub string".to_string()))?;
-            if let Some(pos) = find_in_range(s, sub, pos_args.get(1), pos_args.get(2), false)? {
+            if let Some(pos) = find_in_range(
+                s,
+                sub,
+                pos_args.get(1),
+                pos_args.get(2),
+                false,
+                byte_strings,
+            )? {
                 Ok(Value::Int(crate::bigint::BigInt::from_i64(pos as i64)))
             } else {
                 Ok(Value::Int(crate::bigint::BigInt::from_i64(-1)))
@@ -148,7 +217,14 @@ pub fn eval_string_method_in(
                 .first()
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| StarlarkError("index() requires sub string".to_string()))?;
-            if let Some(pos) = find_in_range(s, sub, pos_args.get(1), pos_args.get(2), false)? {
+            if let Some(pos) = find_in_range(
+                s,
+                sub,
+                pos_args.get(1),
+                pos_args.get(2),
+                false,
+                byte_strings,
+            )? {
                 Ok(Value::Int(crate::bigint::BigInt::from_i64(pos as i64)))
             } else {
                 Err(StarlarkError("substring not found".to_string()))
@@ -400,7 +476,9 @@ pub fn eval_string_method_in(
                 .first()
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| StarlarkError("rfind() requires sub string".to_string()))?;
-            if let Some(pos) = find_in_range(s, sub, pos_args.get(1), pos_args.get(2), true)? {
+            if let Some(pos) =
+                find_in_range(s, sub, pos_args.get(1), pos_args.get(2), true, byte_strings)?
+            {
                 Ok(Value::Int(crate::bigint::BigInt::from_i64(pos as i64)))
             } else {
                 Ok(Value::Int(crate::bigint::BigInt::from_i64(-1)))
@@ -411,7 +489,9 @@ pub fn eval_string_method_in(
                 .first()
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| StarlarkError("rindex() requires sub string".to_string()))?;
-            if let Some(pos) = find_in_range(s, sub, pos_args.get(1), pos_args.get(2), true)? {
+            if let Some(pos) =
+                find_in_range(s, sub, pos_args.get(1), pos_args.get(2), true, byte_strings)?
+            {
                 Ok(Value::Int(crate::bigint::BigInt::from_i64(pos as i64)))
             } else {
                 Err(StarlarkError("substring not found".to_string()))
@@ -655,12 +735,23 @@ pub fn eval_string_method_in(
         }
         "startswith" => {
             let (start, end) = (pos_args.get(1), pos_args.get(2));
-            let slice = get_slice_utf16(s, start, end)?;
+            let byte_slice = if byte_strings {
+                let (a, b) = offsets_for_len(s.len(), start, end)?;
+                Some(&s.as_bytes()[a..b])
+            } else {
+                None
+            };
+            let slice = if byte_slice.is_some() {
+                Vec::new()
+            } else {
+                get_slice_utf16(s, start, end)?
+            };
+            let starts = |pre: &str| match byte_slice {
+                Some(bs) => bs.starts_with(pre.as_bytes()),
+                None => slice.starts_with(&pre.encode_utf16().collect::<Vec<u16>>()),
+            };
             match pos_args.first() {
-                Some(Value::String(prefix)) => {
-                    let pre_u16: Vec<u16> = prefix.encode_utf16().collect();
-                    Ok(Value::Bool(slice.starts_with(&pre_u16)))
-                }
+                Some(Value::String(prefix)) => Ok(Value::Bool(starts(prefix))),
                 Some(Value::Tuple(prefixes)) => {
                     for (i, pre) in prefixes.iter().enumerate() {
                         if !matches!(pre, Value::String(_)) {
@@ -671,8 +762,7 @@ pub fn eval_string_method_in(
                         }
                     }
                     for pre in prefixes {
-                        let pre_u16: Vec<u16> = pre.as_str().unwrap().encode_utf16().collect();
-                        if slice.starts_with(&pre_u16) {
+                        if starts(pre.as_str().unwrap()) {
                             return Ok(Value::Bool(true));
                         }
                     }
@@ -794,7 +884,11 @@ fn find_in_range(
     start_val: Option<&Value>,
     end_val: Option<&Value>,
     reverse: bool,
+    byte_strings: bool,
 ) -> Result<Option<usize>, StarlarkError> {
+    if byte_strings {
+        return find_in_range_bytes(s, sub, start_val, end_val, reverse);
+    }
     // One ASCII scan per call (it is the only O(n) step on the ASCII path).
     let ascii = s.is_ascii();
     let (start_idx, e_idx) = offsets_for_len(
@@ -839,6 +933,63 @@ fn find_in_range(
         slice.find(sub)
     };
     Ok(pos.map(|p| base + utf16_len(&slice[..p])))
+}
+
+/// Position of the first occurrence of `needle` in `hay` (plain byte search).
+fn find_bytes(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() {
+        return Some(0);
+    }
+    if needle.len() > hay.len() {
+        return None;
+    }
+    let first = needle[0];
+    let mut from = 0usize;
+    let last_start = hay.len() - needle.len();
+    while from <= last_start {
+        let p = hay[from..=last_start].iter().position(|&b| b == first)?;
+        let at = from + p;
+        if &hay[at..at + needle.len()] == needle {
+            return Some(at);
+        }
+        from = at + 1;
+    }
+    None
+}
+
+/// `find`/`rfind` with UTF-8 byte offsets (`--internal_starlark_utf_8_byte_strings`, Bazel's
+/// default): offsets are byte offsets into `s`, so a call costs the search, not the string length.
+fn find_in_range_bytes(
+    s: &str,
+    sub: &str,
+    start_val: Option<&Value>,
+    end_val: Option<&Value>,
+    reverse: bool,
+) -> Result<Option<usize>, StarlarkError> {
+    let (start_idx, e_idx) = offsets_for_len(s.len(), start_val, end_val)?;
+    if sub.is_empty() {
+        return Ok(Some(if reverse { e_idx } else { start_idx }));
+    }
+    if start_idx >= e_idx {
+        return Ok(None);
+    }
+    // A match starts and ends on character boundaries (`sub` is valid UTF-8), so round the range
+    // inward and let `str` search the aligned part.
+    let mut b0 = start_idx;
+    while b0 < e_idx && !s.is_char_boundary(b0) {
+        b0 += 1;
+    }
+    let mut b1 = e_idx;
+    while b1 > b0 && !s.is_char_boundary(b1) {
+        b1 -= 1;
+    }
+    let slice = &s[b0..b1];
+    let pos = if reverse {
+        slice.rfind(sub)
+    } else {
+        slice.find(sub)
+    };
+    Ok(pos.map(|p| b0 + p))
 }
 
 /// Length of `s` in UTF-16 code units, without allocating.
