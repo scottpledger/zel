@@ -10911,6 +10911,9 @@ fn toolchain_patterns_prefetch_their_packages_together() {
         *cache.0.lock().unwrap(),
         vec![vec!["a".to_string(), "b".to_string()]]
     );
+    // Every analysis thread asks; only the first one prefetches.
+    r.config.prefetch_toolchain_patterns();
+    assert_eq!(cache.0.lock().unwrap().len(), 1);
 }
 
 #[test]

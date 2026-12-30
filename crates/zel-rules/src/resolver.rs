@@ -37,6 +37,9 @@ pub struct RegisteredToolchain {
 #[derive(Debug, Default)]
 struct ExpansionCache {
     toolchain_patterns: HashMap<String, Vec<RegisteredToolchain>>,
+    /// Registered toolchain patterns whose packages a prefetch has already been started for, so
+    /// the many analysis threads that need toolchain resolution do not each repeat it.
+    prefetched_toolchain_patterns: HashSet<String>,
     all_toolchains: Option<(Vec<Label>, Vec<String>, Vec<Label>)>,
     all_exec_platforms: Option<(Vec<Label>, Vec<String>, Vec<Label>)>,
     resolved_toolchain_types: HashMap<Label, Label>,
@@ -151,12 +154,22 @@ impl AnalysisConfig {
     pub fn prefetch_toolchain_patterns(&self) {
         let Some(e) = &self.expander else { return };
         let pending: Vec<String> = {
-            let cache = self.expansion_cache.lock().unwrap();
-            self.toolchain_patterns
+            let mut cache = self.expansion_cache.lock().unwrap();
+            let pending: Vec<String> = self
+                .toolchain_patterns
                 .iter()
-                .filter(|p| !cache.toolchain_patterns.contains_key(p.as_str()))
+                .filter(|p| {
+                    !cache.toolchain_patterns.contains_key(p.as_str())
+                        && !cache.prefetched_toolchain_patterns.contains(p.as_str())
+                })
                 .cloned()
-                .collect()
+                .collect();
+            // Only the first thread to ask prefetches a pattern; each prefetch is an evaluation
+            // that queues behind every other package load, so repeating it only adds waiting.
+            cache
+                .prefetched_toolchain_patterns
+                .extend(pending.iter().cloned());
+            pending
         };
         if pending.len() > 1 {
             static REPORTED: std::sync::atomic::AtomicBool =
@@ -278,6 +291,7 @@ impl AnalysisConfig {
         cache.toolchain_resolution_hits = 0;
         cache.toolchain_resolution_misses = 0;
         cache.toolchain_patterns.clear();
+        cache.prefetched_toolchain_patterns.clear();
         cache.all_toolchains = None;
         cache.all_exec_platforms = None;
         cache.resolved_toolchain_types.clear();
