@@ -4232,6 +4232,19 @@ fn closure_outside_select_branches_loads_only_what_every_configuration_needs() {
             .all(|e| !e.render().contains("broken")),
         "a package that only an unselected branch names was loaded"
     );
+    // A select with only the default branch always picks it, so its dependencies are loaded.
+    let ws2 = Ws::new(&[
+        (
+            "BUILD",
+            "filegroup(name = 'root', srcs = select({'//conditions:default': ['//d:d']}))",
+        ),
+        ("d/BUILD", "filegroup(name = 'd')"),
+    ]);
+    let r2 = resolver(&ws2, "");
+    let outcome2 = r2.resolve_patterns(&["//:root".to_string()]);
+    let (order2, _) = r2.load_closure_outside_select_branches(&outcome2.targets);
+    let order2: Vec<String> = order2.iter().map(|t| t.label().canonical_form()).collect();
+    assert!(order2.contains(&"//d:d".to_string()), "{order2:?}");
     // The full walk still follows every branch.
     let (order, _) = r.load_transitive_closure(&outcome.targets);
     let order: Vec<String> = order.iter().map(|t| t.label().canonical_form()).collect();
