@@ -5149,25 +5149,12 @@ impl PackageLoader {
                         );
                     } else if let Some(def) = &a.default {
                         values.insert(a.name.clone(), def.clone());
-                    } else if !a.mandatory
-                        && !a.inherited
-                        && matches!(
-                            a.ty,
-                            AttrType::LabelList
-                                | AttrType::StringList
-                                | AttrType::IntList
-                                | AttrType::StringDict
-                                | AttrType::StringListDict
-                                | AttrType::LabelListDict
-                                | AttrType::LabelKeyedStringDict
-                                | AttrType::StringKeyedLabelDict
-                                | AttrType::OutputList
-                        )
+                    } else if !a.mandatory && !a.inherited
                     {
-                        // An omitted list or dict attribute declared in `attrs` reaches the
-                        // implementation as an empty collection, not `None`. Inherited
-                        // attributes stay `None` so they do not override the wrapped rule's
-                        // defaults.
+                        // An omitted attribute declared in `attrs` reaches the implementation
+                        // as its type's default (`[]`, `""`, `0`, `False`, `None` for labels).
+                        // Inherited attributes stay `None` so they do not override the wrapped
+                        // rule's defaults.
                         values.insert(a.name.clone(), a.default_value());
                     }
                 }
