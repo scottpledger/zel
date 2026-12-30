@@ -231,6 +231,8 @@ pub struct MerkleTreeComputer {
         std::sync::RwLock<std::collections::BTreeMap<String, std::sync::Arc<Vec<MerkleInput>>>>,
     /// The execution root the inputs live in, and its canonical spelling.
     root: std::sync::OnceLock<(PathBuf, PathBuf)>,
+    /// Directories below the root known to be, with every ancestor, free of links (or not).
+    plain_dirs: std::sync::RwLock<HashMap<PathBuf, bool>>,
 }
 
 type FileKey = (PathBuf, u64, u128);
@@ -255,6 +257,7 @@ impl MerkleTreeComputer {
             trusted: Default::default(),
             dir_inputs: Default::default(),
             root: std::sync::OnceLock::new(),
+            plain_dirs: Default::default(),
         }
     }
 
@@ -269,13 +272,39 @@ impl MerkleTreeComputer {
     /// Whether `path` is below the execution root and no component of it is a link, so that
     /// forgetting what a spawn wrote at a path also forgets every other way to reach it.
     fn is_plain(&self, path: &Path) -> bool {
-        let Some((root, canonical_root)) = self.root.get() else {
+        let Some((root, _)) = self.root.get() else {
             return false;
         };
         let Ok(rel) = path.strip_prefix(root) else {
             return false;
         };
-        std::fs::canonicalize(path).is_ok_and(|c| c == canonical_root.join(rel))
+        if rel.as_os_str().is_empty() {
+            return true;
+        }
+        path.parent().is_some_and(|p| self.is_plain_dir(p, root))
+            && std::fs::symlink_metadata(path).is_ok_and(|m| {
+                !zel_vfs::is_junction_or_symlink(path) && !m.file_type().is_symlink()
+            })
+    }
+
+    /// `dir` is a real directory below `root` and so is every directory above it (remembered,
+    /// so a tree of inputs costs one `lstat` per directory, not one `realpath` per file).
+    fn is_plain_dir(&self, dir: &Path, root: &Path) -> bool {
+        if dir == root {
+            return true;
+        }
+        if let Some(known) = self.plain_dirs.read().unwrap().get(dir) {
+            return *known;
+        }
+        let plain = dir.strip_prefix(root).is_ok()
+            && dir.parent().is_some_and(|p| self.is_plain_dir(p, root))
+            && std::fs::symlink_metadata(dir)
+                .is_ok_and(|m| m.is_dir() && !zel_vfs::is_junction_or_symlink(dir));
+        self.plain_dirs
+            .write()
+            .unwrap()
+            .insert(dir.to_path_buf(), plain);
+        plain
     }
 
     /// Whether this computer already read `path` as a regular file.
@@ -328,6 +357,10 @@ impl MerkleTreeComputer {
         let Some(p) = memo_key(path) else { return };
         purge(&mut self.trusted.write().unwrap(), &p, false);
         purge(&mut self.dir_inputs.write().unwrap(), &p, true);
+        self.plain_dirs
+            .write()
+            .unwrap()
+            .retain(|k, _| !k.starts_with(path));
     }
 
     fn file_digest(&self, path: &PathBuf) -> io::Result<Digest> {
