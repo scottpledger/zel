@@ -353,11 +353,18 @@ pub fn action_key_for(a: &Action, exec_platform: Option<(&str, &str, &str)>) -> 
                                 fp.add_string(&s);
                             }
                         }
-                        _ => {
-                            for s in &args.args {
-                                fp.add_string(s);
+                        _ => match args.expanded_args(&a.inputs.to_vec()) {
+                            Some((expanded, _)) => {
+                                for s in &expanded {
+                                    fp.add_string(s);
+                                }
                             }
-                        }
+                            None => {
+                                for s in &args.args {
+                                    fp.add_string(s);
+                                }
+                            }
+                        },
                     }
                     if let Some(p) = &args.param_file {
                         fp.add_uuid(PARAM_FILE_UUID);
