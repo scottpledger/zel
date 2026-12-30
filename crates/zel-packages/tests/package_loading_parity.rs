@@ -2320,3 +2320,42 @@ r = rule(implementation = _impl, attrs = {
         .unwrap();
     assert!(!pkg.contains_errors, "{:?}", pkg.events);
 }
+
+#[test]
+fn symbolic_macro_unset_label_list_attr_defaults_to_empty_list() {
+    let fs = Arc::new(InMemoryFileSystem::default());
+    let root = PathFragment::create("/ws");
+    write(
+        &fs,
+        &root,
+        "pkg/defs.bzl",
+        r#"
+def _impl(name, visibility, srcs, deps):
+    native.filegroup(name = name + "_fg", srcs = [Label("//pkg:b")] + deps + srcs)
+
+m = macro(
+    implementation = _impl,
+    attrs = {
+        "srcs": attr.label_list(allow_files = True, mandatory = True),
+        "deps": attr.label_list(doc = "optional"),
+    },
+)
+"#,
+    );
+    write(
+        &fs,
+        &root,
+        "pkg/BUILD",
+        "load(':defs.bzl', 'm')\nfilegroup(name = 'a')\nfilegroup(name = 'b')\nm(name = 'x', srcs = [':a'])\n",
+    );
+    let mut cfg = LoaderConfig::new(
+        Arc::clone(&fs) as Arc<dyn FileSystem>,
+        Arc::new(SimpleRepoResolver::new(root.clone())),
+    );
+    cfg.use_prelude = false;
+    let loader = PackageLoader::new(cfg);
+    let pkg = loader
+        .load_package(&PackageIdentifier::create_in_main_repo("pkg").unwrap())
+        .unwrap();
+    assert!(!pkg.contains_errors, "{:?}", pkg.events);
+}

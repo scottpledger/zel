@@ -5148,6 +5148,10 @@ impl PackageLoader {
                         );
                     } else if let Some(def) = &a.default {
                         values.insert(a.name.clone(), def.clone());
+                    } else if !a.mandatory {
+                        // Bazel hands the implementation the attribute type's default (`[]`,
+                        // `""`, `None`) for an omitted attribute without an explicit default.
+                        values.insert(a.name.clone(), a.default_value());
                     }
                 }
             }
