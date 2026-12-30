@@ -1244,7 +1244,6 @@ impl RemoteSpawnRunner {
         execroot: &Path,
         scrub_rule: Option<&CompiledScrubRule>,
     ) -> Result<Vec<MerkleInput>, ActionBuildError> {
-        self.merkle.note_root(execroot);
         // The read side is held for the whole walk of the inputs, which can take long enough for
         // a writer to queue and every other reader to wait behind it; with no remote metadata
         // there is nothing to look up and no lock to hold.
@@ -1314,7 +1313,7 @@ impl RemoteSpawnRunner {
             // A directory walked before, with nothing since that could have changed it.
             let reusable = scrub_rule.is_none() && !had_nested;
             if reusable {
-                if let Some(files) = self.merkle.cached_dir_files(&full) {
+                if let Some(files) = self.merkle.cached_dir_files(&full, &rel) {
                     out.extend(files.iter().cloned());
                     continue;
                 }
@@ -1332,7 +1331,8 @@ impl RemoteSpawnRunner {
                             .next()
                             .is_none()
                     {
-                        self.merkle.remember_dir_files(&full, out[first..].to_vec());
+                        self.merkle
+                            .remember_dir_files(&full, &rel, out[first..].to_vec());
                     }
                 }
                 Ok(_) => {

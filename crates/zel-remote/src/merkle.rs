@@ -227,15 +227,15 @@ pub struct MerkleTreeComputer {
     /// command; the files a spawn writes are forgotten when it ends ([`Self::forget_under`]).
     trusted: std::sync::RwLock<std::collections::BTreeMap<String, Digest>>,
     /// Expansions of directory inputs (their files, with the executable bit), by directory.
-    dir_inputs:
-        std::sync::RwLock<std::collections::BTreeMap<String, std::sync::Arc<Vec<MerkleInput>>>>,
-    /// The execution root the inputs live in, and its canonical spelling.
-    root: std::sync::OnceLock<(PathBuf, PathBuf)>,
-    /// Directories below the root known to be, with every ancestor, free of links (or not).
-    plain_dirs: std::sync::RwLock<HashMap<PathBuf, bool>>,
+    dir_inputs: std::sync::RwLock<std::collections::BTreeMap<String, DirWalk>>,
+    /// Where a path really is (see [`Self::real_key`]).
+    real_paths: std::sync::RwLock<HashMap<String, String>>,
 }
 
 type FileKey = (PathBuf, u64, u128);
+
+/// What a walk of a directory found, and the path (relative to the exec root) it was found under.
+type DirWalk = (String, std::sync::Arc<Vec<MerkleInput>>);
 
 /// The spelling under which a path is remembered: `/` separators on every platform, so what a
 /// spawn wrote (joined with `/`) matches the paths found by walking a directory.
@@ -256,86 +256,61 @@ impl MerkleTreeComputer {
             in_flight: Mutex::new(HashMap::new()),
             trusted: Default::default(),
             dir_inputs: Default::default(),
-            root: std::sync::OnceLock::new(),
-            plain_dirs: Default::default(),
+            real_paths: Default::default(),
         }
     }
 
-    /// Records the execution root; only paths below it that reach no symbolic link are trusted.
-    pub fn note_root(&self, root: &Path) {
-        self.root.get_or_init(|| {
-            let canonical = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
-            (root.to_path_buf(), canonical)
-        });
-    }
-
-    /// Whether `path` is below the execution root and no component of it is a link, so that
-    /// forgetting what a spawn wrote at a path also forgets every other way to reach it.
-    fn is_plain(&self, path: &Path) -> bool {
-        let Some((root, _)) = self.root.get() else {
-            return false;
-        };
-        let Ok(rel) = path.strip_prefix(root) else {
-            return false;
-        };
-        if rel.as_os_str().is_empty() {
-            return true;
+    /// The spelling under which `path` is remembered: where it really is, so that every way of
+    /// reaching a file (through links, `..`, or another input directory) is one entry and what a
+    /// spawn wrote is forgotten however it is reached. Looked up once per path per command.
+    fn real_key(&self, path: &Path) -> Option<String> {
+        let spelled = memo_key(path)?;
+        if let Some(k) = self.real_paths.read().unwrap().get(&spelled) {
+            return Some(k.clone());
         }
-        path.parent().is_some_and(|p| self.is_plain_dir(p, root))
-            && std::fs::symlink_metadata(path).is_ok_and(|m| {
-                !zel_vfs::is_junction_or_symlink(path) && !m.file_type().is_symlink()
-            })
-    }
-
-    /// `dir` is a real directory below `root` and so is every directory above it (remembered,
-    /// so a tree of inputs costs one `lstat` per directory, not one `realpath` per file).
-    fn is_plain_dir(&self, dir: &Path, root: &Path) -> bool {
-        if dir == root {
-            return true;
-        }
-        if let Some(known) = self.plain_dirs.read().unwrap().get(dir) {
-            return *known;
-        }
-        let plain = dir.strip_prefix(root).is_ok()
-            && dir.parent().is_some_and(|p| self.is_plain_dir(p, root))
-            && std::fs::symlink_metadata(dir)
-                .is_ok_and(|m| m.is_dir() && !zel_vfs::is_junction_or_symlink(dir));
-        self.plain_dirs
+        let real = memo_key(&std::fs::canonicalize(path).ok()?)?;
+        self.real_paths
             .write()
             .unwrap()
-            .insert(dir.to_path_buf(), plain);
-        plain
+            .insert(spelled, real.clone());
+        Some(real)
     }
 
     /// Whether this computer already read `path` as a regular file.
     pub fn is_trusted_file(&self, path: &Path) -> bool {
-        memo_key(path).is_some_and(|k| self.trusted.read().unwrap().contains_key(&k))
+        self.real_key(path)
+            .is_some_and(|k| self.trusted.read().unwrap().contains_key(&k))
     }
 
     /// The files found under directory `dir` the last time it was walked, if it was and nothing
     /// that could change them has run since.
-    pub fn cached_dir_files(&self, dir: &Path) -> Option<std::sync::Arc<Vec<MerkleInput>>> {
-        self.dir_inputs
-            .read()
-            .unwrap()
-            .get(&memo_key(dir)?)
-            .cloned()
+    pub fn cached_dir_files(
+        &self,
+        dir: &Path,
+        rel: &str,
+    ) -> Option<std::sync::Arc<Vec<MerkleInput>>> {
+        let k = self.real_key(dir)?;
+        let map = self.dir_inputs.read().unwrap();
+        // The inputs carry the path they were found under; another spelling of the same
+        // directory is walked again.
+        map.get(&k)
+            .filter(|(r, _)| r == rel)
+            .map(|(_, files)| files.clone())
     }
 
-    pub fn remember_dir_files(&self, dir: &Path, files: Vec<MerkleInput>) {
-        if !self.is_plain(dir) {
-            return;
-        }
-        if let Some(d) = memo_key(dir) {
+    /// Remembers the walk of `dir`, unless it met links (what a link leads to can change
+    /// without the directory changing).
+    pub fn remember_dir_files(&self, dir: &Path, rel: &str, files: Vec<MerkleInput>) {
+        if let Some(k) = self.real_key(dir) {
             self.dir_inputs
                 .write()
                 .unwrap()
-                .insert(d, std::sync::Arc::new(files));
+                .insert(k, (rel.to_string(), std::sync::Arc::new(files)));
         }
     }
 
-    /// Forgets what is known about `path` and everything below it, and about the directories that
-    /// contain it: something rewrote it.
+    /// Forgets what is known about `path` (a file or directory a spawn wrote) and everything
+    /// below it, and about the directories that contain it.
     pub fn forget_under(&self, path: &Path) {
         // Keys are paths with `/` separators, so a prefix of the string covers everything below
         // (and, harmlessly, siblings that share the spelling).
@@ -354,17 +329,21 @@ impl MerkleTreeComputer {
                 }
             }
         }
-        let Some(p) = memo_key(path) else { return };
+        // The written path itself may be a link (an output symlink), so only its directory is
+        // resolved.
+        let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+            return;
+        };
+        let (Some(dir), Some(name)) = (self.real_key(parent), name.to_str()) else {
+            return;
+        };
+        let p = format!("{dir}/{name}");
         purge(&mut self.trusted.write().unwrap(), &p, false);
         purge(&mut self.dir_inputs.write().unwrap(), &p, true);
-        self.plain_dirs
-            .write()
-            .unwrap()
-            .retain(|k, _| !k.starts_with(path));
     }
 
     fn file_digest(&self, path: &PathBuf) -> io::Result<Digest> {
-        let key = memo_key(path);
+        let key = self.real_key(path);
         if let Some(d) = key
             .as_ref()
             .and_then(|k| self.trusted.read().unwrap().get(k).cloned())
@@ -373,9 +352,7 @@ impl MerkleTreeComputer {
         }
         let d = self.file_digest_checked(path)?;
         if let Some(k) = key {
-            if self.is_plain(path) {
-                self.trusted.write().unwrap().insert(k, d.clone());
-            }
+            self.trusted.write().unwrap().insert(k, d.clone());
         }
         Ok(d)
     }
@@ -432,20 +409,13 @@ impl MerkleTreeComputer {
     /// `availableProcessors()` threads. Errors are left for the sequential pass to report.
     fn prime_file_digests(&self, inputs: &[MerkleInput]) {
         const MIN_PARALLEL_FILES: usize = 8;
-        let files: Vec<&PathBuf> = {
-            let trusted = self.trusted.read().unwrap();
-            inputs
-                .iter()
-                .filter_map(|i| match &i.kind {
-                    InputKind::File { local, .. }
-                        if !memo_key(local).is_some_and(|p| trusted.contains_key(&p)) =>
-                    {
-                        Some(local)
-                    }
-                    _ => None,
-                })
-                .collect()
-        };
+        let files: Vec<&PathBuf> = inputs
+            .iter()
+            .filter_map(|i| match &i.kind {
+                InputKind::File { local, .. } if !self.is_trusted_file(local) => Some(local),
+                _ => None,
+            })
+            .collect();
         if files.len() < MIN_PARALLEL_FILES {
             return;
         }
