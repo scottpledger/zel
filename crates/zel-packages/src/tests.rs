@@ -4202,6 +4202,42 @@ fn transitive_closure_walk_is_unchanged_by_batched_loading() {
     );
 }
 
+#[test]
+fn closure_outside_select_branches_loads_only_what_every_configuration_needs() {
+    // A `select()` names a package per branch: the walk that skips branch values loads the
+    // plain dependency and the condition, not the platform-specific packages, and an error in an
+    // unselected branch is not reported.
+    let ws = Ws::new(&[
+        (
+            "BUILD",
+            "config_setting(name = 'linux', values = {'cpu': 'k8'})\n\
+             filegroup(name = 'root', srcs = ['//plain:p'] + select({':linux': ['//linux:l'], '//conditions:default': ['//broken:b']}))",
+        ),
+        ("plain/BUILD", "filegroup(name = 'p')"),
+        ("linux/BUILD", "filegroup(name = 'l')"),
+        ("broken/BUILD", "this is not valid starlark"),
+    ]);
+    let r = resolver(&ws, "");
+    let outcome = r.resolve_patterns(&["//:root".to_string()]);
+    assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+    let (order, errors) = r.load_closure_outside_select_branches(&outcome.targets);
+    let order: Vec<String> = order.iter().map(|t| t.label().canonical_form()).collect();
+    assert!(order.contains(&"//plain:p".to_string()), "{order:?}");
+    assert!(order.contains(&"//:linux".to_string()), "{order:?}");
+    assert!(!order.contains(&"//linux:l".to_string()), "{order:?}");
+    assert!(errors.is_empty(), "{errors:?}");
+    assert!(
+        r.drain_new_events()
+            .iter()
+            .all(|e| !e.render().contains("broken")),
+        "a package that only an unselected branch names was loaded"
+    );
+    // The full walk still follows every branch.
+    let (order, _) = r.load_transitive_closure(&outcome.targets);
+    let order: Vec<String> = order.iter().map(|t| t.label().canonical_form()).collect();
+    assert!(order.contains(&"//linux:l".to_string()), "{order:?}");
+}
+
 /// Resolver whose `prefetch_repo` only returns once two fetches are running at the same time.
 struct ConcurrentPrefetchResolver {
     inner: crate::lookup::SimpleRepoResolver,
