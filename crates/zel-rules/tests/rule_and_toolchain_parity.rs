@@ -3064,7 +3064,8 @@ cc_win_only_probe(
         let ct = analyze_with_exec(extra, host, "//:win_exts").unwrap();
         assert_eq!(get_exec_os(&ct), "WINDOWS");
         assert_eq!(ct.typed_actions.len(), 3);
-        assert_eq!(ct.typed_actions[0].mnemonic, "CppCompileHeader");
+        // `--incompatible_use_cpp_compile_header_mnemonic` is off: header parsing is `CppCompile`.
+        assert_eq!(ct.typed_actions[0].mnemonic, "CppCompile");
         assert_eq!(ct.typed_actions[1].mnemonic, "CppCompile");
         assert_eq!(ct.typed_actions[2].mnemonic, "CppCompile");
         if let zel_analysis::ActionKind::Spawn { executable, .. } = &ct.typed_actions[0].kind {

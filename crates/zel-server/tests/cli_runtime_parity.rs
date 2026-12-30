@@ -1760,6 +1760,7 @@ wrap(
         "aquery",
         "--extra_toolchains=//tc:cc_tc",
         "--features=parse_headers",
+        "--incompatible_use_cpp_compile_header_mnemonic",
         "--features=thin_lto",
         "--per_file_copt=p/.*\\.cc,-p/skip\\,me\\.cc@-DPER_FILE_HIT=1,-DCOMMA_OPT=u\\,v",
         "--per_file_copt=p/a\\,1\\.cc@-DPER_FILE_SECOND=2",
