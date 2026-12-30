@@ -1331,8 +1331,12 @@ impl RemoteSpawnRunner {
                             .next()
                             .is_none()
                     {
-                        self.merkle
-                            .remember_dir_files(&full, &rel, out[first..].to_vec());
+                        self.merkle.remember_dir_files(
+                            &full,
+                            &rel,
+                            out[first..].to_vec(),
+                            std::mem::take(&mut ancestors.link_targets),
+                        );
                     }
                 }
                 Ok(_) => {
@@ -3409,7 +3413,10 @@ fn expand_dir(
         let is_link = e.file_type().is_ok_and(|t| t.is_symlink())
             || (cfg!(windows) && zel_vfs::is_junction_or_symlink(&p));
         if is_link {
-            ancestors.saw_link = true;
+            match crate::merkle::real_key_of(&p) {
+                Some(t) => ancestors.link_targets.push(t),
+                None => ancestors.saw_link = true,
+            }
         }
         match std::fs::metadata(&p) {
             Ok(md) if md.is_dir() => {
