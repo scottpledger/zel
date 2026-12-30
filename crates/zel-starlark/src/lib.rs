@@ -1989,6 +1989,12 @@ impl EvalContext {
                 };
 
                 match recv {
+                    Value::String(s) if s.is_ascii() => {
+                        // ASCII: UTF-16 offsets are byte offsets, so slice the bytes directly
+                        // instead of re-encoding the whole string on every slice.
+                        let sliced = slice_sequence_i64(s.as_bytes(), s_idx, e_idx, step_num);
+                        Ok(Value::String(sliced.into_iter().map(char::from).collect()))
+                    }
                     Value::String(s) => {
                         let units: Vec<u16> = s.encode_utf16().collect();
                         let sliced = slice_sequence_i64(&units, s_idx, e_idx, step_num);
