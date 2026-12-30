@@ -1962,7 +1962,8 @@ fn finish_target(
         a.source_manifest = Some(Box::new(crate::SourceSymlinkManifestSpec {
             entries: manifest_entries,
             workspace_name: st.inputs.workspace_name.clone(),
-            legacy_external_runfiles: cfg.bool_option("legacy_external_runfiles", false),
+            // `--legacy_external_runfiles` is a no-op in Bazel 9.3.2.
+            legacy_external_runfiles: false,
         }));
         a.progress_message = Some(format!("Creating source manifest for {}", label.canonical_form()));
         let mut manifest_inputs = default_runfiles.artifacts.clone();
