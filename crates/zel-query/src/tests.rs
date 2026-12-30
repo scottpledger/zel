@@ -3935,3 +3935,26 @@ fn closure_prefetch_batches_levels_without_changing_output_or_errors() {
         );
     }
 }
+
+#[test]
+fn cquery_aspect_sees_private_rule_attributes() {
+    // `StarlarkRuleContext` adds every attribute of the rule an aspect is applied to to
+    // `ctx.rule.attr`, private ones included (rules_go's `_go_proto_aspect` reads
+    // `_go_context_data` of the `go_library` it visits).
+    let ws = Ws::new(&[
+        (
+            "app/defs.bzl",
+            "def _impl(ctx):\n    return []\n\
+             lib = rule(implementation = _impl, attrs = {'deps': attr.label_list(), '_hid': attr.label(default = '//app:t')})\n\
+             def _aimpl(target, ctx):\n    if not hasattr(ctx.rule.attr, '_hid'):\n        fail('private attribute is not visible')\n    return []\n\
+             asp = aspect(implementation = _aimpl, attr_aspects = ['deps'])\n\
+             top = rule(implementation = _impl, attrs = {'deps': attr.label_list(aspects = [asp])})\n",
+        ),
+        (
+            "app/BUILD",
+            "load(':defs.bzl', 'lib', 'top')\nfilegroup(name = 't')\nlib(name = 'l')\ntop(name = 'top', deps = [':l'])\n",
+        ),
+    ]);
+    let o = ws.post("deps(//app:top)", |_, _, _| {});
+    assert_eq!(o.exit_code, 0, "{:?}", o.stderr);
+}

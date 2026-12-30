@@ -687,13 +687,9 @@ fn apply_aspect_path(
                 apply_aspect_path(inputs, dep, &prop, params)
             }
         };
-        let attr_retained = |a: &Attribute| -> bool {
-            !a.name.starts_with('_')
-                || applied_so_far.iter().any(|(_, d)| {
-                    let list = dynamic_attrs_map.get(&d.id).unwrap_or(&d.attr_aspects);
-                    list.iter().any(|x| aspect_attr_matches(x, &a.name))
-                })
-        };
+        // `StarlarkRuleContext` (aspect case) adds every attribute of the rule to
+        // `ctx.rule.attr`, private ones included.
+        let attr_retained = |_: &Attribute| -> bool { true };
         let build_aspect_exec_inputs =
             |asp_def: &zel_packages::aspect::AspectDef| -> Result<(AnalysisInputs, BTreeSet<String>), String> {
                 let mut ai = inputs.clone();
