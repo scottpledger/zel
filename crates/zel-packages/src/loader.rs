@@ -850,6 +850,24 @@ pub fn install_platform_common(ctx: &mut EvalContext) {
     );
 }
 
+/// `config_common` (`ConfigStarlarkCommon`). Also available to `.bzl` files evaluated for module
+/// extensions and repository rules, e.g. rules_rust's `crates_vendor.bzl` calls
+/// `config_common.toolchain_type(...)` while declaring a rule.
+pub fn install_config_common(ctx: &mut EvalContext) {
+    let host = |n: &str| Value::BuiltinFunction(format!("host:{n}"));
+    ctx.globals.insert(
+        "config_common".into(),
+        mk_struct(vec![
+            ("FeatureFlagInfo", provider("FeatureFlagInfo")),
+            ("toolchain_type", host("config_common.toolchain_type")),
+            (
+                "config_feature_flag_transition",
+                host("config_common.config_feature_flag_transition"),
+            ),
+        ]),
+    );
+}
+
 fn install_analysis_modules(ctx: &mut EvalContext) {
     let host = |n: &str| Value::BuiltinFunction(format!("host:{n}"));
     install_platform_common(ctx);
@@ -864,17 +882,7 @@ fn install_analysis_modules(ctx: &mut EvalContext) {
             }
         }
     });
-    ctx.globals.insert(
-        "config_common".into(),
-        mk_struct(vec![
-            ("FeatureFlagInfo", provider("FeatureFlagInfo")),
-            ("toolchain_type", host("config_common.toolchain_type")),
-            (
-                "config_feature_flag_transition",
-                host("config_common.config_feature_flag_transition"),
-            ),
-        ]),
-    );
+    install_config_common(ctx);
     ctx.globals.insert(
         "testing".into(),
         mk_struct(vec![
