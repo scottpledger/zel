@@ -2285,3 +2285,38 @@ fn rule_definition_digest_matches_bazel() {
         other => panic!("expected rule a, got {other:?}"),
     }
 }
+
+#[test]
+fn analysis_test_transition_accepts_experimental_options() {
+    let fs = Arc::new(InMemoryFileSystem::default());
+    let root = PathFragment::create("/ws");
+    write(
+        &fs,
+        &root,
+        "pkg/defs.bzl",
+        r#"
+def _impl(ctx):
+    return [DefaultInfo()]
+
+r = rule(implementation = _impl, attrs = {
+    "dep": attr.label(cfg = analysis_test_transition(
+        settings = {"//command_line_option:experimental_output_paths": "strip"},
+    )),
+})
+"#,
+    );
+    write(
+        &fs,
+        &root,
+        "pkg/BUILD",
+        "load(':defs.bzl', 'r')\nr(name = 'x')\n",
+    );
+    let resolver = SimpleRepoResolver::new(root.clone());
+    let mut cfg = LoaderConfig::new(fs.clone(), Arc::new(resolver));
+    cfg.use_prelude = false;
+    let loader = PackageLoader::new(cfg);
+    let pkg = loader
+        .load_package(&PackageIdentifier::create_in_main_repo("pkg").unwrap())
+        .unwrap();
+    assert!(!pkg.contains_errors, "{:?}", pkg.events);
+}

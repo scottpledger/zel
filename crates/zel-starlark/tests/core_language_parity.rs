@@ -436,3 +436,14 @@ fn string_elems_map_raw_byte_markers_to_the_original_byte() {
         .collect();
     assert_eq!(got, ["Int(255)", "Int(97)"]);
 }
+
+#[test]
+fn for_statement_accepts_unparenthesised_tuple_iterable() {
+    let ctx = eval_ok(
+        "out = []\nfor key in \"GONOPROXY\", \"GONOSUMDB\":\n    out.append(key)\nfor a, b in (1, 2), (3, 4):\n    out.append(a + b)\n",
+    );
+    assert_eq!(
+        format!("{:?}", ctx.globals.get("out").unwrap()).contains("GONOSUMDB"),
+        true
+    );
+}

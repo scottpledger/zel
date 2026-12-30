@@ -903,7 +903,9 @@ impl PackageLoader {
                     let canon = validate_transition_option_key(
                         &ks,
                         &cctx,
-                        false,
+                        // Bazel exempts analysis_test_transition from the
+                        // experimental_*/incompatible_* check.
+                        true,
                         &self.cfg.incompatible_disable_transitions_on,
                     )
                     .map_err(|e| herr(ctx, e))?;
