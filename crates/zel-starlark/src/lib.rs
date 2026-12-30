@@ -1400,6 +1400,39 @@ impl EvalContext {
         Ok(None)
     }
 
+    /// Runs `f` on the value bound to `name` without cloning it (the lookup order of
+    /// [`lookup_var_checked`](Self::lookup_var_checked)). `None` when the name is unbound or
+    /// referenced before assignment, so callers fall back to the checked lookup for the error.
+    fn with_bound_value<R>(&self, name: &str, f: impl FnOnce(&Value) -> R) -> Option<R> {
+        if let Some(frame) = self.thread.current_frame() {
+            if let Some(val) = frame.locals.lock().unwrap().get(name) {
+                return Some(f(val));
+            }
+            if frame.local_names.contains(name) {
+                return None;
+            }
+            for (i, p) in frame.parents.iter().enumerate() {
+                if let Some(val) = p.lock().unwrap().get(name) {
+                    return Some(f(val));
+                }
+                if frame
+                    .parent_local_names
+                    .get(i)
+                    .is_some_and(|names| names.contains(name))
+                {
+                    return None;
+                }
+            }
+            if let Some(module) = &frame.module {
+                if Arc::ptr_eq(module, &self.module_env) {
+                    return self.globals.get(name).map(f);
+                }
+                return module.globals.lock().unwrap().get(name).map(f);
+            }
+        }
+        self.globals.get(name).map(f)
+    }
+
     fn lookup_var(&self, name: &str) -> Option<Value> {
         self.lookup_var_checked(name, &Location::default())
             .ok()
@@ -2832,7 +2865,38 @@ impl EvalContext {
             location: attr_loc,
         } = callee
         {
-            let recv = self.eval_expr(target)?;
+            // `s.find(...)` and friends on a string variable borrow the string instead of cloning
+            // it: a parser that scans a large string in a loop was quadratic in the clones.
+            let borrowed_str_recv = match &**target {
+                Expr::Ident(name, _)
+                    if matches!(
+                        attr.as_str(),
+                        "find"
+                            | "rfind"
+                            | "index"
+                            | "rindex"
+                            | "startswith"
+                            | "endswith"
+                            | "count"
+                            | "partition"
+                            | "rpartition"
+                            | "elems"
+                            | "isalpha"
+                            | "isdigit"
+                            | "isalnum"
+                            | "isspace"
+                    ) && self.with_bound_value(name, |v| matches!(v, Value::String(_)))
+                        == Some(true) =>
+                {
+                    Some(name.as_str())
+                }
+                _ => None,
+            };
+            let recv = if borrowed_str_recv.is_some() {
+                Value::None
+            } else {
+                self.eval_expr(target)?
+            };
             self.pre_call_loc = self.cur_call_loc.clone();
             self.cur_call_loc = loc.clone();
             let mut eval_pos = Vec::new();
@@ -2874,6 +2938,28 @@ impl EvalContext {
                     | Value::Range(_)
                     | Value::Depset(_)
             );
+            if let Some(name) = borrowed_str_recv {
+                if self.pending_dup_kw.is_none() {
+                    let mutability = Arc::clone(&self.mutability);
+                    let borrowed = self.with_bound_value(name, |v| match v {
+                        Value::String(s) => Some(eval::builtins::eval_string_method_in(
+                            s,
+                            attr,
+                            &eval_pos,
+                            &eval_kw,
+                            &mutability,
+                        )),
+                        _ => None,
+                    });
+                    if let Some(Some(result)) = borrowed {
+                        crate::profiler::record_builtin_sample(&self.thread, attr, loc);
+                        return result;
+                    }
+                }
+                // The binding changed while the arguments ran: take the regular path.
+                let recv = self.eval_expr(target)?;
+                return self.eval_method_call(recv, attr, &eval_pos, &eval_kw, loc);
+            }
             let result = self.eval_method_call(recv, attr, &eval_pos, &eval_kw, loc);
             if builtin_recv {
                 crate::profiler::record_builtin_sample(&self.thread, attr, loc);

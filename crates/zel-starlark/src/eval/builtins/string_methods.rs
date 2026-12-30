@@ -731,7 +731,16 @@ fn get_offsets_utf16(
     start_val: Option<&Value>,
     end_val: Option<&Value>,
 ) -> Result<(usize, usize), StarlarkError> {
-    let len = utf16_len(s) as i64;
+    offsets_for_len(utf16_len(s), start_val, end_val)
+}
+
+/// [`get_offsets_utf16`] for a string whose UTF-16 length is already known.
+fn offsets_for_len(
+    utf16_len: usize,
+    start_val: Option<&Value>,
+    end_val: Option<&Value>,
+) -> Result<(usize, usize), StarlarkError> {
+    let len = utf16_len as i64;
     let s_idx = match start_val {
         None | Some(Value::None) => 0usize,
         Some(v) => {
@@ -786,12 +795,22 @@ fn find_in_range(
     end_val: Option<&Value>,
     reverse: bool,
 ) -> Result<Option<usize>, StarlarkError> {
-    let (start_idx, e_idx) = get_offsets_utf16(s, start_val, end_val)?;
+    // One ASCII scan per call (it is the only O(n) step on the ASCII path).
+    let ascii = s.is_ascii();
+    let (start_idx, e_idx) = offsets_for_len(
+        if ascii {
+            s.len()
+        } else {
+            s.chars().map(char::len_utf16).sum()
+        },
+        start_val,
+        end_val,
+    )?;
     if sub.is_empty() {
         // An empty needle matches at every UTF-16 offset (even inside a surrogate pair).
         return Ok(Some(if reverse { e_idx } else { start_idx }));
     }
-    if s.is_ascii() {
+    if ascii {
         let slice = if start_idx >= e_idx {
             ""
         } else {
