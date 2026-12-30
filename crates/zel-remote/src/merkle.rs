@@ -268,7 +268,22 @@ impl MerkleTreeComputer {
         if let Some(k) = self.real_paths.read().unwrap().get(&spelled) {
             return Some(k.clone());
         }
-        let real = memo_key(&std::fs::canonicalize(path).ok()?)?;
+        // A name inside a directory whose real place is known is at that place plus the name,
+        // unless it is itself a link: one `lstat` instead of resolving every component.
+        let from_parent = path
+            .parent()
+            .zip(path.file_name().and_then(|n| n.to_str()))
+            .filter(|(_, name)| !matches!(*name, "." | ".."))
+            .and_then(|(parent, name)| {
+                let dir = self.real_key(parent)?;
+                let meta = std::fs::symlink_metadata(path).ok()?;
+                (!meta.file_type().is_symlink() && !zel_vfs::is_junction_or_symlink(path))
+                    .then(|| format!("{dir}/{name}"))
+            });
+        let real = match from_parent {
+            Some(k) => k,
+            None => memo_key(&std::fs::canonicalize(path).ok()?)?,
+        };
         self.real_paths
             .write()
             .unwrap()
