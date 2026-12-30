@@ -1291,8 +1291,33 @@ pub(crate) fn dir_identity(path: &Path) -> io::Result<DirIdentity> {
 /// any ancestor directory fail immediately with `InvalidData`, while DAG
 /// diamonds (sibling symlinks pointing to the same non-ancestor directory)
 /// succeed cleanly.
-pub(crate) fn real_key_of(path: &Path) -> Option<String> {
-    std::fs::canonicalize(path).ok().and_then(|c| memo_key(&c))
+/// Every place a link at `path` passes through on its way to what it finally leads to (the link
+/// itself, each link it points at, and the end), as remembered keys; `None` when it can't be
+/// followed.
+pub(crate) fn link_chain_keys(path: &Path) -> Option<Vec<String>> {
+    let mut keys = Vec::new();
+    let mut cur = path.to_path_buf();
+    for _ in 0..40 {
+        let parent = cur.parent()?;
+        let name = cur.file_name()?;
+        let at = std::fs::canonicalize(parent).ok()?.join(name);
+        keys.push(memo_key(&at)?);
+        if !std::fs::symlink_metadata(&at)
+            .ok()?
+            .file_type()
+            .is_symlink()
+        {
+            keys.push(memo_key(&std::fs::canonicalize(&at).ok()?)?);
+            return Some(keys);
+        }
+        let t = std::fs::read_link(&at).ok()?;
+        cur = if t.is_absolute() {
+            t
+        } else {
+            at.parent()?.join(t)
+        };
+    }
+    None
 }
 
 pub(crate) struct AncestorDirs {
@@ -1489,6 +1514,24 @@ pub fn tree_from_local_dir_ext(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_chain_names_every_link_it_passes_through() {
+        let root = std::env::temp_dir().join(format!("zel-merkle-chain-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("end")).unwrap();
+        std::os::unix::fs::symlink("end", root.join("mid")).unwrap();
+        std::os::unix::fs::symlink("mid", root.join("first")).unwrap();
+        let keys = link_chain_keys(&root.join("first")).unwrap();
+        let real = std::fs::canonicalize(&root).unwrap();
+        for name in ["first", "mid", "end"] {
+            assert!(
+                keys.contains(&memo_key(&real.join(name)).unwrap()),
+                "{name}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn a_walk_that_met_links_is_forgotten_when_their_target_is_written() {

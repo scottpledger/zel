@@ -1327,6 +1327,8 @@ impl RemoteSpawnRunner {
                         .map_err(ActionBuildError::Io)?;
                     if reusable
                         && !ancestors.saw_link
+                        // Remote outputs not yet written could appear at what a link leads to.
+                        && (ancestors.link_targets.is_empty() || lazy.is_empty())
                         && crate::action_filesystem::entries_under(lazy, &format!("{rel}/"))
                             .next()
                             .is_none()
@@ -3413,8 +3415,8 @@ fn expand_dir(
         let is_link = e.file_type().is_ok_and(|t| t.is_symlink())
             || (cfg!(windows) && zel_vfs::is_junction_or_symlink(&p));
         if is_link {
-            match crate::merkle::real_key_of(&p) {
-                Some(t) => ancestors.link_targets.push(t),
+            match crate::merkle::link_chain_keys(&p) {
+                Some(t) => ancestors.link_targets.extend(t),
                 None => ancestors.saw_link = true,
             }
         }
