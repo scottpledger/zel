@@ -1279,7 +1279,7 @@ impl RemoteSpawnRunner {
             // Lazy outputs nested under a directory input.
             let prefix = format!("{rel}/");
             let mut had_nested = false;
-            for (k, r) in crate::action_filesystem::entries_under(&lazy, &prefix) {
+            for (k, r) in crate::action_filesystem::entries_under(lazy, &prefix) {
                 if scrub_rule.is_some_and(|sr| sr.omits_input(k)) {
                     continue;
                 }
@@ -1324,11 +1324,11 @@ impl RemoteSpawnRunner {
                     let mut ancestors = crate::merkle::AncestorDirs::for_root(&full)
                         .map_err(ActionBuildError::Io)?;
                     let first = out.len();
-                    expand_dir(&full, &rel, &mut out, &lazy, scrub_rule, &mut ancestors)
+                    expand_dir(&full, &rel, &mut out, lazy, scrub_rule, &mut ancestors)
                         .map_err(ActionBuildError::Io)?;
                     if reusable
                         && !ancestors.saw_link
-                        && crate::action_filesystem::entries_under(&lazy, &format!("{rel}/"))
+                        && crate::action_filesystem::entries_under(lazy, &format!("{rel}/"))
                             .next()
                             .is_none()
                     {
