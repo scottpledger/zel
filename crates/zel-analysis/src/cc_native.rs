@@ -800,6 +800,10 @@ fn cc_create_compile_action(st: &Arc<CtxState>, pos: &[Value], kw: &BTreeMap<Str
         cc_build_exec_reqs(&fc, &action_name, cc_kw(pos, kw, 100, "execution_requirements"));
     if st.cfg.bool_option("cc_include_scanning", false) {
         exec_reqs.insert("zel-include-scanning".to_string(), String::new());
+        // Header parsing scans from the header itself whatever the action's mnemonic is.
+        if action_name == "c++-header-parsing" {
+            exec_reqs.insert("zel-include-header-source".to_string(), String::new());
+        }
     }
     let env = cc_build_compile_env(&fc, &action_name, &vars, &exec_reqs)?;
 
@@ -942,6 +946,10 @@ fn cc_create_compile_action_template(st: &Arc<CtxState>, pos: &[Value], kw: &BTr
         cc_build_exec_reqs(&fc, &action_name, cc_kw(pos, kw, 100, "execution_requirements"));
     if st.cfg.bool_option("cc_include_scanning", false) {
         exec_reqs.insert("zel-include-scanning".to_string(), String::new());
+        // Header parsing scans from the header itself whatever the action's mnemonic is.
+        if action_name == "c++-header-parsing" {
+            exec_reqs.insert("zel-include-header-source".to_string(), String::new());
+        }
     }
     let env = cc_build_compile_env(&fc, &action_name, &vars, &exec_reqs)?;
     let param_file = if fc.is_enabled("compiler_param_file") {
