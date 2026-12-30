@@ -1245,7 +1245,17 @@ impl RemoteSpawnRunner {
         scrub_rule: Option<&CompiledScrubRule>,
     ) -> Result<Vec<MerkleInput>, ActionBuildError> {
         self.merkle.note_root(execroot);
-        let lazy = self.lazy.read().unwrap();
+        // The read side is held for the whole walk of the inputs, which can take long enough for
+        // a writer to queue and every other reader to wait behind it; with no remote metadata
+        // there is nothing to look up and no lock to hold.
+        static NO_LAZY: BTreeMap<String, RemoteOutput> = BTreeMap::new();
+        let guard;
+        let lazy: &BTreeMap<String, RemoteOutput> = if self.lazy.read().unwrap().is_empty() {
+            &NO_LAZY
+        } else {
+            guard = self.lazy.read().unwrap();
+            &guard
+        };
         let mut out = Vec::new();
         let mut missing = Vec::new();
         let mut covered_roots: HashSet<String> = HashSet::new();
@@ -2374,6 +2384,11 @@ impl RemoteSpawnRunner {
 
     /// Forget stale remote metadata before a producer is rerun.
     pub fn invalidate_outputs(&self, outputs: &[String]) {
+        // Taking the write side for nothing would make every spawn wait for the readers (and
+        // every new reader wait behind it), so look first.
+        if self.lazy.read().unwrap().is_empty() {
+            return;
+        }
         let mut lazy = self.lazy.write().unwrap();
         for path in outputs {
             crate::action_filesystem::remove_tree(&mut lazy, path);
@@ -2723,7 +2738,7 @@ impl RemoteSpawnRunner {
             None => self.fallback.exec(spawn, execroot, fs)?,
         };
         if res.status == SpawnStatus::Success && res.exit_code == 0 {
-            {
+            if !self.lazy.read().unwrap().is_empty() {
                 let mut lazy = self.lazy.write().unwrap();
                 for o in &spawn.outputs {
                     let p = o.path_string();
