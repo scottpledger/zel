@@ -1244,6 +1244,7 @@ impl RemoteSpawnRunner {
         execroot: &Path,
         scrub_rule: Option<&CompiledScrubRule>,
     ) -> Result<Vec<MerkleInput>, ActionBuildError> {
+        self.merkle.note_root(execroot);
         let lazy = self.lazy.read().unwrap();
         let mut out = Vec::new();
         let mut missing = Vec::new();
@@ -1316,6 +1317,7 @@ impl RemoteSpawnRunner {
                     expand_dir(&full, &rel, &mut out, &lazy, scrub_rule, &mut ancestors)
                         .map_err(ActionBuildError::Io)?;
                     if reusable
+                        && !ancestors.saw_link
                         && crate::action_filesystem::entries_under(&lazy, &format!("{rel}/"))
                             .next()
                             .is_none()
@@ -3385,6 +3387,9 @@ fn expand_dir(
         let p = e.path();
         if lazy.contains_key(&child_rel) {
             continue;
+        }
+        if e.file_type().is_ok_and(|t| t.is_symlink()) {
+            ancestors.saw_link = true;
         }
         match std::fs::metadata(&p) {
             Ok(md) if md.is_dir() => {

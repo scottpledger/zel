@@ -1822,3 +1822,32 @@ fn what_a_spawn_writes_is_digested_again_for_the_next_one() {
     );
     assert_eq!(std::fs::read_to_string(ws.join("copy")).unwrap(), "two\n");
 }
+
+#[cfg(unix)]
+#[test]
+fn an_input_reached_through_a_link_follows_what_a_spawn_wrote_at_its_target() {
+    let ws = tmp("alias-inputs");
+    let dc = tmp("alias-inputs-dc");
+    std::fs::create_dir_all(ws.join("real")).unwrap();
+    std::os::unix::fs::symlink("real", ws.join("alias")).unwrap();
+    std::fs::write(ws.join("real/f"), "old").unwrap();
+    let opts = RemoteOptions::from_source(&options_from_args(&[
+        "--remote_download_outputs=all",
+        &format!("--disk_cache={}", dc.display()),
+    ]))
+    .unwrap();
+    let r = RemoteSpawnRunner::new(opts, None, counting()).unwrap();
+    let read_file = spawn(&["sh", "-c", "cp alias/f copy1"], &["alias/f"], &["copy1"]);
+    let read_dir = spawn(&["sh", "-c", "cp alias/f copy2"], &["alias"], &["copy2"]);
+    assert_eq!(run(&r, &read_file, &ws).runner_name, "local");
+    assert_eq!(run(&r, &read_dir, &ws).runner_name, "local");
+    let write = spawn(&["sh", "-c", "echo new > real/f"], &[], &["real/f"]);
+    assert_eq!(run(&r, &write, &ws).runner_name, "local");
+    std::fs::remove_file(ws.join("copy1")).unwrap();
+    std::fs::remove_file(ws.join("copy2")).unwrap();
+    // New contents, so neither is a cache hit of the earlier run.
+    assert_eq!(run(&r, &read_file, &ws).runner_name, "local");
+    assert_eq!(run(&r, &read_dir, &ws).runner_name, "local");
+    assert_eq!(std::fs::read_to_string(ws.join("copy1")).unwrap(), "new\n");
+    assert_eq!(std::fs::read_to_string(ws.join("copy2")).unwrap(), "new\n");
+}

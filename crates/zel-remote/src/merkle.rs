@@ -229,9 +229,22 @@ pub struct MerkleTreeComputer {
     /// Expansions of directory inputs (their files, with the executable bit), by directory.
     dir_inputs:
         std::sync::RwLock<std::collections::BTreeMap<String, std::sync::Arc<Vec<MerkleInput>>>>,
+    /// The execution root the inputs live in, and its canonical spelling.
+    root: std::sync::OnceLock<(PathBuf, PathBuf)>,
 }
 
 type FileKey = (PathBuf, u64, u128);
+
+/// The spelling under which a path is remembered: `/` separators on every platform, so what a
+/// spawn wrote (joined with `/`) matches the paths found by walking a directory.
+fn memo_key(path: &Path) -> Option<String> {
+    let p = path.to_str()?;
+    Some(if cfg!(windows) {
+        p.replace('\\', "/")
+    } else {
+        p.to_string()
+    })
+}
 
 impl MerkleTreeComputer {
     pub fn new(digest_fn: DigestFn) -> Self {
@@ -241,27 +254,54 @@ impl MerkleTreeComputer {
             in_flight: Mutex::new(HashMap::new()),
             trusted: Default::default(),
             dir_inputs: Default::default(),
+            root: std::sync::OnceLock::new(),
         }
+    }
+
+    /// Records the execution root; only paths below it that reach no symbolic link are trusted.
+    pub fn note_root(&self, root: &Path) {
+        self.root.get_or_init(|| {
+            let canonical = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+            (root.to_path_buf(), canonical)
+        });
+    }
+
+    /// Whether `path` is below the execution root and no component of it is a link, so that
+    /// forgetting what a spawn wrote at a path also forgets every other way to reach it.
+    fn is_plain(&self, path: &Path) -> bool {
+        let Some((root, canonical_root)) = self.root.get() else {
+            return false;
+        };
+        let Ok(rel) = path.strip_prefix(root) else {
+            return false;
+        };
+        std::fs::canonicalize(path).is_ok_and(|c| c == canonical_root.join(rel))
     }
 
     /// Whether this computer already read `path` as a regular file.
     pub fn is_trusted_file(&self, path: &Path) -> bool {
-        path.to_str()
-            .is_some_and(|p| self.trusted.read().unwrap().contains_key(p))
+        memo_key(path).is_some_and(|k| self.trusted.read().unwrap().contains_key(&k))
     }
 
     /// The files found under directory `dir` the last time it was walked, if it was and nothing
     /// that could change them has run since.
     pub fn cached_dir_files(&self, dir: &Path) -> Option<std::sync::Arc<Vec<MerkleInput>>> {
-        self.dir_inputs.read().unwrap().get(dir.to_str()?).cloned()
+        self.dir_inputs
+            .read()
+            .unwrap()
+            .get(&memo_key(dir)?)
+            .cloned()
     }
 
     pub fn remember_dir_files(&self, dir: &Path, files: Vec<MerkleInput>) {
-        if let Some(d) = dir.to_str() {
+        if !self.is_plain(dir) {
+            return;
+        }
+        if let Some(d) = memo_key(dir) {
             self.dir_inputs
                 .write()
                 .unwrap()
-                .insert(d.to_string(), std::sync::Arc::new(files));
+                .insert(d, std::sync::Arc::new(files));
         }
     }
 
@@ -285,22 +325,24 @@ impl MerkleTreeComputer {
                 }
             }
         }
-        let Some(p) = path.to_str() else { return };
-        purge(&mut self.trusted.write().unwrap(), p, false);
-        purge(&mut self.dir_inputs.write().unwrap(), p, true);
+        let Some(p) = memo_key(path) else { return };
+        purge(&mut self.trusted.write().unwrap(), &p, false);
+        purge(&mut self.dir_inputs.write().unwrap(), &p, true);
     }
 
     fn file_digest(&self, path: &PathBuf) -> io::Result<Digest> {
-        let key = path.to_str();
-        if let Some(d) = key.and_then(|k| self.trusted.read().unwrap().get(k).cloned()) {
+        let key = memo_key(path);
+        if let Some(d) = key
+            .as_ref()
+            .and_then(|k| self.trusted.read().unwrap().get(k).cloned())
+        {
             return Ok(d);
         }
         let d = self.file_digest_checked(path)?;
         if let Some(k) = key {
-            self.trusted
-                .write()
-                .unwrap()
-                .insert(k.to_string(), d.clone());
+            if self.is_plain(path) {
+                self.trusted.write().unwrap().insert(k, d.clone());
+            }
         }
         Ok(d)
     }
@@ -363,7 +405,7 @@ impl MerkleTreeComputer {
                 .iter()
                 .filter_map(|i| match &i.kind {
                     InputKind::File { local, .. }
-                        if !local.to_str().is_some_and(|p| trusted.contains_key(p)) =>
+                        if !memo_key(local).is_some_and(|p| trusted.contains_key(&p)) =>
                     {
                         Some(local)
                     }
@@ -1198,6 +1240,8 @@ pub(crate) fn dir_identity(path: &Path) -> io::Result<DirIdentity> {
 /// succeed cleanly.
 pub(crate) struct AncestorDirs {
     active: HashSet<DirIdentity>,
+    /// A walk met a symbolic link (what it lists can change without the directory changing).
+    pub(crate) saw_link: bool,
 }
 
 impl AncestorDirs {
@@ -1211,7 +1255,10 @@ impl AncestorDirs {
                 }
             }
         }
-        Ok(Self { active })
+        Ok(Self {
+            active,
+            saw_link: false,
+        })
     }
 
     pub(crate) fn enter(&mut self, dir: &Path) -> io::Result<DirIdentity> {
