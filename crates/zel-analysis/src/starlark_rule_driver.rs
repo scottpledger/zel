@@ -3,7 +3,9 @@
 // Driver
 
 /// Attributes not exposed through `ctx.attr` (`visibility`-like metadata Bazel hides).
-const HIDDEN_ATTRS: &[&str] = &["visibility", "compatible_with", "restricted_to", "package_metadata", "aspect_hints"];
+const PACKAGE_METADATA_ATTR: &str = "package_metadata";
+
+const HIDDEN_ATTRS: &[&str] = &["visibility", "compatible_with", "restricted_to", "aspect_hints"];
 
 fn pkg_relative(label: &Label, pkg_dir: &PathFragment) -> PathFragment {
     let _ = pkg_dir;
@@ -131,6 +133,10 @@ fn attr_to_value(
             Some(inputs.resolver.as_ref()),
             Some(&exec_ctx),
         )?
+    } else if attr.name == PACKAGE_METADATA_ATTR {
+        // `RuleClass.APPLICABLE_METADATA_ATTR` uses `NoConfigTransition`: the metadata targets
+        // are analyzed once, in the no-config configuration.
+        vec![(None, cfg.to_core_only())]
     } else {
         vec![(None, cfg.clone())]
     };
@@ -199,6 +205,8 @@ pub fn prefetch_rule_dependencies(rule: &RuleInstance, cfg: &BuildConfigurationK
                 || attr.late_bound.is_some()
                 || (attr.computed_default.is_some() && !rule.extra.attr_values.contains_key(name))
                 || HIDDEN_ATTRS.contains(&name.as_str())
+                // Analyzed in the no-config configuration, not the rule's own.
+                || name == PACKAGE_METADATA_ATTR
                 || !matches!(
                     attr.ty,
                     AttrType::Label
