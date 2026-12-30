@@ -3231,6 +3231,10 @@ pub struct ConfiguredTarget {
     /// `$collect_cc_coverage` (`_collect_cc_coverage`) executable of a test rule: becomes
     /// `CC_CODE_COVERAGE_SCRIPT` and a test input under coverage (`TestActionBuilder`).
     pub collect_cc_coverage: Option<Artifact>,
+    /// `RunfilesSupport.getArgs()`: the `args` attribute of an executable or test rule after
+    /// `$(location)`/Make-variable expansion and shell tokenization; `None` when the rule has no
+    /// `args` attribute (or is not analyzed by the Starlark rule driver).
+    pub rule_args: Option<Vec<String>>,
     pub testonly: bool,
     /// Effective visibility labels (package_group / `//pkg:__pkg__` style specs).
     pub visibility: Vec<Label>,
@@ -3357,6 +3361,7 @@ impl ConfiguredTarget {
             providers,
             runfiles_support,
             collect_cc_coverage,
+            rule_args,
             testonly,
             visibility,
             run_environment,
@@ -3402,6 +3407,7 @@ impl ConfiguredTarget {
             providers: providers.clone(),
             runfiles_support: runfiles_support.clone(),
             collect_cc_coverage: collect_cc_coverage.clone(),
+            rule_args: rule_args.clone(),
             testonly: *testonly,
             visibility: visibility.clone(),
             run_environment: run_environment.clone(),
@@ -3453,6 +3459,7 @@ impl ConfiguredTarget {
             providers: BTreeMap::new(),
             runfiles_support: None,
             collect_cc_coverage: None,
+            rule_args: None,
             testonly: false,
             visibility: Vec::new(),
             run_environment: None,
