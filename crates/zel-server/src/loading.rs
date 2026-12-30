@@ -311,9 +311,6 @@ impl ServerRuntime {
         cfg.semantics.print_test_marker = parsed
             .get_bool("internal_starlark_flag_test_canary")
             .unwrap_or(false);
-        cfg.semantics.internal_starlark_utf_8_byte_strings = parsed
-            .get_bool("internal_starlark_utf_8_byte_strings")
-            .unwrap_or(true);
         let builtins_path = parsed
             .get_str("experimental_builtins_bzl_path")
             .unwrap_or("%bundled%");
