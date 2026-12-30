@@ -4826,6 +4826,7 @@ impl PackageLoader {
                             let mut c = a.clone();
                             c.mandatory = false;
                             c.default = None;
+                            c.inherited = true;
                             dst.retain(|x| x.name != c.name);
                             dst.push(c);
                         }
@@ -5148,9 +5149,25 @@ impl PackageLoader {
                         );
                     } else if let Some(def) = &a.default {
                         values.insert(a.name.clone(), def.clone());
-                    } else if !a.mandatory {
-                        // Bazel hands the implementation the attribute type's default (`[]`,
-                        // `""`, `None`) for an omitted attribute without an explicit default.
+                    } else if !a.mandatory
+                        && !a.inherited
+                        && matches!(
+                            a.ty,
+                            AttrType::LabelList
+                                | AttrType::StringList
+                                | AttrType::IntList
+                                | AttrType::StringDict
+                                | AttrType::StringListDict
+                                | AttrType::LabelListDict
+                                | AttrType::LabelKeyedStringDict
+                                | AttrType::StringKeyedLabelDict
+                                | AttrType::OutputList
+                        )
+                    {
+                        // An omitted list or dict attribute declared in `attrs` reaches the
+                        // implementation as an empty collection, not `None`. Inherited
+                        // attributes stay `None` so they do not override the wrapped rule's
+                        // defaults.
                         values.insert(a.name.clone(), a.default_value());
                     }
                 }
