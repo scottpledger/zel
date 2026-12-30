@@ -1400,37 +1400,28 @@ impl EvalContext {
         Ok(None)
     }
 
-    /// Runs `f` on the value bound to `name` without cloning it (the lookup order of
-    /// [`lookup_var_checked`](Self::lookup_var_checked)). `None` when the name is unbound or
-    /// referenced before assignment, so callers fall back to the checked lookup for the error.
+    /// Runs `f` on the value bound to `name` without cloning it, for names that live in this
+    /// thread's own frame or in this module's globals (no lock shared with other threads is held
+    /// while `f` runs). `None` for anything else, so callers fall back to the checked lookup.
     fn with_bound_value<R>(&self, name: &str, f: impl FnOnce(&Value) -> R) -> Option<R> {
-        if let Some(frame) = self.thread.current_frame() {
-            if let Some(val) = frame.locals.lock().unwrap().get(name) {
-                return Some(f(val));
-            }
-            if frame.local_names.contains(name) {
-                return None;
-            }
-            for (i, p) in frame.parents.iter().enumerate() {
-                if let Some(val) = p.lock().unwrap().get(name) {
+        match self.thread.current_frame() {
+            Some(frame) => {
+                if let Some(val) = frame.locals.lock().unwrap().get(name) {
                     return Some(f(val));
                 }
-                if frame
-                    .parent_local_names
-                    .get(i)
-                    .is_some_and(|names| names.contains(name))
-                {
+                if frame.local_names.contains(name) {
                     return None;
                 }
-            }
-            if let Some(module) = &frame.module {
-                if Arc::ptr_eq(module, &self.module_env) {
-                    return self.globals.get(name).map(f);
+                if !frame.parents.is_empty() {
+                    return None;
                 }
-                return module.globals.lock().unwrap().get(name).map(f);
+                match &frame.module {
+                    Some(module) if !Arc::ptr_eq(module, &self.module_env) => None,
+                    _ => self.globals.get(name).map(f),
+                }
             }
+            None => self.globals.get(name).map(f),
         }
-        self.globals.get(name).map(f)
     }
 
     fn lookup_var(&self, name: &str) -> Option<Value> {
@@ -2893,6 +2884,9 @@ impl EvalContext {
                 _ => None,
             };
             let recv = if borrowed_str_recv.is_some() {
+                // The receiver expression is not evaluated; still count its step.
+                self.thread
+                    .check_step(self.semantics.max_computation_steps)?;
                 Value::None
             } else {
                 self.eval_expr(target)?
