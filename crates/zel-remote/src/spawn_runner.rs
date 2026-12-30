@@ -3405,7 +3405,10 @@ fn expand_dir(
         }
         // Junctions and other reparse points on Windows are not `is_symlink` to the standard
         // library but are followed all the same.
-        if e.file_type().is_ok_and(|t| t.is_symlink()) || zel_vfs::is_junction_or_symlink(&p) {
+        // Elsewhere the directory entry already says, with no further lstat.
+        let is_link = e.file_type().is_ok_and(|t| t.is_symlink())
+            || (cfg!(windows) && zel_vfs::is_junction_or_symlink(&p));
+        if is_link {
             ancestors.saw_link = true;
         }
         match std::fs::metadata(&p) {
