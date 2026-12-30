@@ -2350,7 +2350,7 @@ m = macro(
     );
     let mut cfg = LoaderConfig::new(
         Arc::clone(&fs) as Arc<dyn FileSystem>,
-        Arc::new(SimpleRepoResolver::new(root.clone())),
+        Arc::new(SimpleRepoResolver::new(root)),
     );
     cfg.use_prelude = false;
     let loader = PackageLoader::new(cfg);
