@@ -624,12 +624,17 @@ fn cc_default_compile_action_for_os(
     }
 }
 
-fn cc_default_compile_mnemonic(action_name: &str) -> &'static str {
+/// `CppCompileAction.actionNameToMnemonic`: header parsing is `CppCompile` unless
+/// `--incompatible_use_cpp_compile_header_mnemonic` is set, which gives it `CppCompileHeader`.
+fn cc_default_compile_mnemonic(
+    action_name: &str,
+    use_header_mnemonic: bool,
+) -> &'static str {
     match action_name {
         "objc-compile" | "objc++-compile" => "ObjcCompile",
         "linkstamp-compile" => "CppLinkstampCompile",
         "c++-header-analysis" => "CppHeaderAnalysis",
-        "c++-header-parsing" => "CppCompileHeader",
+        "c++-header-parsing" if use_header_mnemonic => "CppCompileHeader",
         "c++-deps-scanning" | "c-deps-scanning" | "objc-deps-scanning" | "objc++-deps-scanning" => {
             "CppDepsScanning"
         }
@@ -795,6 +800,10 @@ fn cc_create_compile_action(st: &Arc<CtxState>, pos: &[Value], kw: &BTreeMap<Str
         cc_build_exec_reqs(&fc, &action_name, cc_kw(pos, kw, 100, "execution_requirements"));
     if st.cfg.bool_option("cc_include_scanning", false) {
         exec_reqs.insert("zel-include-scanning".to_string(), String::new());
+        // Header parsing scans from the header itself whatever the action's mnemonic is.
+        if action_name == "c++-header-parsing" {
+            exec_reqs.insert("zel-include-header-source".to_string(), String::new());
+        }
     }
     let env = cc_build_compile_env(&fc, &action_name, &vars, &exec_reqs)?;
 
@@ -869,7 +878,11 @@ fn cc_create_compile_action(st: &Arc<CtxState>, pos: &[Value], kw: &BTreeMap<Str
     };
     let mnemonic = match cc_kw(pos, kw, 100, "mnemonic") {
         Some(Value::String(s)) if !s.is_empty() => s.clone(),
-        _ => cc_default_compile_mnemonic(&action_name).to_string(),
+        _ => cc_default_compile_mnemonic(
+            &action_name,
+            st.cfg.bool_option("incompatible_use_cpp_compile_header_mnemonic", false),
+        )
+        .to_string(),
     };
     let mut a = Action::new(
         st.label.clone(),
@@ -933,6 +946,10 @@ fn cc_create_compile_action_template(st: &Arc<CtxState>, pos: &[Value], kw: &BTr
         cc_build_exec_reqs(&fc, &action_name, cc_kw(pos, kw, 100, "execution_requirements"));
     if st.cfg.bool_option("cc_include_scanning", false) {
         exec_reqs.insert("zel-include-scanning".to_string(), String::new());
+        // Header parsing scans from the header itself whatever the action's mnemonic is.
+        if action_name == "c++-header-parsing" {
+            exec_reqs.insert("zel-include-header-source".to_string(), String::new());
+        }
     }
     let env = cc_build_compile_env(&fc, &action_name, &vars, &exec_reqs)?;
     let param_file = if fc.is_enabled("compiler_param_file") {
@@ -977,7 +994,10 @@ fn cc_create_compile_action_template(st: &Arc<CtxState>, pos: &[Value], kw: &BTr
     let tools = cc_tools_with_grep(&tool_base, grep_tools);
     let mut a = Action::new(
         st.label.clone(),
-        cc_default_compile_mnemonic(&action_name),
+        cc_default_compile_mnemonic(
+            &action_name,
+            st.cfg.bool_option("incompatible_use_cpp_compile_header_mnemonic", false),
+        ),
         ActionKind::Spawn {
             executable: tool,
             arguments: vec![CommandLineArgs { args: argv, param_file: param_file.map(Box::new), deferred: None }],
@@ -3096,5 +3116,21 @@ mod cc_native_tests {
                 other => panic!("expected Spawn, got {other:?}"),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod header_mnemonic_tests {
+    use super::cc_default_compile_mnemonic;
+
+    #[test]
+    fn header_parsing_mnemonic_follows_the_incompatible_flag() {
+        assert_eq!(cc_default_compile_mnemonic("c++-header-parsing", false), "CppCompile");
+        assert_eq!(
+            cc_default_compile_mnemonic("c++-header-parsing", true),
+            "CppCompileHeader"
+        );
+        assert_eq!(cc_default_compile_mnemonic("c++-compile", true), "CppCompile");
+        assert_eq!(cc_default_compile_mnemonic("objc-compile", false), "ObjcCompile");
     }
 }

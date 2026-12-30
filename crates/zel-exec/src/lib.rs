@@ -3083,7 +3083,10 @@ pub fn parse_depfile(text: &str) -> Result<Vec<String>, String> {
 }
 
 fn cpp_compile_roots(spawn: &zel_sandbox::Spawn) -> Vec<PathFragment> {
-    let include_header = spawn.mnemonic == "CppCompileHeader";
+    let include_header = spawn.mnemonic == "CppCompileHeader"
+        || spawn
+            .execution_info
+            .contains_key("zel-include-header-source");
     spawn
         .inputs
         .iter()
@@ -7996,6 +7999,26 @@ mod tests {
             let found = fs.exists(&er.get_relative_str(&format!("pkg/f{i}.h")), true);
             assert_eq!(found, i % 3 != 2, "f{i}.h");
         }
+    }
+
+    #[test]
+    fn header_parsing_scans_from_the_header_whatever_its_mnemonic() {
+        let mut spawn = Spawn {
+            mnemonic: "CppCompile".into(),
+            inputs: vec![PathFragment::create("a.h"), PathFragment::create("b.cc")],
+            ..Default::default()
+        };
+        assert_eq!(
+            cpp_compile_roots(&spawn),
+            vec![PathFragment::create("b.cc")]
+        );
+        spawn
+            .execution_info
+            .insert("zel-include-header-source".into(), String::new());
+        assert_eq!(cpp_compile_roots(&spawn).len(), 2);
+        spawn.execution_info.clear();
+        spawn.mnemonic = "CppCompileHeader".into();
+        assert_eq!(cpp_compile_roots(&spawn).len(), 2);
     }
 
     #[test]
