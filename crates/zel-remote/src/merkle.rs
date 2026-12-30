@@ -337,9 +337,21 @@ impl MerkleTreeComputer {
         let (Some(dir), Some(name)) = (self.real_key(parent), name.to_str()) else {
             return;
         };
-        let p = format!("{dir}/{name}");
-        purge(&mut self.trusted.write().unwrap(), &p, false);
-        purge(&mut self.dir_inputs.write().unwrap(), &p, true);
+        let mut spellings = vec![format!("{dir}/{name}")];
+        // On a case-insensitive filesystem the name as declared can differ from the one found on
+        // disk (and used in the keys): a file that exists and is not a link has a resolved
+        // spelling of its own.
+        if std::fs::symlink_metadata(path).is_ok_and(|m| !m.file_type().is_symlink()) {
+            if let Some(real) = std::fs::canonicalize(path).ok().and_then(|c| memo_key(&c)) {
+                if !spellings.contains(&real) {
+                    spellings.push(real);
+                }
+            }
+        }
+        for p in spellings {
+            purge(&mut self.trusted.write().unwrap(), &p, false);
+            purge(&mut self.dir_inputs.write().unwrap(), &p, true);
+        }
     }
 
     fn file_digest(&self, path: &PathBuf) -> io::Result<Digest> {
