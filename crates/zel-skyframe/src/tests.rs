@@ -2513,3 +2513,81 @@ fn directory_stamp_holds_until_an_entry_is_added_or_removed() {
     assert!(!stamp.still_holds(&fs, &path), "an added entry shows");
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// Resolver whose `prefetch_repo` only returns once two fetches are running at the same time.
+struct OverlappingFetchResolver {
+    inner: SimpleRepoResolver,
+    fetching: std::sync::atomic::AtomicUsize,
+    overlapped: std::sync::atomic::AtomicUsize,
+}
+
+impl zel_packages::lookup::RepoResolver for OverlappingFetchResolver {
+    fn repo_root(&self, repo: &zel_cmdline::RepositoryName) -> Option<PathFragment> {
+        self.inner.repo_root(repo)
+    }
+
+    fn prefetch_repo(&self, _repo: &zel_cmdline::RepositoryName) {
+        use std::sync::atomic::Ordering::SeqCst;
+        self.fetching.fetch_add(1, SeqCst);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while self.fetching.load(SeqCst) < 2 && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        if self.fetching.load(SeqCst) >= 2 {
+            self.overlapped.fetch_add(1, SeqCst);
+        }
+    }
+
+    fn mapping(&self, owner: &zel_cmdline::RepositoryName) -> zel_cmdline::RepositoryMapping {
+        self.inner.mapping(owner)
+    }
+}
+
+/// `evaluate_with` runs one evaluation at a time, so the repositories of packages that threads
+/// load together must be fetched before the evaluation, outside it, to download at the same time.
+#[test]
+fn package_loads_fetch_their_repositories_concurrently() {
+    let dir = tmpdir("concurrent-repo-fetch");
+    let mut inner = SimpleRepoResolver::new(PathFragment::create(dir.join("ws").to_str().unwrap()));
+    for r in ["r1", "r2"] {
+        std::fs::create_dir_all(dir.join(r)).unwrap();
+        std::fs::write(dir.join(r).join("BUILD"), "filegroup(name = \"f\")\n").unwrap();
+        inner.external.insert(
+            r.into(),
+            PathFragment::create(dir.join(r).to_str().unwrap()),
+        );
+        inner
+            .apparent
+            .insert(r.into(), zel_cmdline::RepositoryName::create(r).unwrap());
+    }
+    std::fs::create_dir_all(dir.join("ws")).unwrap();
+    let (exec, _ws) = local_exec(&dir.join("ws"));
+    exec.sync("opts-v1");
+    let resolver = Arc::new(OverlappingFetchResolver {
+        inner,
+        fetching: Default::default(),
+        overlapped: Default::default(),
+    });
+    let mut cfg = LoaderConfig::new(exec.recording_fs(), resolver.clone());
+    cfg.package_cache = Some(exec.package_cache());
+    let loader = PackageLoader::new(cfg);
+    std::thread::scope(|scope| {
+        for r in ["r1", "r2"] {
+            let loader = &loader;
+            scope.spawn(move || {
+                let id = PackageIdentifier::create_unvalidated(
+                    zel_cmdline::RepositoryName::create(r).unwrap(),
+                    PathFragment::empty(),
+                );
+                assert!(loader.load_package(&id).is_ok());
+            });
+        }
+    });
+    assert_eq!(
+        resolver
+            .overlapped
+            .load(std::sync::atomic::Ordering::SeqCst),
+        2,
+        "both repositories were fetched at the same time"
+    );
+}

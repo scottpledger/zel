@@ -504,6 +504,22 @@ struct SkyframePackageCache {
     prefetched_fetch_failures: Mutex<HashMap<PackageIdentifier, PackageLoadError>>,
 }
 
+impl SkyframePackageCache {
+    /// Fetches the repository of `id` before the package is evaluated. `evaluate_with` runs one
+    /// evaluation at a time, so a fetch done inside it (by the lookup of the package's root)
+    /// keeps every other package load waiting for the download; here the fetch holds no lock, so
+    /// analysis threads that need different repositories download them at the same time, as
+    /// Bazel's `RepositoryFetchFunction` does, and the evaluation then finds the repository
+    /// fetched. A failed fetch is reported by the evaluation itself.
+    fn fetch_repo_before_evaluation(loader: &Arc<PackageLoader>, id: &PackageIdentifier) {
+        let resolver = &loader.config().lookup.resolver;
+        let repo = id.repository();
+        if !repo.is_main() && resolver.can_prefetch_concurrently() {
+            resolver.prefetch_repo(repo);
+        }
+    }
+}
+
 impl PackageCache for SkyframePackageCache {
     fn load(
         &self,
@@ -524,6 +540,7 @@ impl PackageCache for SkyframePackageCache {
                 }
             }
         }
+        Self::fetch_repo_before_evaluation(loader, id);
         *self.exec.pkg_ctx.loader.lock().unwrap() = Some(Arc::downgrade(loader));
         self.exec.pkg_ctx.note_requester([id]);
         let opts = EvaluationOptions {
@@ -599,6 +616,7 @@ impl PackageCache for SkyframePackageCache {
     ) -> Result<Package, PackageLoadError> {
         *self.exec.pkg_ctx.loader.lock().unwrap() = Some(Arc::downgrade(loader));
         self.exec.pkg_ctx.note_requester([id]);
+        Self::fetch_repo_before_evaluation(loader, id);
         let key = SkyKey::PackagePiece(id.clone(), target_name.to_string());
         let opts = EvaluationOptions {
             keep_going: self.exec.package_load_keep_going.load(Ordering::SeqCst),
