@@ -694,7 +694,7 @@ mod inflight_tests {
         r.set_analysis_threads(2);
         r.par.pool.nthreads.store(2, SeqCst);
         r.par.pool.active.store(1, SeqCst);
-        r.queue_dependencies(&[label.clone()], &cfg);
+        r.queue_dependencies(std::slice::from_ref(&label), &cfg);
         assert_eq!(r.par.pool.nthreads.load(SeqCst), 2);
         // Every worker runs: no free slot.
         let r = resolver();
@@ -702,7 +702,7 @@ mod inflight_tests {
         r.par.pool.nthreads.store(2, SeqCst);
         r.par.pool.active.store(2, SeqCst);
         r.par.pool.running.store(2, SeqCst);
-        r.queue_dependencies(&[label], &cfg);
+        r.queue_dependencies(std::slice::from_ref(&label), &cfg);
         assert_eq!(r.par.pool.nthreads.load(SeqCst), 2);
     }
 
