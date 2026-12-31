@@ -539,19 +539,22 @@ impl TargetResolver {
         pool.cv.notify_all();
     }
 
-    /// Starts workers for queued jobs that no idle worker can take and that have a free slot.
+    /// Starts workers for queued jobs when every thread is inside a job (parked on a claim or a
+    /// fetch, not waiting for work) and a slot is free. A thread that is idle or still starting
+    /// takes the next job itself, so nothing is added while one exists; `spawn_worker` counts the
+    /// new thread at once, so concurrent callers do not add more than the jobs need.
     fn spawn_for_backlog(&self) {
         let pool = &self.par.pool;
-        let backlog = pool
-            .queued
-            .load(SeqCst)
-            .saturating_sub(pool.idle.load(SeqCst));
+        let nthreads = pool.nthreads.load(SeqCst);
+        if pool.active.load(SeqCst) < nthreads {
+            return;
+        }
         let free = pool
             .limit
             .load(SeqCst)
             .saturating_sub(pool.running.load(SeqCst));
-        let room = (self.par.workers() * 8).saturating_sub(pool.nthreads.load(SeqCst));
-        for _ in 0..backlog.min(free).min(room) {
+        let room = (self.par.workers() * 8).saturating_sub(nthreads);
+        for _ in 0..pool.queued.load(SeqCst).min(free).min(room) {
             self.spawn_worker();
         }
     }
@@ -662,14 +665,15 @@ mod inflight_tests {
         other.join().unwrap();
     }
 
-    /// Every worker is parked on a claim (its slot is given up, and it is not waiting for a job):
-    /// work queued meanwhile gets a thread of its own instead of waiting for one of them to finish.
+    /// Every worker is parked on a claim (inside a job, its slot given up, not waiting for a
+    /// job): work queued meanwhile gets a thread of its own instead of waiting for one of them to
+    /// finish.
     #[test]
     fn queued_work_gets_a_thread_when_every_worker_is_parked() {
         let r = resolver();
         r.set_analysis_threads(2);
-        // Two workers exist and are blocked: not idle, not running.
         r.par.pool.nthreads.store(2, SeqCst);
+        r.par.pool.active.store(2, SeqCst);
         let label = Label::parse_canonical("//p:t0").unwrap();
         r.queue_dependencies(&[label], &BuildConfigurationKey::default());
         assert_eq!(
@@ -677,12 +681,29 @@ mod inflight_tests {
             3,
             "a thread was started for the queued job"
         );
-        // With no free slot nothing is started.
+    }
+
+    /// A worker that is idle or still starting takes the job, and a full set of slots has no room
+    /// for another thread: nothing is started.
+    #[test]
+    fn queued_work_gets_no_extra_thread_while_a_worker_can_take_it_or_no_slot_is_free() {
+        let label = Label::parse_canonical("//p:t0").unwrap();
+        let cfg = BuildConfigurationKey::default();
+        // One of the two workers is not inside a job (idle or starting).
+        let r = resolver();
+        r.set_analysis_threads(2);
+        r.par.pool.nthreads.store(2, SeqCst);
+        r.par.pool.active.store(1, SeqCst);
+        r.queue_dependencies(&[label.clone()], &cfg);
+        assert_eq!(r.par.pool.nthreads.load(SeqCst), 2);
+        // Every worker runs: no free slot.
+        let r = resolver();
+        r.set_analysis_threads(2);
+        r.par.pool.nthreads.store(2, SeqCst);
+        r.par.pool.active.store(2, SeqCst);
         r.par.pool.running.store(2, SeqCst);
-        let label = Label::parse_canonical("//p:t1").unwrap();
-        r.queue_dependencies(&[label], &BuildConfigurationKey::default());
-        assert_eq!(r.par.pool.nthreads.load(SeqCst), 3);
-        r.par.pool.running.store(0, SeqCst);
+        r.queue_dependencies(&[label], &cfg);
+        assert_eq!(r.par.pool.nthreads.load(SeqCst), 2);
     }
 
     #[test]
