@@ -85,6 +85,12 @@ pub(super) struct ParallelAnalysis {
     seen: Mutex<HashSet<NodeKey>>,
     /// Repositories whose fetch was already started for a queued dependency.
     fetching: Mutex<HashSet<zel_cmdline::RepositoryName>>,
+    /// Repositories waiting for a fetch thread.
+    fetch_queue: Mutex<VecDeque<zel_cmdline::RepositoryName>>,
+    /// Fetch threads running.
+    fetch_threads: AtomicUsize,
+    /// Fetches queued or running (a reset waits for them).
+    fetch_active: AtomicUsize,
     /// Keys being analyzed, with the thread analyzing them.
     inflight: Mutex<HashMap<NodeKey, std::thread::ThreadId>>,
     /// The key each blocked thread waits for (to refuse waits that cannot finish).
@@ -131,6 +137,9 @@ impl ParallelAnalysis {
             }),
             seen: Mutex::new(HashSet::new()),
             fetching: Mutex::new(HashSet::new()),
+            fetch_queue: Mutex::new(VecDeque::new()),
+            fetch_threads: AtomicUsize::new(0),
+            fetch_active: AtomicUsize::new(0),
             inflight: Mutex::new(HashMap::new()),
             waiting_on: Mutex::new(HashMap::new()),
             done: (0..DONE_SHARDS).map(|_| Condvar::new()).collect(),
@@ -308,7 +317,11 @@ impl TargetResolver {
     /// Stops the workers' queue and waits until none is inside an analysis, so a reset or an
     /// invalidation cannot race with a worker that inserts a stale result afterwards.
     pub(super) fn quiesce_workers(&self) {
-        if Self::is_worker() || self.par.pool.nthreads.load(SeqCst) == 0 {
+        if Self::is_worker() {
+            return;
+        }
+        self.quiesce_fetches();
+        if self.par.pool.nthreads.load(SeqCst) == 0 {
             return;
         }
         let pool = &self.par.pool;
@@ -550,24 +563,82 @@ impl TargetResolver {
     /// their repositories fetch together. Fetches are memoized per repository and a failure is
     /// reported by the later lookup, as for `prefetch_repo` elsewhere.
     fn fetch_repos_of(&self, deps: &[Label]) {
+        const MAX_FETCH_THREADS: usize = 16;
         let resolver = self.loader.config().lookup.resolver.clone();
         if !resolver.can_prefetch_concurrently() {
             return;
         }
-        let mut fetching = self.par.fetching.lock().unwrap();
-        for dep in deps {
-            let repo = dep.package_identifier().repository();
-            if repo.is_main() || !fetching.insert(repo.clone()) {
-                continue;
+        let par = &self.par;
+        {
+            let mut fetching = par.fetching.lock().unwrap();
+            let mut queue = par.fetch_queue.lock().unwrap();
+            for dep in deps {
+                let repo = dep.package_identifier().repository();
+                if !repo.is_main() && fetching.insert(repo.clone()) {
+                    par.fetch_active.fetch_add(1, SeqCst);
+                    queue.push_back(repo.clone());
+                }
             }
-            let (resolver, repo) = (resolver.clone(), repo.clone());
+        }
+        // At most MAX_FETCH_THREADS threads fetch at once, as for the toolchain patterns; each
+        // takes repositories from the queue until it is empty.
+        loop {
+            let queued = par.fetch_queue.lock().unwrap().len();
+            let threads = par.fetch_threads.load(SeqCst);
+            if queued <= threads || threads >= MAX_FETCH_THREADS {
+                break;
+            }
+            par.fetch_threads.fetch_add(1, SeqCst);
+            let me = self.me.clone();
+            let resolver = resolver.clone();
             let context = zel_util::phase_timing::context_snapshot();
-            let _ = std::thread::Builder::new()
+            let spawned = std::thread::Builder::new()
                 .name("zel-repo-prefetch".into())
                 .spawn(move || {
                     let _ctx = zel_util::phase_timing::adopt_context(&context);
-                    resolver.prefetch_repo(&repo);
+                    loop {
+                        // The resolver may be gone: only what the thread needs is held.
+                        let Some(r) = me.upgrade() else { break };
+                        let par = &r.par;
+                        let Some(repo) = par.fetch_queue.lock().unwrap().pop_front() else {
+                            break;
+                        };
+                        resolver.prefetch_repo(&repo);
+                        par.fetch_active.fetch_sub(1, SeqCst);
+                    }
+                    if let Some(r) = me.upgrade() {
+                        r.par.fetch_threads.fetch_sub(1, SeqCst);
+                        // A repository queued while this thread was leaving needs a thread.
+                        if !r.par.fetch_queue.lock().unwrap().is_empty() {
+                            r.fetch_repos_of(&[]);
+                        }
+                    }
                 });
+            if spawned.is_err() {
+                par.fetch_threads.fetch_sub(1, SeqCst);
+                break;
+            }
+        }
+    }
+
+    /// Drops the fetches that have not started and waits for the running ones, so none outlives
+    /// the command (the lockfile and the repository messages are final once it ends).
+    fn quiesce_fetches(&self) {
+        let par = &self.par;
+        if par.fetch_active.load(SeqCst) == 0 {
+            return;
+        }
+        {
+            let mut fetching = par.fetching.lock().unwrap();
+            let mut queue = par.fetch_queue.lock().unwrap();
+            for repo in queue.drain(..) {
+                fetching.remove(&repo);
+                par.fetch_active.fetch_sub(1, SeqCst);
+            }
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(300);
+        while par.fetch_active.load(SeqCst) > 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(2));
         }
     }
 
@@ -687,6 +758,77 @@ mod inflight_tests {
         std::thread::sleep(Duration::from_millis(50));
         // Once per repository; the main repository is left alone.
         assert_eq!(*rr.fetched.lock().unwrap(), ["r1"]);
+    }
+
+    #[test]
+    fn repository_fetches_are_bounded_and_a_reset_waits_for_them() {
+        struct Gate {
+            inner: SimpleRepoResolver,
+            running: AtomicUsize,
+            peak: AtomicUsize,
+            open: AtomicBool,
+            done: AtomicUsize,
+        }
+        impl zel_packages::lookup::RepoResolver for Gate {
+            fn repo_root(&self, repo: &zel_cmdline::RepositoryName) -> Option<PathFragment> {
+                self.inner.repo_root(repo)
+            }
+            fn prefetch_repo(&self, _repo: &zel_cmdline::RepositoryName) {
+                let n = self.running.fetch_add(1, SeqCst) + 1;
+                self.peak.fetch_max(n, SeqCst);
+                while !self.open.load(SeqCst) {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                self.running.fetch_sub(1, SeqCst);
+                self.done.fetch_add(1, SeqCst);
+            }
+            fn mapping(&self, o: &zel_cmdline::RepositoryName) -> zel_cmdline::RepositoryMapping {
+                self.inner.mapping(o)
+            }
+        }
+        let fs = Arc::new(InMemoryFileSystem::default());
+        let root = PathFragment::create("/ws");
+        fs.create_directory_and_parents(&root).unwrap();
+        let gate = Arc::new(Gate {
+            inner: SimpleRepoResolver::new(root),
+            running: Default::default(),
+            peak: Default::default(),
+            open: AtomicBool::new(false),
+            done: Default::default(),
+        });
+        let r = TargetResolver::new(
+            PackageLoader::new(LoaderConfig::new(fs, gate.clone())),
+            crate::AnalysisConfig::new(),
+        );
+        let deps: Vec<Label> = (0..40)
+            .map(|i| Label::parse_canonical(&format!("@r{i}//a:x")).unwrap())
+            .collect();
+        r.fetch_repos_of(&deps);
+        let started = Instant::now();
+        while gate.running.load(SeqCst) < 16 && started.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(gate.peak.load(SeqCst), 16, "at most 16 fetches at once");
+        // A reset drops the fetches that have not started and waits for the 16 that run.
+        let opener = {
+            let gate = gate.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(200));
+                gate.open.store(true, SeqCst);
+            })
+        };
+        r.quiesce_workers();
+        assert_eq!(gate.running.load(SeqCst), 0, "no fetch outlives the reset");
+        assert_eq!(gate.done.load(SeqCst), 16);
+        opener.join().unwrap();
+        // The dropped repositories can be queued again.
+        r.fetch_repos_of(&deps);
+        let started = Instant::now();
+        while gate.done.load(SeqCst) < 40 && started.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(gate.done.load(SeqCst), 40);
     }
 
     /// Two keys whose waiters sleep on different condition variables.
