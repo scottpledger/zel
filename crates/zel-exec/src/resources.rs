@@ -94,6 +94,20 @@ impl ResourceSet {
     }
 
     /// `ResourceSet.getResources()`: `cpu` (cores), `memory` (MB) and the extra resources.
+    /// The inverse of [`Self::to_map`] (what `Spawn::local_resources` carries).
+    pub fn from_map(m: &BTreeMap<String, f64>) -> Self {
+        let mut rs = Self::default_action();
+        let mut extra = m.clone();
+        if let Some(c) = extra.remove("cpu") {
+            rs.cpu = c;
+        }
+        if let Some(mem) = extra.remove("memory") {
+            rs.memory_mb = mem;
+        }
+        rs.extra = extra;
+        rs
+    }
+
     pub fn to_map(&self) -> BTreeMap<String, f64> {
         let mut m = self.extra.clone();
         m.insert("cpu".to_string(), self.cpu);

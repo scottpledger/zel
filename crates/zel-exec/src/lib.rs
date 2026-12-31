@@ -634,6 +634,13 @@ impl ExecRuntime {
 
     /// Runs `spawn` with the local (non-remote) strategy `kind`. `Err` means the strategy is not
     /// available in this runtime.
+    /// Whether local CPU / RAM slots are taken when a spawn really runs locally, after the cache
+    /// lookup, instead of before the spawn is handed to its runner (`LocalSpawnRunner.exec`
+    /// acquires its resources; a cache hit never does).
+    fn acquires_resources_when_running_locally(&self) -> bool {
+        self.remote.as_ref().is_some_and(|r| r.has_cache())
+    }
+
     fn run_local_kind(
         &self,
         kind: strategy::StrategyKind,
@@ -642,6 +649,16 @@ impl ExecRuntime {
         fs: &dyn FileSystem,
         hooks: &zel_sandbox::ExecHooks,
     ) -> Result<io::Result<zel_sandbox::SpawnResult>, String> {
+        let _held = if self.acquires_resources_when_running_locally()
+            && !spawn.local_resources.0.is_empty()
+        {
+            let rs = resources::ResourceSet::from_map(&spawn.local_resources.0);
+            // The spawn may run remotely, where local capacity is irrelevant: a request that
+            // cannot be granted is not an error here.
+            self.resources.acquire(&rs).ok()
+        } else {
+            None
+        };
         // Only local execution needs the Windows Bash path; remote spawns keep `/bin/bash`.
         if cfg!(windows) {
             let mut local = spawn.clone();
@@ -5669,6 +5686,8 @@ fn execute_action_inner(
                 // The action's `resource_set` with its `cpu:*` / `resources:*` execution
                 // requirements and `exec_properties` applied (invalid or untracked requests fail).
                 let _held = match opts.runtime.as_ref() {
+                    // With a cache, the runner takes the slots only if it runs the spawn itself.
+                    Some(r) if !builtin_ijar && r.acquires_resources_when_running_locally() => None,
                     Some(r) => {
                         let acquired =
                             resources::ResourceSet::for_spawn(resource_set, execution_info)
