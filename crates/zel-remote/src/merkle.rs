@@ -662,7 +662,7 @@ impl MerkleTreeComputer {
     /// once (while the walk it came from is remembered) and added to every tree by its digest,
     /// instead of its files being inserted one by one again. A graft that meets another input
     /// is expanded into plain inputs. Files listed in numbers under one directory are likewise
-    /// reused as a [`FileChunk`].
+    /// reused as a built chunk.
     pub fn build_with_grafts(
         &self,
         inputs: &[MerkleInput],
