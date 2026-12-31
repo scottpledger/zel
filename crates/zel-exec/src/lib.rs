@@ -910,14 +910,7 @@ impl ExecRuntime {
             );
         }
         if chosen == strategy::StrategyKind::Dynamic {
-            // Both branches race: the slots are held for the whole spawn, as before.
-            let mut outer = hooks.clone();
-            let _held = if std::mem::take(&mut outer.lazy_local_resources) {
-                self.acquire_for_spawn(spawn)
-            } else {
-                None
-            };
-            return self.exec_dynamic_with_hooks(spawn, execroot, fs, &outer);
+            return self.exec_dynamic_with_hooks(spawn, execroot, fs, hooks);
         }
         self.run_strategy(chosen, spawn, execroot, fs, hooks)
     }
@@ -957,6 +950,15 @@ impl ExecRuntime {
             }
             (Some(l), Some(r)) => (l, r),
         };
+        // Both branches race: the slots are held for the whole race, as before. A spawn that
+        // runs one branch only (above) takes them when that branch runs locally.
+        let mut raced_hooks = outer_hooks.clone();
+        let _held = if std::mem::take(&mut raced_hooks.lazy_local_resources) {
+            self.acquire_for_spawn(spawn)
+        } else {
+            None
+        };
+        let outer_hooks = &raced_hooks;
         let race = Arc::new(Race {
             winner: Mutex::new(None),
             local_cancel: Default::default(),
