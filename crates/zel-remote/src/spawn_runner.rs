@@ -1285,14 +1285,26 @@ impl RemoteSpawnRunner {
                 })
         };
         let mut missing = Vec::new();
+        // The inputs that are named as such, to leave out of the declared output directories
+        // staged as empty ones (only looked at when there are any).
+        let has_tree_outputs = !tree_outputs(spawn).is_empty();
         let mut covered_roots: HashSet<String> = HashSet::new();
+        let symlink_inputs: HashSet<&str> = spawn
+            .symlink_inputs
+            .iter()
+            .map(zel_vfs::PathFragment::path_string)
+            .collect();
         for inp in &spawn.inputs {
             let rel = inp.path_string().to_string();
             if scrub_rule.is_some_and(|r| r.omits_input(&rel)) {
                 continue;
             }
-            covered_roots.insert(rel.clone());
-            if let Some(r) = lazy.get(&rel) {
+            if has_tree_outputs {
+                covered_roots.insert(rel.clone());
+            }
+            if lazy.is_empty() {
+                // No remote outputs are held back: nothing to look up for this input.
+            } else if let Some(r) = lazy.get(&rel) {
                 out.push(MerkleInput {
                     path: rel,
                     kind: InputKind::Remote {
@@ -1304,7 +1316,11 @@ impl RemoteSpawnRunner {
                 continue;
             }
             // Lazy outputs nested under a directory input.
-            let prefix = format!("{rel}/");
+            let prefix = if lazy.is_empty() {
+                String::new()
+            } else {
+                format!("{rel}/")
+            };
             let mut had_nested = false;
             for (k, r) in crate::action_filesystem::entries_under(lazy, &prefix) {
                 if scrub_rule.is_some_and(|sr| sr.omits_input(k)) {
@@ -1321,7 +1337,7 @@ impl RemoteSpawnRunner {
                 });
             }
             let full = execroot.join(&rel);
-            if spawn.symlink_inputs.iter().any(|s| s.path_string() == rel) {
+            if symlink_inputs.contains(rel.as_str()) {
                 match std::fs::read_link(&full) {
                     Ok(target) => {
                         let norm_target = crate::merkle::normalize_read_link_target(&target);
