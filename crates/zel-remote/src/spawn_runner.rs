@@ -611,7 +611,7 @@ struct RemoteAction {
 impl RemoteAction {
     /// All positive-size blobs the executor/cache needs: input tree + command + action.
     fn all_blobs(&self) -> BTreeMap<Digest, BlobSource> {
-        let mut b = self.tree.blobs.clone();
+        let mut b = self.tree.all_blobs();
         if self.command_digest.size_bytes > 0 {
             b.insert(
                 self.command_digest.clone(),
@@ -1243,7 +1243,7 @@ impl RemoteSpawnRunner {
         spawn: &Spawn,
         execroot: &Path,
         scrub_rule: Option<&CompiledScrubRule>,
-    ) -> Result<Vec<MerkleInput>, ActionBuildError> {
+    ) -> Result<(Vec<MerkleInput>, Vec<crate::merkle::Graft>), ActionBuildError> {
         // The read side is held for the whole walk of the inputs, which can take long enough for
         // a writer to queue and every other reader to wait behind it; with no remote metadata
         // there is nothing to look up and no lock to hold.
@@ -1256,6 +1256,34 @@ impl RemoteSpawnRunner {
             &guard
         };
         let mut out = Vec::new();
+        let mut grafts: Vec<crate::merkle::Graft> = Vec::new();
+        // Tools are listed by file (node properties, worker key), so their directories are
+        // always expanded; so is everything when inputs are renamed.
+        let tool_paths: Vec<String> = if spawn.path_mapper.is_noop() {
+            spawn
+                .tool_inputs
+                .iter()
+                .map(|p| p.path_string().to_string())
+                .chain(
+                    spawn
+                        .tool_tree_inputs
+                        .keys()
+                        .map(|p| p.path_string().to_string()),
+                )
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let may_graft = |rel: &str| {
+            spawn.path_mapper.is_noop()
+                && !tool_paths.iter().any(|t| {
+                    t == rel
+                        || t.strip_prefix(rel).is_some_and(|r| r.starts_with('/'))
+                        || rel
+                            .strip_prefix(t.as_str())
+                            .is_some_and(|r| r.starts_with('/'))
+                })
+        };
         let mut missing = Vec::new();
         let mut covered_roots: HashSet<String> = HashSet::new();
         for inp in &spawn.inputs {
@@ -1314,7 +1342,11 @@ impl RemoteSpawnRunner {
             let reusable = scrub_rule.is_none() && !had_nested;
             if reusable {
                 if let Some(files) = self.merkle.cached_dir_files(&full, &rel) {
-                    out.extend(files.iter().cloned());
+                    if may_graft(&rel) {
+                        grafts.push(crate::merkle::Graft { rel, walk: files });
+                    } else {
+                        out.extend(files.files.iter().cloned());
+                    }
                     continue;
                 }
             }
@@ -1390,7 +1422,7 @@ impl RemoteSpawnRunner {
                 seen.insert(i.path.clone())
             });
         }
-        Ok(out)
+        Ok((out, grafts))
     }
 
     /// `RemoteExecutionService.getToolSignature`: for worker-capable spawns with tools (and
@@ -1479,7 +1511,7 @@ impl RemoteSpawnRunner {
         let collect_span = zel_util::phase_timing::span("spawn.collect_inputs");
         let inputs = self.collect_inputs(spawn, execroot, scrub_rule);
         drop(collect_span);
-        let mut inputs = inputs?;
+        let (mut inputs, grafts) = inputs?;
         let tool_signature = self.tool_signature(spawn, &inputs)?;
         if let Some(sig) = &tool_signature {
             // `MerkleTreeComputer.TOOL_NODE_PROPERTIES`.
@@ -1498,7 +1530,7 @@ impl RemoteSpawnRunner {
             }
         }
         let merkle_span = zel_util::phase_timing::span("spawn.merkle_build");
-        let tree = self.merkle.build(&inputs);
+        let tree = self.merkle.build_with_grafts(&inputs, &grafts);
         drop(merkle_span);
         let tree = tree.map_err(|e| ActionBuildError::MissingInputs(vec![e.to_string()]))?;
         let trees = tree_outputs(spawn);
