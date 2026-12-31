@@ -145,7 +145,8 @@ struct FileChunk {
     rel: String,
     /// Its files by name, with whether each is executable.
     names: Vec<(String, bool)>,
-    built: std::sync::Arc<BuiltSubtree>,
+    /// The subtree, or `None` when these files are better not reused (symlinks among them).
+    built: Option<std::sync::Arc<BuiltSubtree>>,
 }
 
 /// Directories with fewer listed files are not worth remembering.
@@ -282,6 +283,29 @@ struct DirBuilder {
     grafts: BTreeMap<String, std::sync::Arc<BuiltSubtree>>,
     /// The directory's file inputs, built before ([`FileChunk`]).
     chunk: Option<std::sync::Arc<BuiltSubtree>>,
+}
+
+impl DirBuilder {
+    /// Whether `name` is taken here by something that is not a directory.
+    fn has_non_dir(&self, name: &str) -> bool {
+        self.files.contains_key(name)
+            || self.symlinks.contains_key(name)
+            || self.grafts.contains_key(name)
+            || self.chunk_has(name)
+    }
+
+    /// Whether `name` is taken here by anything.
+    fn has_name(&self, name: &str) -> bool {
+        self.has_non_dir(name) || self.dirs.contains_key(name)
+    }
+
+    fn chunk_has(&self, name: &str) -> bool {
+        self.chunk.as_ref().is_some_and(|c| {
+            c.files
+                .binary_search_by(|f| f.name.as_str().cmp(name))
+                .is_ok()
+        })
+    }
 }
 
 /// Computes Merkle trees, caching file digests by `(path, size, mtime)`.
@@ -748,7 +772,15 @@ impl MerkleTreeComputer {
             let InputKind::File { local, .. } = &inputs[names[0].2].kind else {
                 continue;
             };
-            let Some(key) = local.parent().and_then(|d| self.real_key(d)) else {
+            // The files must all be in one real directory (inputs can be renamed on the way
+            // in), which is what a write is matched against.
+            let parent = local.parent();
+            if names.iter().any(|n| {
+                !matches!(&inputs[n.2].kind, InputKind::File { local: l, .. } if l.parent() == parent)
+            }) {
+                continue;
+            }
+            let Some(key) = parent.and_then(|d| self.real_key(d)) else {
                 continue;
             };
             let cached = self
@@ -770,9 +802,7 @@ impl MerkleTreeComputer {
                 None => {
                     let group: Vec<&MerkleInput> = names.iter().map(|n| inputs[n.2]).collect();
                     let skip = dir.split('/').count();
-                    let Some(b) = self.build_chunk(&group, skip) else {
-                        continue;
-                    };
+                    let b = self.build_chunk(&group, skip, &key);
                     self.file_chunks.write().unwrap().insert(
                         key,
                         FileChunk {
@@ -784,6 +814,7 @@ impl MerkleTreeComputer {
                     b
                 }
             };
+            let Some(built) = built else { continue };
             for n in &names {
                 taken[n.2] = true;
             }
@@ -807,7 +838,19 @@ impl MerkleTreeComputer {
         &self,
         group: &[&MerkleInput],
         skip: usize,
+        dir_key: &str,
     ) -> Option<std::sync::Arc<BuiltSubtree>> {
+        // A file that is a link has a digest that depends on where it leads, which a write
+        // under this directory does not say: such files are not reused.
+        for inp in group {
+            let InputKind::File { local, .. } = &inp.kind else {
+                return None;
+            };
+            let name = inp.path.rsplit_once('/').map_or("", |(_, n)| n);
+            if self.real_key(local).as_deref() != Some(join_key(dir_key, name).as_str()) {
+                return None;
+            }
+        }
         self.prime_file_digests(group);
         let mut root = DirBuilder::default();
         let mut blobs = BTreeMap::new();
@@ -926,10 +969,7 @@ impl MerkleTreeComputer {
             };
             let mut cur = root;
             for p in parents {
-                if cur.files.contains_key(*p)
-                    || cur.symlinks.contains_key(*p)
-                    || cur.grafts.contains_key(*p)
-                {
+                if cur.has_non_dir(p) {
                     return Err(conflict());
                 }
                 cur = cur.dirs.entry((*p).to_string()).or_default();
@@ -939,28 +979,15 @@ impl MerkleTreeComputer {
         let mut shared = Vec::with_capacity(grafts.len() + chunks.len());
         for (rel, sub) in chunks {
             let (parent, name) = dir_at(&mut root, rel)?;
-            if parent.files.contains_key(&name)
-                || parent.symlinks.contains_key(&name)
-                || parent.grafts.contains_key(&name)
-            {
+            if parent.has_non_dir(&name) {
                 return Err(conflict());
             }
             let dir = parent.dirs.entry(name).or_default();
             if dir.chunk.is_some() {
                 return Err(conflict());
             }
-            // Files already in the directory must not share a name with the chunk's.
-            if !(dir.files.is_empty() && dir.symlinks.is_empty() && dir.grafts.is_empty()) {
-                for f in &sub.files {
-                    if dir.files.contains_key(&f.name)
-                        || dir.symlinks.contains_key(&f.name)
-                        || dir.dirs.contains_key(&f.name)
-                        || dir.grafts.contains_key(&f.name)
-                    {
-                        return Err(conflict());
-                    }
-                }
-            } else if sub.files.iter().any(|f| dir.dirs.contains_key(&f.name)) {
+            // Nothing already in the directory may share a name with the chunk's files.
+            if sub.files.iter().any(|f| dir.has_name(&f.name)) {
                 return Err(conflict());
             }
             dir.chunk = Some(sub.clone());
@@ -970,11 +997,7 @@ impl MerkleTreeComputer {
         }
         for (g, sub) in grafts {
             let (cur, name) = dir_at(&mut root, &g.rel)?;
-            if cur.files.contains_key(&name)
-                || cur.symlinks.contains_key(&name)
-                || cur.dirs.contains_key(&name)
-                || cur.grafts.contains_key(&name)
-            {
+            if cur.has_name(&name) {
                 return Err(conflict());
             }
             cur.grafts.insert(name, sub.clone());
@@ -2274,6 +2297,109 @@ mod tests {
                 ),
             }
         }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn grafts_and_chunks_that_meet_a_chunks_files_give_what_the_files_give() {
+        let (dir, inputs) = chunk_fixture("meets-chunk");
+        let c = MerkleTreeComputer::new(DigestFn::Sha256);
+        // A directory input named like a file of the chunk of `ext/a`.
+        let walk = walk_of("ext/a/f03", &["x", "y"]);
+        // And a second chunk in a directory named like one of its files.
+        let mut nested = inputs.clone();
+        for i in 0..20 {
+            let f = dir.join("a").join(format!("n{i:02}"));
+            std::fs::write(&f, "n").unwrap();
+            nested.push(MerkleInput::file(&format!("ext/a/f04/n{i:02}"), f, false));
+        }
+        let cases: Vec<(Vec<MerkleInput>, Vec<Graft>)> = vec![
+            (
+                inputs.clone(),
+                vec![Graft {
+                    rel: "ext/a/f03".into(),
+                    walk: walk.clone(),
+                }],
+            ),
+            (
+                inputs.clone(),
+                vec![Graft {
+                    rel: "ext/a/f03/inner".into(),
+                    walk: walk_of("ext/a/f03/inner", &["x"]),
+                }],
+            ),
+            (nested, vec![]),
+        ];
+        for (ins, grafts) in cases {
+            let flat: Vec<MerkleInput> = ins
+                .iter()
+                .cloned()
+                .chain(grafts.iter().flat_map(|g| g.walk.files.clone()))
+                .collect();
+            let fresh = MerkleTreeComputer::new(DigestFn::Sha256);
+            match (
+                flat_build(&fresh, &flat),
+                c.build_with_grafts(&ins, &grafts),
+            ) {
+                (Ok(w), Ok(g)) => assert_eq!(g.root_digest, w.root_digest),
+                (Err(_), Err(_)) => {}
+                (w, g) => panic!(
+                    "{:?} vs {:?}",
+                    w.map(|t| t.root_digest),
+                    g.map(|t| t.root_digest)
+                ),
+            }
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn files_that_are_links_are_not_reused_as_a_chunk() {
+        let (dir, inputs) = chunk_fixture("links");
+        // `a/f05` leads to a file of `b`, whose writes do not name `a`.
+        std::fs::remove_file(dir.join("a/f05")).unwrap();
+        std::os::unix::fs::symlink("../b/f01", dir.join("a/f05")).unwrap();
+        let c = MerkleTreeComputer::new(DigestFn::Sha256);
+        let first = c.build(&inputs).unwrap();
+        assert_eq!(
+            first.shared.len(),
+            1,
+            "only the directory without links is a chunk"
+        );
+        std::fs::write(dir.join("b/f01"), "new content").unwrap();
+        c.forget_under(&dir.join("b/f01"));
+        let second = c.build(&inputs).unwrap();
+        let fresh = MerkleTreeComputer::new(DigestFn::Sha256);
+        assert_eq!(
+            second.root_digest,
+            flat_build(&fresh, &inputs).unwrap().root_digest
+        );
+        assert_ne!(second.root_digest, first.root_digest);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn files_of_one_input_directory_from_different_places_are_not_reused_as_a_chunk() {
+        let (dir, _) = chunk_fixture("mixed");
+        let c = MerkleTreeComputer::new(DigestFn::Sha256);
+        let inputs: Vec<MerkleInput> = (0..40)
+            .map(|i| {
+                let from = if i % 2 == 0 { "a" } else { "b" };
+                MerkleInput::file(
+                    &format!("ext/m/f{i:02}"),
+                    dir.join(from).join(format!("f{:02}", i / 2)),
+                    false,
+                )
+            })
+            .collect();
+        let got = c.build(&inputs).unwrap();
+        assert!(got.shared.is_empty());
+        let fresh = MerkleTreeComputer::new(DigestFn::Sha256);
+        assert_eq!(
+            got.root_digest,
+            flat_build(&fresh, &inputs).unwrap().root_digest
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 
