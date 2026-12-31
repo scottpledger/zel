@@ -1313,6 +1313,9 @@ pub struct ExecHooks {
     pub runfiles_updater: Option<Arc<RunfilesTreeUpdater>>,
     pub local_lockfree_output: bool,
     pub stream_out: Option<StreamOutHook>,
+    /// The caller has not reserved the spawn's local CPU / RAM: whoever really runs it locally
+    /// takes the reservation then, so a cache hit never waits for one (`LocalSpawnRunner.exec`).
+    pub lazy_local_resources: bool,
 }
 
 impl ExecHooks {

@@ -634,6 +634,23 @@ impl ExecRuntime {
 
     /// Runs `spawn` with the local (non-remote) strategy `kind`. `Err` means the strategy is not
     /// available in this runtime.
+    /// Whether local CPU / RAM slots are taken when a spawn really runs locally, after the cache
+    /// lookup, instead of before the spawn is handed to its runner (`LocalSpawnRunner.exec`
+    /// acquires its resources; a cache hit never does).
+    fn acquires_resources_when_running_locally(&self) -> bool {
+        self.remote.as_ref().is_some_and(|r| r.has_cache())
+    }
+
+    /// The slots a spawn declared (`Spawn::local_resources`). The spawn may run remotely, where
+    /// local capacity is irrelevant: a request that cannot be granted is not an error here.
+    fn acquire_for_spawn(&self, spawn: &Spawn) -> Option<resources::ResourceHandle<'_>> {
+        if spawn.local_resources.0.is_empty() {
+            return None;
+        }
+        let rs = resources::ResourceSet::from_map(&spawn.local_resources.0);
+        self.resources.acquire(&rs).ok()
+    }
+
     fn run_local_kind(
         &self,
         kind: strategy::StrategyKind,
@@ -642,6 +659,11 @@ impl ExecRuntime {
         fs: &dyn FileSystem,
         hooks: &zel_sandbox::ExecHooks,
     ) -> Result<io::Result<zel_sandbox::SpawnResult>, String> {
+        let _held = if hooks.lazy_local_resources {
+            self.acquire_for_spawn(spawn)
+        } else {
+            None
+        };
         // Only local execution needs the Windows Bash path; remote spawns keep `/bin/bash`.
         if cfg!(windows) {
             let mut local = spawn.clone();
@@ -928,6 +950,15 @@ impl ExecRuntime {
             }
             (Some(l), Some(r)) => (l, r),
         };
+        // Both branches race: the slots are held for the whole race, as before. A spawn that
+        // runs one branch only (above) takes them when that branch runs locally.
+        let mut raced_hooks = outer_hooks.clone();
+        let _held = if std::mem::take(&mut raced_hooks.lazy_local_resources) {
+            self.acquire_for_spawn(spawn)
+        } else {
+            None
+        };
+        let outer_hooks = &raced_hooks;
         let race = Arc::new(Race {
             winner: Mutex::new(None),
             local_cancel: Default::default(),
@@ -969,6 +1000,7 @@ impl ExecRuntime {
                 runfiles_updater: outer_hooks.runfiles_updater.clone(),
                 local_lockfree_output: b == Branch::Local && local_lockfree,
                 stream_out,
+                lazy_local_resources: false,
             }
         };
         // Remote branch: detached; cancelling it aborts its in-flight RPCs.
@@ -5682,6 +5714,8 @@ fn execute_action_inner(
                 // The action's `resource_set` with its `cpu:*` / `resources:*` execution
                 // requirements and `exec_properties` applied (invalid or untracked requests fail).
                 let _held = match opts.runtime.as_ref() {
+                    // With a cache, the runner takes the slots only if it runs the spawn itself.
+                    Some(r) if !builtin_ijar && r.acquires_resources_when_running_locally() => None,
                     Some(r) => {
                         let acquired =
                             resources::ResourceSet::for_spawn(resource_set, execution_info)
@@ -5737,13 +5771,18 @@ fn execute_action_inner(
                 } else {
                     let _spawn = zel_util::phase_timing::span("spawn.execute");
                     match &opts.runtime {
-                        Some(rt) => match rt.execute_opt(
+                        Some(rt) => match rt.execute_opt_with_hooks(
                             &spawn,
                             strategy_desc,
                             Some(&progress),
                             execroot,
                             fs,
                             reporter,
+                            &zel_sandbox::ExecHooks {
+                                lazy_local_resources: rt.acquires_resources_when_running_locally()
+                                    && !builtin_ijar,
+                                ..Default::default()
+                            },
                         ) {
                             Ok(r) => r,
                             Err(msg) => {
