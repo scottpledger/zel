@@ -1400,6 +1400,30 @@ impl EvalContext {
         Ok(None)
     }
 
+    /// Runs `f` on the value bound to `name` without cloning it, for names that live in this
+    /// thread's own frame or in this module's globals (no lock shared with other threads is held
+    /// while `f` runs). `None` for anything else, so callers fall back to the checked lookup.
+    fn with_bound_value<R>(&self, name: &str, f: impl FnOnce(&Value) -> R) -> Option<R> {
+        match self.thread.current_frame() {
+            Some(frame) => {
+                if let Some(val) = frame.locals.lock().unwrap().get(name) {
+                    return Some(f(val));
+                }
+                if frame.local_names.contains(name) {
+                    return None;
+                }
+                if !frame.parents.is_empty() {
+                    return None;
+                }
+                match &frame.module {
+                    Some(module) if !Arc::ptr_eq(module, &self.module_env) => None,
+                    _ => self.globals.get(name).map(f),
+                }
+            }
+            None => self.globals.get(name).map(f),
+        }
+    }
+
     fn lookup_var(&self, name: &str) -> Option<Value> {
         self.lookup_var_checked(name, &Location::default())
             .ok()
@@ -1887,6 +1911,25 @@ impl EvalContext {
                             )))
                         }
                     }
+                    (Value::String(s), iv @ Value::Int(_))
+                        if self.semantics.internal_starlark_utf_8_byte_strings =>
+                    {
+                        let idx = to_int32(&iv, "index").map_err(|e| with_loc(e, loc))? as i64;
+                        let bytes = s.as_bytes();
+                        let len = bytes.len() as i64;
+                        let actual = if idx < 0 { len + idx } else { idx };
+                        if actual >= 0 && actual < len {
+                            Ok(Value::String(
+                                eval::builtins::string_methods_bytes_to_string(
+                                    &bytes[actual as usize..=actual as usize],
+                                ),
+                            ))
+                        } else {
+                            Err(StarlarkError(format!(
+                                "{loc}: index out of range (index is {idx}, but sequence has {len} elements)"
+                            )))
+                        }
+                    }
                     (Value::String(s), iv @ Value::Int(_)) => {
                         let idx = to_int32(&iv, "index").map_err(|e| with_loc(e, loc))? as i64;
                         let units: Vec<u16> = s.encode_utf16().collect();
@@ -1969,7 +2012,24 @@ impl EvalContext {
                 step,
                 location: loc,
             } => {
-                let recv = self.eval_expr(target)?;
+                // Byte-string mode: slicing a string variable borrows it instead of cloning it.
+                let borrowed_name = match &**target {
+                    Expr::Ident(name, _)
+                        if self.semantics.internal_starlark_utf_8_byte_strings
+                            && self.with_bound_value(name, |v| matches!(v, Value::String(_)))
+                                == Some(true) =>
+                    {
+                        Some(name.as_str())
+                    }
+                    _ => None,
+                };
+                let recv = if borrowed_name.is_some() {
+                    self.thread
+                        .check_step(self.semantics.max_computation_steps)?;
+                    Value::None
+                } else {
+                    self.eval_expr(target)?
+                };
                 let s_val = start.as_ref().map(|e| self.eval_expr(e)).transpose()?;
                 let e_val = end.as_ref().map(|e| self.eval_expr(e)).transpose()?;
                 let st_val = step.as_ref().map(|e| self.eval_expr(e)).transpose()?;
@@ -1988,7 +2048,32 @@ impl EvalContext {
                     None => 1,
                 };
 
+                let recv = match borrowed_name {
+                    Some(name) => {
+                        let sliced = self.with_bound_value(name, |v| match v {
+                            Value::String(s) => {
+                                let bytes =
+                                    slice_sequence_i64(s.as_bytes(), s_idx, e_idx, step_num);
+                                Some(Value::String(
+                                    eval::builtins::string_methods_bytes_to_string(&bytes),
+                                ))
+                            }
+                            _ => None,
+                        });
+                        match sliced {
+                            Some(Some(v)) => return Ok(v),
+                            _ => self.eval_expr(target)?,
+                        }
+                    }
+                    None => recv,
+                };
                 match recv {
+                    Value::String(s) if self.semantics.internal_starlark_utf_8_byte_strings => {
+                        let bytes = slice_sequence_i64(s.as_bytes(), s_idx, e_idx, step_num);
+                        Ok(Value::String(
+                            eval::builtins::string_methods_bytes_to_string(&bytes),
+                        ))
+                    }
                     Value::String(s) => {
                         let units: Vec<u16> = s.encode_utf16().collect();
                         let sliced = slice_sequence_i64(&units, s_idx, e_idx, step_num);
@@ -2832,7 +2917,41 @@ impl EvalContext {
             location: attr_loc,
         } = callee
         {
-            let recv = self.eval_expr(target)?;
+            // `s.find(...)` and friends on a string variable borrow the string instead of cloning
+            // it: a parser that scans a large string in a loop was quadratic in the clones.
+            let borrowed_str_recv = match &**target {
+                Expr::Ident(name, _)
+                    if matches!(
+                        attr.as_str(),
+                        "find"
+                            | "rfind"
+                            | "index"
+                            | "rindex"
+                            | "startswith"
+                            | "endswith"
+                            | "count"
+                            | "partition"
+                            | "rpartition"
+                            | "elems"
+                            | "isalpha"
+                            | "isdigit"
+                            | "isalnum"
+                            | "isspace"
+                    ) && self.with_bound_value(name, |v| matches!(v, Value::String(_)))
+                        == Some(true) =>
+                {
+                    Some(name.as_str())
+                }
+                _ => None,
+            };
+            let recv = if borrowed_str_recv.is_some() {
+                // The receiver expression is not evaluated; still count its step.
+                self.thread
+                    .check_step(self.semantics.max_computation_steps)?;
+                Value::None
+            } else {
+                self.eval_expr(target)?
+            };
             self.pre_call_loc = self.cur_call_loc.clone();
             self.cur_call_loc = loc.clone();
             let mut eval_pos = Vec::new();
@@ -2874,6 +2993,30 @@ impl EvalContext {
                     | Value::Range(_)
                     | Value::Depset(_)
             );
+            if let Some(name) = borrowed_str_recv {
+                if self.pending_dup_kw.is_none() {
+                    let mutability = Arc::clone(&self.mutability);
+                    let byte_strings = self.semantics.internal_starlark_utf_8_byte_strings;
+                    let borrowed = self.with_bound_value(name, |v| match v {
+                        Value::String(s) => Some(eval::builtins::eval_string_method_in(
+                            s,
+                            attr,
+                            &eval_pos,
+                            &eval_kw,
+                            &mutability,
+                            byte_strings,
+                        )),
+                        _ => None,
+                    });
+                    if let Some(Some(result)) = borrowed {
+                        crate::profiler::record_builtin_sample(&self.thread, attr, loc);
+                        return result;
+                    }
+                }
+                // The binding changed while the arguments ran: take the regular path.
+                let recv = self.eval_expr(target)?;
+                return self.eval_method_call(recv, attr, &eval_pos, &eval_kw, loc);
+            }
             let result = self.eval_method_call(recv, attr, &eval_pos, &eval_kw, loc);
             if builtin_recv {
                 crate::profiler::record_builtin_sample(&self.thread, attr, loc);
@@ -4117,6 +4260,7 @@ impl EvalContext {
                 pos_args,
                 kw_args,
                 &self.mutability,
+                self.semantics.internal_starlark_utf_8_byte_strings,
             ),
             Value::Label(l) => match method {
                 "same_package_label" => {

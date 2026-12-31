@@ -2972,7 +2972,10 @@ impl ServerRuntime {
             writeln_bytes(stderr, "ERROR: Build did NOT complete successfully");
             return ExitCode::BUILD_FAILURE;
         }
-        let (order, _errors) = resolver.load_transitive_closure(&resolved_targets);
+        // Like Bazel, load only the dependencies the configuration picks: the whole-closure walk
+        // follows every `select()` branch, loading the packages (and fetching the repositories)
+        // of platforms this build never uses.
+        let (order, _errors) = resolver.load_closure_outside_select_branches(&resolved_targets);
         Self::report_events(stderr, &resolver.drain_new_events());
         if self.repo_resolver.has_errors() && !parsed.keep_going {
             for m in self.repo_resolver.take_messages() {

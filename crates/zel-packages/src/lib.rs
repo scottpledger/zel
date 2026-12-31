@@ -131,6 +131,17 @@ impl RuleInstance {
     /// Labels this rule depends on: the labels of all label-typed attributes (including every
     /// `select()` branch and key) except visibility/compatibility metadata and outputs.
     pub fn dependency_labels(&self) -> Vec<Label> {
+        self.dependency_labels_with(true)
+    }
+
+    /// [`Self::dependency_labels`] without the values of `select()` branches: the labels every
+    /// configuration needs. Bazel loads a `select()` branch's dependencies only when analysis
+    /// picks it.
+    pub fn unconditional_dependency_labels(&self) -> Vec<Label> {
+        self.dependency_labels_with(false)
+    }
+
+    fn dependency_labels_with(&self, select_branches: bool) -> Vec<Label> {
         const NON_DEPS: &[&str] = &[
             "visibility",
             "compatible_with",
@@ -155,7 +166,12 @@ impl RuleInstance {
             if is_output {
                 continue;
             }
-            for l in v.labels() {
+            let labels = if select_branches {
+                v.labels()
+            } else {
+                v.labels_outside_select_branches()
+            };
+            for l in labels {
                 if seen.insert(l.clone()) {
                     out.push(l);
                 }
@@ -163,7 +179,12 @@ impl RuleInstance {
         }
         for values in self.extra.computed_defaults.values() {
             for (_, value) in values {
-                for label in value.labels() {
+                let labels = if select_branches {
+                    value.labels()
+                } else {
+                    value.labels_outside_select_branches()
+                };
+                for label in labels {
                     if seen.insert(label.clone()) {
                         out.push(label);
                     }

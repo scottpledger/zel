@@ -150,34 +150,7 @@ fn py_native(
                     insert_target_location_keys(&mut map, &ct, files);
                 }
             }
-            if st.rule_struct.is_none() {
-                let pkg = st.pkg_dir.path_string();
-                for out in &st.predeclared {
-                    let path = out.repository_relative_path();
-                    let rel = path.path_string();
-                    let name = if pkg.is_empty() { rel } else { rel.strip_prefix(&format!("{pkg}/")).unwrap_or(rel) };
-                    if let Ok(label) = Label::create(st.label.package_identifier().clone(), name) {
-                        map.entry(label).or_default().push(out.clone());
-                    }
-                }
-            }
-            for attr_name in ["srcs", "deps", "implementation_deps", "data", "tools"] {
-                if let Some(rc) = &st.rule.extra.rule_class {
-                    if !matches!(rc.attrs.get(attr_name).map(|spec| &spec.ty), Some(zel_packages::AttrType::LabelList)) {
-                        continue;
-                    }
-                }
-                if let Some(targets) = st.deps.get(attr_name) {
-                    for target in targets {
-                        let files = if attr_name == "srcs" {
-                            target_files(target)
-                        } else {
-                            target.get_actual().default_info.executable.clone().map(|exe| vec![exe]).unwrap_or_else(|| target_files(target))
-                        };
-                        insert_target_location_keys(&mut map, target, files);
-                    }
-                }
-            }
+            add_data_location_entries(st, &mut map);
             let mapping = st.repo_mapping();
             let lookup = |n: &str| st.make_vars.get(n).cloned();
             match expand_with_locations(&expr, &lookup, &map, &st.label, LocationMode::Runfiles, &st.inputs.workspace_name, Some(&mapping), false) {
@@ -210,6 +183,67 @@ fn py_native(
         })(),
         _ => return None,
     })
+}
+
+/// The label map of `Expander.withDataLocations()`: the rule's own outputs plus the
+/// `srcs`/`deps`/`implementation_deps`/`data`/`tools` prerequisites.
+fn add_data_location_entries(st: &Arc<CtxState>, map: &mut BTreeMap<Label, Vec<Artifact>>) {
+    if st.rule_struct.is_none() {
+        let pkg = st.pkg_dir.path_string();
+        for out in &st.predeclared {
+            let path = out.repository_relative_path();
+            let rel = path.path_string();
+            let name = if pkg.is_empty() { rel } else { rel.strip_prefix(&format!("{pkg}/")).unwrap_or(rel) };
+            if let Ok(label) = Label::create(st.label.package_identifier().clone(), name) {
+                map.entry(label).or_default().push(out.clone());
+            }
+        }
+    }
+    for attr_name in ["srcs", "deps", "implementation_deps", "data", "tools"] {
+        if let Some(rc) = &st.rule.extra.rule_class {
+            if !matches!(rc.attrs.get(attr_name).map(|spec| &spec.ty), Some(zel_packages::AttrType::LabelList)) {
+                continue;
+            }
+        }
+        if let Some(targets) = st.deps.get(attr_name) {
+            for target in targets {
+                let files = if attr_name == "srcs" {
+                    target_files(target)
+                } else {
+                    target.get_actual().default_info.executable.clone().map(|exe| vec![exe]).unwrap_or_else(|| target_files(target))
+                };
+                insert_target_location_keys(map, target, files);
+            }
+        }
+    }
+}
+
+/// `RunfilesSupport.computeArgs`: the rule's `args` attribute expanded with
+/// `getExpander().withDataLocations().tokenized("args")` (`$(location ...)`, Make variables, then
+/// shell tokenization of every expanded string). `Ok(None)` when the rule has no `args` attribute;
+/// expansion errors are reported as rule errors like any other attribute error.
+fn expand_rule_args(st: &Arc<CtxState>) -> Option<Vec<String>> {
+    let Some(zel_packages::AttrValue::StrList(raw)) = st.rule.attr_or_default("args") else {
+        return None;
+    };
+    if raw.is_empty() {
+        return Some(Vec::new());
+    }
+    let mut map: BTreeMap<Label, Vec<Artifact>> = BTreeMap::new();
+    add_data_location_entries(st, &mut map);
+    let mapping = st.repo_mapping();
+    let lookup = |n: &str| st.make_vars.get(n).cloned();
+    let mut out = Vec::new();
+    for arg in raw {
+        match expand_with_locations(&arg, &lookup, &map, &st.label, LocationMode::Runfiles, &st.inputs.workspace_name, Some(&mapping), false) {
+            Ok(expanded) => match crate::location::shell_tokenize(&expanded.text) {
+                Ok(toks) => out.extend(toks),
+                Err(e) => st.rule_errors.lock().unwrap().push(format!("in args attribute of {} rule {}: {e}", st.rule.rule_class, st.label.canonical_form())),
+            },
+            Err(e) => st.rule_errors.lock().unwrap().push(format!("in args attribute of {} rule {}: {e}", st.rule.rule_class, st.label.canonical_form())),
+        }
+    }
+    Some(out)
 }
 
 #[cfg(test)]

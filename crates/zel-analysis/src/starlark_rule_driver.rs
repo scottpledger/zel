@@ -1706,6 +1706,8 @@ fn finish_target(
         test_execution_platform = st.inputs.exec_group_platforms.get(&grp).cloned();
         test_exec_group = Some(grp);
     }
+    // `RunfilesSupport.computeArgs`: expanded `args` of an executable or test rule.
+    let rule_args = if rc.is_executable || rc.is_test { expand_rule_args(st) } else { None };
     if !st.rule_errors.lock().unwrap().is_empty() {
         return Err(st.rule_errors.lock().unwrap().join("\n"));
     }
@@ -2121,6 +2123,7 @@ fn finish_target(
     ct.typed_actions = typed.into();
     ct.providers = providers;
     ct.runfiles_support = runfiles_support;
+    ct.rule_args = rule_args;
     ct.run_environment = run_environment;
     ct.instrumented_files = instrumented;
     ct.testonly = rule.testonly;

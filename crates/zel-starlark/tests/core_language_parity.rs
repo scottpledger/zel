@@ -77,14 +77,14 @@ fn non_associative_comparisons_rejected_unless_parenthesized() {
 }
 
 #[test]
-fn string_concat_constant_folding_and_utf16_indexing_slicing() {
+fn string_concat_constant_folding_and_utf8_byte_indexing_slicing() {
     let ctx = eval_ok(
         r#"
 s = "a" + "b" + "c"
 emoji = "😀"
 n = len(emoji)
 elems = emoji.elems()
-sub = ("x" + emoji + "y")[1:3]
+sub = ("x" + emoji + "y")[1:5]
 pos = ("a" + emoji + "z").find("z")
 h = hash(emoji)
 t = "a1b_c".title()
@@ -93,12 +93,12 @@ t = "a1b_c".title()
     assert_eq!(ctx.globals.get("s"), Some(&Value::String("abc".into())));
     assert_eq!(
         ctx.globals.get("n"),
-        Some(&Value::Int(zel_starlark::BigInt::from_i64(2)))
+        Some(&Value::Int(zel_starlark::BigInt::from_i64(4)))
     );
     assert_eq!(ctx.globals.get("sub"), Some(&Value::String("😀".into())));
     assert_eq!(
         ctx.globals.get("pos"),
-        Some(&Value::Int(zel_starlark::BigInt::from_i64(3)))
+        Some(&Value::Int(zel_starlark::BigInt::from_i64(5)))
     );
     assert_eq!(ctx.globals.get("t"), Some(&Value::String("A1B_C".into())));
     assert!(eval_err(r#""abc".index("z")"#).contains("substring not found"));
@@ -320,9 +320,10 @@ fn step_limit_doc_comments_raw_bytes_and_cpu_profiler() {
     byte_ctx
         .eval_bytes_checked(b"RAW = \"\xff\"\nN = len(RAW)\n", None)
         .unwrap();
+    // A non-UTF-8 source file is decoded as Latin-1, so `\xff` is U+00FF: two UTF-8 bytes.
     assert_eq!(
         byte_ctx.globals.get("N"),
-        Some(&Value::Int(zel_starlark::BigInt::from_i64(1)))
+        Some(&Value::Int(zel_starlark::BigInt::from_i64(2)))
     );
 
     assert_eq!(Location::builtin().to_string(), "<builtin>");
@@ -356,7 +357,7 @@ fn step_limit_doc_comments_raw_bytes_and_cpu_profiler() {
 }
 
 #[test]
-fn find_family_offsets_are_utf16_and_scale_linearly() {
+fn find_family_offsets_are_utf8_bytes_and_scale_linearly() {
     let ctx = eval_ok(
         r#"
 e = "😀"
@@ -397,7 +398,7 @@ for _ in range(100000):
     };
     assert_eq!(
         ints("r"),
-        vec![2, 5, 5, -1, 6, 6, 3, 0, 6, 4, 1, 3, 7, 7, 3, 5, 7, 5, 8, 2, 2, 9]
+        vec![2, 5, 5, -1, 6, 6, 3, 0, 6, 4, 1, 5, 5, 11, -1, 7, 11, 7, 6, 2, 2, 9]
     );
     assert_eq!(
         ctx.globals.get("count"),
