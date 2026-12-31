@@ -117,16 +117,63 @@ pub struct MerkleTree {
     pub blobs: BTreeMap<Digest, BlobSource>,
     pub input_files: usize,
     pub input_bytes: i64,
+    /// Directory inputs grafted in whole ([`MerkleTreeComputer::build_with_grafts`]): their
+    /// blobs are held once for every tree that contains them, and read with [`Self::all_blobs`].
+    pub shared: Vec<std::sync::Arc<BuiltSubtree>>,
+}
+
+/// The finished Merkle subtree of a directory input: built once, then grafted into every tree
+/// that has the directory as an input (Bazel caches the tree of a `NestedSet` the same way).
+#[derive(Debug)]
+pub struct BuiltSubtree {
+    digest: Digest,
+    blobs: BTreeMap<Digest, BlobSource>,
+    input_files: usize,
+    /// File sizes plus the serialized size of every `Directory` of the subtree.
+    input_bytes: i64,
+}
+
+/// The files of one walk of a directory input, with the subtree built from them once asked for.
+#[derive(Debug)]
+pub struct WalkFiles {
+    pub files: Vec<MerkleInput>,
+    built: std::sync::OnceLock<Option<std::sync::Arc<BuiltSubtree>>>,
+}
+
+impl WalkFiles {
+    pub fn new(files: Vec<MerkleInput>) -> Self {
+        Self {
+            files,
+            built: std::sync::OnceLock::new(),
+        }
+    }
+}
+
+/// A directory input whose files are not listed among the plain inputs of a build.
+pub struct Graft {
+    /// Where the directory is, relative to the input root.
+    pub rel: String,
+    pub walk: std::sync::Arc<WalkFiles>,
 }
 
 impl MerkleTree {
+    /// Every blob the tree needs: its own and those of the subtrees grafted into it.
+    pub fn all_blobs(&self) -> BTreeMap<Digest, BlobSource> {
+        let mut all = self.blobs.clone();
+        for sub in &self.shared {
+            all.extend(sub.blobs.iter().map(|(d, b)| (d.clone(), b.clone())));
+        }
+        all
+    }
+
     /// A flat, sorted text listing of the input tree for debugging action keys
     /// (`F <path> <size> <hash> <x|->`, `S <path> -> <target>`, `D <path>`): the directory
     /// blobs of `self.blobs` are walked from the root. Directories whose blob is not held
     /// (an empty one) list no children.
     pub fn describe(&self) -> String {
         let mut by_hash: HashMap<&str, Directory> = HashMap::new();
-        for (d, src) in &self.blobs {
+        let all = self.all_blobs();
+        for (d, src) in &all {
             if let BlobSource::Bytes(b) = src {
                 if let Ok(dir) = <Directory as zel_proto::reapi::Message>::decode(b.as_slice()) {
                     by_hash.insert(d.hash.as_str(), dir);
@@ -214,6 +261,7 @@ struct DirBuilder {
     dirs: BTreeMap<String, DirBuilder>,
     files: BTreeMap<String, FileNode>,
     symlinks: BTreeMap<String, SymlinkNode>,
+    grafts: BTreeMap<String, std::sync::Arc<BuiltSubtree>>,
 }
 
 /// Computes Merkle trees, caching file digests by `(path, size, mtime)`.
@@ -236,7 +284,7 @@ type FileKey = (PathBuf, u64, u128);
 
 /// What a walk of a directory found, the path (relative to the exec root) it was found under, and
 /// where the links it met lead (a spawn writing there changes what the walk would find).
-type DirWalk = (String, std::sync::Arc<Vec<MerkleInput>>, Vec<String>);
+type DirWalk = (String, std::sync::Arc<WalkFiles>, Vec<String>);
 
 /// The spelling under which a path is remembered: `/` separators on every platform, so what a
 /// spawn wrote (joined with `/`) matches the paths found by walking a directory.
@@ -309,11 +357,7 @@ impl MerkleTreeComputer {
 
     /// The files found under directory `dir` the last time it was walked, if it was and nothing
     /// that could change them has run since.
-    pub fn cached_dir_files(
-        &self,
-        dir: &Path,
-        rel: &str,
-    ) -> Option<std::sync::Arc<Vec<MerkleInput>>> {
+    pub fn cached_dir_files(&self, dir: &Path, rel: &str) -> Option<std::sync::Arc<WalkFiles>> {
         let k = self.real_key(dir)?;
         let map = self.dir_inputs.read().unwrap();
         // The inputs carry the path they were found under; another spelling of the same
@@ -335,7 +379,11 @@ impl MerkleTreeComputer {
         if let Some(k) = self.real_key(dir) {
             self.dir_inputs.write().unwrap().insert(
                 k,
-                (rel.to_string(), std::sync::Arc::new(files), link_targets),
+                (
+                    rel.to_string(),
+                    std::sync::Arc::new(WalkFiles::new(files)),
+                    link_targets,
+                ),
             );
         }
     }
@@ -508,13 +556,108 @@ impl MerkleTreeComputer {
     }
 
     pub fn build(&self, inputs: &[MerkleInput]) -> io::Result<MerkleTree> {
-        if inputs.is_empty() {
+        self.build_with_grafts(inputs, &[])
+    }
+
+    /// Like [`Self::build`], with directory inputs given as grafts: each is built into a subtree
+    /// once (while the walk it came from is remembered) and added to every tree by its digest,
+    /// instead of its files being inserted one by one again. A graft that meets another input
+    /// is expanded into plain inputs.
+    pub fn build_with_grafts(
+        &self,
+        inputs: &[MerkleInput],
+        grafts: &[Graft],
+    ) -> io::Result<MerkleTree> {
+        if grafts.is_empty() {
+            return self.build_inner(inputs, &[]);
+        }
+        let subtrees: Vec<Option<std::sync::Arc<BuiltSubtree>>> =
+            grafts.iter().map(|g| self.built_subtree(g)).collect();
+        let usable: Vec<(&Graft, std::sync::Arc<BuiltSubtree>)> = grafts
+            .iter()
+            .zip(&subtrees)
+            .filter_map(|(g, s)| s.clone().map(|s| (g, s)))
+            .collect();
+        let mut plain: Vec<MerkleInput>;
+        let mut plain_ref = inputs;
+        let leftover = grafts
+            .iter()
+            .zip(&subtrees)
+            .filter(|(_, s)| s.is_none())
+            .flat_map(|(g, _)| g.walk.files.iter().cloned())
+            .collect::<Vec<_>>();
+        if !leftover.is_empty() {
+            plain = inputs.to_vec();
+            plain.extend(leftover);
+            plain_ref = &plain;
+        }
+        match self.build_inner(plain_ref, &usable) {
+            Err(e) if e.kind() == io::ErrorKind::Unsupported => {
+                // A graft met another input: build everything from the files.
+                let mut all = inputs.to_vec();
+                for g in grafts {
+                    all.extend(g.walk.files.iter().cloned());
+                }
+                self.build_inner(&all, &[])
+            }
+            other => other,
+        }
+    }
+
+    /// The subtree of a directory input, built on first use.
+    fn built_subtree(&self, g: &Graft) -> Option<std::sync::Arc<BuiltSubtree>> {
+        g.walk
+            .built
+            .get_or_init(|| {
+                let skip = g
+                    .rel
+                    .split('/')
+                    .filter(|s| !s.is_empty() && *s != ".")
+                    .count();
+                let prefix = format!("{}/", g.rel);
+                if skip == 0
+                    || g.walk.files.is_empty()
+                    || g.walk.files.iter().any(|f| !f.path.starts_with(&prefix))
+                {
+                    return None;
+                }
+                self.prime_file_digests(&g.walk.files);
+                let mut root = DirBuilder::default();
+                let mut blobs = BTreeMap::new();
+                let (mut input_files, mut input_bytes) = (0usize, 0i64);
+                self.add_inputs(
+                    &mut root,
+                    &mut blobs,
+                    &mut input_files,
+                    &mut input_bytes,
+                    &g.walk.files,
+                    skip,
+                )
+                .ok()?;
+                let (_, digest) = self.finish(&root, &mut blobs, &mut input_bytes);
+                Some(std::sync::Arc::new(BuiltSubtree {
+                    digest,
+                    blobs,
+                    input_files,
+                    input_bytes,
+                }))
+            })
+            .clone()
+    }
+
+    fn build_inner(
+        &self,
+        inputs: &[MerkleInput],
+        grafts: &[(&Graft, std::sync::Arc<BuiltSubtree>)],
+    ) -> io::Result<MerkleTree> {
+        if inputs.is_empty() && grafts.is_empty() {
             return Ok(MerkleTree {
                 root_digest: self.digest_fn.digest(b""),
                 root: Directory::default(),
                 blobs: BTreeMap::new(),
                 input_files: 0,
                 input_bytes: 0,
+                shared: Vec::new(),
             });
         }
         self.prime_file_digests(inputs);
@@ -522,14 +665,80 @@ impl MerkleTreeComputer {
         let mut blobs: BTreeMap<Digest, BlobSource> = BTreeMap::new();
         let mut input_files = 0usize;
         let mut input_bytes = 0i64;
+        self.add_inputs(
+            &mut root,
+            &mut blobs,
+            &mut input_files,
+            &mut input_bytes,
+            inputs,
+            0,
+        )?;
+        let conflict = || io::Error::new(io::ErrorKind::Unsupported, "graft meets another input");
+        let mut shared = Vec::with_capacity(grafts.len());
+        for (g, sub) in grafts {
+            let segs: Vec<&str> = g
+                .rel
+                .split('/')
+                .filter(|s| !s.is_empty() && *s != ".")
+                .collect();
+            let Some((name, parents)) = segs.split_last() else {
+                return Err(conflict());
+            };
+            let mut cur = &mut root;
+            for p in parents {
+                if cur.files.contains_key(*p)
+                    || cur.symlinks.contains_key(*p)
+                    || cur.grafts.contains_key(*p)
+                {
+                    return Err(conflict());
+                }
+                cur = cur.dirs.entry(p.to_string()).or_default();
+            }
+            if cur.files.contains_key(*name)
+                || cur.symlinks.contains_key(*name)
+                || cur.dirs.contains_key(*name)
+                || cur.grafts.contains_key(*name)
+            {
+                return Err(conflict());
+            }
+            cur.grafts.insert(name.to_string(), sub.clone());
+            input_files += sub.input_files;
+            input_bytes += sub.input_bytes;
+            shared.push(sub.clone());
+        }
+        // `inputBytes` also covers the serialized size of every `Directory` proto.
+        let (root_dir, root_digest) = self.finish(&root, &mut blobs, &mut input_bytes);
+        Ok(MerkleTree {
+            root_digest,
+            root: root_dir,
+            blobs,
+            input_files,
+            input_bytes,
+            shared,
+        })
+    }
+
+    /// Adds `inputs` to `root`, ignoring the first `skip` components of each path.
+    fn add_inputs(
+        &self,
+        root: &mut DirBuilder,
+        blobs: &mut BTreeMap<Digest, BlobSource>,
+        input_files: &mut usize,
+        input_bytes: &mut i64,
+        inputs: &[MerkleInput],
+        skip: usize,
+    ) -> io::Result<()> {
         let bad = |m: String| io::Error::new(io::ErrorKind::InvalidInput, m);
 
         for inp in inputs {
-            let segs: Vec<&str> = inp
+            let mut segs: Vec<&str> = inp
                 .path
                 .split('/')
                 .filter(|s| !s.is_empty() && *s != ".")
                 .collect();
+            if skip > 0 {
+                segs.drain(..skip.min(segs.len()));
+            }
             if segs.is_empty() {
                 if matches!(inp.kind, InputKind::EmptyDirectory) {
                     continue;
@@ -543,9 +752,12 @@ impl MerkleTreeComputer {
                 )));
             }
             let (name, parents) = segs.split_last().unwrap();
-            let mut cur = &mut root;
+            let mut cur = &mut *root;
             for p in parents {
-                if cur.files.contains_key(*p) || cur.symlinks.contains_key(*p) {
+                if cur.files.contains_key(*p)
+                    || cur.symlinks.contains_key(*p)
+                    || cur.grafts.contains_key(*p)
+                {
                     return Err(bad(format!("{} is both a file and a directory", inp.path)));
                 }
                 cur = cur.dirs.entry(p.to_string()).or_default();
@@ -570,7 +782,7 @@ impl MerkleTreeComputer {
                         }
                     } else {
                         // `MerkleTreeComputer`: symlinks count as input files (no bytes).
-                        input_files += 1;
+                        *input_files += 1;
                     }
                     if cur.dirs.contains_key(&name) || cur.files.contains_key(&name) {
                         return Err(bad(format!("conflicting inputs at {}", inp.path)));
@@ -606,8 +818,8 @@ impl MerkleTreeComputer {
                             return Err(bad(format!("conflicting file inputs at {}", inp.path)));
                         }
                     } else {
-                        input_files += 1;
-                        input_bytes += digest.size_bytes;
+                        *input_files += 1;
+                        *input_bytes += digest.size_bytes;
                     }
                     if cur.dirs.contains_key(&name) || cur.symlinks.contains_key(&name) {
                         return Err(bad(format!("conflicting inputs at {}", inp.path)));
@@ -623,15 +835,7 @@ impl MerkleTreeComputer {
                 }
             }
         }
-        // `inputBytes` also covers the serialized size of every `Directory` proto.
-        let (root_dir, root_digest) = self.finish(&root, &mut blobs, &mut input_bytes);
-        Ok(MerkleTree {
-            root_digest,
-            root: root_dir,
-            blobs,
-            input_files,
-            input_bytes,
-        })
+        Ok(())
     }
 
     fn finish(
@@ -647,6 +851,15 @@ impl MerkleTreeComputer {
                 name: name.clone(),
                 digest: Some(d),
             });
+        }
+        if !b.grafts.is_empty() {
+            for (name, sub) in &b.grafts {
+                dir.directories.push(DirectoryNode {
+                    name: name.clone(),
+                    digest: Some(sub.digest.clone()),
+                });
+            }
+            dir.directories.sort_by(|a, b| a.name.cmp(&b.name));
         }
         dir.files = b.files.values().cloned().collect();
         dir.symlinks = b.symlinks.values().cloned().collect();
@@ -1560,6 +1773,111 @@ mod tests {
         c.forget_under(&other.join("out.txt"));
         assert!(c.cached_dir_files(&dir, "dir").is_none());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn walk_of(rel: &str, names: &[&str]) -> std::sync::Arc<WalkFiles> {
+        std::sync::Arc::new(WalkFiles::new(
+            names
+                .iter()
+                .map(|n| MerkleInput::bytes(&format!("{rel}/{n}"), n.as_bytes().to_vec(), true))
+                .chain([MerkleInput::symlink(&format!("{rel}/lnk"), "a/x")])
+                .chain([MerkleInput::empty_dir(&format!("{rel}/empty/dir"))])
+                .collect(),
+        ))
+    }
+
+    #[test]
+    fn a_grafted_directory_builds_the_tree_of_its_files() {
+        let c = MerkleTreeComputer::new(DigestFn::Sha256);
+        let walk = walk_of("ext/tool", &["a/x", "a/y", "b", "bin/c/d"]);
+        let other = vec![
+            MerkleInput::bytes("ext/other", b"o".to_vec(), false),
+            MerkleInput::bytes("ext/tool2/z", b"z".to_vec(), false),
+        ];
+        let flat: Vec<MerkleInput> = other.iter().cloned().chain(walk.files.clone()).collect();
+        let expected = c.build(&flat).unwrap();
+        let grafted = c
+            .build_with_grafts(
+                &other,
+                &[Graft {
+                    rel: "ext/tool".into(),
+                    walk: walk.clone(),
+                }],
+            )
+            .unwrap();
+        assert_eq!(grafted.root_digest, expected.root_digest);
+        assert_eq!(grafted.input_files, expected.input_files);
+        assert_eq!(grafted.input_bytes, expected.input_bytes);
+        assert_eq!(grafted.all_blobs(), expected.all_blobs());
+        assert_eq!(grafted.describe(), expected.describe());
+        assert!(grafted.blobs.len() < expected.blobs.len());
+        // A second tree reuses the subtree built for the first.
+        let again = c
+            .build_with_grafts(
+                &[],
+                &[Graft {
+                    rel: "ext/tool".into(),
+                    walk,
+                }],
+            )
+            .unwrap();
+        assert_eq!(again.shared.len(), 1);
+        assert!(std::sync::Arc::ptr_eq(&again.shared[0], &grafted.shared[0]));
+    }
+
+    #[test]
+    fn a_graft_that_meets_another_input_is_built_from_the_files() {
+        let c = MerkleTreeComputer::new(DigestFn::Sha256);
+        let walk = walk_of("ext/tool", &["a", "b"]);
+        // Another input inside the grafted directory, a second graft inside the first, and
+        // an input of the same name as the directory.
+        let cases: Vec<(Vec<MerkleInput>, Vec<Graft>)> = vec![
+            (
+                vec![MerkleInput::bytes("ext/tool/more", b"m".to_vec(), true)],
+                vec![Graft {
+                    rel: "ext/tool".into(),
+                    walk: walk.clone(),
+                }],
+            ),
+            (
+                vec![],
+                vec![
+                    Graft {
+                        rel: "ext/tool".into(),
+                        walk: walk.clone(),
+                    },
+                    Graft {
+                        rel: "ext".into(),
+                        walk: walk_of("ext", &["q"]),
+                    },
+                ],
+            ),
+            (
+                vec![MerkleInput::bytes("ext/tool", b"f".to_vec(), true)],
+                vec![Graft {
+                    rel: "ext/tool".into(),
+                    walk,
+                }],
+            ),
+        ];
+        for (inputs, grafts) in cases {
+            let flat: Vec<MerkleInput> = inputs
+                .iter()
+                .cloned()
+                .chain(grafts.iter().flat_map(|g| g.walk.files.clone()))
+                .collect();
+            let want = c.build(&flat);
+            let got = c.build_with_grafts(&inputs, &grafts);
+            match (want, got) {
+                (Ok(w), Ok(g)) => assert_eq!(g.root_digest, w.root_digest),
+                (Err(_), Err(_)) => {}
+                (w, g) => panic!(
+                    "{:?} vs {:?}",
+                    w.map(|t| t.root_digest),
+                    g.map(|t| t.root_digest)
+                ),
+            }
+        }
     }
 
     #[test]
