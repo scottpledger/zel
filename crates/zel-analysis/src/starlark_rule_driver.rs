@@ -227,9 +227,13 @@ pub fn prefetch_rule_dependencies(rule: &RuleInstance, cfg: &BuildConfigurationK
             // way the attribute's conversion looks them up (and memoized), and a select that does
             // not resolve is left for that conversion to report.
             let av = if matches!(av, AttrValue::Select(_)) {
-                match crate::select::resolve_select(&av, name, rule, cfg, resolver) {
-                    Ok(resolved) => resolved,
-                    Err(_) => continue,
+                let mut resolved = None;
+                resolver.speculatively(&mut || {
+                    resolved = crate::select::resolve_select(&av, name, rule, cfg, resolver).ok();
+                });
+                match resolved {
+                    Some(resolved) => resolved,
+                    None => continue,
                 }
             } else {
                 av

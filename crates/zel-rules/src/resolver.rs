@@ -1979,6 +1979,11 @@ impl TargetResolver {
                     Self::note_abort();
                     return Err("cycle (speculative)".to_string());
                 }
+                if SPECULATIVE_LOOKUP.with(std::cell::Cell::get) {
+                    // A prefetch resolving a select early: the lookup that follows reports the
+                    // cycle, which must still be unreported then.
+                    return Err("cycle (speculative)".to_string());
+                }
                 let cfgs = self.stack_cfg.lock().unwrap().clone();
                 let cycle_labels: Vec<String> = st[pos..]
                     .iter()
@@ -3688,11 +3693,22 @@ impl TargetResolver {
     }
 }
 
+thread_local! {
+    /// Set while [`DepResolver::speculatively`] runs on this thread.
+    static SPECULATIVE_LOOKUP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 impl DepResolver for TargetResolver {
     fn prefetch_configured_targets(&self, labels: &[Label], cfg: &BuildConfigurationKey) {
         if self.parallel_enabled() {
             self.queue_dependencies(labels, cfg);
         }
+    }
+
+    fn speculatively(&self, f: &mut dyn FnMut()) {
+        let previous = SPECULATIVE_LOOKUP.with(|s| s.replace(true));
+        f();
+        SPECULATIVE_LOOKUP.with(|s| s.set(previous));
     }
 
     fn check_rule_allowlists(&self, rule: &RuleInstance) -> Result<(), String> {

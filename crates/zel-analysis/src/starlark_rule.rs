@@ -54,6 +54,12 @@ pub trait DepResolver: Send + Sync {
     /// and produce the results and errors.
     fn prefetch_configured_targets(&self, _labels: &[Label], _cfg: &BuildConfigurationKey) {}
 
+    /// Runs `f`, a lookup whose result is only used to decide what to prefetch: a cycle it finds
+    /// is not marked as reported, so the lookup that follows reports it in full.
+    fn speculatively(&self, f: &mut dyn FnMut()) {
+        f();
+    }
+
     /// Applies platform mappings to a newly created configuration.
     fn map_platform_configuration(
         &self,
