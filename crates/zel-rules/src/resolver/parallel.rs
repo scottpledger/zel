@@ -83,6 +83,8 @@ pub(super) struct ParallelAnalysis {
     pool: std::sync::Arc<Pool>,
     /// Keys already handed to the workers.
     seen: Mutex<HashSet<NodeKey>>,
+    /// Repositories whose fetch was already started for a queued dependency.
+    fetching: Mutex<HashSet<zel_cmdline::RepositoryName>>,
     /// Keys being analyzed, with the thread analyzing them.
     inflight: Mutex<HashMap<NodeKey, std::thread::ThreadId>>,
     /// The key each blocked thread waits for (to refuse waits that cannot finish).
@@ -128,6 +130,7 @@ impl ParallelAnalysis {
                 quiescing: AtomicBool::new(false),
             }),
             seen: Mutex::new(HashSet::new()),
+            fetching: Mutex::new(HashSet::new()),
             inflight: Mutex::new(HashMap::new()),
             waiting_on: Mutex::new(HashMap::new()),
             done: (0..DONE_SHARDS).map(|_| Condvar::new()).collect(),
@@ -537,6 +540,35 @@ impl TargetResolver {
         // to take it, as `release_slot` does for a worker that is about to block.
         self.spawn_for_backlog();
         pool.cv.notify_all();
+        self.fetch_repos_of(deps);
+    }
+
+    /// Starts the fetch of each external repository a queued dependency lives in. The analysis
+    /// of a dependency waits for its repository, and every thread that could take the job may
+    /// already be parked (the pool is capped), so the fetch would only begin once the analysis
+    /// that queued it reaches the dependency. Bazel's Skyframe requests all dependencies, so
+    /// their repositories fetch together. Fetches are memoized per repository and a failure is
+    /// reported by the later lookup, as for `prefetch_repo` elsewhere.
+    fn fetch_repos_of(&self, deps: &[Label]) {
+        let resolver = self.loader.config().lookup.resolver.clone();
+        if !resolver.can_prefetch_concurrently() {
+            return;
+        }
+        let mut fetching = self.par.fetching.lock().unwrap();
+        for dep in deps {
+            let repo = dep.package_identifier().repository();
+            if repo.is_main() || !fetching.insert(repo.clone()) {
+                continue;
+            }
+            let (resolver, repo) = (resolver.clone(), repo.clone());
+            let context = zel_util::phase_timing::context_snapshot();
+            let _ = std::thread::Builder::new()
+                .name("zel-repo-prefetch".into())
+                .spawn(move || {
+                    let _ctx = zel_util::phase_timing::adopt_context(&context);
+                    resolver.prefetch_repo(&repo);
+                });
+        }
     }
 
     /// Starts workers for queued jobs that no thread outside a job can take: threads inside a
@@ -606,6 +638,55 @@ mod inflight_tests {
         // A wake-up that never comes must fail the test, not be papered over by the re-check.
         r.par.recheck_ms.store(60_000, SeqCst);
         r
+    }
+
+    #[test]
+    fn queued_dependencies_start_the_fetch_of_their_repositories_at_once() {
+        struct Recording {
+            inner: SimpleRepoResolver,
+            fetched: Mutex<Vec<String>>,
+        }
+        impl zel_packages::lookup::RepoResolver for Recording {
+            fn repo_root(&self, repo: &zel_cmdline::RepositoryName) -> Option<PathFragment> {
+                self.inner.repo_root(repo)
+            }
+            fn prefetch_repo(&self, repo: &zel_cmdline::RepositoryName) {
+                self.fetched.lock().unwrap().push(repo.name().to_string());
+            }
+            fn mapping(&self, o: &zel_cmdline::RepositoryName) -> zel_cmdline::RepositoryMapping {
+                self.inner.mapping(o)
+            }
+        }
+        let fs = Arc::new(InMemoryFileSystem::default());
+        let root = PathFragment::create("/ws");
+        fs.create_directory_and_parents(&root).unwrap();
+        let mut inner = SimpleRepoResolver::new(root);
+        inner
+            .external
+            .insert("r1".into(), PathFragment::create("/ext/r1"));
+        let rr = Arc::new(Recording {
+            inner,
+            fetched: Default::default(),
+        });
+        let r = TargetResolver::new(
+            PackageLoader::new(LoaderConfig::new(fs, rr.clone())),
+            crate::AnalysisConfig::new(),
+        );
+        // No worker exists: the fetch must not depend on a thread taking the job.
+        let deps = [
+            Label::parse_canonical("@r1//a:x").unwrap(),
+            Label::parse_canonical("@r1//b:y").unwrap(),
+            Label::parse_canonical("//p:main").unwrap(),
+        ];
+        r.fetch_repos_of(&deps);
+        r.fetch_repos_of(&deps);
+        let started = Instant::now();
+        while rr.fetched.lock().unwrap().is_empty() && started.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        // Once per repository; the main repository is left alone.
+        assert_eq!(*rr.fetched.lock().unwrap(), ["r1"]);
     }
 
     /// Two keys whose waiters sleep on different condition variables.
