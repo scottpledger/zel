@@ -2459,6 +2459,9 @@ impl BuildObserver {
             let cpu_count = std::thread::available_parallelism()
                 .map(|n| n.get() as f64)
                 .unwrap_or(1.0);
+            let mut net_prev: Option<(i64, u64, u64)> = samples
+                .first()
+                .and_then(|s| s.network_bytes.map(|(rx, tx)| (s.rel_ns, rx, tx)));
             for win in samples.windows(2) {
                 let (start, end) = (win[0], win[1]);
                 if end.rel_ns <= start.rel_ns {
@@ -2487,20 +2490,23 @@ impl BuildObserver {
                 if let Some(memory_mb) = end.system_memory_mb {
                     system_memory.add_range(start.rel_ns, end.rel_ns, memory_mb);
                 }
-                if let (Some((rx0, tx0)), Some((rx1, tx1))) =
-                    (start.network_bytes, end.network_bytes)
-                {
-                    let seconds = dt_s.max(0.001);
-                    network_down.add_range(
-                        start.rel_ns,
-                        end.rel_ns,
-                        rx1.saturating_sub(rx0) as f64 * 8.0 / seconds / 1_000_000.0,
-                    );
-                    network_up.add_range(
-                        start.rel_ns,
-                        end.rel_ns,
-                        tx1.saturating_sub(tx0) as f64 * 8.0 / seconds / 1_000_000.0,
-                    );
+                // The rate between this reading and the one before it, which on macOS is
+                // not the previous sample (readings are taken once a second at most).
+                if let Some((rx1, tx1)) = end.network_bytes {
+                    if let Some((t0, rx0, tx0)) = net_prev {
+                        let seconds = ((end.rel_ns - t0) as f64 / 1_000_000_000.0).max(0.001);
+                        network_down.add_range(
+                            t0,
+                            end.rel_ns,
+                            rx1.saturating_sub(rx0) as f64 * 8.0 / seconds / 1_000_000.0,
+                        );
+                        network_up.add_range(
+                            t0,
+                            end.rel_ns,
+                            tx1.saturating_sub(tx0) as f64 * 8.0 / seconds / 1_000_000.0,
+                        );
+                    }
+                    net_prev = Some((end.rel_ns, rx1, tx1));
                 }
                 if let Some(value) = end.load_average {
                     load.add_range(start.rel_ns, end.rel_ns, value);

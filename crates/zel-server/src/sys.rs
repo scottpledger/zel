@@ -766,7 +766,8 @@ fn parse_net_dev_counters(text: &str) -> Option<NetworkCounters> {
     found.then_some(total)
 }
 
-/// Cumulative received/transmitted bytes over non-loopback interfaces on Linux.
+/// Cumulative received/transmitted bytes over non-loopback interfaces. On macOS a reading is
+/// taken at most once a second (see below): other calls have none.
 pub fn system_network_bytes() -> Option<(u64, u64)> {
     #[cfg(target_os = "linux")]
     {
@@ -776,24 +777,23 @@ pub fn system_network_bytes() -> Option<(u64, u64)> {
     {
         // `netstat` is a process to start and a table to print: asked for at every sample of
         // the profile (five a second) it cost more CPU than the counters are worth, so it is
-        // run once a second at most.
-        static LAST: std::sync::Mutex<Option<(std::time::Instant, Option<(u64, u64)>)>> =
-            std::sync::Mutex::new(None);
-        let mut last = LAST
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some((at, value)) = *last {
-            if at.elapsed() < std::time::Duration::from_secs(1) {
-                return value;
+        // run once a second at most. Between runs there is no new reading (`None`), and the
+        // profile takes its rate from the readings it has.
+        static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+        {
+            let mut last = LAST
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if last.is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(1)) {
+                return None;
             }
+            *last = Some(std::time::Instant::now());
         }
-        let value = std::process::Command::new("netstat")
+        let out = std::process::Command::new("netstat")
             .arg("-ib")
             .output()
-            .ok()
-            .and_then(|out| parse_netstat_ib(&String::from_utf8_lossy(&out.stdout)));
-        *last = Some((std::time::Instant::now(), value));
-        value
+            .ok()?;
+        parse_netstat_ib(&String::from_utf8_lossy(&out.stdout))
     }
     #[cfg(windows)]
     {
