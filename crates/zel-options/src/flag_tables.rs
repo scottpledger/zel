@@ -77,6 +77,12 @@ static ENUM_SPEC_STRICT_PROTO_DEPS: EnumSpec = EnumSpec {
     true_value: None,
     false_value: None,
 };
+static ENUM_SPEC_STRICT_PUBLIC_IMPORTS: EnumSpec = EnumSpec {
+    type_name: "strict dependency checking level",
+    values: &["off", "warn", "error", "strict", "default"],
+    true_value: None,
+    false_value: None,
+};
 static ENUM_SPEC_STRIP: EnumSpec = EnumSpec {
     type_name: "strip mode",
     values: &["always", "sometimes", "never"],
@@ -23454,7 +23460,7 @@ pub static ALL_COMMAND_OPTIONS: &[OptionDefinition] = &[
     OptionDefinition::new(
         "strict_public_imports",
         None,
-        OptionType::Custom("StrictDepsConverter"),
+        OptionType::Enum(&ENUM_SPEC_STRICT_PUBLIC_IMPORTS),
         Some("off"),
         false,
         None,
