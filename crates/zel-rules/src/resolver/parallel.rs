@@ -500,6 +500,7 @@ impl TargetResolver {
                         }
                     };
                     let Some((label, cfg)) = job else { break };
+                    trace_label(&label, "dequeued");
                     ABORTS.with(|a| a.set(0));
                     pool.queued.fetch_sub(1, SeqCst);
                     if let Some(r) = me.upgrade() {
