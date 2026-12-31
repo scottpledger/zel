@@ -3419,12 +3419,21 @@ fn is_self_cycle(error: &str, repo: &str) -> bool {
         .any(|l| l.strip_prefix(".-> ") == Some(&format!("@@{repo} [self-edge]")))
 }
 
-/// With `ZEL_ANALYSIS_TIMING` set, names repositories whose fetch took over a second, so a long
+/// With `ZEL_ANALYSIS_TIMING` set, names repositories whose fetch took over a second
+/// (`ZEL_SLOW_FETCH_MS` changes that), so a long
 /// stretch of `repo_fetch` can be traced to the repositories behind it. The time includes
 /// fetches of other repositories that the fetch waited for.
 fn report_slow_repo_fetch(canonical: &str, started: std::time::Instant) {
     let elapsed = started.elapsed();
-    if elapsed >= std::time::Duration::from_secs(1) && zel_util::phase_timing::enabled() {
+    // `ZEL_SLOW_FETCH_MS` lowers the threshold (default one second) to trace every fetch.
+    let threshold = std::env::var("ZEL_SLOW_FETCH_MS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .map_or(
+            std::time::Duration::from_secs(1),
+            std::time::Duration::from_millis,
+        );
+    if elapsed >= threshold && zel_util::phase_timing::enabled() {
         let end = zel_util::phase_timing::epoch_secs();
         eprintln!(
             "zel: slow repo fetch: {canonical} took {:.1}s ({:.3} to {end:.3}) while loading [{}]",
