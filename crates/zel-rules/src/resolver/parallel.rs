@@ -536,7 +536,30 @@ impl TargetResolver {
             }
         }
         drop(q);
+        drop(seen);
+        // Workers blocked on a claim have given up their slot but are not waiting for a job, so
+        // work queued while all of them are parked would wait until one of them finishes (seconds
+        // on a large graph). Start a thread for each job that has a free slot and no idle worker
+        // to take it, as `release_slot` does for a worker that is about to block.
+        self.spawn_for_backlog();
         pool.cv.notify_all();
+    }
+
+    /// Starts workers for queued jobs that no idle worker can take and that have a free slot.
+    fn spawn_for_backlog(&self) {
+        let pool = &self.par.pool;
+        let backlog = pool
+            .queued
+            .load(SeqCst)
+            .saturating_sub(pool.idle.load(SeqCst));
+        let free = pool
+            .limit
+            .load(SeqCst)
+            .saturating_sub(pool.running.load(SeqCst));
+        let room = (self.par.workers() * 8).saturating_sub(pool.nthreads.load(SeqCst));
+        for _ in 0..backlog.min(free).min(room) {
+            self.spawn_worker();
+        }
     }
 }
 
@@ -643,6 +666,29 @@ mod inflight_tests {
         // Release the other waiter too.
         r.finish_inflight(&k2);
         other.join().unwrap();
+    }
+
+    /// Every worker is parked on a claim (its slot is given up, and it is not waiting for a job):
+    /// work queued meanwhile gets a thread of its own instead of waiting for one of them to finish.
+    #[test]
+    fn queued_work_gets_a_thread_when_every_worker_is_parked() {
+        let r = resolver();
+        r.set_analysis_threads(2);
+        // Two workers exist and are blocked: not idle, not running.
+        r.par.pool.nthreads.store(2, SeqCst);
+        let label = Label::parse_canonical("//p:t0").unwrap();
+        r.queue_dependencies(&[label], &BuildConfigurationKey::default());
+        assert_eq!(
+            r.par.pool.nthreads.load(SeqCst),
+            3,
+            "a thread was started for the queued job"
+        );
+        // With no free slot nothing is started.
+        r.par.pool.running.store(2, SeqCst);
+        let label = Label::parse_canonical("//p:t1").unwrap();
+        r.queue_dependencies(&[label], &BuildConfigurationKey::default());
+        assert_eq!(r.par.pool.nthreads.load(SeqCst), 3);
+        r.par.pool.running.store(0, SeqCst);
     }
 
     #[test]

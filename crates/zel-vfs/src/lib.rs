@@ -1332,14 +1332,25 @@ impl FileSystem for LocalFileSystem {
         call_counts::bump(&call_counts::DIGEST_STREAM);
         let mut file = fs::File::open(Self::to_std_path(path))?;
         let mut hasher = zel_util::sha256::Hasher::new();
-        let mut buf = vec![0u8; 64 * 1024];
-        loop {
-            let n = file.read(&mut buf)?;
-            if n == 0 {
-                break;
-            }
-            hasher.update(&buf[..n]);
+        // One buffer per thread: zeroing a fresh one for every file costs more than hashing a
+        // small one.
+        thread_local! {
+            static BUF: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
         }
+        BUF.with(|b| -> io::Result<()> {
+            let mut buf = b.borrow_mut();
+            if buf.is_empty() {
+                buf.resize(64 * 1024, 0);
+            }
+            loop {
+                let n = file.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                hasher.update(&buf[..n]);
+            }
+            Ok(())
+        })?;
         Ok(Some(hasher.finish()))
     }
 

@@ -791,6 +791,89 @@ fn remote_cache_wraps_local_strategies() {
     assert_eq!(String::from_utf8_lossy(&r.stdout), "hi\n");
 }
 
+/// Like [`run`], for a caller that has not reserved the spawn's local resources.
+fn run_unreserved(
+    rt: &Arc<ExecRuntime>,
+    root: &Path,
+    s: &Spawn,
+) -> Result<zel_sandbox::SpawnResult, String> {
+    let hooks = zel_sandbox::ExecHooks {
+        lazy_local_resources: true,
+        ..Default::default()
+    };
+    rt.execute_with_hooks(
+        s,
+        "Doing Gen //t:t",
+        &execroot(root),
+        &LocalFileSystem::default(),
+        &Reporter::new(),
+        &hooks,
+    )
+    .map(|r| r.unwrap())
+}
+
+#[test]
+fn a_cache_hit_does_not_wait_for_local_resources_but_a_local_run_does() {
+    let root = tmp("slots");
+    let server = FakeReapiServer::new();
+    let so = StrategyOptions {
+        spawn_strategy: vec!["local".into()],
+        ..Default::default()
+    };
+    let rt = runtime(
+        &root,
+        &server,
+        false,
+        &["--remote_download_outputs=all"],
+        so,
+        DynamicOptions::default(),
+    );
+    let mut hit = spawn("echo built >> out/a.txt", &[], &["out/a.txt"], &[]);
+    hit.local_resources = zel_sandbox::LocalResources(
+        [("cpu".to_string(), 1.0), ("memory".to_string(), 250.0)].into(),
+    );
+    assert_eq!(
+        run_unreserved(&rt, &root, &hit).unwrap().runner_name,
+        "local"
+    );
+    std::fs::remove_file(root.join("ob/execroot/_main/out/a.txt")).unwrap();
+
+    // Every CPU is taken by something else.
+    let all = zel_exec::resources::ResourceSet {
+        cpu: 8.0,
+        ..zel_exec::resources::ResourceSet::default_action()
+    };
+    let held = rt.resources.acquire(&all).unwrap();
+    let r = run_unreserved(&rt, &root, &hit).unwrap();
+    assert_eq!(r.runner_name, "remote cache hit", "served without a slot");
+
+    let mut miss = spawn("echo other >> out/b.txt", &[], &["out/b.txt"], &[]);
+    miss.local_resources = hit.local_resources.clone();
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let worker = {
+        let (rt, root, done) = (rt.clone(), root.clone(), done.clone());
+        std::thread::spawn(move || {
+            let r = run_unreserved(&rt, &root, &miss).unwrap();
+            done.store(true, std::sync::atomic::Ordering::SeqCst);
+            r
+        })
+    };
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    assert!(
+        !done.load(std::sync::atomic::Ordering::SeqCst),
+        "a spawn that must run locally waits for a slot"
+    );
+    drop(held);
+    assert_eq!(worker.join().unwrap().runner_name, "local");
+
+    // A caller that already holds the reservation (a test) is not asked for it again.
+    let held = rt.resources.acquire(&all).unwrap();
+    let mut reserved = spawn("echo third >> out/c.txt", &[], &["out/c.txt"], &[]);
+    reserved.local_resources = hit.local_resources;
+    assert_eq!(run(&rt, &root, &reserved).unwrap().runner_name, "local");
+    drop(held);
+}
+
 fn dynamic_opts() -> StrategyOptions {
     StrategyOptions {
         spawn_strategy: vec!["dynamic".into()],

@@ -327,12 +327,15 @@ pub mod sha1 {
 /// SHA-256 for content digests and action caching, backed by the RustCrypto `sha2` crate
 /// (pure Rust; uses SHA-NI / ARMv8 SHA2 instructions when the CPU supports them).
 pub mod sha256 {
+    #[cfg(not(target_os = "macos"))]
     use sha2::Digest;
 
     /// Streaming SHA-256 hasher for large artifacts and logs without buffering whole files.
+    #[cfg(not(target_os = "macos"))]
     #[derive(Clone, Default)]
     pub struct Hasher(sha2::Sha256);
 
+    #[cfg(not(target_os = "macos"))]
     impl Hasher {
         pub fn new() -> Self {
             Self(sha2::Sha256::new())
@@ -345,14 +348,102 @@ pub mod sha256 {
         pub fn finish(self) -> [u8; 32] {
             self.0.finalize().into()
         }
+    }
 
-        pub fn finish_hex(self) -> String {
-            super::to_hex(&self.finish())
+    #[cfg(not(target_os = "macos"))]
+    pub fn digest(data: &[u8]) -> [u8; 32] {
+        sha2::Sha256::digest(data).into()
+    }
+
+    /// macOS: the system's CommonCrypto (always linked through libSystem), which uses the CPU's
+    /// SHA-256 instructions. The `sha2` crate only does on aarch64 with its `asm` feature, which
+    /// pulls in an assembler build dependency; without it Apple Silicon hashes at about a third
+    /// of the speed.
+    #[cfg(target_os = "macos")]
+    mod common_crypto {
+        use std::os::raw::{c_int, c_void};
+
+        /// `CC_SHA256_CTX`.
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        pub struct Ctx {
+            count: [u32; 2],
+            hash: [u32; 8],
+            wbuf: [u32; 16],
+        }
+
+        extern "C" {
+            fn CC_SHA256_Init(c: *mut Ctx) -> c_int;
+            fn CC_SHA256_Update(c: *mut Ctx, data: *const c_void, len: u32) -> c_int;
+            fn CC_SHA256_Final(md: *mut u8, c: *mut Ctx) -> c_int;
+        }
+
+        impl Ctx {
+            pub fn new() -> Self {
+                let mut c = Ctx {
+                    count: [0; 2],
+                    hash: [0; 8],
+                    wbuf: [0; 16],
+                };
+                // SAFETY: `c` is a valid, writable `CC_SHA256_CTX`.
+                unsafe { CC_SHA256_Init(&mut c) };
+                c
+            }
+
+            pub fn update(&mut self, data: &[u8]) {
+                // `CC_LONG` is 32 bits wide.
+                for chunk in data.chunks(1 << 30) {
+                    // SAFETY: the pointer and length describe `chunk`; `self` was initialised.
+                    unsafe { CC_SHA256_Update(self, chunk.as_ptr().cast(), chunk.len() as u32) };
+                }
+            }
+
+            pub fn finish(mut self) -> [u8; 32] {
+                let mut out = [0u8; 32];
+                // SAFETY: `out` has the 32 bytes `CC_SHA256_Final` writes; `self` was initialised.
+                unsafe { CC_SHA256_Final(out.as_mut_ptr(), &mut self) };
+                out
+            }
         }
     }
 
+    #[cfg(target_os = "macos")]
+    #[derive(Clone)]
+    pub struct Hasher(common_crypto::Ctx);
+
+    #[cfg(target_os = "macos")]
+    impl Default for Hasher {
+        fn default() -> Self {
+            Self::new()
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    impl Hasher {
+        pub fn new() -> Self {
+            Self(common_crypto::Ctx::new())
+        }
+
+        pub fn update(&mut self, data: &[u8]) {
+            self.0.update(data);
+        }
+
+        pub fn finish(self) -> [u8; 32] {
+            self.0.finish()
+        }
+    }
+
+    #[cfg(target_os = "macos")]
     pub fn digest(data: &[u8]) -> [u8; 32] {
-        sha2::Sha256::digest(data).into()
+        let mut h = Hasher::new();
+        h.update(data);
+        h.finish()
+    }
+
+    impl Hasher {
+        pub fn finish_hex(self) -> String {
+            super::to_hex(&self.finish())
+        }
     }
 
     pub fn hex_digest(data: &[u8]) -> String {
