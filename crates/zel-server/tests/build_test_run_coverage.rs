@@ -4151,6 +4151,61 @@ user(name = "u")
     );
 }
 
+/// The repositories of dependencies that a rule's `select()`s pick in different attributes are
+/// fetched together (Bazel resolves all selects, then requests every dependency at once), not one
+/// attribute after the other. Each repository takes 4 s to fetch: one after the other that is over
+/// 8 s, together a little over 4 s.
+#[cfg(unix)]
+#[test]
+fn repositories_of_select_dependencies_in_different_attributes_fetch_together() {
+    let w = make_ws("select-dep-repos");
+    w.write(
+        "MODULE.bazel",
+        r#"module(name = "w")
+slow = use_repo_rule("//:slow.bzl", "slow")
+slow(name = "a")
+slow(name = "b")
+"#,
+    );
+    w.write(
+        "slow.bzl",
+        r#"
+def _impl(rctx):
+    rctx.execute(["sleep", "4"])
+    rctx.file("BUILD", "filegroup(name = 'x', visibility = ['//visibility:public'])\n")
+slow = repository_rule(implementation = _impl)
+"#,
+    );
+    w.write(
+        "defs.bzl",
+        r#"
+def _impl(ctx):
+    return []
+two = rule(implementation = _impl, attrs = {"a": attr.label(), "b": attr.label()})
+"#,
+    );
+    w.write(
+        "BUILD",
+        r#"
+load(":defs.bzl", "two")
+config_setting(name = "c", values = {"compilation_mode": "fastbuild"})
+two(
+    name = "t",
+    a = select({":c": "@a//:x", "//conditions:default": None}),
+    b = select({":c": "@b//:x", "//conditions:default": None}),
+)
+"#,
+    );
+    let t = std::time::Instant::now();
+    let res = w.run(&["build", "//:t"]);
+    let elapsed = t.elapsed();
+    assert_eq!(res.code, 0, "{}", res.err);
+    assert!(
+        elapsed < std::time::Duration::from_secs(7),
+        "the repositories were fetched one after the other: {elapsed:?}"
+    );
+}
+
 #[test]
 fn print_in_rule_and_aspect_implementations_is_reported_as_debug() {
     let w = make_ws("print-in-impl-debug");
