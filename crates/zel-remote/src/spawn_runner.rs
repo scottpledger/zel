@@ -1476,7 +1476,10 @@ impl RemoteSpawnRunner {
         execroot: &Path,
     ) -> Result<RemoteAction, ActionBuildError> {
         let scrub_rule = self.scrubber.match_spawn(spawn);
-        let mut inputs = self.collect_inputs(spawn, execroot, scrub_rule)?;
+        let collect_span = zel_util::phase_timing::span("spawn.collect_inputs");
+        let inputs = self.collect_inputs(spawn, execroot, scrub_rule);
+        drop(collect_span);
+        let mut inputs = inputs?;
         let tool_signature = self.tool_signature(spawn, &inputs)?;
         if let Some(sig) = &tool_signature {
             // `MerkleTreeComputer.TOOL_NODE_PROPERTIES`.
@@ -1494,10 +1497,10 @@ impl RemoteSpawnRunner {
                 i.node_properties = Some(tool_props.clone());
             }
         }
-        let tree = self
-            .merkle
-            .build(&inputs)
-            .map_err(|e| ActionBuildError::MissingInputs(vec![e.to_string()]))?;
+        let merkle_span = zel_util::phase_timing::span("spawn.merkle_build");
+        let tree = self.merkle.build(&inputs);
+        drop(merkle_span);
+        let tree = tree.map_err(|e| ActionBuildError::MissingInputs(vec![e.to_string()]))?;
         let trees = tree_outputs(spawn);
         let out_dir_set: std::collections::BTreeSet<String> = spawn
             .output_dirs
@@ -2896,7 +2899,10 @@ impl RemoteSpawnRunner {
         if !self.has_cache() {
             return self.run_local(spawn, execroot, fs, None, mode);
         }
-        let mut ra = match self.build_action(spawn, &root) {
+        let build_span = zel_util::phase_timing::span("spawn.build_action");
+        let built = self.build_action(spawn, &root);
+        drop(build_span);
+        let mut ra = match built {
             Ok(ra) => ra,
             Err(ActionBuildError::MissingInputs(_missing)) => {
                 // Let the local runner produce the canonical missing-inputs diagnostics.
@@ -2931,7 +2937,10 @@ impl RemoteSpawnRunner {
         let mut force_skip_cache_lookup = false;
 
         // 1. ActionCache lookup (disk first, then remote).
-        match self.lookup_cache(&ra, spawn) {
+        let lookup_span = zel_util::phase_timing::span("spawn.cache_lookup");
+        let looked_up = self.lookup_cache(&ra, spawn);
+        drop(lookup_span);
+        match looked_up {
             Ok(Some(hit)) => {
                 let (r, is_remote_hit, runner) = match hit {
                     CacheHit::Disk(r) => (r, false, "disk cache hit"),
@@ -2942,7 +2951,10 @@ impl RemoteSpawnRunner {
                 if r.exit_code != 0 || Self::validate_mandatory_outputs(&r, spawn).is_err() {
                     force_skip_cache_lookup = true;
                 } else {
-                    match self.stage_result(&r, spawn, &ra.meta, true) {
+                    let stage_span = zel_util::phase_timing::span("spawn.hit_stage_result");
+                    let staged = self.stage_result(&r, spawn, &ra.meta, true);
+                    drop(stage_span);
+                    match staged {
                         Ok(staged) => {
                             // CombinedCache: populate disk AC on remote AC hit when disk writes
                             // are allowed (failing the lookup if disk write errors).
@@ -2984,28 +2996,31 @@ impl RemoteSpawnRunner {
                             if mode.hooks.is_cancelled() || !mode.hooks.lock(r.exit_code) {
                                 return Err(zel_sandbox::cancelled_error());
                             }
-                            let (stdout, stderr, _all_downloaded) =
-                                match self.commit_staged_result(staged, spawn, &root) {
-                                    Ok(v) => v,
-                                    Err(e) => {
-                                        if self.opts.local_fallback && mode.allow_local {
-                                            self.warn(format!("Remote Cache: {e}"));
-                                            return self.run_local(
-                                                spawn,
-                                                execroot,
-                                                fs,
-                                                Some(&ra),
-                                                mode,
-                                            );
-                                        }
-                                        return Ok(self.failed_with_code(
-                                            format!("Failed to write cached outputs: {e}"),
-                                            start,
-                                            SpawnStatus::ExecutionFailed,
-                                            REMOTE_ERROR_EXIT_CODE,
-                                        ));
+                            let commit_span =
+                                zel_util::phase_timing::span("spawn.hit_commit_result");
+                            let committed = self.commit_staged_result(staged, spawn, &root);
+                            drop(commit_span);
+                            let (stdout, stderr, _all_downloaded) = match committed {
+                                Ok(v) => v,
+                                Err(e) => {
+                                    if self.opts.local_fallback && mode.allow_local {
+                                        self.warn(format!("Remote Cache: {e}"));
+                                        return self.run_local(
+                                            spawn,
+                                            execroot,
+                                            fs,
+                                            Some(&ra),
+                                            mode,
+                                        );
                                     }
-                                };
+                                    return Ok(self.failed_with_code(
+                                        format!("Failed to write cached outputs: {e}"),
+                                        start,
+                                        SpawnStatus::ExecutionFailed,
+                                        REMOTE_ERROR_EXIT_CODE,
+                                    ));
+                                }
+                            };
                             if let Some(cb) = &mode.hooks.stream_out {
                                 if !stdout.is_empty() {
                                     cb(&stdout);

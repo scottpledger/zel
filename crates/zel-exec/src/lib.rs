@@ -1793,6 +1793,7 @@ pub(crate) fn cached_file_digest_bytes(
         };
         DIGEST_STATS[stat].fetch_add(1, Ordering::Relaxed);
     }
+    let hashing_started = zel_util::phase_timing::enabled().then(std::time::Instant::now);
     let computed = (|| -> io::Result<Vec<u8>> {
         let streamed = if digest == DigestFunction::Sha256 {
             fs.sha256_streaming(path)?
@@ -1804,6 +1805,18 @@ pub(crate) fn cached_file_digest_bytes(
             None => digest.hash(&fs.read_file(path)?),
         })
     })();
+    // Concurrent requests for this file wait for this hash: a slow one stalls every action
+    // that needs the file, so timing mode names it.
+    if let Some(t) =
+        hashing_started.filter(|t| t.elapsed() >= std::time::Duration::from_millis(200))
+    {
+        eprintln!(
+            "zel: hashing {} ({} bytes) took {:.3} s",
+            path.path_string(),
+            st.size,
+            t.elapsed().as_secs_f64()
+        );
+    }
     if let (true, Ok(sum)) = (cacheable, &computed) {
         if let Ok(mut w) = COMPUTED_DIGEST_CACHE.shard(&key).write() {
             w.insert(
