@@ -641,6 +641,16 @@ impl ExecRuntime {
         self.remote.as_ref().is_some_and(|r| r.has_cache())
     }
 
+    /// The slots a spawn declared (`Spawn::local_resources`). The spawn may run remotely, where
+    /// local capacity is irrelevant: a request that cannot be granted is not an error here.
+    fn acquire_for_spawn(&self, spawn: &Spawn) -> Option<resources::ResourceHandle<'_>> {
+        if spawn.local_resources.0.is_empty() {
+            return None;
+        }
+        let rs = resources::ResourceSet::from_map(&spawn.local_resources.0);
+        self.resources.acquire(&rs).ok()
+    }
+
     fn run_local_kind(
         &self,
         kind: strategy::StrategyKind,
@@ -649,13 +659,8 @@ impl ExecRuntime {
         fs: &dyn FileSystem,
         hooks: &zel_sandbox::ExecHooks,
     ) -> Result<io::Result<zel_sandbox::SpawnResult>, String> {
-        let _held = if self.acquires_resources_when_running_locally()
-            && !spawn.local_resources.0.is_empty()
-        {
-            let rs = resources::ResourceSet::from_map(&spawn.local_resources.0);
-            // The spawn may run remotely, where local capacity is irrelevant: a request that
-            // cannot be granted is not an error here.
-            self.resources.acquire(&rs).ok()
+        let _held = if hooks.lazy_local_resources {
+            self.acquire_for_spawn(spawn)
         } else {
             None
         };
@@ -905,7 +910,14 @@ impl ExecRuntime {
             );
         }
         if chosen == strategy::StrategyKind::Dynamic {
-            return self.exec_dynamic_with_hooks(spawn, execroot, fs, hooks);
+            // Both branches race: the slots are held for the whole spawn, as before.
+            let mut outer = hooks.clone();
+            let _held = if std::mem::take(&mut outer.lazy_local_resources) {
+                self.acquire_for_spawn(spawn)
+            } else {
+                None
+            };
+            return self.exec_dynamic_with_hooks(spawn, execroot, fs, &outer);
         }
         self.run_strategy(chosen, spawn, execroot, fs, hooks)
     }
@@ -986,6 +998,7 @@ impl ExecRuntime {
                 runfiles_updater: outer_hooks.runfiles_updater.clone(),
                 local_lockfree_output: b == Branch::Local && local_lockfree,
                 stream_out,
+                lazy_local_resources: false,
             }
         };
         // Remote branch: detached; cancelling it aborts its in-flight RPCs.
@@ -5743,13 +5756,18 @@ fn execute_action_inner(
                 } else {
                     let _spawn = zel_util::phase_timing::span("spawn.execute");
                     match &opts.runtime {
-                        Some(rt) => match rt.execute_opt(
+                        Some(rt) => match rt.execute_opt_with_hooks(
                             &spawn,
                             strategy_desc,
                             Some(&progress),
                             execroot,
                             fs,
                             reporter,
+                            &zel_sandbox::ExecHooks {
+                                lazy_local_resources: rt.acquires_resources_when_running_locally()
+                                    && !builtin_ijar,
+                                ..Default::default()
+                            },
                         ) {
                             Ok(r) => r,
                             Err(msg) => {
