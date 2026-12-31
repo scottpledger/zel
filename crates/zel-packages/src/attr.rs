@@ -1183,6 +1183,37 @@ impl AttrValue {
         }
     }
 
+    /// The labels this value always refers to: [`Self::labels`] without the values of `select()`
+    /// branches (the condition keys stay, every analysis evaluates them), which only the branch
+    /// that matches the configuration needs.
+    pub fn labels_outside_select_branches(&self) -> Vec<Label> {
+        match self {
+            Self::Select(parts) => {
+                let mut out = Vec::new();
+                for p in parts {
+                    match p {
+                        SelectPart::Plain(v) => out.extend(v.labels_outside_select_branches()),
+                        SelectPart::Select { entries, .. } => {
+                            let only_default = entries
+                                .iter()
+                                .all(|(k, _)| k.canonical_form() == "//conditions:default");
+                            for (k, v) in entries {
+                                if k.canonical_form() != "//conditions:default" {
+                                    out.push(k.clone());
+                                } else if only_default {
+                                    // A select with nothing but the default always picks it.
+                                    out.extend(v.labels_outside_select_branches());
+                                }
+                            }
+                        }
+                    }
+                }
+                out
+            }
+            _ => self.labels(),
+        }
+    }
+
     pub fn is_select(&self) -> bool {
         matches!(self, Self::Select(_))
     }

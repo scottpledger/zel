@@ -555,12 +555,24 @@ impl ServerRuntime {
     /// Once per command: invalidate whatever changed on disk since the previous command and
     /// inject the loading options into the graph.
     pub(crate) fn sync_skyframe(&self, option_parts: &[String]) {
-        let sig = zel_skyframe::executor::loading_signature(
-            self.fs.as_ref(),
-            &self.dirs.workspace_dir,
-            option_parts,
-        );
         let seq = self.command_seq.load(std::sync::atomic::Ordering::SeqCst);
+        let sig = {
+            let mut memo = self.signature_memo.lock().unwrap();
+            match memo.as_ref() {
+                Some((s, parts, sig)) if *s == seq && parts.as_slice() == option_parts => {
+                    sig.clone()
+                }
+                _ => {
+                    let sig = zel_skyframe::executor::loading_signature(
+                        self.fs.as_ref(),
+                        &self.dirs.workspace_dir,
+                        option_parts,
+                    );
+                    *memo = Some((seq, option_parts.to_vec(), sig.clone()));
+                    sig
+                }
+            }
+        };
         let mut synced = self.synced_command.lock().unwrap();
         if synced.as_ref() == Some(&(seq, sig.clone())) {
             return;
@@ -733,6 +745,7 @@ impl ServerRuntime {
             &self.dirs.workspace_dir,
             &parts,
         );
+        *self.signature_memo.lock().unwrap() = None;
         self.skyframe.update_loading_options_silently(&sig);
     }
 

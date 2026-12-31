@@ -2098,6 +2098,17 @@ pub fn resolve(opts: &ResolveOptions) -> Result<Resolution, ResolveError> {
     Ok(res)
 }
 
+/// `--flag_alias` values are `Label`s, which `CoreOptions` renders with `Label.toString()`
+/// (`getCanonicalForm`): `//pkg:name` for the main repository (not `@@//pkg:name`) and
+/// `@@repo+//pkg:name` otherwise. The rendered value is part of the exec configuration's `-ST-`
+/// output directory hash.
+fn flag_alias_label_string(canonical: String) -> String {
+    match canonical.strip_prefix("@@//") {
+        Some(rest) => format!("//{rest}"),
+        None => canonical,
+    }
+}
+
 fn canonicalize_pattern(p: &str, owner: &str, mapping: &BTreeMap<String, String>) -> String {
     if let Some(r) = p.strip_prefix("@@") {
         return format!("@@{r}");
@@ -2454,14 +2465,18 @@ impl Resolution {
                 put(
                     &mut out,
                     k.clone(),
-                    canonicalize_pattern(v, &owner, &mapping),
+                    flag_alias_label_string(canonicalize_pattern(v, &owner, &mapping)),
                 );
             }
             if m.name != "rules_python" || !m.flag_aliases.is_empty() {
                 continue;
             }
             for (k, v) in PY_FLAG_ALIASES.iter().chain(BAZEL_PY_FLAG_ALIASES.iter()) {
-                put(&mut out, (*k).to_string(), format!("@@{owner}{v}"));
+                put(
+                    &mut out,
+                    (*k).to_string(),
+                    flag_alias_label_string(format!("@@{owner}{v}")),
+                );
             }
         }
         out
@@ -2812,6 +2827,35 @@ mod tests {
         assert!(
             spec.attrs.iter().any(|(k, _)| k == "path"),
             "the override's path must be used"
+        );
+    }
+
+    #[test]
+    fn flag_aliases_render_main_repo_labels_without_at_signs() {
+        let (r, url) = reg("res_fa");
+        add(
+            &r,
+            "a",
+            "1.0",
+            "flag_alias(name = 'af', starlark_flag = '//flags:af')",
+        );
+        let ws = tmpdir("ws_fa");
+        write(
+            &ws,
+            "MODULE.bazel",
+            "module(name='root')\nbazel_dep(name='a', version='1.0')\nflag_alias(name = 'rf', starlark_flag = '//bazel/flags:rf')\n",
+        );
+        let mut o = opts(&ws, &url);
+        o.check_direct_dependencies = CheckMode::Off;
+        let res = resolve(&o).unwrap_or_else(|e| panic!("{e}"));
+        let aliases = res.flag_aliases();
+        assert!(
+            aliases.contains(&("rf".to_string(), "//bazel/flags:rf".to_string())),
+            "{aliases:?}"
+        );
+        assert!(
+            aliases.contains(&("af".to_string(), "@@a+//flags:af".to_string())),
+            "{aliases:?}"
         );
     }
 

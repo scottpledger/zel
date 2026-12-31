@@ -3935,3 +3935,78 @@ fn closure_prefetch_batches_levels_without_changing_output_or_errors() {
         );
     }
 }
+
+#[test]
+fn cquery_deps_include_package_metadata_targets_in_no_config() {
+    // `RuleClass.APPLICABLE_METADATA_ATTR` is a real dependency analyzed with the no-config
+    // transition, so `cquery deps()` lists it even though `ctx.attr` does not expose it.
+    let ws = Ws::new(&[
+        (
+            "meta/BUILD",
+            "filegroup(name = 'm', srcs = [], visibility = ['//visibility:public'])\n",
+        ),
+        (
+            "app/defs.bzl",
+            "def _impl(ctx):\n    return [DefaultInfo()]\nr = rule(implementation = _impl)\n",
+        ),
+        (
+            "app/BUILD",
+            "load(':defs.bzl', 'r')\nr(name = 'app', package_metadata = ['//meta:m'])\n",
+        ),
+    ]);
+    let o = ws.post("deps(//app:app)", |_, _, _| {});
+    assert_eq!(o.exit_code, 0, "{:?}", o.stderr);
+    let out = String::from_utf8_lossy(&o.stdout);
+    let meta: Vec<&str> = out.lines().filter(|l| l.contains("//meta:m")).collect();
+    assert_eq!(meta.len(), 1, "{out}");
+    assert!(
+        meta[0].contains("(null)") || meta[0].contains("noconfig") || meta[0].contains("("),
+        "{out}"
+    );
+    let app: Vec<&str> = out.lines().filter(|l| l.contains("//app:app")).collect();
+    assert_ne!(
+        meta[0].rsplit_once(" (").map(|x| x.1),
+        app[0].rsplit_once(" (").map(|x| x.1),
+        "metadata target must not share the rule's configuration: {out}"
+    );
+}
+
+#[test]
+fn rule_context_exposes_package_metadata_attribute() {
+    // `ctx.attr.package_metadata` is visible to rule implementations in Bazel (rules_go reads it
+    // to feed its link actions), and the targets it names are the no-config metadata targets.
+    let ws = Ws::new(&[
+        ("meta/BUILD", "filegroup(name = 'm', srcs = [], visibility = ['//visibility:public'])\n"),
+        (
+            "app/defs.bzl",
+            "def _impl(ctx):\n    if [t.label.name for t in ctx.attr.package_metadata] != ['m']:\n        fail('package_metadata not visible: %s' % ctx.attr.package_metadata)\n    return []\n\
+             r = rule(implementation = _impl)\n",
+        ),
+        ("app/BUILD", "load(':defs.bzl', 'r')\nr(name = 'app', package_metadata = ['//meta:m'])\n"),
+    ]);
+    let o = ws.post("deps(//app:app)", |_, _, _| {});
+    assert_eq!(o.exit_code, 0, "{:?}", o.stderr);
+}
+
+#[test]
+fn cquery_aspect_sees_private_rule_attributes() {
+    // `StarlarkRuleContext` adds every attribute of the rule an aspect is applied to to
+    // `ctx.rule.attr`, private ones included (rules_go's `_go_proto_aspect` reads
+    // `_go_context_data` of the `go_library` it visits).
+    let ws = Ws::new(&[
+        (
+            "app/defs.bzl",
+            "def _impl(ctx):\n    return []\n\
+             lib = rule(implementation = _impl, attrs = {'deps': attr.label_list(), '_hid': attr.label(default = '//app:t')})\n\
+             def _aimpl(target, ctx):\n    if not hasattr(ctx.rule.attr, '_hid'):\n        fail('private attribute is not visible')\n    return []\n\
+             asp = aspect(implementation = _aimpl, attr_aspects = ['deps'])\n\
+             top = rule(implementation = _impl, attrs = {'deps': attr.label_list(aspects = [asp])})\n",
+        ),
+        (
+            "app/BUILD",
+            "load(':defs.bzl', 'lib', 'top')\nfilegroup(name = 't')\nlib(name = 'l')\ntop(name = 'top', deps = [':l'])\n",
+        ),
+    ]);
+    let o = ws.post("deps(//app:top)", |_, _, _| {});
+    assert_eq!(o.exit_code, 0, "{:?}", o.stderr);
+}

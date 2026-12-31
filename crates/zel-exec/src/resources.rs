@@ -94,6 +94,20 @@ impl ResourceSet {
     }
 
     /// `ResourceSet.getResources()`: `cpu` (cores), `memory` (MB) and the extra resources.
+    /// The inverse of [`Self::to_map`] (what `Spawn::local_resources` carries).
+    pub fn from_map(m: &BTreeMap<String, f64>) -> Self {
+        let mut rs = Self::default_action();
+        let mut extra = m.clone();
+        if let Some(c) = extra.remove("cpu") {
+            rs.cpu = c;
+        }
+        if let Some(mem) = extra.remove("memory") {
+            rs.memory_mb = mem;
+        }
+        rs.extra = extra;
+        rs
+    }
+
     pub fn to_map(&self) -> BTreeMap<String, f64> {
         let mut m = self.extra.clone();
         m.insert("cpu".to_string(), self.cpu);
@@ -957,7 +971,12 @@ mod tests {
                     let _h = m.acquire(&rs2).unwrap();
                     let n = cur.fetch_add(1, Ordering::SeqCst) + 1;
                     peak.fetch_max(n, Ordering::SeqCst);
-                    std::thread::sleep(std::time::Duration::from_millis(20));
+                    // Hold the slot until two holders overlapped (the cap), so the peak does not
+                    // depend on how the threads happen to be scheduled.
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+                    while peak.load(Ordering::SeqCst) < 2 && std::time::Instant::now() < deadline {
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    }
                     cur.fetch_sub(1, Ordering::SeqCst);
                 });
             }

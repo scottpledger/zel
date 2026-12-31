@@ -201,48 +201,119 @@ struct CommandStartGuard(Option<std::time::Instant>);
 /// (#54). Collecting while another command is evaluating could reclaim state that only that
 /// command reaches through host ids, so commands hold a shared lock and the collection runs only
 /// if it can take the lock exclusively (and holds off new commands while it runs).
-struct ModuleGcGuard(Option<std::sync::RwLockReadGuard<'static, ()>>);
+struct ModuleGcGuard(Option<std::sync::RwLockReadGuard<'static, ()>>, bool);
 
 static MODULE_GC_GATE: std::sync::RwLock<()> = std::sync::RwLock::new(());
 
+/// Commands that ended since the last collection.
+static MODULE_GC_PENDING: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static MODULE_GC_RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// After an idle collection found a command holding the module lock, when to try again.
+static MODULE_GC_RETRY_AFTER: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+/// Commands whose collection may wait for an idle moment before the next command runs it
+/// first, so back-to-back commands cannot grow memory without bound.
+const MODULE_GC_MAX_DEFERRED: u32 = 4;
+
 impl ModuleGcGuard {
-    fn start() -> Self {
-        ModuleGcGuard(Some(
-            MODULE_GC_GATE
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        ))
+    /// `deferred`: the daemon runs the module collection as an idle task (`--idle_server_tasks`,
+    /// as Bazel's `GcAndInternerShrinkingIdleTask`) instead of before the command's response.
+    fn start(deferred: bool) -> Self {
+        if MODULE_GC_PENDING.load(Ordering::SeqCst) >= MODULE_GC_MAX_DEFERRED {
+            run_pending_module_gc();
+        }
+        ModuleGcGuard(
+            Some(
+                MODULE_GC_GATE
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            ),
+            deferred,
+        )
     }
+}
+
+/// Starts the module collection on a thread of its own, unless one is running or a recent
+/// attempt found a command holding the module lock.
+pub(crate) fn spawn_idle_module_gc() {
+    if MODULE_GC_RUNNING.load(Ordering::SeqCst) {
+        return;
+    }
+    if MODULE_GC_RETRY_AFTER
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .is_some_and(|t| std::time::Instant::now() < t)
+    {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("module-gc".into())
+        .spawn(|| run_module_gc(true));
+}
+
+/// Whether a module collection is waiting for an idle moment.
+pub(crate) fn module_gc_pending() -> bool {
+    MODULE_GC_PENDING.load(Ordering::SeqCst) > 0
+}
+
+/// Runs the module collection (and returns freed memory to the OS) for the commands that ended
+/// since the last one. Skipped when a command is evaluating (it holds the shared lock): the
+/// collection stays pending.
+pub(crate) fn run_pending_module_gc() {
+    run_module_gc(false);
+}
+
+fn run_module_gc(idle: bool) {
+    if MODULE_GC_RUNNING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let pending = MODULE_GC_PENDING.swap(0, Ordering::SeqCst);
+    let gc_started = std::time::Instant::now();
+    let collected = match MODULE_GC_GATE.try_write() {
+        Ok(_exclusive) => {
+            zel_starlark::gc::collect_unreachable_modules();
+            true
+        }
+        // A command that panicked while holding the shared lock leaves it fine, but be robust to
+        // poisoning anyway: collection must not silently stop for the life of the daemon.
+        Err(std::sync::TryLockError::Poisoned(exclusive)) => {
+            let _exclusive = exclusive.into_inner();
+            zel_starlark::gc::collect_unreachable_modules();
+            true
+        }
+        Err(std::sync::TryLockError::WouldBlock) => false,
+    };
+    if !collected {
+        MODULE_GC_PENDING.fetch_add(pending, Ordering::SeqCst);
+        *MODULE_GC_RETRY_AFTER
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some(std::time::Instant::now() + std::time::Duration::from_secs(1));
+        MODULE_GC_RUNNING.store(false, Ordering::SeqCst);
+        return;
+    }
+    let gc_elapsed = gc_started.elapsed();
+    // The command's evaluation state and modules are gone now.
+    #[cfg(target_os = "macos")]
+    return_freed_memory_to_os();
+    // `ZEL_ANALYSIS_TIMING`: what the end of the command costs, in the server's log (the
+    // tables are printed before it runs).
+    if zel_util::phase_timing::enabled() {
+        eprintln!(
+            "[zel-timing] module gc ({}): module gc {:.1} ms, freed memory returned {:.1} ms",
+            if idle { "idle" } else { "end of command" },
+            gc_elapsed.as_secs_f64() * 1000.0,
+            (gc_started.elapsed() - gc_elapsed).as_secs_f64() * 1000.0
+        );
+    }
+    MODULE_GC_RUNNING.store(false, Ordering::SeqCst);
 }
 
 impl Drop for ModuleGcGuard {
     fn drop(&mut self) {
         drop(self.0.take());
-        // A command that panicked while holding the shared lock leaves it fine, but be robust to
-        // poisoning anyway: collection must not silently stop for the life of the daemon.
-        let gc_started = std::time::Instant::now();
-        match MODULE_GC_GATE.try_write() {
-            Ok(_exclusive) => {
-                zel_starlark::gc::collect_unreachable_modules();
-            }
-            Err(std::sync::TryLockError::Poisoned(exclusive)) => {
-                let _exclusive = exclusive.into_inner();
-                zel_starlark::gc::collect_unreachable_modules();
-            }
-            Err(std::sync::TryLockError::WouldBlock) => {}
-        }
-        let gc_elapsed = gc_started.elapsed();
-        // The last thing a command does: its evaluation state and modules are gone now.
-        #[cfg(target_os = "macos")]
-        return_freed_memory_to_os();
-        // `ZEL_ANALYSIS_TIMING`: what the end of the command costs, in the server's log (the
-        // tables are printed before it runs).
-        if zel_util::phase_timing::enabled() {
-            eprintln!(
-                "[zel-timing] end of command: module gc {:.1} ms, freed memory returned {:.1} ms",
-                gc_elapsed.as_secs_f64() * 1000.0,
-                (gc_started.elapsed() - gc_elapsed).as_secs_f64() * 1000.0
-            );
+        MODULE_GC_PENDING.fetch_add(1, Ordering::SeqCst);
+        if !self.1 {
+            run_pending_module_gc();
         }
     }
 }
@@ -314,6 +385,14 @@ pub struct ServerRuntime {
     pub command_seq: std::sync::atomic::AtomicU64,
     pub(crate) synced_command: Mutex<Option<(u64, String)>>,
     pub(crate) last_sync_option_parts: Mutex<Option<Vec<String>>>,
+    /// Set by the daemon loop: the module collection runs as an idle task, not before responses.
+    pub(crate) module_gc_deferred: AtomicBool,
+    /// Instance keys of the actions whose outputs were last checked and found conflict-free
+    /// (each `Action::new` has a fresh key, so equal keys mean the very same actions).
+    pub(crate) conflict_free_actions: Mutex<Option<Vec<u64>>>,
+    /// `loading_signature` computed for the current command and option parts, so the several
+    /// syncs of one command hash the root files once. Dropped when the lockfile is flushed.
+    pub(crate) signature_memo: Mutex<Option<(u64, Vec<String>, String)>>,
     /// `.bzl` evaluation caches kept across commands, keyed by loading signature.
     pub(crate) loader_caches: Mutex<Vec<(String, Arc<zel_packages::LoaderCaches>)>>,
     pub action_cache: Arc<CompactPersistentActionCache>,
@@ -717,6 +796,9 @@ impl ServerRuntime {
             fsvc_threads: std::sync::atomic::AtomicUsize::new(0),
             command_seq: std::sync::atomic::AtomicU64::new(0),
             synced_command: Mutex::new(None),
+            module_gc_deferred: AtomicBool::new(false),
+            conflict_free_actions: Mutex::new(None),
+            signature_memo: Mutex::new(None),
             last_sync_option_parts: Mutex::new(None),
             loader_caches: Mutex::new(Vec::new()),
             action_cache: Arc::new(action_cache),
@@ -943,7 +1025,7 @@ impl ServerRuntime {
         let _dispatch_policy = zel_options::scoped_dispatch_policy(&req.invocation_policy);
         // Declared first so it runs last: after the command's evaluation state is gone, reclaim
         // the `.bzl` modules only kept alive by function <-> module reference cycles.
-        let _module_gc = ModuleGcGuard::start();
+        let _module_gc = ModuleGcGuard::start(self.module_gc_deferred.load(Ordering::SeqCst));
         let _scoped_our = zel_bzlmod::session::scoped_output_user_root(Some(std::path::Path::new(
             self.dirs.output_user_root.path_string(),
         )));
@@ -2427,6 +2509,14 @@ impl ServerRuntime {
                 return ExitCode::COMMAND_LINE_ERROR;
             }
         }
+        let _early_remote = matches!(command, "build" | "test" | "run" | "coverage").then(|| {
+            exec_phase::start_remote_setup_early(
+                &parsed,
+                &self.dirs.workspace_dir,
+                &obs.reporter,
+                &self.client_env(),
+            )
+        });
         let patterns = match self.command_patterns(&parsed) {
             Ok(p) => p,
             Err(e) => {
@@ -2609,7 +2699,13 @@ impl ServerRuntime {
         }
         if command == "test" || command == "coverage" {
             let expand_suites = exec_phase::opt_bool(&parsed, "expand_test_suites", true);
-            if expand_suites {
+            // Only a `test_suite` among the resolved targets makes the pattern scan below matter
+            // (negative patterns only exclude tests of suites), so skip the per-pattern
+            // re-resolution for the common suite-free `test //...`.
+            let has_suite = resolved_targets.iter().any(
+                |rt| matches!(rt, zel_packages::Target::Rule(r) if r.rule_class == "test_suite"),
+            );
+            if expand_suites && has_suite {
                 let mut seen_suite = false;
                 for p in &patterns {
                     if let Some(neg) = p.strip_prefix('-') {
@@ -2876,7 +2972,10 @@ impl ServerRuntime {
             writeln_bytes(stderr, "ERROR: Build did NOT complete successfully");
             return ExitCode::BUILD_FAILURE;
         }
-        let (order, _errors) = resolver.load_transitive_closure(&resolved_targets);
+        // Like Bazel, load only the dependencies the configuration picks: the whole-closure walk
+        // follows every `select()` branch, loading the packages (and fetching the repositories)
+        // of platforms this build never uses.
+        let (order, _errors) = resolver.load_closure_outside_select_branches(&resolved_targets);
         Self::report_events(stderr, &resolver.drain_new_events());
         if self.repo_resolver.has_errors() && !parsed.keep_going {
             for m in self.repo_resolver.take_messages() {
@@ -3351,16 +3450,18 @@ impl ServerRuntime {
         // Roots rewritten by test-suite expansion or `--compile_one_dependency` are not in
         // `resolved_targets`; load them so `TargetConfigured` can report their attributes.
         let mut bep_targets = resolved_targets.clone();
+        // Hashed membership: a linear scan per configured target is quadratic on wide builds.
+        let mut bep_labels: std::collections::HashSet<zel_cmdline::Label> =
+            bep_targets.iter().map(|t| t.label().clone()).collect();
         for ct in &analysis.configured {
-            if root_labels.contains(&ct.label.canonical_form())
-                && !bep_targets.iter().any(|t| t.label() == &ct.label)
-            {
+            if root_labels.contains(&ct.label.canonical_form()) && !bep_labels.contains(&ct.label) {
                 if let Some(t) = resolver
                     .resolve_patterns(&[ct.label.canonical_form()])
                     .targets
                     .into_iter()
                     .next()
                 {
+                    bep_labels.insert(t.label().clone());
                     bep_targets.push(t);
                 }
             }
@@ -5057,10 +5158,11 @@ impl ServerRuntime {
                 }
                 return ExitCode::SUCCESS;
             }
-            let Some(Some(ct)) = analysis.roots.first().cloned() else {
+            let Some(Some(ct_arc)) = analysis.roots.first() else {
                 return ExitCode::BUILD_FAILURE;
             };
-            let ct: zel_analysis::ConfiguredTarget = (*ct).clone();
+            // Read-only below: borrow the analyzed target instead of deep-copying it.
+            let ct: &zel_analysis::ConfiguredTarget = ct_arc;
             if ct.is_test {
                 let runs_per_test = exec_phase::opt_last(&parsed, "runs_per_test")
                     .and_then(|v| v.parse::<usize>().ok())
@@ -5144,7 +5246,7 @@ impl ServerRuntime {
             }
 
             let runfiles_dir = match exec_phase::build_target_runfiles(
-                &ct,
+                ct,
                 std::path::Path::new(execroot.path_string()),
                 &self.dirs.execroot_workspace_name(),
                 &parsed,
@@ -5213,7 +5315,7 @@ impl ServerRuntime {
                                 .extend(files.iter().cloned());
                         }
                     };
-                    let mut current = Some(&ct);
+                    let mut current = Some(ct);
                     while let Some(target) = current {
                         for (dl, dc) in analysis
                             .resolver

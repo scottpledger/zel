@@ -424,11 +424,177 @@ pub struct LoaderCaches {
     /// Lazily loaded autoloaded symbol values from external ruleset repositories.
     autoload_values: Mutex<AutoloadValues>,
     /// Notifies concurrent threads waiting on an in-flight `autoload_values` load.
+    /// Modules being evaluated right now and the threads waiting for them (single-flight).
+    bzl_flights: Mutex<BzlFlights>,
+    bzl_flights_cv: std::sync::Condvar,
+    /// Number of `.bzl` modules evaluated (cache misses that were not single-flighted away).
+    bzl_evaluations: std::sync::atomic::AtomicU64,
     autoload_values_cv: std::sync::Condvar,
     /// Canonical labels of the autoloaded modules and their transitive loads (counted in
     /// `PackageLoadMetrics.num_transitive_loads` for packages that use autoloads).
     autoload_modules: Mutex<std::collections::BTreeSet<String>>,
 }
+
+/// Which thread evaluates each in-flight module and which module each blocked thread waits for.
+#[derive(Default)]
+struct BzlFlights {
+    owners: HashMap<String, std::thread::ThreadId>,
+    waiting: HashMap<std::thread::ThreadId, String>,
+}
+
+/// Ends a module's flight when the evaluation finishes (or unwinds) and wakes its waiters.
+struct BzlFlightGuard<'a> {
+    caches: &'a LoaderCaches,
+    key: Option<String>,
+}
+
+impl Drop for BzlFlightGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(key) = self.key.take() {
+            self.caches
+                .bzl_flights
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .owners
+                .remove(&key);
+            self.caches.bzl_flights_cv.notify_all();
+        }
+    }
+}
+
+/// Keys under which the thread initializing the builtins / the autoload values is registered in
+/// [`BzlFlights::owners`], so threads waiting for them take part in the wait-cycle check like
+/// `.bzl` waits.
+const BUILTINS_FLIGHT_KEY: &str = "\0builtins";
+const AUTOLOAD_FLIGHT_KEY: &str = "\0autoload";
+
+/// How often a package load that skipped a prerequisite is repeated (5 ms apart) before its
+/// result is accepted (tests simulate a cycle that never ends).
+const MAX_SKIP_RETRIES: u32 = if cfg!(test) { 3 } else { 2000 };
+
+thread_local! {
+    /// Number of times this thread went on without builtins/autoloads another thread was
+    /// initializing, to avoid a wait cycle. Results computed across such a skip are not cached.
+    static SKIPPED_PREREQS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+fn skipped_prereqs() -> u64 {
+    SKIPPED_PREREQS.with(std::cell::Cell::get)
+}
+
+impl LoaderCaches {
+    /// Whether `me` waiting for `owner` would close a cycle of waiting threads.
+    fn wait_would_cycle(
+        st: &BzlFlights,
+        me: std::thread::ThreadId,
+        owner: std::thread::ThreadId,
+    ) -> bool {
+        let mut t = owner;
+        loop {
+            if t == me {
+                return true;
+            }
+            match st.waiting.get(&t).and_then(|k| st.owners.get(k)) {
+                Some(&next) => t = next,
+                None => return false,
+            }
+        }
+    }
+
+    /// Registers the calling thread as the one initializing `key`'s prerequisite.
+    fn named_flight_begin(&self, key: &str) {
+        self.bzl_flights
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .owners
+            .insert(key.to_string(), std::thread::current().id());
+    }
+
+    fn named_flight_end(&self, key: &str) {
+        self.bzl_flights
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .owners
+            .remove(key);
+    }
+
+    /// Notes that the calling thread is about to wait for `key`, initialized by `owner`.
+    /// `false` when that wait would close a cycle (the owner waits, directly or not, for this
+    /// thread): the caller must not wait, and the skip is recorded.
+    fn named_wait_begin(&self, key: &str, owner: std::thread::ThreadId) -> bool {
+        let me = std::thread::current().id();
+        let mut st = self
+            .bzl_flights
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if Self::wait_would_cycle(&st, me, owner) {
+            SKIPPED_PREREQS.with(|c| c.set(c.get() + 1));
+            return false;
+        }
+        st.waiting.insert(me, key.to_string());
+        true
+    }
+
+    fn named_wait_end(&self) {
+        self.bzl_flights
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .waiting
+            .remove(&std::thread::current().id());
+    }
+
+    /// Single-flight for `.bzl` evaluation: `Ok(guard)` means the caller evaluates the module;
+    /// `Err(())` means another thread evaluated it meanwhile and the caller should look at the
+    /// cache again. A thread never waits if that would close a wait cycle (two threads loading
+    /// modules that load each other's); it then evaluates the module itself, as before.
+    fn begin_bzl_flight(&self, key: &str) -> Result<BzlFlightGuard<'_>, ()> {
+        let me = std::thread::current().id();
+        let mut st = self
+            .bzl_flights
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(&owner) = st.owners.get(key) else {
+            st.owners.insert(key.to_string(), me);
+            return Ok(BzlFlightGuard {
+                caches: self,
+                key: Some(key.to_string()),
+            });
+        };
+        let cycle = Self::wait_would_cycle(&st, me, owner);
+        if cycle {
+            return Ok(BzlFlightGuard {
+                caches: self,
+                key: None,
+            });
+        }
+        st.waiting.insert(me, key.to_string());
+        // The wait graph knows about module and builtins/autoload waits but not repository
+        // fetches, so a last-resort bound keeps an unmodelled wait from hanging the command. The
+        // fallback evaluates without a claim and the copy that finishes first is the one kept.
+        let deadline = std::time::Instant::now() + BZL_FLIGHT_WAIT_LIMIT;
+        while st.owners.contains_key(key) {
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                st.waiting.remove(&me);
+                return Ok(BzlFlightGuard {
+                    caches: self,
+                    key: None,
+                });
+            }
+            st = self
+                .bzl_flights_cv
+                .wait_timeout(st, deadline - now)
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .0;
+        }
+        st.waiting.remove(&me);
+        Err(())
+    }
+}
+
+/// Longest a thread waits for another thread's evaluation of one module before evaluating it
+/// itself (see `begin_bzl_flight`).
+const BZL_FLIGHT_WAIT_LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// Key under which `exported_rules` are stored in the builtins map (not a valid identifier).
 const EXPORTED_RULES_KEY: &str = "<exported_rules>";
@@ -453,6 +619,7 @@ impl Drop for BuiltinsLoadGuard<'_> {
             *st = BuiltinToplevels::Unloaded;
         }
         drop(st);
+        self.caches.named_flight_end(BUILTINS_FLIGHT_KEY);
         self.caches.builtin_toplevels_cv.notify_all();
     }
 }
@@ -463,8 +630,58 @@ enum BuiltinToplevels {
     Unloaded,
     /// Being evaluated by that thread (`None`: never waited for, see `cached_embedded_builtins`).
     Loading(Option<std::thread::ThreadId>),
-    Ready(BTreeMap<String, Value>),
+    Ready(Arc<BTreeMap<String, Value>>),
     Failed(String),
+}
+
+/// What a thread entering `inject_builtin_toplevels` must do.
+enum BuiltinsClaim {
+    /// The builtins are ready: copy them into the context.
+    Ready(Arc<BTreeMap<String, Value>>),
+    /// Run without them (they failed, or this very thread is evaluating them).
+    Skip,
+    /// This thread claimed the evaluation (the state is now `Loading(Some(this thread))`).
+    Load,
+}
+
+/// Claims the builtins evaluation, or waits for the thread that holds it. A thread that returned
+/// early while another was still evaluating would build its package with the placeholder
+/// `java_common`/`cc_common` structs and fail with "has no method 'internal_DO_NOT_USE'".
+fn claim_builtins_load(caches: &LoaderCaches) -> BuiltinsClaim {
+    let me = std::thread::current().id();
+    let mut st = caches
+        .builtin_toplevels
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    loop {
+        match &*st {
+            BuiltinToplevels::Ready(m) => return BuiltinsClaim::Ready(Arc::clone(m)),
+            BuiltinToplevels::Failed(_) => return BuiltinsClaim::Skip,
+            // The evaluating thread itself (the builtins' own `.bzl` files) runs without
+            // builtins; any other thread waits for them, since a package evaluated before they are
+            // ready would be missing them.
+            BuiltinToplevels::Loading(None) => return BuiltinsClaim::Skip,
+            BuiltinToplevels::Loading(Some(owner)) if *owner == me => return BuiltinsClaim::Skip,
+            BuiltinToplevels::Loading(Some(owner)) => {
+                // Waiting must not close a cycle with `.bzl` waits (the loading thread may be
+                // blocked on a module this thread is evaluating); then this thread goes on
+                // without builtins, as it did before they were awaited.
+                if !caches.named_wait_begin(BUILTINS_FLIGHT_KEY, *owner) {
+                    return BuiltinsClaim::Skip;
+                }
+                st = caches
+                    .builtin_toplevels_cv
+                    .wait(st)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                caches.named_wait_end();
+            }
+            BuiltinToplevels::Unloaded => {
+                *st = BuiltinToplevels::Loading(Some(me));
+                caches.named_flight_begin(BUILTINS_FLIGHT_KEY);
+                return BuiltinsClaim::Load;
+            }
+        }
+    }
 }
 
 #[derive(Default)]
@@ -633,6 +850,24 @@ pub fn install_platform_common(ctx: &mut EvalContext) {
     );
 }
 
+/// `config_common` (`ConfigStarlarkCommon`). Also available to `.bzl` files evaluated for module
+/// extensions and repository rules, e.g. rules_rust's `crates_vendor.bzl` calls
+/// `config_common.toolchain_type(...)` while declaring a rule.
+pub fn install_config_common(ctx: &mut EvalContext) {
+    let host = |n: &str| Value::BuiltinFunction(format!("host:{n}"));
+    ctx.globals.insert(
+        "config_common".into(),
+        mk_struct(vec![
+            ("FeatureFlagInfo", provider("FeatureFlagInfo")),
+            ("toolchain_type", host("config_common.toolchain_type")),
+            (
+                "config_feature_flag_transition",
+                host("config_common.config_feature_flag_transition"),
+            ),
+        ]),
+    );
+}
+
 fn install_analysis_modules(ctx: &mut EvalContext) {
     let host = |n: &str| Value::BuiltinFunction(format!("host:{n}"));
     install_platform_common(ctx);
@@ -647,17 +882,7 @@ fn install_analysis_modules(ctx: &mut EvalContext) {
             }
         }
     });
-    ctx.globals.insert(
-        "config_common".into(),
-        mk_struct(vec![
-            ("FeatureFlagInfo", provider("FeatureFlagInfo")),
-            ("toolchain_type", host("config_common.toolchain_type")),
-            (
-                "config_feature_flag_transition",
-                host("config_common.config_feature_flag_transition"),
-            ),
-        ]),
-    );
+    install_config_common(ctx);
     ctx.globals.insert(
         "testing".into(),
         mk_struct(vec![
@@ -909,7 +1134,7 @@ impl PackageLoader {
     /// Loads the `.bzl` file `label` and returns its public global `name` (e.g. the aspect
     /// behind `--aspects=//pkg:defs.bzl%my_aspect`).
     pub fn load_bzl_export(self: &Arc<Self>, label: &Label, name: &str) -> Result<Value, String> {
-        let m = self.load_bzl(label, &[]).map_err(|e| {
+        let m = self.load_bzl_with_prereqs(label).map_err(|e| {
             let mut lines: Vec<String> = e
                 .events
                 .iter()
@@ -942,7 +1167,7 @@ impl PackageLoader {
         self: &Arc<Self>,
         label: &Label,
     ) -> Result<(BTreeMap<String, Value>, Vec<String>), String> {
-        let m = self.load_bzl(label, &[]).map_err(|e| {
+        let m = self.load_bzl_with_prereqs(label).map_err(|e| {
             let mut lines: Vec<String> = e
                 .events
                 .iter()
@@ -954,6 +1179,24 @@ impl PackageLoader {
         let mut modules = vec![label.canonical_form()];
         modules.extend(m.transitive_loads.iter().cloned());
         Ok((m.exports.clone(), modules))
+    }
+
+    /// `load_bzl` from outside a package load: an evaluation that had to skip builtins/autoloads
+    /// (to avoid a wait cycle) is not cached, so it is repeated until it has them.
+    fn load_bzl_with_prereqs(self: &Arc<Self>, label: &Label) -> BzlResult {
+        let mut attempts = 0;
+        loop {
+            let before = skipped_prereqs();
+            let result = self.load_bzl(label, &[]);
+            attempts += 1;
+            if skipped_prereqs() == before
+                || zel_util::cancel::global_cancel_requested()
+                || attempts >= MAX_SKIP_RETRIES
+            {
+                return result;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
     }
 
     pub fn invalidate_bzl_cache(&self) {
@@ -1052,6 +1295,26 @@ impl PackageLoader {
         }
     }
 
+    /// Number of `.bzl` module evaluations so far (a module several threads ask for at once is
+    /// evaluated once).
+    pub fn bzl_evaluations(&self) -> u64 {
+        self.caches
+            .bzl_evaluations
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Test hook: makes the builtins look as if `owner` is initializing them while `owner` itself
+    /// waits for a module this thread is evaluating, so waiting for them would close a cycle.
+    #[cfg(test)]
+    pub(crate) fn simulate_builtins_wait_cycle(&self, owner: std::thread::ThreadId) {
+        let me = std::thread::current().id();
+        *self.caches.builtin_toplevels.lock().unwrap() = BuiltinToplevels::Loading(Some(owner));
+        let mut st = self.caches.bzl_flights.lock().unwrap();
+        st.owners.insert(BUILTINS_FLIGHT_KEY.to_string(), owner);
+        st.owners.insert("\0simulated".to_string(), me);
+        st.waiting.insert(owner, "\0simulated".to_string());
+    }
+
     /// Looks up and evaluates the package `id`, bypassing the package cache.
     pub fn load_package_uncached(
         self: &Arc<Self>,
@@ -1100,6 +1363,39 @@ impl PackageLoader {
     }
 
     fn load_package_uncached_for_target(
+        self: &Arc<Self>,
+        id: &PackageIdentifier,
+        target_name: Option<&str>,
+    ) -> Result<Package, PackageLoadError> {
+        // A load that had to go on without builtins/autoloads (to avoid a wait cycle with another
+        // thread) is evaluated again, so the package that gets cached has them.
+        let mut attempts = 0;
+        loop {
+            let before = skipped_prereqs();
+            let result = self.load_package_uncached_once(id, target_name);
+            attempts += 1;
+            if skipped_prereqs() == before {
+                return result;
+            }
+            // A package evaluated without builtins/autoloads must not be returned (and cached) as
+            // the package's result: report the interruption, or the failure to get them, instead.
+            if zel_util::cancel::global_cancel_requested() {
+                return Err(PackageLoadError {
+                    message: zel_util::cancel::INTERRUPTED_MESSAGE.to_string(),
+                    events: Vec::new(),
+                    repo_fetch_error: None,
+                });
+            }
+            if attempts >= MAX_SKIP_RETRIES {
+                return result;
+            }
+            // The skip was to avoid a wait cycle with another thread's initialization of the
+            // builtins/autoloads; nothing of ours is in flight now, so that finishes shortly.
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    fn load_package_uncached_once(
         self: &Arc<Self>,
         id: &PackageIdentifier,
         target_name: Option<&str>,
@@ -2295,6 +2591,10 @@ impl PackageLoader {
             .bzl_epoch
             .load(std::sync::atomic::Ordering::SeqCst);
         let cached = self.caches.bzl_cache.lock().unwrap().get(&key).cloned();
+        let had_cached_entry = cached.is_some();
+        // The finished copy this load found unusable, if any: the only one it may replace.
+        let seen_module: Option<Arc<BzlModule>> =
+            cached.as_ref().and_then(|r| r.as_ref().ok().cloned());
         if let Some(r) = cached {
             let validated = self.caches.bzl_validated.lock().unwrap().get(&key) == Some(&epoch);
             if validated {
@@ -2360,7 +2660,40 @@ impl PackageLoader {
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
         }
+        // Only one thread evaluates a module at a time; the others wait and then find it cached.
+        let Ok(flight) = self.caches.begin_bzl_flight(&key) else {
+            return self.load_bzl(label, chain);
+        };
+        // Another thread may have finished this module between our cache check and becoming the
+        // evaluator: look again before evaluating.
+        if !had_cached_entry
+            && self.caches.bzl_validated.lock().unwrap().get(&key) == Some(&epoch)
+            && self.caches.bzl_cache.lock().unwrap().contains_key(&key)
+        {
+            drop(flight);
+            return self.load_bzl(label, chain);
+        }
+        let skipped_before = skipped_prereqs();
+        self.caches
+            .bzl_evaluations
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let result = self.load_bzl_uncached(label, chain);
+        // An evaluation that went on without builtins/autoloads to avoid a wait cycle is not
+        // stored: it may differ from one made with them.
+        if skipped_prereqs() != skipped_before {
+            // Drop an older entry only if it is not one another thread has completed this epoch;
+            // the check and the removal happen under the same locks.
+            let mut validated = self.caches.bzl_validated.lock().unwrap();
+            if validated.get(&key) != Some(&epoch) {
+                self.caches.bzl_cache.lock().unwrap().remove(&key);
+                validated.remove(&key);
+                self.caches
+                    .bzl_generation
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            drop(validated);
+            return result;
+        }
         // A load-cycle report names the BUILD file and the load path that led into the cycle, so
         // it is specific to this request and must not be replayed for another package.
         if result
@@ -2377,16 +2710,35 @@ impl PackageLoader {
             self.caches.bzl_observations.lock().unwrap().remove(&key);
             return result;
         }
-        self.caches
-            .bzl_cache
-            .lock()
-            .unwrap()
-            .insert(key.clone(), result.clone());
+        // The copy of a module that finishes first is the one every thread sees: if another
+        // evaluation (a fallback that ran without a flight, or the owner it raced) already stored
+        // a finished copy this epoch, this one is dropped. Check and store happen under the same
+        // locks (validated, then cache).
+        {
+            let mut validated = self.caches.bzl_validated.lock().unwrap();
+            let mut cache = self.caches.bzl_cache.lock().unwrap();
+            // A finished copy stored this epoch wins unless it is the very one this load found
+            // unusable (identity, not epoch: a replacement made by another thread must be kept).
+            if validated.get(&key) == Some(&epoch) {
+                if let Some(first) = cache
+                    .get(&key)
+                    .filter(|r| match (r, &seen_module) {
+                        (Ok(a), Some(b)) => !Arc::ptr_eq(a, b),
+                        (Ok(_), None) => true,
+                        _ => false,
+                    })
+                    .cloned()
+                {
+                    return first;
+                }
+            }
+            cache.insert(key.clone(), result.clone());
+            validated.insert(key.clone(), epoch);
+        }
         self.caches
             .bzl_generation
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.caches.bzl_observations.lock().unwrap().remove(&key);
-        self.caches.bzl_validated.lock().unwrap().insert(key, epoch);
         // Closure results of other modules may name the module that was just replaced.
         self.caches.closure_memo.lock().unwrap().clear();
         result
@@ -2622,34 +2974,15 @@ impl PackageLoader {
             *self.caches.builtin_toplevels.lock().unwrap() = BuiltinToplevels::Failed(e.clone());
             return;
         }
-        {
-            let me = std::thread::current().id();
-            let mut st = self.caches.builtin_toplevels.lock().unwrap();
-            loop {
-                match &*st {
-                    BuiltinToplevels::Ready(m) => {
-                        self.apply_builtin_map(ctx, m, is_build);
-                        return;
-                    }
-                    BuiltinToplevels::Failed(_) => return,
-                    // The evaluating thread itself (the builtins' own `.bzl` files) runs
-                    // without builtins; any other thread waits for them, since a package
-                    // evaluated before they are ready would be missing them.
-                    BuiltinToplevels::Loading(None) => return,
-                    BuiltinToplevels::Loading(Some(owner)) if *owner == me => return,
-                    BuiltinToplevels::Loading(Some(_)) => {
-                        st = self
-                            .caches
-                            .builtin_toplevels_cv
-                            .wait(st)
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    }
-                    BuiltinToplevels::Unloaded => {
-                        *st = BuiltinToplevels::Loading(Some(me));
-                        break;
-                    }
-                }
-            }
+        let ready = match claim_builtins_load(&self.caches) {
+            BuiltinsClaim::Skip => return,
+            BuiltinsClaim::Ready(m) => Some(m),
+            BuiltinsClaim::Load => None,
+        };
+        // Copying the builtins into the context needs no lock, so parallel loads do not queue on it.
+        if let Some(m) = ready {
+            self.apply_builtin_map(ctx, &m, is_build);
+            return;
         }
         // If evaluating the builtins unwinds, put the state back so waiting threads (and later
         // loads) are woken and can try again instead of blocking on `Loading` forever.
@@ -2709,11 +3042,12 @@ impl PackageLoader {
         match result {
             Ok(m) => {
                 self.apply_builtin_map(ctx, &m, is_build);
-                *st = BuiltinToplevels::Ready(m);
+                *st = BuiltinToplevels::Ready(Arc::new(m));
             }
             Err(e) => *st = BuiltinToplevels::Failed(e),
         }
         drop(st);
+        self.caches.named_flight_end(BUILTINS_FLIGHT_KEY);
         self.caches.builtin_toplevels_cv.notify_all();
     }
 
@@ -2830,7 +3164,7 @@ impl PackageLoader {
             names.insert(rc.clone());
         }
         if let BuiltinToplevels::Ready(m) = &*self.caches.builtin_toplevels.lock().unwrap() {
-            for (k, v) in m {
+            for (k, v) in m.iter() {
                 if k == EXPORTED_RULES_KEY {
                     if let Value::Dict(d) = v {
                         for (rk, rv) in &d.lock().unwrap().entries {
@@ -2879,21 +3213,29 @@ impl PackageLoader {
                     AutoloadValues::Ready(m) => return Ok(m.clone()),
                     AutoloadValues::Failed(e) => return Err(e.clone()),
                     AutoloadValues::Loading(owner) if *owner == me => return Ok(BTreeMap::new()),
-                    AutoloadValues::Loading(_) => {
+                    AutoloadValues::Loading(owner) => {
+                        // Not if the owner is (transitively) waiting for this thread; it then
+                        // goes on without autoloads, as the owner's own evaluation does.
+                        if !self.caches.named_wait_begin(AUTOLOAD_FLIGHT_KEY, *owner) {
+                            return Ok(BTreeMap::new());
+                        }
                         st = self
                             .caches
                             .autoload_values_cv
                             .wait(st)
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        self.caches.named_wait_end();
                     }
                     AutoloadValues::Unloaded => {
                         *st = AutoloadValues::Loading(me);
+                        self.caches.named_flight_begin(AUTOLOAD_FLIGHT_KEY);
                         break;
                     }
                 }
             }
         }
         struct LoadingGuard<'a> {
+            caches: &'a LoaderCaches,
             state: &'a Mutex<AutoloadValues>,
             cv: &'a std::sync::Condvar,
             armed: bool,
@@ -2908,15 +3250,19 @@ impl PackageLoader {
                     if matches!(&*st, AutoloadValues::Loading(_)) {
                         *st = AutoloadValues::Unloaded;
                     }
+                    drop(st);
+                    self.caches.named_flight_end(AUTOLOAD_FLIGHT_KEY);
                     self.cv.notify_all();
                 }
             }
         }
         let mut guard = LoadingGuard {
+            caches: &self.caches,
             state: &self.caches.autoload_values,
             cv: &self.caches.autoload_values_cv,
             armed: true,
         };
+        let skipped_before = skipped_prereqs();
         let mut loaded: BTreeMap<String, Value> = BTreeMap::new();
         let mut autoload_modules = std::collections::BTreeSet::new();
         let mut err: Option<String> = None;
@@ -2977,6 +3323,16 @@ impl PackageLoader {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let res = match err {
+            // Evaluated while skipping a prerequisite to avoid a wait cycle: the values may be
+            // wrong, so hand them back to this caller but remember nothing.
+            Some(e) if skipped_prereqs() != skipped_before => {
+                *st = AutoloadValues::Unloaded;
+                Err(e)
+            }
+            None if skipped_prereqs() != skipped_before => {
+                *st = AutoloadValues::Unloaded;
+                Ok(loaded)
+            }
             Some(e) => {
                 *st = AutoloadValues::Failed(e.clone());
                 Err(e)
@@ -2992,6 +3348,8 @@ impl PackageLoader {
             }
         };
         guard.armed = false;
+        drop(st);
+        self.caches.named_flight_end(AUTOLOAD_FLIGHT_KEY);
         self.caches.autoload_values_cv.notify_all();
         res
     }
@@ -4183,5 +4541,68 @@ mod args_error_tests {
                 .to_string(),
             "glob() got multiple values for parameter 'include'"
         );
+    }
+}
+
+#[cfg(test)]
+mod builtins_claim_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    fn other_thread_id() -> std::thread::ThreadId {
+        std::thread::spawn(|| std::thread::current().id())
+            .join()
+            .unwrap()
+    }
+
+    #[test]
+    fn a_second_load_waits_for_the_builtins_instead_of_running_without_them() {
+        let caches = Arc::new(LoaderCaches::default());
+        *caches.builtin_toplevels.lock().unwrap() =
+            BuiltinToplevels::Loading(Some(other_thread_id()));
+        let done = Arc::new(AtomicBool::new(false));
+        let waiter = {
+            let (caches, done) = (Arc::clone(&caches), Arc::clone(&done));
+            std::thread::spawn(move || {
+                let claim = claim_builtins_load(&caches);
+                done.store(true, Ordering::SeqCst);
+                matches!(claim, BuiltinsClaim::Ready(_))
+            })
+        };
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert!(
+            !done.load(Ordering::SeqCst),
+            "a load that starts while the builtins are being evaluated must wait for them"
+        );
+        *caches.builtin_toplevels.lock().unwrap() =
+            BuiltinToplevels::Ready(Arc::new(BTreeMap::new()));
+        caches.builtin_toplevels_cv.notify_all();
+        assert!(
+            waiter.join().unwrap(),
+            "the waiter must see the finished builtins"
+        );
+    }
+
+    #[test]
+    fn the_evaluating_thread_does_not_wait_for_itself() {
+        let caches = LoaderCaches::default();
+        assert!(matches!(claim_builtins_load(&caches), BuiltinsClaim::Load));
+        // Re-entered from the builtins' own `.bzl` files on the same thread: must not deadlock.
+        assert!(matches!(claim_builtins_load(&caches), BuiltinsClaim::Skip));
+    }
+
+    #[test]
+    fn a_waiter_retries_when_the_evaluating_thread_gives_up() {
+        let caches = Arc::new(LoaderCaches::default());
+        *caches.builtin_toplevels.lock().unwrap() =
+            BuiltinToplevels::Loading(Some(other_thread_id()));
+        let waiter = {
+            let caches = Arc::clone(&caches);
+            std::thread::spawn(move || matches!(claim_builtins_load(&caches), BuiltinsClaim::Load))
+        };
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        *caches.builtin_toplevels.lock().unwrap() = BuiltinToplevels::Unloaded;
+        caches.builtin_toplevels_cv.notify_all();
+        assert!(waiter.join().unwrap());
     }
 }

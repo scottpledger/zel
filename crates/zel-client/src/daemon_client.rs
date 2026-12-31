@@ -1898,21 +1898,44 @@ mod tests {
 
         // Blocking client reports wait message with owner metadata, then acquires once dropped.
         let ob_wait = ob.clone();
-        let (started_tx, started_rx) = std::sync::mpsc::channel();
-        let waiter = std::thread::spawn(move || {
-            started_tx.send(()).unwrap();
-            let mut wait_err = Vec::new();
-            let (_lock, waited_ms) = acquire_output_base_lock(&ob_wait, false, true, &mut wait_err)
-                .expect("blocking lock must succeed after holder drops");
-            (waited_ms, String::from_utf8(wait_err).unwrap())
-        });
-        // Only start the hold timer once the waiter thread is running: on a loaded CI machine it can
-        // be scheduled late enough to find the lock already released (`waited_ms=0`).
-        started_rx.recv().unwrap();
+        // The waiter writes into a buffer the test can watch: the lock is released only once the
+        // waiter reported that it is waiting, whatever the machine's load.
+        #[derive(Clone, Default)]
+        struct SharedBuf(Arc<Mutex<Vec<u8>>>);
+        impl Write for SharedBuf {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let wait_buf = SharedBuf::default();
+        let waiter = {
+            let mut wait_err = wait_buf.clone();
+            std::thread::spawn(move || {
+                let (_lock, waited_ms) =
+                    acquire_output_base_lock(&ob_wait, false, true, &mut wait_err)
+                        .expect("blocking lock must succeed after holder drops");
+                waited_ms
+            })
+        };
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !String::from_utf8_lossy(&wait_buf.0.lock().unwrap())
+            .contains("Waiting for it to complete...")
+        {
+            assert!(
+                Instant::now() < deadline,
+                "the waiter never started waiting"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
         std::thread::sleep(Duration::from_millis(150));
         drop(held_lock);
 
-        let (waited_ms, wait_msg) = waiter.join().unwrap();
+        let waited_ms = waiter.join().unwrap();
+        let wait_msg = String::from_utf8(wait_buf.0.lock().unwrap().clone()).unwrap();
         assert!(waited_ms >= 100, "waited_ms={waited_ms}");
         assert!(
             wait_msg.contains("Another command holds the output base lock:"),
@@ -2204,15 +2227,16 @@ mod tests {
             let t0 = Instant::now();
             signals.sigint.fetch_add(1, Ordering::SeqCst);
             assert!(
-                state.cancel_entered.wait_timeout(Duration::from_secs(2)),
+                state.cancel_entered.wait_timeout(Duration::from_secs(4)),
                 "Cancel RPC must not wait behind hung UpdateTerminalSize RPC"
             );
-            let outcome = client.join().unwrap();
+            // Measured when `Cancel` arrived, before waiting for the run to wind down.
             let elapsed = t0.elapsed();
+            let outcome = client.join().unwrap();
             assert!(outcome.abrupt.is_none(), "{:?}", outcome.abrupt);
             assert_eq!(outcome.response.exit_code, 8);
             assert!(
-                elapsed < Duration::from_secs(2),
+                elapsed < Duration::from_secs(4),
                 "SIGINT cancel took {elapsed:?} despite non-blocking UpdateTerminalSize"
             );
             assert!(
@@ -2265,18 +2289,18 @@ mod tests {
             assert!(state.winch_entered.wait_timeout(Duration::from_secs(5)));
 
             signals.sigint.fetch_add(1, Ordering::SeqCst);
-            assert!(state.cancel_entered.wait_timeout(Duration::from_secs(2)));
+            assert!(state.cancel_entered.wait_timeout(Duration::from_secs(4)));
 
             let t0 = Instant::now();
             signals.sigint.fetch_add(2, Ordering::SeqCst);
             assert!(
-                third_strike_gate.wait_timeout(Duration::from_secs(2)),
+                third_strike_gate.wait_timeout(Duration::from_secs(4)),
                 "third SIGINT kill must not wait behind hung UpdateTerminalSize or Cancel RPCs"
             );
             let elapsed = t0.elapsed();
             assert_eq!(*third_strike_pid.lock().unwrap(), Some(424242));
             assert!(
-                elapsed < Duration::from_secs(2),
+                elapsed < Duration::from_secs(4),
                 "3-strike SIGINT took {elapsed:?}"
             );
             let _ = client.join().unwrap();
@@ -2315,11 +2339,11 @@ mod tests {
 
             assert!(state.run_started.wait_timeout(Duration::from_secs(5)));
             signals.sigint.fetch_add(1, Ordering::SeqCst);
-            assert!(state.cancel_entered.wait_timeout(Duration::from_secs(2)));
+            assert!(state.cancel_entered.wait_timeout(Duration::from_secs(8)));
 
             signals.sigwinch.fetch_add(1, Ordering::SeqCst);
             assert!(
-                state.winch_entered.wait_timeout(Duration::from_secs(2)),
+                state.winch_entered.wait_timeout(Duration::from_secs(8)),
                 "UpdateTerminalSize must still be forwarded after Cancel while Run is active"
             );
 

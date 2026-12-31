@@ -1238,6 +1238,114 @@ fn push_block_header(out: &mut Vec<u8>, last: bool, btype: u32, bsize: usize) {
     out.push((h >> 16) as u8);
 }
 
+enum EncodedBlock {
+    Rle,
+    Compressed(Vec<u8>),
+    Raw,
+}
+
+fn encode_block(chunk: &[u8]) -> EncodedBlock {
+    let first = chunk[0];
+    if chunk.len() > 1 && chunk.iter().all(|&b| b == first) {
+        EncodedBlock::Rle
+    } else if let Some(comp) = try_compress_block(chunk) {
+        EncodedBlock::Compressed(comp)
+    } else {
+        EncodedBlock::Raw
+    }
+}
+
+/// Inputs below this size are compressed on the calling thread; thread startup would dominate.
+const PARALLEL_MIN_BYTES: usize = 1 << 20;
+
+/// Process-wide count of helper threads currently compressing.
+static ACTIVE_HELPERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Reserved helper-thread slots, released on drop.
+struct HelperBudget(usize, &'static std::sync::atomic::AtomicUsize);
+
+impl HelperBudget {
+    /// Reserves up to `want` helper slots, never letting the process-wide total exceed the
+    /// number of cores (the compressing caller itself is not counted).
+    fn reserve(want: usize) -> Self {
+        let cap = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+        Self::reserve_in(&ACTIVE_HELPERS, cap, want)
+    }
+
+    fn reserve_in(
+        counter: &'static std::sync::atomic::AtomicUsize,
+        cap: usize,
+        want: usize,
+    ) -> Self {
+        use std::sync::atomic::Ordering::Relaxed;
+        let mut cur = counter.load(Relaxed);
+        loop {
+            let grant = want.min(cap.saturating_sub(cur));
+            if grant == 0 {
+                return Self(0, counter);
+            }
+            match counter.compare_exchange_weak(cur, cur + grant, Relaxed, Relaxed) {
+                Ok(_) => return Self(grant, counter),
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+}
+
+impl Drop for HelperBudget {
+    fn drop(&mut self) {
+        self.1
+            .fetch_sub(self.0, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Encodes every block independently (blocks never reference earlier blocks), spreading the
+/// work over spare cores for large inputs. The result is identical to a serial pass.
+fn encode_blocks(data: &[u8], total_blocks: usize) -> Vec<EncodedBlock> {
+    let want = if data.len() >= PARALLEL_MIN_BYTES {
+        total_blocks.min(16)
+    } else {
+        1
+    };
+    let helpers = HelperBudget::reserve(want.saturating_sub(1));
+    if helpers.0 == 0 {
+        return data.chunks(BLOCK_MAX).map(encode_block).collect();
+    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let mut slots: Vec<Option<EncodedBlock>> = (0..total_blocks).map(|_| None).collect();
+    let results = std::sync::Mutex::new(&mut slots);
+    let work = || {
+        // Claim runs of blocks to keep the lock rare.
+        const RUN: usize = 8;
+        loop {
+            let start = next.fetch_add(RUN, std::sync::atomic::Ordering::Relaxed);
+            if start >= total_blocks {
+                break;
+            }
+            let end = (start + RUN).min(total_blocks);
+            let done: Vec<EncodedBlock> = (start..end)
+                .map(|i| {
+                    let lo = i * BLOCK_MAX;
+                    encode_block(&data[lo..(lo + BLOCK_MAX).min(data.len())])
+                })
+                .collect();
+            let mut guard = results.lock().unwrap();
+            for (k, b) in done.into_iter().enumerate() {
+                guard[start + k] = Some(b);
+            }
+        }
+    };
+    std::thread::scope(|scope| {
+        for _ in 0..helpers.0 {
+            // A failed spawn only costs parallelism: the other threads drain the queue.
+            let _ = std::thread::Builder::new().spawn_scoped(scope, work);
+        }
+        work();
+    });
+    drop(helpers);
+    slots.into_iter().map(|b| b.unwrap()).collect()
+}
+
 /// Compresses `data` into a single RFC 8878 Zstandard frame with a 32-bit xxHash-64 checksum.
 pub fn compress(data: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(data.len().min(65536) + 18);
@@ -1260,18 +1368,22 @@ pub fn compress(data: &[u8]) -> Vec<u8> {
         push_block_header(&mut out, true, 0, 0);
     } else {
         let total_blocks = data.len().div_ceil(BLOCK_MAX);
-        for (idx, chunk) in data.chunks(BLOCK_MAX).enumerate() {
+        let encoded = encode_blocks(data, total_blocks);
+        for (idx, (chunk, comp)) in data.chunks(BLOCK_MAX).zip(encoded).enumerate() {
             let last = idx + 1 == total_blocks;
-            let first = chunk[0];
-            if chunk.len() > 1 && chunk.iter().all(|&b| b == first) {
-                push_block_header(&mut out, last, 1, chunk.len());
-                out.push(first);
-            } else if let Some(comp) = try_compress_block(chunk) {
-                push_block_header(&mut out, last, 2, comp.len());
-                out.extend_from_slice(&comp);
-            } else {
-                push_block_header(&mut out, last, 0, chunk.len());
-                out.extend_from_slice(chunk);
+            match comp {
+                EncodedBlock::Rle => {
+                    push_block_header(&mut out, last, 1, chunk.len());
+                    out.push(chunk[0]);
+                }
+                EncodedBlock::Compressed(comp) => {
+                    push_block_header(&mut out, last, 2, comp.len());
+                    out.extend_from_slice(&comp);
+                }
+                EncodedBlock::Raw => {
+                    push_block_header(&mut out, last, 0, chunk.len());
+                    out.extend_from_slice(chunk);
+                }
             }
         }
     }
@@ -1444,5 +1556,102 @@ mod error_message_tests {
             ZstdError::DictionaryRequired { dict_id: 7 }.to_string(),
             "Zstd frame requires dictionary 7, which is not supported"
         );
+    }
+}
+
+#[cfg(test)]
+mod parallel_tests {
+    use super::*;
+
+    #[test]
+    fn parallel_compress_matches_serial_and_roundtrips() {
+        // Mixed blocks: compressible text, incompressible noise, and runs.
+        let mut data = Vec::new();
+        let mut x = 12345u64;
+        for blk in 0..40usize {
+            for i in 0..BLOCK_MAX {
+                x = x
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                data.push(match blk % 3 {
+                    0 => b"hello world "[i % 12],
+                    1 => (x >> 33) as u8,
+                    _ => 7,
+                });
+            }
+        }
+        data.extend_from_slice(b"tail");
+        let total = data.len().div_ceil(BLOCK_MAX);
+        let par = encode_blocks(&data, total);
+        let ser: Vec<EncodedBlock> = data.chunks(BLOCK_MAX).map(encode_block).collect();
+        assert_eq!(par.len(), ser.len());
+        for (a, b) in par.iter().zip(&ser) {
+            match (a, b) {
+                (EncodedBlock::Rle, EncodedBlock::Rle) | (EncodedBlock::Raw, EncodedBlock::Raw) => {
+                }
+                (EncodedBlock::Compressed(x), EncodedBlock::Compressed(y)) => assert_eq!(x, y),
+                _ => panic!("block kind mismatch"),
+            }
+        }
+        assert_eq!(decompress(&compress(&data)).unwrap(), data);
+    }
+}
+
+#[cfg(test)]
+mod budget_tests {
+    use super::*;
+
+    #[test]
+    fn concurrent_compressions_stay_within_the_helper_budget() {
+        let data: Vec<u8> = (0..(3u32 << 20)).map(|i| (i % 97) as u8).collect();
+        let cap = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                s.spawn(|| {
+                    assert!(ACTIVE_HELPERS.load(std::sync::atomic::Ordering::Relaxed) <= cap);
+                    assert_eq!(decompress(&compress(&data)).unwrap(), data);
+                });
+            }
+        });
+        // The budget is process-wide, so other tests compressing large inputs in this binary may
+        // still hold slots here. A leak never drains; in-flight work does.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while ACTIVE_HELPERS.load(std::sync::atomic::Ordering::Relaxed) != 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "helper budget slots leaked: {}",
+                ACTIVE_HELPERS.load(std::sync::atomic::Ordering::Relaxed)
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+}
+
+#[cfg(test)]
+mod budget_release_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+    // A private counter, so other tests using the process-wide budget cannot interfere.
+    static LOCAL: AtomicUsize = AtomicUsize::new(0);
+
+    #[test]
+    fn reservations_are_capped_and_released_on_drop_even_when_unwinding() {
+        let held = HelperBudget::reserve_in(&LOCAL, 4, 3);
+        assert_eq!((held.0, LOCAL.load(Relaxed)), (3, 3));
+        // Only one slot is left under the cap of 4.
+        let second = HelperBudget::reserve_in(&LOCAL, 4, 3);
+        assert_eq!((second.0, LOCAL.load(Relaxed)), (1, 4));
+        let none = HelperBudget::reserve_in(&LOCAL, 4, 2);
+        assert_eq!((none.0, LOCAL.load(Relaxed)), (0, 4));
+        drop(none);
+        drop(second);
+        assert_eq!(LOCAL.load(Relaxed), 3);
+        let res = std::panic::catch_unwind(move || {
+            let _held = held;
+            panic!("boom");
+        });
+        assert!(res.is_err());
+        assert_eq!(LOCAL.load(Relaxed), 0, "slots leaked after unwind");
     }
 }

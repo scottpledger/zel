@@ -91,18 +91,29 @@ impl DigestFn {
         }
         let mut file = std::fs::File::open(path)?;
         let mut hasher = sha256::Hasher::new();
-        let mut buf = vec![0u8; 256 * 1024];
-        let mut total = 0i64;
-        loop {
-            let n = match file.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => n,
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(e) => return Err(e),
-            };
-            hasher.update(&buf[..n]);
-            total += n as i64;
+        // One buffer per thread: zeroing a fresh 256 KiB one for every file cost more than
+        // hashing the many small files (headers) of a build.
+        thread_local! {
+            static BUF: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
         }
+        let mut total = 0i64;
+        BUF.with(|b| -> std::io::Result<()> {
+            let mut buf = b.borrow_mut();
+            if buf.is_empty() {
+                buf.resize(256 * 1024, 0);
+            }
+            loop {
+                let n = match file.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => n,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(e),
+                };
+                hasher.update(&buf[..n]);
+                total += n as i64;
+            }
+            Ok(())
+        })?;
         Ok(Digest {
             hash: hasher.finish_hex(),
             size_bytes: total,

@@ -34,7 +34,8 @@
 use crate::digest::DigestFunction;
 use std::collections::BTreeMap;
 use std::io;
-use std::sync::Mutex;
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
 use zel_vfs::{FileSystem, PathFragment};
 
 const MAGIC: &[u8; 8] = b"ZELACv2\0";
@@ -176,13 +177,20 @@ impl MustExecuteReason {
 
 #[derive(Debug)]
 pub struct CompactPersistentActionCache {
-    entries: Mutex<BTreeMap<String, ActionCacheEntry>>,
+    entries: Mutex<BTreeMap<String, Arc<ActionCacheEntry>>>,
     digest: DigestFunction,
     /// Set when `load_from_disk` discarded an unusable cache file.
     pub load_warning: Mutex<Option<String>>,
     /// Whether hits/misses against this cache feed `ActionCacheStatistics`; false for the
     /// throwaway cache used with `--nouse_action_cache`.
     track_statistics: bool,
+    /// Entries changed since the cache was loaded from or saved to `persisted`.
+    dirty: std::sync::atomic::AtomicBool,
+    /// The file the cache was last loaded from or saved to, and the size it had.
+    persisted: Mutex<Option<(String, u64)>>,
+    /// Held for a whole `save_to_disk`: saves run one at a time, so a snapshot encoded earlier
+    /// can never be renamed over a later one (which would leave `dirty` clear on a stale file).
+    save_lock: Mutex<()>,
 }
 
 impl Default for CompactPersistentActionCache {
@@ -221,19 +229,19 @@ fn get_varint(b: &[u8], pos: &mut usize) -> Option<u64> {
     }
 }
 
-struct Indexer {
-    ids: BTreeMap<String, u64>,
-    list: Vec<String>,
+struct Indexer<'a> {
+    ids: std::collections::HashMap<&'a str, u64>,
+    list: Vec<&'a str>,
 }
 
-impl Indexer {
-    fn id(&mut self, s: &str) -> u64 {
+impl<'a> Indexer<'a> {
+    fn id(&mut self, s: &'a str) -> u64 {
         if let Some(i) = self.ids.get(s) {
             return *i;
         }
         let i = self.list.len() as u64;
-        self.ids.insert(s.to_string(), i);
-        self.list.push(s.to_string());
+        self.ids.insert(s, i);
+        self.list.push(s);
         i
     }
 }
@@ -249,6 +257,9 @@ impl CompactPersistentActionCache {
             digest,
             load_warning: Mutex::new(None),
             track_statistics: true,
+            dirty: std::sync::atomic::AtomicBool::new(true),
+            persisted: Mutex::new(None),
+            save_lock: Mutex::new(()),
         }
     }
 
@@ -294,7 +305,12 @@ impl CompactPersistentActionCache {
         let decoded = Self::decode(&bytes, digest);
         pending().load_time_in_ms = started.elapsed().as_millis() as u64;
         match decoded {
-            Ok(map) => *cache.entries.lock().unwrap() = map,
+            Ok(map) => {
+                *cache.entries.lock().unwrap() = map;
+                *cache.persisted.lock().unwrap() =
+                    Some((cache_file.path_string().to_string(), bytes.len() as u64));
+                cache.dirty.store(false, Ordering::Release);
+            }
             Err(e) => {
                 *cache.load_warning.lock().unwrap() = Some(format!(
                     "Failed to load action cache: {e}. Cache will be rebuilt (all actions will re-execute)."
@@ -307,7 +323,7 @@ impl CompactPersistentActionCache {
     fn decode(
         b: &[u8],
         digest: DigestFunction,
-    ) -> Result<BTreeMap<String, ActionCacheEntry>, String> {
+    ) -> Result<BTreeMap<String, Arc<ActionCacheEntry>>, String> {
         let v2 = b.len() >= MAGIC.len() && &b[..MAGIC.len()] == MAGIC;
         if !v2 && (b.len() < MAGIC_V1.len() || &b[..MAGIC_V1.len()] != MAGIC_V1) {
             return Err("bad magic / unsupported action cache version".into());
@@ -379,7 +395,7 @@ impl CompactPersistentActionCache {
                     );
                 }
             }
-            map.insert(key, e);
+            map.insert(key, Arc::new(e));
         }
         // Trailing checksum guards against partial writes.
         let body_end = pos;
@@ -394,7 +410,7 @@ impl CompactPersistentActionCache {
     pub fn encode(&self) -> Vec<u8> {
         let entries = self.entries.lock().unwrap();
         let mut ix = Indexer {
-            ids: BTreeMap::new(),
+            ids: std::collections::HashMap::new(),
             list: Vec::new(),
         };
         let mut body = Vec::new();
@@ -441,12 +457,41 @@ impl CompactPersistentActionCache {
         if let Some(parent) = cache_file.parent_directory() {
             fs.create_directory_and_parents(&parent)?;
         }
+        let _one_save_at_a_time = self
+            .save_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Nothing changed since the file was loaded or written (a build in which every action
+        // was up to date): it is still what the cache holds.
+        if !self.dirty.load(Ordering::Acquire) {
+            let kept = self
+                .persisted
+                .lock()
+                .unwrap()
+                .as_ref()
+                .filter(|(path, _)| path == cache_file.path_string())
+                .map(|(_, size)| *size);
+            if let Some(size) = kept.filter(|_| fs.exists(cache_file, false)) {
+                let mut p = pending();
+                p.size_in_bytes = size;
+                p.save_time_in_ms = 0;
+                return Ok(());
+            }
+        }
         let started = std::time::Instant::now();
         let tmp = PathFragment::create(&format!("{}.tmp", cache_file.path_string()));
+        // Changes made while the cache is encoded and written are saved by the next call.
+        self.dirty.store(false, Ordering::Release);
         let bytes = self.encode();
         let result = fs
             .write_file(&tmp, &bytes)
             .and_then(|_| fs.rename(&tmp, cache_file));
+        if result.is_ok() {
+            *self.persisted.lock().unwrap() =
+                Some((cache_file.path_string().to_string(), bytes.len() as u64));
+        } else {
+            self.dirty.store(true, Ordering::Release);
+        }
         let mut p = pending();
         p.size_in_bytes = if result.is_ok() {
             bytes.len() as u64
@@ -493,7 +538,8 @@ impl CompactPersistentActionCache {
         self.len() == 0
     }
 
-    pub fn get_entry(&self, primary_output: &str) -> Option<ActionCacheEntry> {
+    /// Shared handle to the entry; the lock is held only for the map lookup, with no deep clone.
+    pub fn get_entry(&self, primary_output: &str) -> Option<Arc<ActionCacheEntry>> {
         self.entries.lock().unwrap().get(primary_output).cloned()
     }
 
@@ -520,11 +566,21 @@ impl CompactPersistentActionCache {
         self.entries
             .lock()
             .unwrap()
-            .insert(primary_output.to_string(), entry);
+            .insert(primary_output.to_string(), Arc::new(entry));
+        // After the change: a save that clears the flag while this runs still writes it later.
+        self.dirty.store(true, Ordering::Release);
     }
 
     pub fn remove(&self, output_exec_path: &str) {
-        self.entries.lock().unwrap().remove(output_exec_path);
+        if self
+            .entries
+            .lock()
+            .unwrap()
+            .remove(output_exec_path)
+            .is_some()
+        {
+            self.dirty.store(true, Ordering::Release);
+        }
     }
 
     /// Removes the entries keyed by each of `output_exec_paths` (`ActionCacheChecker` eviction
@@ -532,22 +588,29 @@ impl CompactPersistentActionCache {
     pub fn remove_all<'a>(&self, output_exec_paths: impl IntoIterator<Item = &'a str>) {
         let mut entries = self.entries.lock().unwrap();
         for p in output_exec_paths {
-            entries.remove(p);
+            if entries.remove(p).is_some() {
+                self.dirty.store(true, Ordering::Release);
+            }
         }
     }
 
     pub fn clear(&self) {
         self.entries.lock().unwrap().clear();
+        self.dirty.store(true, Ordering::Release);
     }
 
     // -- legacy simple-string API (kept for existing callers) --
 
     pub fn get(&self, output_exec_path: &str) -> Option<String> {
-        self.get_entry(output_exec_path).map(|e| e.action_key)
+        self.get_entry(output_exec_path)
+            .map(|e| e.action_key.clone())
     }
 
     pub fn put(&self, output_exec_path: String, fingerprint: String) {
-        let mut e = self.get_entry(&output_exec_path).unwrap_or_default();
+        let mut e = self
+            .get_entry(&output_exec_path)
+            .map(|e| (*e).clone())
+            .unwrap_or_default();
         e.action_key = fingerprint;
         self.put_entry(&output_exec_path, e);
     }
@@ -625,8 +688,17 @@ impl CompactPersistentActionCache {
     pub fn compute_md_digest(&self, inputs: &[(String, Option<String>)]) -> String {
         let mut v: Vec<&(String, Option<String>)> = inputs.iter().collect();
         v.sort();
+        self.compute_md_digest_sorted(v.into_iter().map(|(p, d)| (p.as_str(), d.as_deref())))
+    }
+
+    /// Same bytes as [`Self::compute_md_digest`], for entries the caller has already sorted
+    /// (by path, then digest) and deduplicated. Borrows everything, so no per-entry clones.
+    pub fn compute_md_digest_sorted<'a>(
+        &self,
+        sorted: impl IntoIterator<Item = (&'a str, Option<&'a str>)>,
+    ) -> String {
         let mut b = Vec::new();
-        for (p, d) in v {
+        for (p, d) in sorted {
             b.extend_from_slice(p.as_bytes());
             b.push(0);
             match d {
@@ -745,6 +817,67 @@ mod tests {
     use zel_vfs::InMemoryFileSystem;
 
     #[test]
+    fn concurrent_saves_leave_a_file_holding_every_entry() {
+        let fs = InMemoryFileSystem::default();
+        let file = PathFragment::create("/ob/action_cache.bin");
+        let c = CompactPersistentActionCache::new();
+        std::thread::scope(|scope| {
+            for i in 0..8 {
+                let (c, fs, file) = (&c, &fs, &file);
+                scope.spawn(move || {
+                    c.put(format!("{i}.o"), format!("k{i}"));
+                    c.save_to_disk(fs, file).unwrap();
+                });
+            }
+        });
+        // Saves run one at a time, so the last one encoded after every put.
+        let loaded = CompactPersistentActionCache::load_from_disk(&fs, &file);
+        for i in 0..8 {
+            assert_eq!(loaded.get(&format!("{i}.o")), Some(format!("k{i}")));
+        }
+    }
+
+    #[test]
+    fn the_cache_is_written_again_only_when_it_changed() {
+        let fs = InMemoryFileSystem::default();
+        let file = PathFragment::create("/ob/action_cache.bin");
+        let c = CompactPersistentActionCache::new();
+        c.put("a.o".into(), "k1".into());
+        c.save_to_disk(&fs, &file).unwrap();
+        let written = fs.read_file(&file).unwrap();
+        assert!(!written.is_empty());
+        // Nothing changed: the file is left alone, and the size it had is still known (the
+        // process-wide statistics are not read here: other tests reset them).
+        fs.write_file(&file, b"left alone").unwrap();
+        c.save_to_disk(&fs, &file).unwrap();
+        assert_eq!(fs.read_file(&file).unwrap(), b"left alone");
+        assert_eq!(
+            c.persisted.lock().unwrap().as_ref().map(|(_, size)| *size),
+            Some(written.len() as u64)
+        );
+        // A changed entry is saved, so is a removed one, and a file that went missing.
+        c.put("b.o".into(), "k2".into());
+        c.save_to_disk(&fs, &file).unwrap();
+        let loaded = CompactPersistentActionCache::load_from_disk(&fs, &file);
+        assert_eq!(loaded.get("b.o").as_deref(), Some("k2"));
+        // A cache loaded from the file does not write it back until it changes.
+        fs.write_file(&file, b"left alone").unwrap();
+        loaded.save_to_disk(&fs, &file).unwrap();
+        assert_eq!(fs.read_file(&file).unwrap(), b"left alone");
+        loaded.remove("a.o");
+        loaded.save_to_disk(&fs, &file).unwrap();
+        let again = CompactPersistentActionCache::load_from_disk(&fs, &file);
+        assert!(again.get("a.o").is_none() && again.get("b.o").is_some());
+        fs.delete(&file).unwrap();
+        again.save_to_disk(&fs, &file).unwrap();
+        assert!(fs.exists(&file, false));
+        // Saving somewhere else writes there.
+        let other = PathFragment::create("/ob2/action_cache.bin");
+        again.save_to_disk(&fs, &other).unwrap();
+        assert!(fs.exists(&other, false));
+    }
+
+    #[test]
     fn statistics_count_hits_and_misses_per_reason() {
         reset_statistics();
         let _ = take_statistics();
@@ -840,6 +973,28 @@ mod tests {
         assert_ne!(a, changed);
         let fewer = c.compute_md_digest(&[("a.c".into(), Some("d1".into()))]);
         assert_ne!(a, fewer);
+    }
+
+    #[test]
+    fn md_digest_sorted_matches_owned_and_is_pinned() {
+        let c = CompactPersistentActionCache::new();
+        let owned = [
+            ("b.h".to_string(), None),
+            ("a.c".to_string(), Some("d1".to_string())),
+            ("a.c".to_string(), None),
+        ];
+        let mut sorted: Vec<(&str, Option<&str>)> = owned
+            .iter()
+            .map(|(p, d)| (p.as_str(), d.as_deref()))
+            .collect();
+        sorted.sort();
+        assert_eq!(
+            c.compute_md_digest(&owned),
+            c.compute_md_digest_sorted(sorted)
+        );
+        // Wire format pinned independently of the helper: path NUL (1 digest NUL | 0).
+        let expected = c.digest.hex(b"a.c\0\0a.c\0\x01d1\0b.h\0\0");
+        assert_eq!(c.compute_md_digest(&owned), expected);
     }
 
     #[test]

@@ -120,6 +120,20 @@ impl NodeSet {
             self.items.retain(|x| x != n);
         }
     }
+    /// Removes every node of `other` in one pass over `items` (O(n + m)), keeping the order of the rest.
+    pub fn remove_all(&mut self, other: &NodeSet) {
+        if other.is_empty() || self.is_empty() {
+            return;
+        }
+        let before = self.index.len();
+        for n in other.iter() {
+            self.index.remove(n);
+        }
+        if self.index.len() != before {
+            let index = &self.index;
+            self.items.retain(|x| index.contains(x));
+        }
+    }
     pub fn extend<I: IntoIterator<Item = Node>>(&mut self, it: I) {
         for n in it {
             self.insert(n);
@@ -943,6 +957,19 @@ impl<'a, E: QueryEnv> Engine<'a, E> {
                 frontier.push(t.clone());
             }
         }
+        // child -> parents in `parents_ordered` order (each parent once), built once instead of
+        // scanning every parent's dep list per frontier node.
+        let mut parents_of: HashMap<&Node, Vec<Node>> = HashMap::new();
+        for p in &parents_ordered {
+            if let Some(ds) = edges.get(p) {
+                for d in ds {
+                    let list = parents_of.entry(d).or_default();
+                    if list.last() != Some(p) {
+                        list.push(p.clone());
+                    }
+                }
+            }
+        }
         let mut level = 0usize;
         while !frontier.is_empty() {
             if let Some(d) = depth {
@@ -977,16 +1004,8 @@ impl<'a, E: QueryEnv> Engine<'a, E> {
             }
             let mut rdeps_by_target: Vec<(&Node, Vec<Node>)> = Vec::new();
             for n in &ordered {
-                let mut r_list = Vec::new();
-                for p in &parents_ordered {
-                    if let Some(ds) = edges.get(p) {
-                        if ds.contains(n) {
-                            r_list.push(p.clone());
-                        }
-                    }
-                }
-                if !r_list.is_empty() {
-                    rdeps_by_target.push((n, r_list));
+                if let Some(r_list) = parents_of.get(n) {
+                    rdeps_by_target.push((n, r_list.clone()));
                 }
             }
             if rdeps_by_target
@@ -1228,9 +1247,7 @@ impl<'a, E: QueryEnv> Engine<'a, E> {
                 }
                 for o in &operands[1..] {
                     let rhs = self.eval(o)?;
-                    for n in rhs.iter() {
-                        acc.remove(n);
-                    }
+                    acc.remove_all(&rhs);
                 }
                 Ok(acc)
             }
@@ -1817,4 +1834,26 @@ pub fn stable_key<T: Hash>(t: &T) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     t.hash(&mut h);
     h.finish()
+}
+
+#[cfg(test)]
+mod node_set_tests {
+    use super::*;
+
+    fn n(s: &str) -> Node {
+        Node::new(Label::parse_canonical(s).unwrap())
+    }
+
+    #[test]
+    fn remove_all_keeps_order_of_survivors() {
+        let mut a: NodeSet = ["//:a", "//:b", "//:c", "//:d"]
+            .iter()
+            .map(|s| n(s))
+            .collect();
+        let b: NodeSet = ["//:b", "//:d", "//:zz"].iter().map(|s| n(s)).collect();
+        a.remove_all(&b);
+        assert_eq!(a.to_vec(), vec![n("//:a"), n("//:c")]);
+        assert!(!a.contains(&n("//:b")));
+        assert_eq!(a.len(), 2);
+    }
 }

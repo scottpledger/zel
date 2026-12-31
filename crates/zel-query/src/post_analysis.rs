@@ -22,7 +22,7 @@ use crate::parse::{self, Arg, Expr, FuncSpec};
 use crate::pb::{Msg, PbVal};
 use crate::regex::Regex;
 use crate::target_env::{rule_attributes, QueryOpts, TInfo, TargetEnv};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 use zel_analysis::{Action, ActionKind, Artifact, BuildConfigurationKey, ConfiguredTarget};
@@ -170,6 +170,19 @@ pub struct PostEnv<'a> {
     pub aspect_params: BTreeMap<String, String>,
     filters: ActionFilters,
     cfg_hashes: HashMap<String, i32>,
+    /// Cached `analyzed_targets()` plus a per-label index into it, rebuilt only when the analysed set grows.
+    analyzed_cache: Option<AnalyzedIndex>,
+    /// `graph_rdeps` index: for each dependency label, the adjusted configuration keys it is reached under
+    /// and how many analysed edges reach it that way. Rebuilt when the analysed set changes.
+    rdeps_index: Option<((u64, usize), RdepsIndex)>,
+}
+
+type RdepsIndex = HashMap<Label, Vec<(BuildConfigurationKey, usize)>>;
+
+struct AnalyzedIndex {
+    version: (u64, usize),
+    all: Arc<Vec<Arc<ConfiguredTarget>>>,
+    by_label: HashMap<Label, Vec<usize>>,
 }
 
 fn cfg_id(k: &BuildConfigurationKey) -> String {
@@ -223,7 +236,44 @@ impl<'a> PostEnv<'a> {
             aspect_params: BTreeMap::new(),
             filters: ActionFilters::default(),
             cfg_hashes: HashMap::new(),
+            analyzed_cache: None,
+            rdeps_index: None,
         }
+    }
+
+    fn analyzed_index(&mut self) -> &AnalyzedIndex {
+        let version = self.tr.analyzed_version();
+        if self
+            .analyzed_cache
+            .as_ref()
+            .is_none_or(|c| c.version != version)
+        {
+            let all = self.tr.analyzed_targets();
+            let mut by_label: HashMap<Label, Vec<usize>> = HashMap::new();
+            for (i, ct) in all.iter().enumerate() {
+                by_label.entry(ct.label.clone()).or_default().push(i);
+            }
+            self.analyzed_cache = Some(AnalyzedIndex {
+                version,
+                all: Arc::new(all),
+                by_label,
+            });
+        }
+        self.analyzed_cache.as_ref().unwrap()
+    }
+
+    /// All analysed configured targets, in `analyzed_targets()` order, without re-cloning per call.
+    fn analyzed_all(&mut self) -> Arc<Vec<Arc<ConfiguredTarget>>> {
+        self.analyzed_index().all.clone()
+    }
+
+    /// The analysed configured targets of `label`, in `analyzed_targets()` order.
+    fn analyzed_for_label(&mut self, label: &Label) -> Vec<Arc<ConfiguredTarget>> {
+        let idx = self.analyzed_index();
+        idx.by_label
+            .get(label)
+            .map(|v| v.iter().map(|&i| idx.all[i].clone()).collect())
+            .unwrap_or_default()
     }
 
     fn register(&mut self, k: &BuildConfigurationKey) -> String {
@@ -247,8 +297,8 @@ impl<'a> PostEnv<'a> {
     }
 
     fn sync_transitive_configs(&mut self) {
-        let cts = self.tr.analyzed_targets();
-        for ct in &cts {
+        let cts = self.analyzed_all();
+        for ct in cts.iter() {
             self.register(&ct.configuration);
             for (_, ck) in self.tr.direct_deps(&ct.label, &ct.configuration) {
                 self.register(&ck);
@@ -1017,6 +1067,7 @@ impl QueryEnv for PostEnv<'_> {
                 }
             }
             let mut out = Vec::new();
+            let mut out_seen: HashSet<Node> = HashSet::new();
             for n in &top_nodes {
                 let target_kind_opt = self.tenv.info(&n.label).ok().map(|i| i.target.clone());
                 if matches!(&target_kind_opt, Some(Target::Rule(r)) if r.rule_class == "test_suite")
@@ -1034,11 +1085,13 @@ impl QueryEnv for PostEnv<'_> {
                     )
                 );
                 if is_file {
-                    out.push(self.node_for(&n.label, &top));
+                    let fnode = self.node_for(&n.label, &top);
+                    out_seen.insert(fnode.clone());
+                    out.push(fnode);
                 } else {
                     let mut matches: Vec<(String, Node)> = Vec::new();
-                    for ct in self.tr.analyzed_targets() {
-                        if ct.label == n.label {
+                    for ct in self.analyzed_for_label(&n.label) {
+                        {
                             let other_node = self.raw_node_for(&n.label, Some(&ct.configuration));
                             let full_cs = ct.configuration.checksum();
                             if !matches.iter().any(|(_, m)| *m == other_node) {
@@ -1061,7 +1114,7 @@ impl QueryEnv for PostEnv<'_> {
                         m_nodes
                     };
                     for m in ordered {
-                        if !out.contains(&m) {
+                        if out_seen.insert(m.clone()) {
                             out.push(m);
                         }
                     }
@@ -1122,6 +1175,7 @@ impl QueryEnv for PostEnv<'_> {
             analyzed_top.push(node);
         }
         let mut out = Vec::new();
+        let mut out_seen: HashSet<Node> = HashSet::new();
         for n in analyzed_top {
             let is_file = matches!(
                 self.tenv.info(&n.label).ok().map(|i| i.target.clone()),
@@ -1132,14 +1186,15 @@ impl QueryEnv for PostEnv<'_> {
                 )
             );
             if is_file {
+                out_seen.insert(n.clone());
                 out.push(n);
             } else {
                 let mut matches: Vec<(String, Node)> = Vec::new();
                 if let Some(k) = self.node_config_key(&n) {
                     matches.push((k.checksum(), n.clone()));
                 }
-                for ct in self.tr.analyzed_targets() {
-                    if ct.label == n.label {
+                for ct in self.analyzed_for_label(&n.label) {
+                    {
                         let other_node = self.raw_node_for(&n.label, Some(&ct.configuration));
                         let full_cs = ct.configuration.checksum();
                         if !matches.iter().any(|(_, m)| *m == other_node) {
@@ -1149,7 +1204,7 @@ impl QueryEnv for PostEnv<'_> {
                 }
                 matches.sort_by(|a, b| a.0.cmp(&b.0));
                 for (_, m) in matches {
-                    if !out.contains(&m) {
+                    if out_seen.insert(m.clone()) {
                         out.push(m);
                     }
                 }
@@ -1220,20 +1275,35 @@ impl QueryEnv for PostEnv<'_> {
             return Vec::new();
         };
         let mut out = Vec::new();
-        let top = self.top.clone();
-        for ct in self.tr.analyzed_targets() {
-            if self.aquery
-                && ct.configuration != self.adjust_key(&ct.label, &top)
-                && ct.configuration != top
-            {
-                continue;
-            }
-            for (dep_lbl, dep_cfg) in self.tr.direct_deps(&ct.label, &ct.configuration) {
-                if dep_lbl == n.label && self.adjust_key(&dep_lbl, &dep_cfg) == n_key {
-                    out.push(String::new());
+        let version = self.tr.analyzed_version();
+        if self.rdeps_index.as_ref().is_none_or(|(v, _)| *v != version) {
+            let top = self.top.clone();
+            let mut index: RdepsIndex = HashMap::new();
+            for ct in self.analyzed_all().iter() {
+                if self.aquery
+                    && ct.configuration != self.adjust_key(&ct.label, &top)
+                    && ct.configuration != top
+                {
+                    continue;
+                }
+                for (dep_lbl, dep_cfg) in self.tr.direct_deps(&ct.label, &ct.configuration) {
+                    let k = self.adjust_key(&dep_lbl, &dep_cfg);
+                    let slot = index.entry(dep_lbl).or_default();
+                    match slot.iter_mut().find(|(sk, _)| *sk == k) {
+                        Some((_, c)) => *c += 1,
+                        None => slot.push((k, 1)),
+                    }
                 }
             }
+            self.rdeps_index = Some((version, index));
         }
+        let hits = self
+            .rdeps_index
+            .as_ref()
+            .and_then(|(_, idx)| idx.get(&n.label))
+            .and_then(|v| v.iter().find(|(k, _)| *k == n_key))
+            .map_or(0, |(_, c)| *c);
+        out.extend(std::iter::repeat_n(String::new(), hits));
         if !self.aquery && self.tenv.opts.keep_going {
             let failed_lbls: Vec<Label> = self.kg_groups.iter().map(|(l, _)| l.clone()).collect();
             let top = self.top.clone();
@@ -1328,21 +1398,24 @@ impl QueryEnv for PostEnv<'_> {
         }
         self.in_universe_roots = false;
         let mut out = Vec::new();
+        let mut out_seen: HashSet<Node> = HashSet::new();
         for n in top_nodes {
             let mut matches: Vec<(String, Node)> = Vec::new();
             if let Some(id) = &n.cfg {
                 if let Some(k) = self.cfgs.get(id) {
                     matches.push((k.checksum(), n.clone()));
                 } else {
+                    out_seen.insert(n.clone());
                     out.push(n);
                     continue;
                 }
             } else {
+                out_seen.insert(n.clone());
                 out.push(n);
                 continue;
             }
-            for ct in self.tr.analyzed_targets() {
-                if ct.label == n.label {
+            for ct in self.analyzed_for_label(&n.label) {
+                {
                     let other_node = self.raw_node_for(&n.label, Some(&ct.configuration));
                     let full_cs = ct.configuration.checksum();
                     if !matches.iter().any(|(_, m)| *m == other_node) {
@@ -1354,7 +1427,7 @@ impl QueryEnv for PostEnv<'_> {
             let m_nodes: Vec<Node> = matches.into_iter().map(|(_, m)| m).collect();
             let ordered = m_nodes;
             for m in ordered {
-                if !out.contains(&m) {
+                if out_seen.insert(m.clone()) {
                     out.push(m);
                 }
             }
@@ -1819,8 +1892,8 @@ impl PostEnv<'_> {
                     } => generating_rule,
                     _ => label,
                 };
-                for ct in self.tr.analyzed_targets() {
-                    if &ct.label == lookup_label && ct.configuration.checksum() == key.checksum() {
+                for ct in self.analyzed_for_label(lookup_label) {
+                    if ct.configuration.checksum() == key.checksum() {
                         return Some(self.raw_node_for(label, Some(&ct.configuration)));
                     }
                 }
@@ -1971,9 +2044,9 @@ pub fn run_post_analysis(
                 }
             }
         }
-        let targets = env.tr.analyzed_targets();
+        let targets = env.analyzed_all();
         let mut nodes = Vec::new();
-        for ct in &targets {
+        for ct in targets.iter() {
             let key = ct.configuration.clone();
             let n = env.node_for(&ct.label, &key);
             nodes.push(n);

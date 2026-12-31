@@ -890,6 +890,8 @@ pub fn serve_grpc(
     let pid_file = server_dir.get_relative_str("server.pid.txt");
     let mut last_mem_check = Instant::now();
     let mut idle_tasks_done = false;
+    d.rt.module_gc_deferred
+        .store(d.cfg.idle_server_tasks, Ordering::SeqCst);
     let mut active_disk_cache_gc: Option<ActiveDiskCacheGc> = None;
     let mut disk_cache_gc_done_epoch: Option<u64> = None;
     let mut repo_cache_gc: Option<(Arc<AtomicBool>, std::thread::JoinHandle<bool>)> = None;
@@ -1000,6 +1002,16 @@ pub fn serve_grpc(
                 );
                 break;
             }
+        }
+        // `--idle_server_tasks`: the module collection runs once the server has been idle for a
+        // moment, off the commands' response path (Bazel's `GcAndInternerShrinkingIdleTask`). A
+        // command that starts meanwhile only waits for the (short) exclusive collection.
+        if d.cfg.idle_server_tasks
+            && no_running_cmd
+            && crate::module_gc_pending()
+            && d.last_activity.lock().unwrap().elapsed() >= Duration::from_millis(250)
+        {
+            crate::spawn_idle_module_gc();
         }
         // `--idle_server_tasks`: persist the action cache once, after 10s of idleness.
         if d.cfg.idle_server_tasks
@@ -1341,8 +1353,9 @@ mod tests {
         };
         let handle = std::thread::spawn(move || serve_grpc(listener, rt, cfg));
 
-        // Wait up to 3s for background idle GC to evict the older blob.
-        let deadline = Instant::now() + Duration::from_secs(3);
+        // Wait for background idle GC to evict the older blob. The wait ends as soon as it
+        // happens; the deadline is only how long a loaded machine may take to start the daemon.
+        let deadline = Instant::now() + Duration::from_secs(60);
         while p1.exists() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(25));
         }

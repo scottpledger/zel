@@ -162,6 +162,9 @@ fn remote_execution_then_remote_cache_hit() {
 
     // Changing the input changes the action digest → a new execution (different size avoids mtime-based digest cache hit in the same millisecond).
     std::fs::write(ws.join("src/a.txt"), "different").unwrap();
+    // A runner serves one command and trusts what it read of an input for that command (as
+    // Bazel does); the edit is seen once the digest is forgotten, as a new command would.
+    r.merkle.forget_under(&ws.join("src/a.txt"));
     let res = run(&r, &s, &ws);
     assert_eq!(res.runner_name, "remote");
     assert_eq!(
@@ -1783,4 +1786,68 @@ fn carried_outputs_do_not_override_what_the_build_already_knows() {
     assert_eq!(third.adopt_carried_outputs(&ws), 1);
     third.invalidate_outputs(&["out/a.o".to_string()]);
     assert!(!third.is_pending_output("out/a.o"));
+}
+
+#[test]
+fn what_a_spawn_writes_is_digested_again_for_the_next_one() {
+    // The first spawn's output `out` is an input of the second; the second sees what the first
+    // wrote even though a digest of an earlier `out` was remembered.
+    let ws = tmp("forget-outputs");
+    let dc = tmp("forget-outputs-dc");
+    std::fs::write(ws.join("seed"), "s").unwrap();
+    let opts = RemoteOptions::from_source(&options_from_args(&[
+        "--remote_download_outputs=all",
+        &format!("--disk_cache={}", dc.display()),
+    ]))
+    .unwrap();
+    let r = RemoteSpawnRunner::new(opts, None, counting()).unwrap();
+    let make = |text: &str| {
+        spawn(
+            &["sh", "-c", &format!("echo {text} > out")],
+            &["seed"],
+            &["out"],
+        )
+    };
+    let read = spawn(&["sh", "-c", "cp out copy"], &["out"], &["copy"]);
+    assert_eq!(run(&r, &make("one"), &ws).runner_name, "local");
+    assert_eq!(run(&r, &read, &ws).runner_name, "local");
+    assert_eq!(std::fs::read_to_string(ws.join("copy")).unwrap(), "one\n");
+    // `out` is rewritten by a spawn (a different command line, so it is not a cache hit).
+    assert_eq!(run(&r, &make("two"), &ws).runner_name, "local");
+    std::fs::remove_file(ws.join("copy")).unwrap();
+    assert_eq!(
+        run(&r, &read, &ws).runner_name,
+        "local",
+        "inputs changed, so no cache hit"
+    );
+    assert_eq!(std::fs::read_to_string(ws.join("copy")).unwrap(), "two\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn an_input_reached_through_a_link_follows_what_a_spawn_wrote_at_its_target() {
+    let ws = tmp("alias-inputs");
+    let dc = tmp("alias-inputs-dc");
+    std::fs::create_dir_all(ws.join("real")).unwrap();
+    std::os::unix::fs::symlink("real", ws.join("alias")).unwrap();
+    std::fs::write(ws.join("real/f"), "old").unwrap();
+    let opts = RemoteOptions::from_source(&options_from_args(&[
+        "--remote_download_outputs=all",
+        &format!("--disk_cache={}", dc.display()),
+    ]))
+    .unwrap();
+    let r = RemoteSpawnRunner::new(opts, None, counting()).unwrap();
+    let read_file = spawn(&["sh", "-c", "cp alias/f copy1"], &["alias/f"], &["copy1"]);
+    let read_dir = spawn(&["sh", "-c", "cp alias/f copy2"], &["alias"], &["copy2"]);
+    assert_eq!(run(&r, &read_file, &ws).runner_name, "local");
+    assert_eq!(run(&r, &read_dir, &ws).runner_name, "local");
+    let write = spawn(&["sh", "-c", "echo new > real/f"], &[], &["real/f"]);
+    assert_eq!(run(&r, &write, &ws).runner_name, "local");
+    std::fs::remove_file(ws.join("copy1")).unwrap();
+    std::fs::remove_file(ws.join("copy2")).unwrap();
+    // New contents, so neither is a cache hit of the earlier run.
+    assert_eq!(run(&r, &read_file, &ws).runner_name, "local");
+    assert_eq!(run(&r, &read_dir, &ws).runner_name, "local");
+    assert_eq!(std::fs::read_to_string(ws.join("copy1")).unwrap(), "new\n");
+    assert_eq!(std::fs::read_to_string(ws.join("copy2")).unwrap(), "new\n");
 }

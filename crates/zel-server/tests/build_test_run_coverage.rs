@@ -4549,3 +4549,52 @@ put = rule(implementation = _put)
         "g"
     );
 }
+
+/// A `config_setting` on a defaulted `StrictDepsMode` option matches the default value: protobuf's
+/// `native_bool_flag(name = "strict_public_imports", match_value = "off", result = False)` must
+/// resolve to `False` unless the flag is changed (issue #1184: protoc got `--allowed_public_imports`).
+#[test]
+fn config_setting_matches_defaulted_strict_deps_mode_option() {
+    let w = make_ws("cs-strict-public-imports");
+    w.write(
+        "pkg/BUILD",
+        "config_setting(name = 'off', values = {'strict_public_imports': 'off'})\n\
+         config_setting(name = 'err', values = {'strict_proto_deps': 'ERROR'})\n\
+         genrule(name = 'g', outs = ['o.txt'], cmd = 'echo ' + select({':off': 'OFF', '//conditions:default': 'NOTOFF'}) + select({':err': '-ERR', '//conditions:default': '-NOTERR'}) + ' > $@')\n",
+    );
+    let res = w.run(&["build", "//pkg:g"]);
+    assert_eq!(res.code, 0, "{}", res.err);
+    let out = std::fs::read_to_string(w.ws.join("bazel-bin/pkg/o.txt")).unwrap();
+    assert_eq!(out.trim(), "OFF-ERR");
+    let res = w.run(&["build", "--strict_public_imports=error", "//pkg:g"]);
+    assert_eq!(res.code, 0, "{}", res.err);
+    let out = std::fs::read_to_string(w.ws.join("bazel-bin/pkg/o.txt")).unwrap();
+    assert_eq!(out.trim(), "NOTOFF-ERR");
+}
+
+/// `RunfilesSupport.computeArgs`: the `args` of a test rule are expanded with
+/// `$(location ...)` / `$(rootpath ...)` / `$(execpath ...)` and shell-tokenized (issue #1185).
+#[test]
+fn test_rule_args_expand_locations() {
+    let w = make_ws("test-args-location");
+    w.write(
+        "pkg/BUILD",
+        "sh_test(name = 't', srcs = ['t.sh'], data = ['d.txt'], args = ['$(location d.txt)', '$(rootpath d.txt) x', '$(execpath :d.txt)'])\n",
+    );
+    w.write("pkg/d.txt", "hello\n");
+    w.write(
+        "pkg/t.sh",
+        "#!/bin/sh\nset -e\n[ \"$#\" -eq 4 ] || { echo \"argc=$# $*\"; exit 1; }\nfor a in \"$@\"; do case \"$a\" in *'$('*) echo \"unexpanded: $a\"; exit 1;; esac; done\n[ -f \"$TEST_SRCDIR/$TEST_WORKSPACE/$1\" ] || { echo \"missing $1\"; exit 1; }\n",
+    );
+    let res = w.run(&["test", "--test_output=errors", "//pkg:t"]);
+    assert_eq!(res.code, 0, "{}\n{}", res.out, res.err);
+    // The expanded args do not depend on the runfiles manifests being built.
+    let res = w.run(&[
+        "test",
+        "--test_output=errors",
+        "--nobuild_runfile_manifests",
+        "--nocache_test_results",
+        "//pkg:t",
+    ]);
+    assert_eq!(res.code, 0, "{}\n{}", res.out, res.err);
+}

@@ -956,8 +956,15 @@ impl LoaderExpander {
                 Target::Rule(r) => Some(r.clone()),
                 _ => None,
             };
+            // `RegisteredToolchainsFunction` resolves the patterns with
+            // `FilteringPolicies.ruleTypeExplicit("toolchain")`: a wildcard pattern keeps only
+            // targets whose rule class is exactly the wanted one, so an `alias` that matched
+            // `:all` is dropped and its `actual` package is never loaded. Only an explicitly
+            // named target is kept and followed.
             if let Some(ref r0) = resolved_rule {
-                if r0.rule_class == "alias" {
+                if r0.rule_class == "alias" && !explicit {
+                    resolved_rule = None;
+                } else if r0.rule_class == "alias" {
                     let mut cur_r = r0.clone();
                     let mut visited = std::collections::HashSet::new();
                     resolved_rule = None;
@@ -2155,6 +2162,16 @@ impl TargetResolver {
     /// Drains the analysis-time rule warnings reported so far.
     pub fn take_warnings(&self) -> Vec<String> {
         std::mem::take(&mut *self.warnings.lock().unwrap())
+    }
+
+    /// Changes whenever the analysed set may have changed (targets pushed, aspect entries replaced, order
+    /// pruned), so callers can cache `analyzed_targets()` without cloning it to check. Every mutation of
+    /// `order`/`aspects` bumps the reach epoch; the lengths are included as a cheap second guard.
+    pub fn analyzed_version(&self) -> (u64, usize) {
+        (
+            self.reach_epoch.load(std::sync::atomic::Ordering::SeqCst),
+            self.order.lock().unwrap().len() + self.aspects.lock().unwrap().len(),
+        )
     }
 
     pub fn analyzed_targets(&self) -> Vec<Arc<ConfiguredTarget>> {
@@ -4580,6 +4597,71 @@ mod visibility_tests {
                 .unwrap();
 
         assert!(resolver.is_visible(&subpackages, &descendant).unwrap());
+    }
+}
+
+#[cfg(test)]
+mod wildcard_toolchain_tests {
+    use super::*;
+    use zel_packages::{LoaderConfig, SimpleRepoResolver};
+    use zel_vfs::{FileSystem, InMemoryFileSystem, PathFragment};
+
+    fn expander(files: &[(&str, &str)]) -> LoaderExpander {
+        let fs = Arc::new(InMemoryFileSystem::default());
+        let root = PathFragment::create("/ws");
+        for (path, content) in files {
+            let full = root.get_relative(&PathFragment::create(path));
+            fs.create_directory_and_parents(&full.parent_directory().unwrap())
+                .unwrap();
+            fs.write_file(&full, content.as_bytes()).unwrap();
+        }
+        LoaderExpander {
+            loader: PackageLoader::new(LoaderConfig::new(
+                fs,
+                Arc::new(SimpleRepoResolver::new(root)),
+            )),
+        }
+    }
+
+    const FILES: &[(&str, &str)] = &[
+        ("MODULE.bazel", ""),
+        (
+            "tc/BUILD",
+            "toolchain_type(name = \"type\")\n\
+             toolchain(name = \"tc\", toolchain_type = \":type\", toolchain = \":impl\")\n\
+             alias(name = \"alias\", actual = \"//other:target\")\n",
+        ),
+        ("other/BUILD", "load(\":m.bzl\", \"x\")\n"),
+        ("other/m.bzl", "x = 1\n"),
+    ];
+
+    /// `RegisteredToolchainsFunction` resolves its patterns with
+    /// `FilteringPolicies.ruleTypeExplicit("toolchain")`, so an `alias` matched by `:all` is
+    /// dropped and the package it points to is never loaded.
+    #[test]
+    fn a_wildcard_pattern_does_not_follow_an_alias_into_another_package() {
+        let e = expander(FILES);
+        let tc = Label::parse_canonical("//tc:tc").unwrap();
+        e.loader.load_package(tc.package_identifier()).unwrap();
+        let before = e.loader.bzl_evaluations();
+        let found = e.expand_one("//tc:all", "toolchain", false).unwrap();
+        let labels: Vec<_> = found.iter().map(|(l, _, _)| l.canonical_form()).collect();
+        assert_eq!(labels, ["//tc:tc"]);
+        assert_eq!(e.loader.bzl_evaluations(), before, "loaded //other");
+    }
+
+    /// An explicitly named alias is kept and followed to the toolchain it stands for.
+    #[test]
+    fn an_explicit_alias_still_resolves_to_its_toolchain() {
+        let mut files = FILES.to_vec();
+        files[1].1 = "toolchain_type(name = \"type\")\n\
+             alias(name = \"alias\", actual = \"//other:target\")\n";
+        files[2].1 = "load(\":m.bzl\", \"x\")\n\
+             toolchain(name = \"target\", toolchain_type = \"//tc:type\", toolchain = \":impl\")\n";
+        let e = expander(&files);
+        let found = e.expand_one("//tc:alias", "toolchain", false).unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].1.canonical_form(), "//other:target");
     }
 }
 

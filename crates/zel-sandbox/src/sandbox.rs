@@ -1165,7 +1165,11 @@ impl SandboxHelpers {
                     empty_dirs.insert(path.clone());
                 }
                 ExpandedInput::Virtual(v) => {
-                    let digest = v.atomically_write_relative_to(exec_root)?;
+                    let digest = io_context(
+                        v.atomically_write_relative_to(exec_root),
+                        "preparing virtual input (reading its source or writing it)",
+                        &exec_root.join(v.exec_path().path_string()),
+                    )?;
                     virtual_inputs.insert(v.exec_path().clone(), digest);
                     last_file = Some(path.clone());
                     files.insert(
@@ -1184,7 +1188,8 @@ impl SandboxHelpers {
                     let src = exec_root.join(exec_path.path_string());
                     if *is_symlink {
                         last_file = None;
-                        let target = std::fs::read_link(&src)?;
+                        let target =
+                            io_context(std::fs::read_link(&src), "reading symlink input", &src)?;
                         symlinks.insert(
                             path.clone(),
                             PathFragment::create(&target.to_string_lossy()),
@@ -3460,7 +3465,9 @@ impl SandboxRunner {
             // `cleanupSandboxBase`: `VirtualCgroup.deleteInstance()`.
             crate::cgroups::delete_instance();
         }
-        let _ = delete_tree(&self.stash_root());
+        // The stashed sandboxes hold many links each: move them aside for background removal
+        // like the live ones above, instead of deleting them before the command can finish.
+        let _ = self.delete_sandbox_tree(&self.stash_root());
         chmod_inaccessible_helpers_writable(&self.sandbox_base);
         let _ = delete_tree(&self.sandbox_base.join("inaccessibleHelperDir"));
         let _ = delete_tree(&self.sandbox_base.join("inaccessibleHelperFile"));
@@ -3622,6 +3629,83 @@ mod tests {
             execution_info: BTreeMap::new(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn a_new_server_removes_what_a_stopped_one_left_in_the_sandbox_base() {
+        // `SandboxModule.beforeCommand`: stale trash and leftover sandboxes of a previous server
+        // are moved aside and deleted in the background; `_moved_trash_dir` is recreated.
+        let root = tmp("stale-base");
+        let base = root.join("sandbox");
+        std::fs::create_dir_all(base.join("_moved_trash_dir/0/a")).unwrap();
+        std::fs::write(base.join("_moved_trash_dir/0/a/f"), "x").unwrap();
+        std::fs::create_dir_all(base.join("sandbox_stash/Genrule/1")).unwrap();
+        std::fs::write(base.join("sandbox_stash/Genrule/1/f"), "x").unwrap();
+        let d = crate::tree_deleter::AsyncTreeDeleter::new(base.join("_moved_trash_dir"));
+        initialize_sandbox_base_with(&base, Some(&d)).unwrap();
+        d.wait_idle();
+        assert!(!base.join("sandbox_stash").exists());
+        assert!(base.join("_moved_trash_dir").is_dir());
+        assert_eq!(
+            std::fs::read_dir(base.join("_moved_trash_dir"))
+                .unwrap()
+                .count(),
+            0
+        );
+        d.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_missing_symlink_input_is_named_in_the_error() {
+        let root = tmp("missing-symlink-input");
+        let mut map = BTreeMap::new();
+        map.insert(
+            HierarchicalPath(PathFragment::create("pkg/l")),
+            ExpandedInput::File {
+                exec_path: PathFragment::create("pkg/l"),
+                is_symlink: true,
+            },
+        );
+        let err = SandboxHelpers::process_input_files(&map, &root, None).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        assert!(err.to_string().contains("pkg/l"), "{err}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_runfiles_symlink_input_is_read_from_its_artifact_not_the_tree_path() {
+        // A venv-style `bin/python3 -> ../../../ext/python3` of a tool's runfiles: the tree
+        // (`<tool>.runfiles/...`) does not exist, the link is read from the artifact.
+        let root = tmp("runfiles-symlink-source");
+        std::fs::create_dir_all(root.join("bin/pkg/_t.venv/bin")).unwrap();
+        std::os::unix::fs::symlink(
+            "../../../../ext/bin/python3",
+            root.join("bin/pkg/_t.venv/bin/python3"),
+        )
+        .unwrap();
+        let tree_path = PathFragment::create("bin/pkg/t.runfiles/_main/pkg/_t.venv/bin/python3");
+        let spawn = Spawn {
+            inputs: vec![tree_path.clone()],
+            symlink_inputs: vec![tree_path.clone()],
+            symlink_input_sources: BTreeMap::from([(
+                tree_path.clone(),
+                PathFragment::create("bin/pkg/_t.venv/bin/python3"),
+            )]),
+            ..Default::default()
+        };
+        let map = spawn.build_input_mapping(&PathFragment::empty()).unwrap();
+        let (inputs, _) = SandboxHelpers::process_input_files(&map, &root, None).unwrap();
+        assert_eq!(
+            inputs
+                .symlinks
+                .get(&tree_path)
+                .map(PathFragment::path_string),
+            Some("../../../../ext/bin/python3")
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

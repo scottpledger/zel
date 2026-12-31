@@ -262,21 +262,6 @@ fn encode_pprof(state: &ProfilerState) -> Vec<u8> {
     out
 }
 
-fn crc32_ieee(data: &[u8]) -> u32 {
-    let mut crc = 0xffff_ffffu32;
-    for &b in data {
-        crc ^= b as u32;
-        for _ in 0..8 {
-            if (crc & 1) != 0 {
-                crc = (crc >> 1) ^ 0xedb8_8320;
-            } else {
-                crc >>= 1;
-            }
-        }
-    }
-    !crc
-}
-
 /// Encodes `data` into a standard RFC 1952 gzip stream using stored DEFLATE blocks.
 fn gzip_stored(data: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(data.len() + 32);
@@ -298,7 +283,7 @@ fn gzip_stored(data: &[u8]) -> Vec<u8> {
         }
     }
 
-    let crc = crc32_ieee(data);
+    let crc = zel_util::deflate::crc32(data);
     out.extend_from_slice(&crc.to_le_bytes());
     out.extend_from_slice(&(data.len() as u32).to_le_bytes());
     out

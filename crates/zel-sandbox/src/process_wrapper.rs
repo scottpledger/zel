@@ -517,20 +517,6 @@ mod win_job {
     const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
     const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: u32 = 9;
     const CREATE_SUSPENDED: u32 = 0x0000_0004;
-    const TH32CS_SNAPTHREAD: u32 = 0x0000_0004;
-    const THREAD_SUSPEND_RESUME: u32 = 0x0002;
-
-    #[repr(C)]
-    #[derive(Clone, Copy, Default)]
-    struct ThreadEntry32 {
-        dw_size: u32,
-        cnt_usage: u32,
-        th32_thread_id: u32,
-        th32_owner_process_id: u32,
-        tp_base_pri: i32,
-        tp_delta_pri: i32,
-        dw_flags: u32,
-    }
 
     #[link(name = "kernel32")]
     extern "system" {
@@ -556,14 +542,6 @@ mod win_job {
             lp_kernel_time: *mut FileTime,
             lp_user_time: *mut FileTime,
         ) -> i32;
-        fn CreateToolhelp32Snapshot(dw_flags: u32, th32_process_id: u32) -> *mut core::ffi::c_void;
-        fn Thread32First(h_snapshot: *mut core::ffi::c_void, lpte: *mut ThreadEntry32) -> i32;
-        fn Thread32Next(h_snapshot: *mut core::ffi::c_void, lpte: *mut ThreadEntry32) -> i32;
-        fn OpenThread(
-            dw_desired_access: u32,
-            b_inherit_handle: i32,
-            dw_thread_id: u32,
-        ) -> *mut core::ffi::c_void;
         fn ResumeThread(h_thread: *mut core::ffi::c_void) -> u32;
         fn CloseHandle(h_object: *mut core::ffi::c_void) -> i32;
     }
@@ -629,50 +607,17 @@ mod win_job {
         }
     }
 
-    fn resume_process_threads(pid: u32) -> std::io::Result<()> {
-        let invalid = (-1isize) as *mut core::ffi::c_void;
-        let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
-        if snap.is_null() || snap == invalid {
+    /// Resumes the primary thread of a child spawned with `CREATE_SUSPENDED`, using the thread
+    /// handle `CreateProcessW` returned (`ChildExt::main_thread_handle`), like Bazel's
+    /// `WaitableProcess::Create` does with `process_info.hThread`.
+    fn resume_main_thread(child: &std::process::Child) -> std::io::Result<()> {
+        use std::os::windows::process::ChildExt;
+        let thread = child.main_thread_handle().as_raw_handle();
+        // SAFETY: `thread` is the child's main thread handle, owned by `child` for its lifetime.
+        if unsafe { ResumeThread(thread) } == u32::MAX {
             return Err(std::io::Error::last_os_error());
         }
-        let mut entry = ThreadEntry32 {
-            dw_size: std::mem::size_of::<ThreadEntry32>() as u32,
-            ..Default::default()
-        };
-        let mut resumed_any = false;
-        let mut last_err = None;
-        let mut has_entry = unsafe { Thread32First(snap, &mut entry) != 0 };
-        while has_entry {
-            if entry.th32_owner_process_id == pid {
-                let h_thread =
-                    unsafe { OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32_thread_id) };
-                if !h_thread.is_null() && h_thread != invalid {
-                    let prev = unsafe { ResumeThread(h_thread) };
-                    if prev != u32::MAX {
-                        resumed_any = true;
-                    } else {
-                        last_err = Some(std::io::Error::last_os_error());
-                    }
-                    unsafe {
-                        let _ = CloseHandle(h_thread);
-                    }
-                } else {
-                    last_err = Some(std::io::Error::last_os_error());
-                }
-            }
-            entry.dw_size = std::mem::size_of::<ThreadEntry32>() as u32;
-            has_entry = unsafe { Thread32Next(snap, &mut entry) != 0 };
-        }
-        unsafe {
-            let _ = CloseHandle(snap);
-        }
-        if resumed_any {
-            Ok(())
-        } else {
-            Err(last_err.unwrap_or_else(|| {
-                std::io::Error::other(format!("failed to resume suspended process {pid}"))
-            }))
-        }
+        Ok(())
     }
 
     /// Spawns `cmd` suspended, assigns the child to a fresh Win32 Job Object before it can
@@ -687,7 +632,7 @@ mod win_job {
         cmd.creation_flags(CREATE_SUSPENDED);
         let mut child = cmd.spawn()?;
         let assigned = job.assign(&child);
-        if let Err(err) = resume_process_threads(child.id()) {
+        if let Err(err) = resume_main_thread(&child) {
             terminate_child(assigned.then_some(&job), &mut child, 1);
             let _ = child.wait();
             return Err(err);

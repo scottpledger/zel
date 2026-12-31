@@ -15,6 +15,7 @@
 pub mod string_methods;
 pub mod universal;
 
+pub use string_methods::bytes_to_string as string_methods_bytes_to_string;
 pub use string_methods::{eval_string_method, eval_string_method_in};
 pub use universal::{
     compare_values, dir_attrs, dotted_version_canonical_components, dotted_version_cmp,

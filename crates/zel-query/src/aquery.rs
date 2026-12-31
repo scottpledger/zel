@@ -212,12 +212,28 @@ fn java_shell_escape(s: &str) -> String {
     shell_escape(s)
 }
 
+/// Compiles each filter pattern once per thread instead of once per (action x input x pattern).
+fn compiled_filter(p: &str) -> Option<std::rc::Rc<Regex>> {
+    thread_local! {
+        static CACHE: std::cell::RefCell<std::collections::HashMap<String, Option<std::rc::Rc<Regex>>>> =
+            std::cell::RefCell::new(std::collections::HashMap::new());
+    }
+    CACHE.with(|c| {
+        if let Some(r) = c.borrow().get(p) {
+            return r.clone();
+        }
+        let r = Regex::new(p).ok().map(std::rc::Rc::new);
+        c.borrow_mut().insert(p.to_string(), r.clone());
+        r
+    })
+}
+
 fn matches_filters(a: &Action, filters: &(Vec<String>, Vec<String>, Vec<String>)) -> bool {
     let (mn, inp, outp) = filters;
     // `AqueryActionFilter.matchesAllPatternsForFunction`: `Pattern.matcher(s).matches()` (full match).
     let all = |pats: &Vec<String>, s: &str| {
         pats.iter()
-            .all(|p| Regex::new(p).map(|r| r.full_match(s)).unwrap_or(false))
+            .all(|p| compiled_filter(p).map(|r| r.full_match(s)).unwrap_or(false))
     };
     if !mn.is_empty() && !all(mn, &a.mnemonic) {
         return false;
@@ -848,7 +864,7 @@ fn tool_runfiles_inputs(
 }
 
 fn command_line(e: &Entry) -> Vec<String> {
-    e.action.all_arguments()
+    e.action.all_arguments_expanded()
 }
 
 fn describe_command(e: &Entry) -> String {

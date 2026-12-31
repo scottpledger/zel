@@ -182,6 +182,7 @@ jobs:
       macos: ${{ steps.m.outputs.macos }}
       winrunner: ${{ steps.m.outputs.winrunner }}
       parity: ${{ steps.p.outputs.parity }}
+      windows: ${{ steps.p.outputs.windows }}
     env:
       WINVM: >-
         ${{ ((github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.WINDOWS_CI_RUNNER == 'self') && 'true' || 'false' }}
@@ -201,20 +202,28 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           EVENT: ${{ github.event_name }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
+          WIN_LABEL: ${{ contains(github.event.pull_request.labels.*.name, 'windows-compat') }}
         run: |
           parity=true
+          # Windows jobs that would run on the throwaway Windows VMs (WINVM) skip draft PRs, like the
+          # self-hosted macOS jobs: the VMs are a small shared pool. Hosted Windows always runs.
+          windows=true
           if [ "$EVENT" = pull_request ]; then
-            # If the lookup fails, run parity: extra CI is safer than a skip that passes the gate.
+            # If the lookup fails, run parity and Windows: extra CI is safer than a skip that passes the gate.
             if draft=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" --jq .draft); then
               [ "$draft" = true ] && parity=false
+              [ "$draft" = true ] && [ "$WINVM" = true ] && [ "$WIN_LABEL" != true ] && windows=false
             else
-              echo "could not read the PR's draft state; running parity"
+              echo "could not read the PR's draft state; running parity and Windows"
             fi
           fi
           echo "parity=$parity" >> "$GITHUB_OUTPUT"
+          echo "windows=$windows" >> "$GITHUB_OUTPUT"
 
       - id: m
         shell: bash
+        env:
+          RUN_WINDOWS: ${{ steps.p.outputs.windows }}
         run: |
           linux='{"os":"ubuntu-latest","runner":"\"ubuntu-latest\""}'
           # Required Windows jobs run on the throwaway Hyper-V VM runners (labels self-hosted, Windows,
@@ -233,7 +242,8 @@ jobs:
           else
             mac='{"os":"macos-latest","runner":"\"macos-latest\""}'
           fi
-          all="$linux,$win"; unix="$linux"
+          all="$linux"; unix="$linux"
+          if [ "$RUN_WINDOWS" = true ]; then all="$all,$win"; fi
           if [ "$RUN_MACOS" = true ]; then all="$all,$mac"; unix="$unix,$mac"; fi
           echo "all=[$all]" >> "$GITHUB_OUTPUT"
           echo "unix=[$unix]" >> "$GITHUB_OUTPUT"
@@ -435,6 +445,7 @@ jobs:
   selfhost-windows:
     name: Self-host build (windows-latest)
     needs: plan
+    if: needs.plan.outputs.windows == 'true'
     runs-on: ${{ fromJSON(needs.plan.outputs.winrunner) }}
     timeout-minutes: 60
     env:
@@ -693,13 +704,20 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       PLAN_RESULT: ${{ needs.plan.result }}
       OS: windows-latest
-      EXPECTED: 'true'
+      EXPECTED: ${{ needs.plan.outputs.windows }}
       EXPECTED_JOBS: 3
     steps:
       - name: Require every windows-latest job to pass
         run: |
           # A failed or cancelled plan would otherwise look like "this OS was not scheduled".
           if [ "$PLAN_RESULT" != success ]; then echo "plan job result: $PLAN_RESULT" >&2; exit 1; fi
+          # Not planned: a draft PR on the Windows VMs. Fail closed instead of passing: a green check here
+          # could stay "current" while the run started by marking the PR ready is still running Windows,
+          # letting the PR merge untested. A draft can't merge anyway; marking it ready runs Windows.
+          if [ "$EXPECTED" != true ]; then
+            echo "Windows jobs are skipped on draft PRs (they run on the shared VMs); mark the PR ready for review to run them." >&2
+            exit 1
+          fi
           # Matrix jobs report one aggregate result, so look at this OS's jobs directly.
           # `filter=latest` keeps jobs carried over from an earlier attempt, so "Re-run failed jobs"
           # still sees every job (a per-attempt listing would only show the re-run ones).

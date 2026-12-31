@@ -1006,6 +1006,53 @@ impl BuildConfigurationKey {
         };
         out.transition_changes.retain(|k, _| keep_change(k));
         out.transition_baseline.retain(|k, _| keep_change(k));
+        // The exec transition derives `conlyopt`, `cxxopt`, `copt` and `linkopt` from their
+        // `host_*` counterparts (`-g0` is appended to the two compiler lists). Bazel hashes the
+        // difference of those derived options against the baseline exec configuration, so a
+        // transition that changed `host_cxxopt` before the exec transition also changes `cxxopt`.
+        let g0 = !cfg!(windows);
+        for (derived, host, adds_g0) in [
+            ("conlyopt", "host_conlyopt", false),
+            ("cxxopt", "host_cxxopt", g0),
+            ("copt", "host_copt", g0),
+            ("linkopt", "host_linkopt", false),
+        ] {
+            let host_key = format!("//command_line_option:{host}");
+            let derived_key = format!("//command_line_option:{derived}");
+            let Some(host_change) = out.transition_changes.get(&host_key).cloned() else {
+                continue;
+            };
+            if host_change == NULL_VALUE {
+                continue;
+            }
+            let derive = |rendered: &str| -> String {
+                let inner = rendered
+                    .strip_prefix('[')
+                    .and_then(|r| r.strip_suffix(']'))
+                    .unwrap_or("");
+                let mut items: Vec<String> = if inner.is_empty() {
+                    vec![]
+                } else {
+                    inner.split(", ").map(str::to_string).collect()
+                };
+                if adds_g0 {
+                    items.push("-g0".to_string());
+                }
+                render_list(&items)
+            };
+            let new = derive(&host_change);
+            let base = match out.transition_baseline.get(&host_key) {
+                Some(Some(b)) => derive(b),
+                _ => derive("[]"),
+            };
+            out.transition_baseline
+                .insert(derived_key.clone(), Some(base.clone()));
+            if new == base {
+                out.transition_changes.remove(&derived_key);
+            } else {
+                out.transition_changes.insert(derived_key, new);
+            }
+        }
         let native = |n: &str| self.native.get(n).map(|s| s.value.display());
         out.compilation_mode = self.host_compilation_mode();
         out.is_exec = true;
@@ -3184,6 +3231,10 @@ pub struct ConfiguredTarget {
     /// `$collect_cc_coverage` (`_collect_cc_coverage`) executable of a test rule: becomes
     /// `CC_CODE_COVERAGE_SCRIPT` and a test input under coverage (`TestActionBuilder`).
     pub collect_cc_coverage: Option<Artifact>,
+    /// `RunfilesSupport.getArgs()`: the `args` attribute of an executable or test rule after
+    /// `$(location)`/Make-variable expansion and shell tokenization; `None` when the rule has no
+    /// `args` attribute (or is not analyzed by the Starlark rule driver).
+    pub rule_args: Option<Vec<String>>,
     pub testonly: bool,
     /// Effective visibility labels (package_group / `//pkg:__pkg__` style specs).
     pub visibility: Vec<Label>,
@@ -3310,6 +3361,7 @@ impl ConfiguredTarget {
             providers,
             runfiles_support,
             collect_cc_coverage,
+            rule_args,
             testonly,
             visibility,
             run_environment,
@@ -3355,6 +3407,7 @@ impl ConfiguredTarget {
             providers: providers.clone(),
             runfiles_support: runfiles_support.clone(),
             collect_cc_coverage: collect_cc_coverage.clone(),
+            rule_args: rule_args.clone(),
             testonly: *testonly,
             visibility: visibility.clone(),
             run_environment: run_environment.clone(),
@@ -3406,6 +3459,7 @@ impl ConfiguredTarget {
             providers: BTreeMap::new(),
             runfiles_support: None,
             collect_cc_coverage: None,
+            rule_args: None,
             testonly: false,
             visibility: Vec::new(),
             run_environment: None,
@@ -4010,6 +4064,35 @@ mod tests {
         set_exec_config_hook(None);
         assert_eq!(exec.compilation_mode, "//x:t.bzl%custom");
         assert!(exec.is_exec);
+    }
+
+    #[test]
+    fn exec_derives_compiler_option_changes_from_host_option_changes() {
+        // A transition that resets `host_conlyopt` / `host_cxxopt` also changes the derived
+        // `conlyopt` / `cxxopt` of the exec configuration, which Bazel hashes into `-ST-`.
+        let mut cfg = BuildConfigurationKey::target("k8", "fastbuild");
+        for (k, base, new) in [
+            ("host_conlyopt", "[-std=gnu17]", "[]"),
+            ("host_cxxopt", "[-std=c++17]", "[]"),
+        ] {
+            let key = format!("//command_line_option:{k}");
+            cfg.transition_baseline
+                .insert(key.clone(), Some(base.to_string()));
+            cfg.transition_changes.insert(key, new.to_string());
+        }
+        let exec = cfg.to_exec();
+        let change = |k: &str| {
+            exec.transition_changes
+                .get(&format!("//command_line_option:{k}"))
+                .cloned()
+        };
+        assert_eq!(change("host_conlyopt").as_deref(), Some("[]"));
+        assert_eq!(change("conlyopt").as_deref(), Some("[]"));
+        if cfg!(windows) {
+            assert_eq!(change("cxxopt").as_deref(), Some("[]"));
+        } else {
+            assert_eq!(change("cxxopt").as_deref(), Some("[-g0]"));
+        }
     }
 
     #[test]

@@ -959,6 +959,11 @@ pub struct Spawn {
     pub virtual_inputs: Vec<VirtualInput>,
     /// Unresolved symlink inputs (`ActionInput.isSymlink()`).
     pub symlink_inputs: Vec<PathFragment>,
+    /// For an unresolved symlink input whose path in the sandbox differs from the artifact it
+    /// stands for (a runfiles tree entry): the exec path of that artifact. The link is read from
+    /// there (`SandboxHelpers.processInputFiles` reads `actionInput.getExecPath()`), not from the
+    /// tree path, which need not exist.
+    pub symlink_input_sources: BTreeMap<PathFragment, PathFragment>,
     /// Empty marker inputs (`EmptyActionInput`).
     pub empty_inputs: Vec<PathFragment>,
     /// Tree artifact inputs (`parent_exec_path -> declared child parent-relative paths`).
@@ -1032,6 +1037,16 @@ impl Spawn {
     /// Expands `inputs`, `virtual_inputs`, `symlink_inputs`, `empty_inputs`, `tree_inputs`,
     /// `fileset_inputs`, and `runfiles_trees` into a `HIERARCHICAL_COMPARATOR`-ordered map
     /// (`SpawnInputExpander.getInputMapping`), applying `path_mapper` and `base_directory`.
+    /// The path to read an input from: the artifact a symlink input stands for, if recorded.
+    fn input_exec_path(&self, p: &PathFragment, is_symlink: bool) -> PathFragment {
+        if is_symlink {
+            if let Some(src) = self.symlink_input_sources.get(p) {
+                return src.clone();
+            }
+        }
+        p.clone()
+    }
+
     pub fn build_input_mapping(
         &self,
         base_directory: &PathFragment,
@@ -1070,7 +1085,7 @@ impl Spawn {
                     &mut out,
                     self.path_mapper.map(p),
                     ExpandedInput::File {
-                        exec_path: p.clone(),
+                        exec_path: self.input_exec_path(p, is_symlink),
                         is_symlink,
                     },
                 )?;
@@ -1082,7 +1097,7 @@ impl Spawn {
                     &mut out,
                     self.path_mapper.map(p),
                     ExpandedInput::File {
-                        exec_path: p.clone(),
+                        exec_path: self.input_exec_path(p, true),
                         is_symlink: true,
                     },
                 )?;
@@ -1298,6 +1313,9 @@ pub struct ExecHooks {
     pub runfiles_updater: Option<Arc<RunfilesTreeUpdater>>,
     pub local_lockfree_output: bool,
     pub stream_out: Option<StreamOutHook>,
+    /// The caller has not reserved the spawn's local CPU / RAM: whoever really runs it locally
+    /// takes the reservation then, so a cache hit never waits for one (`LocalSpawnRunner.exec`).
+    pub lazy_local_resources: bool,
 }
 
 impl ExecHooks {

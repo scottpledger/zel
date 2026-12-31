@@ -3,7 +3,9 @@
 // Driver
 
 /// Attributes not exposed through `ctx.attr` (`visibility`-like metadata Bazel hides).
-const HIDDEN_ATTRS: &[&str] = &["visibility", "compatible_with", "restricted_to", "package_metadata", "aspect_hints"];
+const PACKAGE_METADATA_ATTR: &str = "package_metadata";
+
+const HIDDEN_ATTRS: &[&str] = &["visibility", "compatible_with", "restricted_to", "aspect_hints"];
 
 fn pkg_relative(label: &Label, pkg_dir: &PathFragment) -> PathFragment {
     let _ = pkg_dir;
@@ -131,6 +133,10 @@ fn attr_to_value(
             Some(inputs.resolver.as_ref()),
             Some(&exec_ctx),
         )?
+    } else if attr.name == PACKAGE_METADATA_ATTR {
+        // `RuleClass.APPLICABLE_METADATA_ATTR` uses `NoConfigTransition`: the metadata targets
+        // are analyzed once, in the no-config configuration.
+        vec![(None, cfg.to_core_only())]
     } else {
         vec![(None, cfg.clone())]
     };
@@ -199,6 +205,8 @@ pub fn prefetch_rule_dependencies(rule: &RuleInstance, cfg: &BuildConfigurationK
                 || attr.late_bound.is_some()
                 || (attr.computed_default.is_some() && !rule.extra.attr_values.contains_key(name))
                 || HIDDEN_ATTRS.contains(&name.as_str())
+                // Analyzed in the no-config configuration, not the rule's own.
+                || name == PACKAGE_METADATA_ATTR
                 || !matches!(
                     attr.ty,
                     AttrType::Label
@@ -1698,6 +1706,8 @@ fn finish_target(
         test_execution_platform = st.inputs.exec_group_platforms.get(&grp).cloned();
         test_exec_group = Some(grp);
     }
+    // `RunfilesSupport.computeArgs`: expanded `args` of an executable or test rule.
+    let rule_args = if rc.is_executable || rc.is_test { expand_rule_args(st) } else { None };
     if !st.rule_errors.lock().unwrap().is_empty() {
         return Err(st.rule_errors.lock().unwrap().join("\n"));
     }
@@ -1954,7 +1964,8 @@ fn finish_target(
         a.source_manifest = Some(Box::new(crate::SourceSymlinkManifestSpec {
             entries: manifest_entries,
             workspace_name: st.inputs.workspace_name.clone(),
-            legacy_external_runfiles: cfg.bool_option("legacy_external_runfiles", false),
+            // `--legacy_external_runfiles` is a no-op in Bazel 9.3.2.
+            legacy_external_runfiles: false,
         }));
         a.progress_message = Some(format!("Creating source manifest for {}", label.canonical_form()));
         let mut manifest_inputs = default_runfiles.artifacts.clone();
@@ -2112,6 +2123,7 @@ fn finish_target(
     ct.typed_actions = typed.into();
     ct.providers = providers;
     ct.runfiles_support = runfiles_support;
+    ct.rule_args = rule_args;
     ct.run_environment = run_environment;
     ct.instrumented_files = instrumented;
     ct.testonly = rule.testonly;

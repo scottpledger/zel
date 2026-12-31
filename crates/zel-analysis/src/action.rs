@@ -21,6 +21,7 @@
 
 use crate::{ActionAnalysisMetadata, Artifact};
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use zel_cmdline::Label;
 use zel_util::shared_map::{Shared, SharedMap, SharedPool};
 use zel_util::Fingerprint;
@@ -144,6 +145,28 @@ pub struct CommandLineArgs {
     pub param_file: Option<Box<ParamFileInfo>>,
     /// Vector arguments evaluated after the action's inputs become available.
     pub deferred: Option<Box<crate::DeferredArgs>>,
+}
+
+/// Arguments and the `(start, end)` ranges of their flag groups.
+pub type ExpandedCommandLine = (Vec<String>, Vec<(usize, usize)>);
+
+impl CommandLineArgs {
+    /// The arguments with the deferred vectors evaluated, or `None` when there are none or when
+    /// evaluating them fails. Tree artifacts are not listed (nothing exists at analysis time), so
+    /// they stay as the directory itself, like `aquery` shows them in Bazel.
+    pub fn expanded_args(&self, inputs: &[Artifact]) -> Option<ExpandedCommandLine> {
+        let deferred = self.deferred.as_ref()?;
+        let files: Vec<Artifact> = inputs
+            .iter()
+            .filter(|i| !i.is_tree_artifact)
+            .cloned()
+            .collect();
+        deferred
+            .expand(&files, &|p| {
+                Err(format!("no listing of '{p}' at analysis time"))
+            })
+            .ok()
+    }
 }
 
 /// Default `--min_param_file_size` (`CoreOptions.minParamFileSize`).
@@ -1233,6 +1256,28 @@ impl Action {
         argv
     }
 
+    /// `all_arguments` as `aquery` reports it: the vector arguments whose `map_each`/`format`
+    /// evaluation is deferred to execution are expanded too. An argument that needs the contents
+    /// that cannot be evaluated keeps its unexpanded form.
+    pub fn all_arguments_expanded(&self) -> Vec<String> {
+        let ActionKind::Spawn {
+            executable,
+            arguments,
+            ..
+        } = &self.kind
+        else {
+            return Vec::new();
+        };
+        let mut argv = vec![executable.clone()];
+        for a in arguments {
+            match a.expanded_args(&self.inputs.to_vec()) {
+                Some((args, _)) => argv.extend(args),
+                None => argv.extend(a.args.iter().cloned()),
+            }
+        }
+        argv
+    }
+
     /// Lowers to the flat model consumed by the existing executor. Param files become extra
     /// `FileWriteAction`s listed *before* the action that uses them (and as its inputs).
     pub fn lower(&self) -> Vec<ActionAnalysisMetadata> {
@@ -1657,7 +1702,7 @@ pub fn collect_action_conflicts<'a>(
 /// Map of output exec path → generating action; detects conflicting and shadowed actions.
 #[derive(Debug, Default)]
 pub struct ActionGraph {
-    generating: BTreeMap<String, Action>,
+    generating: BTreeMap<String, Arc<Action>>,
     artifacts: BTreeMap<String, Artifact>,
 }
 
@@ -1671,11 +1716,11 @@ impl ActionGraph {
     }
 
     pub fn actions(&self) -> impl Iterator<Item = &Action> {
-        self.generating.values()
+        self.generating.values().map(|a| &**a)
     }
 
     pub fn generating_action(&self, exec_path: &str) -> Option<&Action> {
-        self.generating.get(exec_path)
+        self.generating.get(exec_path).map(|a| &**a)
     }
 
     /// `ActionGraph.getGeneratingAction(Artifact)`: returns `None` for source artifacts.
@@ -1683,7 +1728,9 @@ impl ActionGraph {
         if artifact.is_source {
             return None;
         }
-        self.generating.get(artifact.exec_path.path_string())
+        self.generating
+            .get(artifact.exec_path.path_string())
+            .map(|a| &**a)
     }
 
     /// Registers `action`, mirroring `MapBasedActionGraph.registerAction` plus the
@@ -1754,6 +1801,7 @@ impl ActionGraph {
                 ))
                 .take_while(|(k, _)| k.starts_with(below.as_str()));
             for (other, prev) in ancestors.chain(descendants) {
+                let prev: &Action = prev;
                 let (short, long, first_a, second_a, short_art, long_art) = if p.len() < other.len()
                 {
                     (
@@ -1794,12 +1842,19 @@ impl ActionGraph {
                 }
             }
         }
+        // One copy of the action shared by all of its outputs, made only if one of them is new.
+        let mut shared: Option<Arc<Action>> = None;
         for out in &action.outputs {
-            let key = out.exec_path.path_string().to_string();
-            self.generating
-                .entry(key.clone())
-                .or_insert_with(|| action.clone());
-            self.artifacts.entry(key).or_insert_with(|| out.clone());
+            let path = out.exec_path.path_string();
+            if !self.generating.contains_key(path) {
+                let a = shared
+                    .get_or_insert_with(|| Arc::new(action.clone()))
+                    .clone();
+                self.generating.insert(path.to_string(), a);
+            }
+            if !self.artifacts.contains_key(path) {
+                self.artifacts.insert(path.to_string(), out.clone());
+            }
         }
         Ok(())
     }
@@ -2163,6 +2218,26 @@ mod tests {
         let c = index.add_target(target_with("//a:c", vec![write("//a:c", "a/x", "2")]));
         assert_eq!(c.len(), 1);
         assert!(!c[0].conflict.is_prefix_conflict);
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_register_multi_output_actions() {
+        let mut actions = Vec::new();
+        for i in 0..2000 {
+            let mut a = write("//a:b", &format!("a/m{i}/o0"), "1");
+            for j in 1..50 {
+                a.outputs.push(art(&format!("a/m{i}/o{j}")));
+            }
+            actions.push(a);
+        }
+        let t = std::time::Instant::now();
+        let mut g = ActionGraph::new();
+        for a in &actions {
+            g.register(a).unwrap();
+        }
+        assert_eq!(g.size(), 100_000);
+        eprintln!("register 2000 actions x 50 outputs: {:?}", t.elapsed());
     }
 
     #[test]

@@ -222,9 +222,41 @@ pub struct MerkleTreeComputer {
     cache: Mutex<HashMap<FileKey, Digest>>,
     /// Files being hashed right now: concurrent requests for one file wait for the first.
     in_flight: Mutex<HashMap<FileKey, std::sync::Arc<Mutex<()>>>>,
+    /// Digests of files already read by this computer, trusted without looking at the file again
+    /// (Bazel stats an input once per build, `SingleBuildFileCache`). One computer serves one
+    /// command; the files a spawn writes are forgotten when it ends ([`Self::forget_under`]).
+    trusted: std::sync::RwLock<std::collections::BTreeMap<String, Digest>>,
+    /// Expansions of directory inputs (their files, with the executable bit), by directory.
+    dir_inputs: std::sync::RwLock<std::collections::BTreeMap<String, DirWalk>>,
+    /// Where a path really is (see [`Self::real_key`]).
+    real_paths: std::sync::RwLock<HashMap<String, String>>,
 }
 
 type FileKey = (PathBuf, u64, u128);
+
+/// What a walk of a directory found, the path (relative to the exec root) it was found under, and
+/// where the links it met lead (a spawn writing there changes what the walk would find).
+type DirWalk = (String, std::sync::Arc<Vec<MerkleInput>>, Vec<String>);
+
+/// The spelling under which a path is remembered: `/` separators on every platform, so what a
+/// spawn wrote (joined with `/`) matches the paths found by walking a directory.
+fn memo_key(path: &Path) -> Option<String> {
+    let p = path.to_str()?;
+    Some(if cfg!(windows) {
+        p.replace('\\', "/")
+    } else {
+        p.to_string()
+    })
+}
+
+/// `dir` and a name below it, with one separator (a root already ends in one).
+fn join_key(dir: &str, name: &str) -> String {
+    if dir.ends_with('/') {
+        format!("{dir}{name}")
+    } else {
+        format!("{dir}/{name}")
+    }
+}
 
 impl MerkleTreeComputer {
     pub fn new(digest_fn: DigestFn) -> Self {
@@ -232,10 +264,161 @@ impl MerkleTreeComputer {
             digest_fn,
             cache: Mutex::new(HashMap::new()),
             in_flight: Mutex::new(HashMap::new()),
+            trusted: Default::default(),
+            dir_inputs: Default::default(),
+            real_paths: Default::default(),
+        }
+    }
+
+    /// The spelling under which `path` is remembered: where it really is, so that every way of
+    /// reaching a file (through links, `..`, or another input directory) is one entry and what a
+    /// spawn wrote is forgotten however it is reached. Looked up once per path per command.
+    fn real_key(&self, path: &Path) -> Option<String> {
+        let spelled = memo_key(path)?;
+        if let Some(k) = self.real_paths.read().unwrap().get(&spelled) {
+            return Some(k.clone());
+        }
+        // A name inside a directory whose real place is known is at that place plus the name,
+        // unless it is itself a link: one `lstat` instead of resolving every component.
+        let from_parent = path
+            .parent()
+            .zip(path.file_name().and_then(|n| n.to_str()))
+            .filter(|(_, name)| !matches!(*name, "." | ".."))
+            .and_then(|(parent, name)| {
+                let dir = self.real_key(parent)?;
+                let meta = std::fs::symlink_metadata(path).ok()?;
+                (!meta.file_type().is_symlink() && !zel_vfs::is_junction_or_symlink(path))
+                    .then(|| join_key(&dir, name))
+            });
+        let real = match from_parent {
+            Some(k) => k,
+            None => memo_key(&std::fs::canonicalize(path).ok()?)?,
+        };
+        self.real_paths
+            .write()
+            .unwrap()
+            .insert(spelled, real.clone());
+        Some(real)
+    }
+
+    /// Whether this computer already read `path` as a regular file.
+    pub fn is_trusted_file(&self, path: &Path) -> bool {
+        self.real_key(path)
+            .is_some_and(|k| self.trusted.read().unwrap().contains_key(&k))
+    }
+
+    /// The files found under directory `dir` the last time it was walked, if it was and nothing
+    /// that could change them has run since.
+    pub fn cached_dir_files(
+        &self,
+        dir: &Path,
+        rel: &str,
+    ) -> Option<std::sync::Arc<Vec<MerkleInput>>> {
+        let k = self.real_key(dir)?;
+        let map = self.dir_inputs.read().unwrap();
+        // The inputs carry the path they were found under; another spelling of the same
+        // directory is walked again.
+        map.get(&k)
+            .filter(|(r, _, _)| r == rel)
+            .map(|(_, files, _)| files.clone())
+    }
+
+    /// Remembers the walk of `dir`; `link_targets` are the real paths its links lead to (what a
+    /// link leads to can change without the directory changing, so a write there forgets it).
+    pub fn remember_dir_files(
+        &self,
+        dir: &Path,
+        rel: &str,
+        files: Vec<MerkleInput>,
+        link_targets: Vec<String>,
+    ) {
+        if let Some(k) = self.real_key(dir) {
+            self.dir_inputs.write().unwrap().insert(
+                k,
+                (rel.to_string(), std::sync::Arc::new(files), link_targets),
+            );
+        }
+    }
+
+    /// Forgets what is known about `path` (a file or directory a spawn wrote) and everything
+    /// below it, and about the directories that contain it.
+    pub fn forget_under(&self, path: &Path) {
+        // Keys are paths with `/` separators, so a prefix of the string covers everything below
+        // (and, harmlessly, siblings that share the spelling).
+        fn purge<V>(map: &mut std::collections::BTreeMap<String, V>, path: &str, ancestors: bool) {
+            let doomed: Vec<String> = map
+                .range::<String, _>(path.to_string()..)
+                .take_while(|(k, _)| k.starts_with(path))
+                .map(|(k, _)| k.clone())
+                .collect();
+            for k in doomed {
+                map.remove(&k);
+            }
+            if ancestors {
+                for (i, _) in path.match_indices('/') {
+                    map.remove(&path[..i]);
+                }
+            }
+        }
+        // The written path itself may be a link (an output symlink), so only its directory is
+        // resolved.
+        let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+            return;
+        };
+        let (Some(dir), Some(name)) = (self.real_key(parent), name.to_str()) else {
+            return;
+        };
+        let mut spellings = vec![join_key(&dir, name)];
+        // Keys built from a parent can keep the spelling a path was declared with (case, short
+        // names), while links are recorded fully resolved: forget that spelling too.
+        if let Some(full) = std::fs::canonicalize(parent)
+            .ok()
+            .and_then(|c| memo_key(&c))
+            .map(|c| join_key(&c, name))
+        {
+            if !spellings.contains(&full) {
+                spellings.push(full);
+            }
+        }
+        // On a case-insensitive filesystem the name as declared can differ from the one found on
+        // disk (and used in the keys): a file that exists and is not a link has a resolved
+        // spelling of its own.
+        if std::fs::symlink_metadata(path).is_ok_and(|m| !m.file_type().is_symlink()) {
+            if let Some(real) = std::fs::canonicalize(path).ok().and_then(|c| memo_key(&c)) {
+                if !spellings.contains(&real) {
+                    spellings.push(real);
+                }
+            }
+        }
+        for p in spellings {
+            purge(&mut self.trusted.write().unwrap(), &p, false);
+            let mut walks = self.dir_inputs.write().unwrap();
+            purge(&mut walks, &p, true);
+            // Walks whose links lead to, into, or around what was written.
+            walks.retain(|_, (_, _, targets)| {
+                !targets
+                    .iter()
+                    .any(|t| t.starts_with(p.as_str()) || p.starts_with(t.as_str()))
+            });
         }
     }
 
     fn file_digest(&self, path: &PathBuf) -> io::Result<Digest> {
+        let key = self.real_key(path);
+        if let Some(d) = key
+            .as_ref()
+            .and_then(|k| self.trusted.read().unwrap().get(k).cloned())
+        {
+            return Ok(d);
+        }
+        let d = self.file_digest_checked(path)?;
+        if let Some(k) = key {
+            self.trusted.write().unwrap().insert(k, d.clone());
+        }
+        Ok(d)
+    }
+
+    fn file_digest_checked(&self, path: &PathBuf) -> io::Result<Digest> {
         let md = std::fs::metadata(path)?;
         let mtime = md
             .modified()
@@ -290,7 +473,7 @@ impl MerkleTreeComputer {
         let files: Vec<&PathBuf> = inputs
             .iter()
             .filter_map(|i| match &i.kind {
-                InputKind::File { local, .. } => Some(local),
+                InputKind::File { local, .. } if !self.is_trusted_file(local) => Some(local),
                 _ => None,
             })
             .collect();
@@ -1119,8 +1302,41 @@ pub(crate) fn dir_identity(path: &Path) -> io::Result<DirIdentity> {
 /// any ancestor directory fail immediately with `InvalidData`, while DAG
 /// diamonds (sibling symlinks pointing to the same non-ancestor directory)
 /// succeed cleanly.
+/// Every place a link at `path` passes through on its way to what it finally leads to (the link
+/// itself, each link it points at, and the end), as remembered keys; `None` when it can't be
+/// followed.
+pub(crate) fn link_chain_keys(path: &Path) -> Option<Vec<String>> {
+    let mut keys = Vec::new();
+    let mut cur = path.to_path_buf();
+    for _ in 0..40 {
+        let parent = cur.parent()?;
+        let name = cur.file_name()?;
+        let at = std::fs::canonicalize(parent).ok()?.join(name);
+        keys.push(memo_key(&at)?);
+        if !std::fs::symlink_metadata(&at)
+            .ok()?
+            .file_type()
+            .is_symlink()
+        {
+            keys.push(memo_key(&std::fs::canonicalize(&at).ok()?)?);
+            return Some(keys);
+        }
+        let t = std::fs::read_link(&at).ok()?;
+        cur = if t.is_absolute() {
+            t
+        } else {
+            at.parent()?.join(t)
+        };
+    }
+    None
+}
+
 pub(crate) struct AncestorDirs {
     active: HashSet<DirIdentity>,
+    /// A walk met a symbolic link (what it lists can change without the directory changing).
+    pub(crate) saw_link: bool,
+    /// Real paths the links met so far lead to.
+    pub(crate) link_targets: Vec<String>,
 }
 
 impl AncestorDirs {
@@ -1134,7 +1350,11 @@ impl AncestorDirs {
                 }
             }
         }
-        Ok(Self { active })
+        Ok(Self {
+            active,
+            saw_link: false,
+            link_targets: Vec::new(),
+        })
     }
 
     pub(crate) fn enter(&mut self, dir: &Path) -> io::Result<DirIdentity> {
@@ -1305,6 +1525,42 @@ pub fn tree_from_local_dir_ext(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_chain_names_every_link_it_passes_through() {
+        let root = std::env::temp_dir().join(format!("zel-merkle-chain-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("end")).unwrap();
+        std::os::unix::fs::symlink("end", root.join("mid")).unwrap();
+        std::os::unix::fs::symlink("mid", root.join("first")).unwrap();
+        let keys = link_chain_keys(&root.join("first")).unwrap();
+        let real = std::fs::canonicalize(&root).unwrap();
+        for name in ["first", "mid", "end"] {
+            assert!(
+                keys.contains(&memo_key(&real.join(name)).unwrap()),
+                "{name}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_walk_that_met_links_is_forgotten_when_their_target_is_written() {
+        let root = std::env::temp_dir().join(format!("zel-merkle-links-{}", std::process::id()));
+        let (dir, other, third) = (root.join("dir"), root.join("target"), root.join("third"));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::create_dir_all(&third).unwrap();
+        let c = MerkleTreeComputer::new(DigestFn::Sha256);
+        let target = memo_key(&std::fs::canonicalize(&other).unwrap()).unwrap();
+        c.remember_dir_files(&dir, "dir", Vec::new(), vec![target]);
+        assert!(c.cached_dir_files(&dir, "dir").is_some());
+        c.forget_under(&third.join("x"));
+        assert!(c.cached_dir_files(&dir, "dir").is_some());
+        c.forget_under(&other.join("out.txt"));
+        assert!(c.cached_dir_files(&dir, "dir").is_none());
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn concurrent_requests_for_one_file_share_one_digest() {

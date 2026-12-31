@@ -52,14 +52,15 @@ fn f(name: &str, v: Value) -> (String, Value) {
 
 pub(crate) struct Opts<'a> {
     pub(crate) cfg: &'a BuildConfigurationKey,
-    bo: crate::build_options::BuildOptions,
+    bo: Arc<crate::build_options::BuildOptions>,
 }
 
 impl<'a> Opts<'a> {
     pub(crate) fn new(cfg: &'a BuildConfigurationKey) -> Self {
         Self {
             cfg,
-            bo: cfg.build_options(),
+            // The configuration's cached options: a deep copy per `Opts` costs 9-15 us.
+            bo: cfg.build_options_arc(),
         }
     }
 
@@ -2567,5 +2568,121 @@ mod tests {
             apple_cpus_for_platform(&o, "ios").unwrap(),
             vec!["arm64".to_string(), String::new(), "x86_64".to_string()]
         );
+    }
+}
+
+#[cfg(test)]
+mod opts_bench {
+    use super::*;
+
+    #[test]
+    #[ignore]
+    fn bench_opts_new() {
+        let cfg = BuildConfigurationKey::target("k8", "fastbuild");
+        let _ = Opts::new(&cfg);
+        let t = std::time::Instant::now();
+        for _ in 0..100_000 {
+            std::hint::black_box(Opts::new(&cfg));
+        }
+        eprintln!("Opts::new x100k: {:?}", t.elapsed());
+    }
+}
+
+/// `BuiltinRestriction.INTERNAL_STARLARK_API_ALLOWLIST` (Bazel 9.3.2): `(apparent repository,
+/// package prefix)` entries of the default allowlist for private Starlark APIs.
+const INTERNAL_STARLARK_API_ALLOWLIST: &[(&str, &str)] = &[
+    ("", "test"),
+    ("", "bazel_internal/test_rules"),
+    ("", "tools/build_defs/build_info"),
+    ("bazel_tools", "tools/build_defs/build_info"),
+    ("", "bazel_internal/test_rules/cc"),
+    ("", "tools/build_defs/android"),
+    ("", "third_party/bazel_rules/rules_android"),
+    ("rules_android", ""),
+    ("build_bazel_rules_android", ""),
+    ("", "third_party/apple_crosstool"),
+    ("", "third_party/cpptoolchains/portable_llvm/build_defs"),
+    ("", "third_party/bazel_rules/rules_apple"),
+    ("rules_apple", ""),
+    ("build_bazel_rules_apple", ""),
+    ("", "third_party/bazel_rules/rules_cc"),
+    ("", "tools/build_defs/cc"),
+    ("rules_cc", ""),
+    ("", "third_party/bazel_rules/rules_java/java"),
+    ("rules_java", "java"),
+    ("", "third_party/bazel_rules/rules_rust/rust/private"),
+    ("", "third_party/crubit"),
+    ("rules_rust", "rust/private"),
+    ("", "third_party/gpus/cuda"),
+    ("", "tools/build_defs/packaging"),
+    ("", "tools/build_defs/go"),
+    ("", "third_party/protobuf"),
+    ("protobuf", ""),
+    ("com_google_protobuf", ""),
+    ("rules_shell", ""),
+];
+
+/// `BuiltinRestriction.isNotAllowed(label, repoMapping, INTERNAL_STARLARK_API_ALLOWLIST)` negated:
+/// whether a `.bzl` file in canonical repository `repo` (empty for the main repository) and package
+/// `package` (`root_module`: the root module's name) may use APIs guarded by
+/// `failIfCalledOutsideDefaultAllowlist`. An allowed module name
+/// covers every version of it (`rules_cc+`, `rules_cc+ext+x`) and the bare name for repositories
+/// defined without Bzlmod.
+pub fn in_default_builtin_allowlist(repo: &str, package: &str, root_module: Option<&str>) -> bool {
+    if repo == "_builtins" {
+        return true;
+    }
+    INTERNAL_STARLARK_API_ALLOWLIST
+        .iter()
+        .any(|(entry_repo, prefix)| {
+            let repo_matches = if entry_repo.is_empty() {
+                repo.is_empty()
+            } else if repo.is_empty() {
+                // The main repository may itself be an allowlisted ruleset
+                // (`AllowlistEntry.reposMatch`).
+                root_module == Some(*entry_repo)
+            } else if repo == "bazel_tools" {
+                *entry_repo == "bazel_tools"
+            } else {
+                repo == *entry_repo || repo.starts_with(&format!("{entry_repo}+"))
+            };
+            repo_matches
+                && (prefix.is_empty()
+                    || package == *prefix
+                    || package
+                        .strip_prefix(prefix)
+                        .is_some_and(|r| r.starts_with('/')))
+        })
+}
+
+#[cfg(test)]
+mod default_allowlist_tests {
+    use super::in_default_builtin_allowlist;
+
+    fn allowed(repo: &str, package: &str) -> bool {
+        in_default_builtin_allowlist(repo, package, None)
+    }
+
+    #[test]
+    fn matches_bazel_default_allowlist() {
+        assert!(allowed("rules_cc+", "cc"));
+        assert!(allowed("rules_cc+ext+x", "cc/private"));
+        assert!(allowed("rules_cc", "cc"));
+        assert!(allowed("rules_apple+", "apple"));
+        assert!(allowed("build_bazel_rules_apple", "apple"));
+        assert!(allowed("rules_java+", "java/common"));
+        assert!(!allowed("rules_java+", "toolchains"));
+        assert!(allowed("", "third_party/bazel_rules/rules_cc/x"));
+        assert!(!allowed("", "pkg"));
+        assert!(allowed("_builtins", "x"));
+        assert!(!allowed("bazel_tools", "tools/cpp"));
+        assert!(allowed("bazel_tools", "tools/build_defs/build_info"));
+        assert!(!allowed("glfw+", ""));
+        assert!(!allowed("rules_cc_extra+", ""));
+        assert!(!allowed("apple_support+", "crosstool"));
+        // The main repository is allowlisted when it is the root module of an allowlisted ruleset.
+        assert!(in_default_builtin_allowlist("", "cc", Some("rules_cc")));
+        assert!(!in_default_builtin_allowlist("", "cc", Some("mujoco")));
+        assert!(!in_default_builtin_allowlist("", "cc", None));
     }
 }

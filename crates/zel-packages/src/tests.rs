@@ -4202,6 +4202,55 @@ fn transitive_closure_walk_is_unchanged_by_batched_loading() {
     );
 }
 
+#[test]
+fn closure_outside_select_branches_loads_only_what_every_configuration_needs() {
+    // A `select()` names a package per branch: the walk that skips branch values loads the
+    // plain dependency and the condition, not the platform-specific packages, and an error in an
+    // unselected branch is not reported.
+    let ws = Ws::new(&[
+        (
+            "BUILD",
+            "config_setting(name = 'linux', values = {'cpu': 'k8'})\n\
+             filegroup(name = 'root', srcs = ['//plain:p'] + select({':linux': ['//linux:l'], '//conditions:default': ['//broken:b']}))",
+        ),
+        ("plain/BUILD", "filegroup(name = 'p')"),
+        ("linux/BUILD", "filegroup(name = 'l')"),
+        ("broken/BUILD", "this is not valid starlark"),
+    ]);
+    let r = resolver(&ws, "");
+    let outcome = r.resolve_patterns(&["//:root".to_string()]);
+    assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+    let (order, errors) = r.load_closure_outside_select_branches(&outcome.targets);
+    let order: Vec<String> = order.iter().map(|t| t.label().canonical_form()).collect();
+    assert!(order.contains(&"//plain:p".to_string()), "{order:?}");
+    assert!(order.contains(&"//:linux".to_string()), "{order:?}");
+    assert!(!order.contains(&"//linux:l".to_string()), "{order:?}");
+    assert!(errors.is_empty(), "{errors:?}");
+    assert!(
+        r.drain_new_events()
+            .iter()
+            .all(|e| !e.render().contains("broken")),
+        "a package that only an unselected branch names was loaded"
+    );
+    // A select with only the default branch always picks it, so its dependencies are loaded.
+    let ws2 = Ws::new(&[
+        (
+            "BUILD",
+            "filegroup(name = 'root', srcs = select({'//conditions:default': ['//d:d']}))",
+        ),
+        ("d/BUILD", "filegroup(name = 'd')"),
+    ]);
+    let r2 = resolver(&ws2, "");
+    let outcome2 = r2.resolve_patterns(&["//:root".to_string()]);
+    let (order2, _) = r2.load_closure_outside_select_branches(&outcome2.targets);
+    let order2: Vec<String> = order2.iter().map(|t| t.label().canonical_form()).collect();
+    assert!(order2.contains(&"//d:d".to_string()), "{order2:?}");
+    // The full walk still follows every branch.
+    let (order, _) = r.load_transitive_closure(&outcome.targets);
+    let order: Vec<String> = order.iter().map(|t| t.label().canonical_form()).collect();
+    assert!(order.contains(&"//linux:l".to_string()), "{order:?}");
+}
+
 /// Resolver whose `prefetch_repo` only returns once two fetches are running at the same time.
 struct ConcurrentPrefetchResolver {
     inner: crate::lookup::SimpleRepoResolver,
@@ -4328,6 +4377,42 @@ fn glob_patterns_share_ignore_and_subpackage_lookups() {
     assert!(srcs("b").contains("pkg:d/y.h"));
 }
 
+#[test]
+fn concurrent_loads_evaluate_a_shared_bzl_once() {
+    let mut files: Vec<(String, String)> = vec![
+        ("lib/BUILD".into(), String::new()),
+        ("lib/a.bzl".into(), "load(':b.bzl', 'b')\na = b + 1".into()),
+        ("lib/b.bzl".into(), "b = 1".into()),
+    ];
+    for i in 0..16 {
+        files.push((
+            format!("p{i}/BUILD"),
+            "load('//lib:a.bzl', 'a')\nfilegroup(name = 'f')".into(),
+        ));
+    }
+    let refs: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(a, b)| (a.as_str(), b.as_str()))
+        .collect();
+    let ws = Ws::new(&refs);
+    let loader = ws.loader();
+    let barrier = Arc::new(std::sync::Barrier::new(16));
+    std::thread::scope(|s| {
+        for i in 0..16 {
+            let (loader, barrier) = (Arc::clone(&loader), Arc::clone(&barrier));
+            s.spawn(move || {
+                barrier.wait();
+                let p = loader.load_package(&pid(&format!("p{i}"))).unwrap();
+                assert!(!p.contains_errors, "{:?}", errors(&p));
+            });
+        }
+    });
+    // Without single-flight every racing thread evaluated the shared modules again.
+    let single = ws.loader();
+    single.load_package(&pid("p0")).unwrap();
+    assert_eq!(loader.bzl_evaluations(), single.bzl_evaluations());
+}
+
 /// Package cache that records the batches the resolver asks to prefetch.
 struct BatchRecordingCache {
     batches: std::sync::Mutex<Vec<usize>>,
@@ -4365,4 +4450,95 @@ fn recursive_pattern_prefetches_all_packages_as_one_batch() {
     let targets = outcome.targets;
     assert_eq!(targets.len(), 4);
     assert_eq!(*cache.batches.lock().unwrap(), vec![4]);
+}
+
+#[test]
+fn concurrent_cold_loads_with_builtins_and_shared_bzl_do_not_deadlock() {
+    // Threads racing on builtin initialization and on shared `.bzl` modules must neither hang
+    // (a wait cycle between the two) nor evaluate a package without the builtins.
+    let mut files: Vec<(String, String)> = vec![
+        ("lib/BUILD".into(), String::new()),
+        ("lib/a.bzl".into(), "load(':b.bzl', 'b')\na = b + 1".into()),
+        ("lib/b.bzl".into(), "b = 1".into()),
+    ];
+    for i in 0..24 {
+        files.push((
+            format!("p{i}/BUILD"),
+            "load('//lib:a.bzl', 'a')\nfilegroup(name = 'f')".into(),
+        ));
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let refs: Vec<(&str, &str)> = files
+            .iter()
+            .map(|(a, b)| (a.as_str(), b.as_str()))
+            .collect();
+        for _ in 0..5 {
+            let ws = Ws::new(&refs);
+            let loader = ws.loader_with(|c| {
+                c.semantics.experimental_builtins_bzl_path = "%bundled%".into();
+            });
+            let barrier = Arc::new(std::sync::Barrier::new(8));
+            std::thread::scope(|s| {
+                for t in 0..8 {
+                    let (loader, barrier) = (Arc::clone(&loader), Arc::clone(&barrier));
+                    s.spawn(move || {
+                        barrier.wait();
+                        for i in (t..24).step_by(8) {
+                            let p = loader.load_package(&pid(&format!("p{i}"))).unwrap();
+                            assert!(!p.contains_errors, "{:?}", errors(&p));
+                        }
+                    });
+                }
+            });
+        }
+        let _ = tx.send(());
+    });
+    rx.recv_timeout(std::time::Duration::from_secs(120))
+        .expect("concurrent cold loads hung or panicked");
+}
+
+#[test]
+fn evaluations_that_skipped_a_cyclic_builtins_wait_are_not_cached() {
+    let ws = Ws::new(&[
+        ("lib/BUILD", ""),
+        ("lib/a.bzl", "a = 1"),
+        ("p/BUILD", "load('//lib:a.bzl', 'a')\nfilegroup(name = 'f')"),
+    ]);
+    let loader = ws.loader_with(|c| {
+        c.semantics.experimental_builtins_bzl_path = "%bundled%".into();
+    });
+    let other = std::thread::spawn(|| std::thread::current().id())
+        .join()
+        .unwrap();
+    loader.simulate_builtins_wait_cycle(other);
+    let p = loader.load_package(&pid("p")).unwrap();
+    assert!(!p.contains_errors, "{:?}", errors(&p));
+    let first = loader.bzl_evaluations();
+    assert!(first > 0);
+    // The module was evaluated without the builtins it should have had, so it was not cached:
+    // loading again evaluates it again.
+    loader.load_package(&pid("p")).unwrap();
+    assert!(loader.bzl_evaluations() > first);
+}
+
+/// Bazel's `JavaConfiguration` exposes `proguard_top` as a `@StarlarkConfigurationField`
+/// (rules_android reads it with `configuration_field("java", "proguard_top")`).
+#[test]
+fn configuration_field_java_proguard_top_is_valid() {
+    let ws = Ws::new(&[
+        ("BUILD", "load(':defs.bzl', 'r')\nr(name='x')"),
+        (
+            "defs.bzl",
+            r#"
+def _impl(ctx): pass
+r = rule(implementation = _impl, attrs = {"_proguard": attr.label(default = configuration_field(fragment = "java", name = "proguard_top"))}, fragments = ["java"])
+"#,
+        ),
+    ]);
+    assert!(
+        errors(&ws.load("")).is_empty(),
+        "{:?}",
+        errors(&ws.load(""))
+    );
 }
