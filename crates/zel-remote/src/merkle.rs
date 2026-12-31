@@ -321,7 +321,7 @@ pub struct MerkleTreeComputer {
     /// Expansions of directory inputs (their files, with the executable bit), by directory.
     dir_inputs: std::sync::RwLock<std::collections::BTreeMap<String, DirWalk>>,
     /// Built file lists of directories, by real directory.
-    file_chunks: std::sync::RwLock<std::collections::BTreeMap<String, FileChunk>>,
+    file_chunks: std::sync::RwLock<std::collections::BTreeMap<String, Vec<FileChunk>>>,
     /// Where a path really is (see [`Self::real_key`]).
     real_paths: std::sync::RwLock<FxMap<String, String>>,
 }
@@ -365,17 +365,23 @@ type FxMap<K, V> = HashMap<K, V, std::hash::BuildHasherDefault<FxHasher>>;
 /// the removal of everything below a path a spawn wrote.
 #[derive(Default)]
 struct Trusted {
-    by_key: FxMap<String, Digest>,
+    /// The digest, and whether the file was a regular file (not a link) when it was read.
+    by_key: FxMap<String, (Digest, bool)>,
     index: std::collections::BTreeSet<String>,
 }
 
 impl Trusted {
     fn get(&self, key: &str) -> Option<&Digest> {
-        self.by_key.get(key)
+        self.by_key.get(key).map(|(d, _)| d)
     }
 
-    fn insert(&mut self, key: String, digest: Digest) {
-        if self.by_key.insert(key.clone(), digest).is_none() {
+    /// Whether `key` was read as a regular file, not through a link.
+    fn is_plain(&self, key: &str) -> bool {
+        self.by_key.get(key).is_some_and(|(_, plain)| *plain)
+    }
+
+    fn insert(&mut self, key: String, digest: Digest, plain: bool) {
+        if self.by_key.insert(key.clone(), (digest, plain)).is_none() {
             self.index.insert(key);
         }
     }
@@ -410,6 +416,12 @@ fn memo_key(path: &Path) -> Option<String> {
     } else {
         p.to_string()
     })
+}
+
+/// Whether the file or directory with this (not followed) `meta` is no link; on Windows a
+/// junction is one too, which the metadata alone does not always say.
+fn is_not_a_link(meta: &std::fs::Metadata, path: &Path) -> bool {
+    !meta.file_type().is_symlink() && (cfg!(not(windows)) || !zel_vfs::is_junction_or_symlink(path))
 }
 
 /// `dir` and a name below it, with one separator (a root already ends in one).
@@ -457,8 +469,7 @@ impl MerkleTreeComputer {
             .and_then(|(parent, name)| {
                 let dir = self.real_key(parent)?;
                 let meta = std::fs::symlink_metadata(path).ok()?;
-                (!meta.file_type().is_symlink() && !zel_vfs::is_junction_or_symlink(path))
-                    .then(|| join_key(&dir, name))
+                is_not_a_link(&meta, path).then(|| join_key(&dir, name))
             });
         let real = match from_parent {
             Some(k) => k,
@@ -581,15 +592,33 @@ impl MerkleTreeComputer {
 
     fn file_digest(&self, path: &PathBuf) -> io::Result<Digest> {
         let key = self.real_key(path);
-        if let Some(d) = key
-            .as_ref()
-            .and_then(|k| self.trusted.read().unwrap().get(k).cloned())
-        {
+        if let Some((k, (d, plain))) = key.as_ref().and_then(|k| {
+            self.trusted
+                .read()
+                .unwrap()
+                .by_key
+                .get(k)
+                .cloned()
+                .map(|e| (k, e))
+        }) {
+            // The entry may have been made by reading a link that leads here: this path itself
+            // can be the plain file.
+            if !plain
+                && std::fs::symlink_metadata(path)
+                    .is_ok_and(|m| m.is_file() && is_not_a_link(&m, path))
+            {
+                if let Some(e) = self.trusted.write().unwrap().by_key.get_mut(k) {
+                    e.1 = true;
+                }
+            }
             return Ok(d);
         }
         let d = self.file_digest_checked(path)?;
         if let Some(k) = key {
-            self.trusted.write().unwrap().insert(k, d.clone());
+            // Looked at once per file read, so that building a chunk need not look again.
+            let plain = std::fs::symlink_metadata(path)
+                .is_ok_and(|m| m.is_file() && is_not_a_link(&m, path));
+            self.trusted.write().unwrap().insert(k, d.clone(), plain);
         }
         Ok(d)
     }
@@ -788,34 +817,36 @@ impl MerkleTreeComputer {
             let Some(key) = parent.and_then(|d| self.real_key(d)) else {
                 continue;
             };
-            let cached = self
-                .file_chunks
-                .read()
-                .unwrap()
-                .get(&key)
-                .filter(|c| {
-                    c.rel == dir
-                        && c.names.len() == names.len()
-                        && c.names
-                            .iter()
-                            .zip(&names)
-                            .all(|(a, b)| a.0 == b.0 && a.1 == b.1)
-                })
-                .map(|c| c.built.clone());
+            let cached = self.file_chunks.read().unwrap().get(&key).and_then(|v| {
+                v.iter()
+                    .find(|c| {
+                        c.rel == dir
+                            && c.names.len() == names.len()
+                            && c.names
+                                .iter()
+                                .zip(&names)
+                                .all(|(a, b)| a.0 == b.0 && a.1 == b.1)
+                    })
+                    .map(|c| c.built.clone())
+            });
             let built = match cached {
                 Some(b) => b,
                 None => {
                     let group: Vec<&MerkleInput> = names.iter().map(|n| inputs[n.2]).collect();
                     let skip = dir.split('/').count();
                     let b = self.build_chunk(&group, skip, &key);
-                    self.file_chunks.write().unwrap().insert(
-                        key,
-                        FileChunk {
-                            rel: dir.to_string(),
-                            names: names.iter().map(|n| (n.0.to_string(), n.1)).collect(),
-                            built: b.clone(),
-                        },
-                    );
+                    // Spawns list different subsets of a directory's files: a few are kept.
+                    const CHUNKS_PER_DIRECTORY: usize = 8;
+                    let mut map = self.file_chunks.write().unwrap();
+                    let list = map.entry(key).or_default();
+                    if list.len() >= CHUNKS_PER_DIRECTORY {
+                        list.remove(0);
+                    }
+                    list.push(FileChunk {
+                        rel: dir.to_string(),
+                        names: names.iter().map(|n| (n.0.to_string(), n.1)).collect(),
+                        built: b.clone(),
+                    });
                     b
                 }
             };
@@ -845,22 +876,23 @@ impl MerkleTreeComputer {
         skip: usize,
         dir_key: &str,
     ) -> Option<std::sync::Arc<BuiltSubtree>> {
+        self.prime_file_digests(group);
         // A file that is a link has a digest that depends on where it leads, which a write
-        // under this directory does not say: such files are not reused.
+        // under this directory does not say: such files are not reused. Each was looked at
+        // when it was read (and is read again after a write to it).
         for inp in group {
             let InputKind::File { local, .. } = &inp.kind else {
                 return None;
             };
             let name = inp.path.rsplit_once('/').map_or("", |(_, n)| n);
-            // Looked at now: the remembered real path of a file does not change when a spawn
-            // replaces the file with a link.
-            let plain = std::fs::symlink_metadata(local)
-                .is_ok_and(|m| m.is_file() && !zel_vfs::is_junction_or_symlink(local));
-            if !plain || self.real_key(local).as_deref() != Some(join_key(dir_key, name).as_str()) {
+            if self.file_digest(local).is_err() {
+                return None;
+            }
+            let key = self.real_key(local)?;
+            if key != join_key(dir_key, name) || !self.trusted.read().unwrap().is_plain(&key) {
                 return None;
             }
         }
-        self.prime_file_digests(group);
         let mut root = DirBuilder::default();
         let mut blobs = BTreeMap::new();
         let (mut input_files, mut input_bytes) = (0usize, 0i64);
@@ -2436,6 +2468,41 @@ mod tests {
             got.root_digest,
             flat_build(&fresh, &inputs).unwrap().root_digest
         );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn spawns_listing_different_subsets_of_a_directory_each_keep_their_chunk() {
+        let (dir, inputs) = chunk_fixture("subsets");
+        let c = MerkleTreeComputer::new(DigestFn::Sha256);
+        // Directory `a` with all 40 files, or with the first 30 (and no other directory).
+        let all_a: Vec<MerkleInput> = inputs
+            .iter()
+            .filter(|i| i.path.starts_with("ext/a/"))
+            .cloned()
+            .collect();
+        let some_a: Vec<MerkleInput> = all_a.iter().take(30).cloned().collect();
+        let first = c.build(&all_a).unwrap();
+        let second = c.build(&some_a).unwrap();
+        assert_ne!(first.root_digest, second.root_digest);
+        let again = c.build(&all_a).unwrap();
+        assert!(std::sync::Arc::ptr_eq(&again.shared[0], &first.shared[0]));
+        let again = c.build(&some_a).unwrap();
+        assert!(std::sync::Arc::ptr_eq(&again.shared[0], &second.shared[0]));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_read_through_a_link_is_still_a_chunk_candidate_when_read_itself() {
+        let (dir, inputs) = chunk_fixture("through-link");
+        let c = MerkleTreeComputer::new(DigestFn::Sha256);
+        // A link in another directory to a file of `a`, read first.
+        std::fs::create_dir_all(dir.join("l")).unwrap();
+        std::os::unix::fs::symlink("../a/f05", dir.join("l/to_f05")).unwrap();
+        c.file_digest(&dir.join("l/to_f05")).unwrap();
+        let built = c.build(&inputs).unwrap();
+        assert_eq!(built.shared.len(), 2, "both directories are chunks");
         std::fs::remove_dir_all(&dir).ok();
     }
 
