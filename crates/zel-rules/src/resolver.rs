@@ -1981,7 +1981,9 @@ impl TargetResolver {
                 }
                 if SPECULATIVE_LOOKUP.with(std::cell::Cell::get) {
                     // A prefetch resolving a select early: the lookup that follows reports the
-                    // cycle, which must still be unreported then.
+                    // cycle, which must still be unreported then. The walk is given up, so no
+                    // analysis below the lookup keeps its result (an analysis failure).
+                    Self::note_abort();
                     return Err("cycle (speculative)".to_string());
                 }
                 let cfgs = self.stack_cfg.lock().unwrap().clone();

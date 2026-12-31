@@ -11062,6 +11062,28 @@ fn a_speculative_lookup_does_not_report_the_cycles_it_meets() {
     );
 }
 
+/// With `--allow_analysis_failures` an analysis that fails is kept as a failure target; the walk a
+/// speculative lookup gives up at a cycle must not leave such a target behind.
+#[test]
+fn a_speculative_cycle_is_not_kept_as_an_analysis_failure() {
+    let mut cfg = BuildConfigurationKey::target("k8", "fastbuild");
+    cfg.options
+        .insert("allow_analysis_failures".into(), "true".into());
+    let label = |n: &str| Label::parse_canonical(&format!("//:{n}")).unwrap();
+    let cyc = Ws::new(&[(
+        "BUILD",
+        "sh_library(name = \"x\", deps = [\":y\"])\nsh_library(name = \"y\", deps = [\":x\"])\n",
+    )]);
+    let r = cyc.resolver();
+    r.speculatively(&mut || {
+        let _ = r.analyze(&label("x"), &cfg);
+    });
+    assert!(
+        r.analyzed_targets().is_empty(),
+        "the speculative walk left a failure target behind"
+    );
+}
+
 /// Real worker threads give the serial output, and idle workers do not keep the resolver alive.
 #[test]
 fn worker_threads_match_serial_output_and_release_the_resolver() {

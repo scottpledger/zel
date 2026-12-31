@@ -164,6 +164,12 @@ impl TargetResolver {
         WORKER.with(std::cell::Cell::get)
     }
 
+    /// Whether the analyses on this thread keep frames: a worker's, and those of a speculative
+    /// lookup (`DepResolver::speculatively`), whose abandoned walks must not be kept either.
+    fn tracks_aborts() -> bool {
+        Self::is_worker() || super::SPECULATIVE_LOOKUP.with(std::cell::Cell::get)
+    }
+
     /// Runs `f` as a worker would: its outputs are buffered and its cycles are not reported.
     #[cfg(test)]
     pub(crate) fn as_worker<R>(f: impl FnOnce() -> R) -> R {
@@ -177,7 +183,7 @@ impl TargetResolver {
 
     /// A worker starts analyzing a key: its outputs go to a fresh buffer.
     pub(super) fn begin_frame() {
-        if Self::is_worker() {
+        if Self::tracks_aborts() {
             let aborts = ABORTS.with(std::cell::Cell::get);
             FRAMES.with(|f| f.borrow_mut().push((aborts, Vec::new())));
         }
@@ -187,7 +193,7 @@ impl TargetResolver {
     /// below it was given up (its result must not be kept: a dependency it converted into an
     /// analysis failure may only be a speculative abort).
     pub(super) fn end_frame() -> (Vec<OutEntry>, bool) {
-        if !Self::is_worker() {
+        if !Self::tracks_aborts() {
             return (Vec::new(), false);
         }
         let (start, entries) = FRAMES
