@@ -1383,10 +1383,18 @@ impl RemoteSpawnRunner {
         // Declared output directories (tree artifacts) are staged as empty directories in the
         // input Merkle tree (`MerkleTreeComputer.buildForSpawn`).
         for tree_out in tree_outputs(spawn) {
+            let under = format!("{tree_out}/");
+            let is_input = |i: &MerkleInput| i.path == tree_out || i.path.starts_with(&under);
+            // Files of a grafted directory count too (looked at only where the paths meet).
+            let in_graft = |g: &crate::merkle::Graft| {
+                (tree_out == g.rel
+                    || tree_out.starts_with(&format!("{}/", g.rel))
+                    || g.rel.starts_with(&under))
+                    && g.walk.files.iter().any(is_input)
+            };
             if !covered_roots.contains(&tree_out)
-                && !out
-                    .iter()
-                    .any(|i| i.path == tree_out || i.path.starts_with(&format!("{tree_out}/")))
+                && !out.iter().any(is_input)
+                && !grafts.iter().any(in_graft)
             {
                 out.push(MerkleInput::empty_dir(&tree_out));
             }
