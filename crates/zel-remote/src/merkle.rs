@@ -592,10 +592,25 @@ impl MerkleTreeComputer {
 
     fn file_digest(&self, path: &PathBuf) -> io::Result<Digest> {
         let key = self.real_key(path);
-        if let Some(d) = key
-            .as_ref()
-            .and_then(|k| self.trusted.read().unwrap().get(k).cloned())
-        {
+        if let Some((k, (d, plain))) = key.as_ref().and_then(|k| {
+            self.trusted
+                .read()
+                .unwrap()
+                .by_key
+                .get(k)
+                .cloned()
+                .map(|e| (k, e))
+        }) {
+            // The entry may have been made by reading a link that leads here: this path itself
+            // can be the plain file.
+            if !plain
+                && std::fs::symlink_metadata(path)
+                    .is_ok_and(|m| m.is_file() && is_not_a_link(&m, path))
+            {
+                if let Some(e) = self.trusted.write().unwrap().by_key.get_mut(k) {
+                    e.1 = true;
+                }
+            }
             return Ok(d);
         }
         let d = self.file_digest_checked(path)?;
@@ -2474,6 +2489,20 @@ mod tests {
         assert!(std::sync::Arc::ptr_eq(&again.shared[0], &first.shared[0]));
         let again = c.build(&some_a).unwrap();
         assert!(std::sync::Arc::ptr_eq(&again.shared[0], &second.shared[0]));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_read_through_a_link_is_still_a_chunk_candidate_when_read_itself() {
+        let (dir, inputs) = chunk_fixture("through-link");
+        let c = MerkleTreeComputer::new(DigestFn::Sha256);
+        // A link in another directory to a file of `a`, read first.
+        std::fs::create_dir_all(dir.join("l")).unwrap();
+        std::os::unix::fs::symlink("../a/f05", dir.join("l/to_f05")).unwrap();
+        c.file_digest(&dir.join("l/to_f05")).unwrap();
+        let built = c.build(&inputs).unwrap();
+        assert_eq!(built.shared.len(), 2, "both directories are chunks");
         std::fs::remove_dir_all(&dir).ok();
     }
 
