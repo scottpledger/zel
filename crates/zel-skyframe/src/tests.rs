@@ -2549,9 +2549,12 @@ impl zel_packages::lookup::RepoResolver for OverlappingFetchResolver {
 fn package_loads_fetch_their_repositories_concurrently() {
     let dir = tmpdir("concurrent-repo-fetch");
     let mut inner = SimpleRepoResolver::new(PathFragment::create(dir.join("ws").to_str().unwrap()));
-    for r in ["r1", "r2"] {
+    for r in ["r1", "r2", "r3"] {
         std::fs::create_dir_all(dir.join(r)).unwrap();
-        std::fs::write(dir.join(r).join("BUILD"), "filegroup(name = \"f\")\n").unwrap();
+        // `r3` has no BUILD file: loading its package fails, and that failure is cached.
+        if r != "r3" {
+            std::fs::write(dir.join(r).join("BUILD"), "filegroup(name = \"f\")\n").unwrap();
+        }
         inner.external.insert(
             r.into(),
             PathFragment::create(dir.join(r).to_str().unwrap()),
@@ -2590,4 +2593,15 @@ fn package_loads_fetch_their_repositories_concurrently() {
         2,
         "both repositories were fetched at the same time"
     );
+    // A package the graph already holds, a cached failure included, is answered without
+    // evaluating, so its repository is not fetched (or revalidated) again for it.
+    let fetched = || resolver.fetching.load(std::sync::atomic::Ordering::SeqCst);
+    let broken = PackageIdentifier::create_unvalidated(
+        zel_cmdline::RepositoryName::create("r3").unwrap(),
+        PathFragment::empty(),
+    );
+    assert!(exec.package_cache().load(&loader, &broken).is_err());
+    assert_eq!(fetched(), 3);
+    assert!(exec.package_cache().load(&loader, &broken).is_err());
+    assert_eq!(fetched(), 3, "a cached failure does not fetch again");
 }

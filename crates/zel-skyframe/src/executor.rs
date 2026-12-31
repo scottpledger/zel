@@ -533,14 +533,20 @@ impl PackageCache for SkyframePackageCache {
         // A package that is already loaded needs no evaluation. `evaluate_with` runs one
         // evaluation at a time, so waiting for it would hold this thread behind another
         // thread's repository fetch.
-        if let Some(v) = self.exec.evaluator.peek(&key) {
-            if let Some(v) = v.downcast_ref::<PackageLoadValue>() {
-                if v.0.is_ok() {
-                    return v.0.clone();
-                }
+        let clean = self.exec.evaluator.peek(&key);
+        if let Some(v) = clean
+            .as_ref()
+            .and_then(|v| v.downcast_ref::<PackageLoadValue>())
+        {
+            if v.0.is_ok() {
+                return v.0.clone();
             }
         }
-        Self::fetch_repo_before_evaluation(loader, id);
+        // A clean node (a cached failure too) is answered without evaluating, so its repository
+        // must not be fetched, or revalidated, for it.
+        if clean.is_none() {
+            Self::fetch_repo_before_evaluation(loader, id);
+        }
         *self.exec.pkg_ctx.loader.lock().unwrap() = Some(Arc::downgrade(loader));
         self.exec.pkg_ctx.note_requester([id]);
         let opts = EvaluationOptions {
@@ -616,8 +622,10 @@ impl PackageCache for SkyframePackageCache {
     ) -> Result<Package, PackageLoadError> {
         *self.exec.pkg_ctx.loader.lock().unwrap() = Some(Arc::downgrade(loader));
         self.exec.pkg_ctx.note_requester([id]);
-        Self::fetch_repo_before_evaluation(loader, id);
         let key = SkyKey::PackagePiece(id.clone(), target_name.to_string());
+        if self.exec.evaluator.peek(&key).is_none() {
+            Self::fetch_repo_before_evaluation(loader, id);
+        }
         let opts = EvaluationOptions {
             keep_going: self.exec.package_load_keep_going.load(Ordering::SeqCst),
             threads: self.exec.package_load_threads.load(Ordering::SeqCst),
