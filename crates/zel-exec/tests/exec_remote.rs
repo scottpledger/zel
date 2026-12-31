@@ -824,7 +824,7 @@ fn a_cache_hit_does_not_wait_for_local_resources_but_a_local_run_does() {
     assert_eq!(r.runner_name, "remote cache hit", "served without a slot");
 
     let mut miss = spawn("echo other >> out/b.txt", &[], &["out/b.txt"], &[]);
-    miss.local_resources = hit.local_resources.clone();
+    miss.local_resources = hit.local_resources;
     let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let worker = {
         let (rt, root, done) = (rt.clone(), root.clone(), done.clone());
