@@ -320,8 +320,8 @@ impl TargetResolver {
         if Self::is_worker() {
             return;
         }
-        self.quiesce_fetches();
         if self.par.pool.nthreads.load(SeqCst) == 0 {
+            self.quiesce_fetches();
             return;
         }
         let pool = &self.par.pool;
@@ -344,6 +344,9 @@ impl TargetResolver {
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
         drain();
+        // No worker is left to start a fetch (they refuse while `quiescing`), so what runs now
+        // is all there is.
+        self.quiesce_fetches();
         pool.quiescing.store(false, SeqCst);
     }
 
@@ -569,7 +572,13 @@ impl TargetResolver {
             return;
         }
         let par = &self.par;
-        {
+        if par.pool.quiescing.load(SeqCst) {
+            return;
+        }
+        // Threads are counted under the queue lock, with the queue they serve, so that
+        // concurrent callers cannot start more than the cap and a thread leaving cannot strand
+        // a repository queued meanwhile.
+        let start = {
             let mut fetching = par.fetching.lock().unwrap();
             let mut queue = par.fetch_queue.lock().unwrap();
             for dep in deps {
@@ -579,16 +588,15 @@ impl TargetResolver {
                     queue.push_back(repo.clone());
                 }
             }
-        }
-        // At most MAX_FETCH_THREADS threads fetch at once, as for the toolchain patterns; each
-        // takes repositories from the queue until it is empty.
-        loop {
-            let queued = par.fetch_queue.lock().unwrap().len();
             let threads = par.fetch_threads.load(SeqCst);
-            if queued <= threads || threads >= MAX_FETCH_THREADS {
-                break;
-            }
-            par.fetch_threads.fetch_add(1, SeqCst);
+            let start = queue
+                .len()
+                .saturating_sub(threads)
+                .min(MAX_FETCH_THREADS.saturating_sub(threads));
+            par.fetch_threads.fetch_add(start, SeqCst);
+            start
+        };
+        for _ in 0..start {
             let me = self.me.clone();
             let resolver = resolver.clone();
             let context = zel_util::phase_timing::context_snapshot();
@@ -600,23 +608,25 @@ impl TargetResolver {
                         // The resolver may be gone: only what the thread needs is held.
                         let Some(r) = me.upgrade() else { break };
                         let par = &r.par;
-                        let Some(repo) = par.fetch_queue.lock().unwrap().pop_front() else {
-                            break;
+                        let repo = {
+                            let mut queue = par.fetch_queue.lock().unwrap();
+                            match queue.pop_front() {
+                                Some(repo) => repo,
+                                None => {
+                                    par.fetch_threads.fetch_sub(1, SeqCst);
+                                    break;
+                                }
+                            }
                         };
+                        drop(r);
                         resolver.prefetch_repo(&repo);
-                        par.fetch_active.fetch_sub(1, SeqCst);
-                    }
-                    if let Some(r) = me.upgrade() {
-                        r.par.fetch_threads.fetch_sub(1, SeqCst);
-                        // A repository queued while this thread was leaving needs a thread.
-                        if !r.par.fetch_queue.lock().unwrap().is_empty() {
-                            r.fetch_repos_of(&[]);
+                        if let Some(r) = me.upgrade() {
+                            r.par.fetch_active.fetch_sub(1, SeqCst);
                         }
                     }
                 });
             if spawned.is_err() {
                 par.fetch_threads.fetch_sub(1, SeqCst);
-                break;
             }
         }
     }
@@ -803,7 +813,13 @@ mod inflight_tests {
         let deps: Vec<Label> = (0..40)
             .map(|i| Label::parse_canonical(&format!("@r{i}//a:x")).unwrap())
             .collect();
-        r.fetch_repos_of(&deps);
+        // Several analysis threads queue dependencies at the same time.
+        std::thread::scope(|scope| {
+            for chunk in deps.chunks(5) {
+                let r = &r;
+                scope.spawn(move || r.fetch_repos_of(chunk));
+            }
+        });
         let started = Instant::now();
         while gate.running.load(SeqCst) < 16 && started.elapsed() < Duration::from_secs(10) {
             std::thread::sleep(Duration::from_millis(2));
