@@ -1359,12 +1359,30 @@ impl PatternResolver {
         &self,
         roots: &[Target],
     ) -> (Vec<Target>, Vec<(Label, Label, String)>) {
-        self.prefetch_closure(roots);
+        self.load_closure(roots, true)
+    }
+
+    /// [`Self::load_transitive_closure`] without the dependencies that only a `select()` branch
+    /// names: a build analyzes (and so loads, and fetches the repositories of) only the branch
+    /// its configuration picks, as Bazel does, instead of every platform's.
+    pub fn load_closure_outside_select_branches(
+        &self,
+        roots: &[Target],
+    ) -> (Vec<Target>, Vec<(Label, Label, String)>) {
+        self.load_closure(roots, false)
+    }
+
+    fn load_closure(
+        &self,
+        roots: &[Target],
+        select_branches: bool,
+    ) -> (Vec<Target>, Vec<(Label, Label, String)>) {
+        self.prefetch_closure(roots, select_branches);
         let mut order: Vec<Target> = Vec::new();
         let mut visited: HashSet<Label> = HashSet::new();
         let mut errors: Vec<(Label, Label, String)> = Vec::new();
         for r in roots {
-            self.visit(r, &mut visited, &mut order, &mut errors);
+            self.visit(r, select_branches, &mut visited, &mut order, &mut errors);
         }
         (order, errors)
     }
@@ -1374,11 +1392,11 @@ impl PatternResolver {
     /// in parallel. The depth-first walk in [`Self::visit`] then finds every package cached, so
     /// its order, errors and events are unchanged. Only packages the walk would load anyway are
     /// requested: the levels follow the same dependency edges, never whole packages.
-    fn prefetch_closure(&self, roots: &[Target]) {
+    fn prefetch_closure(&self, roots: &[Target], select_branches: bool) {
         let mut seen: HashSet<Label> = roots.iter().map(|r| r.label().clone()).collect();
         let mut frontier: Vec<Label> = Vec::new();
         for r in roots {
-            Self::closure_edges(r, &mut seen, &mut frontier);
+            Self::closure_edges(r, select_branches, &mut seen, &mut frontier);
         }
         while !frontier.is_empty() {
             // After an interruption nothing more is loaded here, so no interrupted load is
@@ -1398,7 +1416,7 @@ impl PatternResolver {
             for label in &frontier {
                 // Errors are reported by the walk that follows, in its order.
                 if let Ok(t) = self.get_target(label) {
-                    Self::closure_edges(&t, &mut seen, &mut next);
+                    Self::closure_edges(&t, select_branches, &mut seen, &mut next);
                 }
             }
             frontier = next;
@@ -1406,10 +1424,15 @@ impl PatternResolver {
     }
 
     /// Appends the labels `t` leads the walk to that have not been seen yet.
-    fn closure_edges(t: &Target, seen: &mut HashSet<Label>, out: &mut Vec<Label>) {
+    fn closure_edges(
+        t: &Target,
+        select_branches: bool,
+        seen: &mut HashSet<Label>,
+        out: &mut Vec<Label>,
+    ) {
         match t {
             Target::Rule(r) => {
-                for dep in r.dependency_labels() {
+                for dep in Self::closure_labels(r, select_branches) {
                     if seen.insert(dep.clone()) {
                         out.push(dep);
                     }
@@ -1422,9 +1445,18 @@ impl PatternResolver {
         }
     }
 
+    fn closure_labels(r: &crate::RuleInstance, select_branches: bool) -> Vec<Label> {
+        if select_branches {
+            r.dependency_labels()
+        } else {
+            r.unconditional_dependency_labels()
+        }
+    }
+
     fn visit(
         &self,
         t: &Target,
+        select_branches: bool,
         visited: &mut HashSet<Label>,
         order: &mut Vec<Target>,
         errors: &mut Vec<(Label, Label, String)>,
@@ -1434,9 +1466,9 @@ impl PatternResolver {
         }
         match t {
             Target::Rule(r) => {
-                for dep in r.dependency_labels() {
+                for dep in Self::closure_labels(r, select_branches) {
                     match self.get_target(&dep) {
-                        Ok(dt) => self.visit(&dt, visited, order, errors),
+                        Ok(dt) => self.visit(&dt, select_branches, visited, order, errors),
                         Err(msg) => {
                             errors.push((r.label.clone(), dep, msg));
                         }
@@ -1448,7 +1480,7 @@ impl PatternResolver {
                 generating_rule, ..
             } => {
                 if let Ok(rt) = self.get_target(generating_rule) {
-                    self.visit(&rt, visited, order, errors);
+                    self.visit(&rt, select_branches, visited, order, errors);
                 }
             }
             _ => {}
