@@ -2318,11 +2318,11 @@ mod tests {
                 inputs.clone(),
                 vec![Graft {
                     rel: "ext/a/f03".into(),
-                    walk: walk.clone(),
+                    walk,
                 }],
             ),
             (
-                inputs.clone(),
+                inputs,
                 vec![Graft {
                     rel: "ext/a/f03/inner".into(),
                     walk: walk_of("ext/a/f03/inner", &["x"]),
