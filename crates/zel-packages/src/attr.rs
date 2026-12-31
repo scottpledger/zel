@@ -168,6 +168,9 @@ pub struct Attribute {
     pub aspects: Vec<zel_starlark::Value>,
     /// Query-visible `nodep` flag (`NODEP_LABEL_LIST`, `generator_*`, `deprecation`, ...).
     pub nodep: bool,
+    /// Copied by a symbolic macro's `inherit_attrs`: omitted values stay `None` rather than
+    /// taking the attribute type's default.
+    pub inherited: bool,
     /// Whether the attribute's dependencies are tool (exec configuration) deps for
     /// `--notool_deps`, when known from the generated rule definitions (`rule_defs_gen`);
     /// `None` falls back to [`Attribute::cfg_exec`].
@@ -214,6 +217,7 @@ impl Attribute {
             providers: Vec::new(),
             aspects: Vec::new(),
             nodep: false,
+            inherited: false,
             tool_dep: None,
             proto_type: None,
             order_independent: false,
