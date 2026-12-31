@@ -530,6 +530,11 @@ impl MerkleTreeComputer {
                 }
             }
         }
+        // What was remembered about where the written path is may no longer hold (a file
+        // replaced by a link).
+        if let Some(spelled) = memo_key(path) {
+            self.real_paths.write().unwrap().remove(&spelled);
+        }
         // The written path itself may be a link (an output symlink), so only its directory is
         // resolved.
         let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
@@ -847,7 +852,11 @@ impl MerkleTreeComputer {
                 return None;
             };
             let name = inp.path.rsplit_once('/').map_or("", |(_, n)| n);
-            if self.real_key(local).as_deref() != Some(join_key(dir_key, name).as_str()) {
+            // Looked at now: the remembered real path of a file does not change when a spawn
+            // replaces the file with a link.
+            let plain = std::fs::symlink_metadata(local)
+                .is_ok_and(|m| m.is_file() && !zel_vfs::is_junction_or_symlink(local));
+            if !plain || self.real_key(local).as_deref() != Some(join_key(dir_key, name).as_str()) {
                 return None;
             }
         }
@@ -2376,6 +2385,33 @@ mod tests {
             flat_build(&fresh, &inputs).unwrap().root_digest
         );
         assert_ne!(second.root_digest, first.root_digest);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_replaced_by_a_link_leaves_its_directorys_chunk() {
+        let (dir, inputs) = chunk_fixture("replaced");
+        let c = MerkleTreeComputer::new(DigestFn::Sha256);
+        let first = c.build(&inputs).unwrap();
+        assert_eq!(first.shared.len(), 2);
+        std::fs::remove_file(dir.join("a/f05")).unwrap();
+        std::os::unix::fs::symlink("../b/f01", dir.join("a/f05")).unwrap();
+        c.forget_under(&dir.join("a/f05"));
+        let second = c.build(&inputs).unwrap();
+        assert_eq!(
+            second.shared.len(),
+            1,
+            "the directory with a link is no chunk"
+        );
+        std::fs::write(dir.join("b/f01"), "other").unwrap();
+        c.forget_under(&dir.join("b/f01"));
+        let third = c.build(&inputs).unwrap();
+        let fresh = MerkleTreeComputer::new(DigestFn::Sha256);
+        assert_eq!(
+            third.root_digest,
+            flat_build(&fresh, &inputs).unwrap().root_digest
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 
