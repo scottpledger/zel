@@ -528,7 +528,9 @@ impl SkyframePackageCache {
 /// holder of a fetch claim loading another repository) are not counted, so a fetch waiting for
 /// a slot never holds up the one that would free it.
 struct FetchSlots {
-    fetching: std::sync::Mutex<Vec<String>>,
+    /// The repositories being fetched and those whose fetch ended: a later load in one of the
+    /// latter (a cache hit, or a retry of a failure) takes no slot.
+    fetching: std::sync::Mutex<(Vec<String>, std::collections::BTreeSet<String>)>,
     freed: std::sync::Condvar,
 }
 
@@ -542,22 +544,23 @@ impl FetchSlots {
 
     const fn new() -> Self {
         Self {
-            fetching: std::sync::Mutex::new(Vec::new()),
+            fetching: std::sync::Mutex::new((Vec::new(), std::collections::BTreeSet::new())),
             freed: std::sync::Condvar::new(),
         }
     }
 
     fn take(&self, repo: &zel_cmdline::RepositoryName) -> FetchSlot<'_> {
-        let mut fetching = self.fetching.lock().unwrap();
+        let mut guard = self.fetching.lock().unwrap();
         loop {
-            if fetching.iter().any(|r| r == repo.name()) {
+            let (fetching, done) = &mut *guard;
+            if done.contains(repo.name()) || fetching.iter().any(|r| r == repo.name()) {
                 return FetchSlot(self, None);
             }
             if fetching.len() < Self::MAX {
                 fetching.push(repo.name().to_string());
                 return FetchSlot(self, Some(repo.name().to_string()));
             }
-            fetching = self.freed.wait(fetching).unwrap();
+            guard = self.freed.wait(guard).unwrap();
         }
     }
 }
@@ -565,7 +568,9 @@ impl FetchSlots {
 impl Drop for FetchSlot<'_> {
     fn drop(&mut self) {
         if let Some(repo) = &self.1 {
-            self.0.fetching.lock().unwrap().retain(|r| r != repo);
+            let mut guard = self.0.fetching.lock().unwrap();
+            guard.0.retain(|r| r != repo);
+            guard.1.insert(repo.clone());
             self.0.freed.notify_all();
         }
     }
@@ -862,5 +867,7 @@ mod fetch_slot_tests {
         }
         assert!(got.load(SeqCst), "a freed slot lets it start");
         waiter.join().unwrap();
+        // A repository whose fetch ended takes no slot again (a cache hit).
+        assert!(slots.take(&repo("slot-test-0")).1.is_none());
     }
 }

@@ -4185,8 +4185,8 @@ slow(name = "b", tag = "b")
         &format!(
             r#"
 def _impl(rctx):
-    script = "touch {marks}/$1; for i in $(seq 1 600); do [ -e {marks}/a ] && [ -e {marks}/b ] && exit 0; sleep 0.1; done; exit 1"
-    r = rctx.execute(["sh", "-c", script, "sh", rctx.attr.tag])
+    script = "touch \"$1/$2\"; for i in $(seq 1 600); do [ -e \"$1/a\" ] && [ -e \"$1/b\" ] && exit 0; sleep 0.1; done; exit 1"
+    r = rctx.execute(["sh", "-c", script, "sh", "{marks}", rctx.attr.tag])
     if r.return_code != 0:
         fail("the other repository was not fetched at the same time")
     rctx.file("BUILD", "filegroup(name = 'x', visibility = ['//visibility:public'])\n")

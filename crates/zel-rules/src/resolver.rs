@@ -3701,6 +3701,10 @@ thread_local! {
 }
 
 impl DepResolver for TargetResolver {
+    fn prefetches_dependencies(&self) -> bool {
+        self.parallel_enabled()
+    }
+
     fn prefetch_configured_targets(&self, labels: &[Label], cfg: &BuildConfigurationKey) {
         if self.parallel_enabled() {
             self.queue_dependencies(labels, cfg);
