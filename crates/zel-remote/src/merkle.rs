@@ -382,6 +382,14 @@ impl Trusted {
         }
     }
 
+    /// Whether `path` or anything below it is remembered.
+    fn has_under(&self, path: &str) -> bool {
+        self.index
+            .range::<str, _>((std::ops::Bound::Included(path), std::ops::Bound::Unbounded))
+            .next()
+            .is_some_and(|k| k.starts_with(path))
+    }
+
     /// Forgets `path` and everything below it.
     fn purge(&mut self, path: &str) {
         let doomed: Vec<String> = self
@@ -501,7 +509,10 @@ impl ShardedTrusted {
     /// Forgets `path` and everything below it (which is spread over every shard).
     fn purge(&self, path: &str) {
         for s in &self.shards {
-            s.write().unwrap().purge(path);
+            // Most writes are of files never read as inputs: look under the read lock first.
+            if s.read().unwrap().has_under(path) {
+                s.write().unwrap().purge(path);
+            }
         }
     }
 }
