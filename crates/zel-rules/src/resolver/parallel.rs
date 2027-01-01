@@ -484,7 +484,11 @@ impl TargetResolver {
                                 break None;
                             }
                             if pool.running.load(SeqCst) < pool.limit.load(SeqCst) {
-                                if let Some(j) = q.pop_front() {
+                                if let Some(j) = if lifo_queue() {
+                                    q.pop_back()
+                                } else {
+                                    q.pop_front()
+                                } {
                                     pool.running.fetch_add(1, SeqCst);
                                     pool.active.fetch_add(1, SeqCst);
                                     break Some(j);
@@ -708,6 +712,13 @@ impl TargetResolver {
             self.spawn_worker();
         }
     }
+}
+
+/// Experiment: `ZEL_ANALYSIS_QUEUE_LIFO=1` takes the newest queued dependency first, so the
+/// dependencies of the analysis that is furthest along do not wait behind older ones.
+fn lifo_queue() -> bool {
+    static LIFO: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *LIFO.get_or_init(|| std::env::var("ZEL_ANALYSIS_QUEUE_LIFO").is_ok_and(|v| v == "1"))
 }
 
 /// With `ZEL_ANALYSIS_TIMING` and `ZEL_TRACE_LABELS=a,b` set, prints a line with the epoch time
