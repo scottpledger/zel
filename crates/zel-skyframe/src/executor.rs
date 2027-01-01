@@ -515,7 +515,7 @@ impl SkyframePackageCache {
         let resolver = &loader.config().lookup.resolver;
         let repo = id.repository();
         if !repo.is_main() && resolver.can_prefetch_concurrently() {
-            let _slot = FetchSlot::take(repo);
+            let _slot = FETCHING.take(repo);
             resolver.prefetch_repo(repo);
         }
     }
@@ -527,36 +527,46 @@ impl SkyframePackageCache {
 /// cannot keep a different repository from starting. Fetches the evaluation itself starts (the
 /// holder of a fetch claim loading another repository) are not counted, so a fetch waiting for
 /// a slot never holds up the one that would free it.
-struct FetchSlot(Option<String>);
+struct FetchSlots {
+    fetching: std::sync::Mutex<Vec<String>>,
+    freed: std::sync::Condvar,
+}
 
-static FETCHING: (std::sync::Mutex<Vec<String>>, std::sync::Condvar) =
-    (std::sync::Mutex::new(Vec::new()), std::sync::Condvar::new());
+/// The fetches of all threads of the process.
+static FETCHING: FetchSlots = FetchSlots::new();
 
-impl FetchSlot {
+struct FetchSlot<'a>(&'a FetchSlots, Option<String>);
+
+impl FetchSlots {
     const MAX: usize = 16;
 
-    fn take(repo: &zel_cmdline::RepositoryName) -> Self {
-        let (set, cv) = &FETCHING;
-        let mut fetching = set.lock().unwrap();
+    const fn new() -> Self {
+        Self {
+            fetching: std::sync::Mutex::new(Vec::new()),
+            freed: std::sync::Condvar::new(),
+        }
+    }
+
+    fn take(&self, repo: &zel_cmdline::RepositoryName) -> FetchSlot<'_> {
+        let mut fetching = self.fetching.lock().unwrap();
         loop {
             if fetching.iter().any(|r| r == repo.name()) {
-                return Self(None);
+                return FetchSlot(self, None);
             }
             if fetching.len() < Self::MAX {
                 fetching.push(repo.name().to_string());
-                return Self(Some(repo.name().to_string()));
+                return FetchSlot(self, Some(repo.name().to_string()));
             }
-            fetching = cv.wait(fetching).unwrap();
+            fetching = self.freed.wait(fetching).unwrap();
         }
     }
 }
 
-impl Drop for FetchSlot {
+impl Drop for FetchSlot<'_> {
     fn drop(&mut self) {
-        if let Some(repo) = &self.0 {
-            let (set, cv) = &FETCHING;
-            set.lock().unwrap().retain(|r| r != repo);
-            cv.notify_all();
+        if let Some(repo) = &self.1 {
+            self.0.fetching.lock().unwrap().retain(|r| r != repo);
+            self.0.freed.notify_all();
         }
     }
 }
@@ -810,7 +820,7 @@ impl SkyFunction for ActionExecutionFunction {
 
 #[cfg(test)]
 mod fetch_slot_tests {
-    use super::FetchSlot;
+    use super::{FetchSlot, FetchSlots};
     use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
     use std::sync::Arc;
     use std::time::{Duration, Instant};
@@ -824,20 +834,22 @@ mod fetch_slot_tests {
     fn waiters_for_a_repository_in_flight_take_no_slot() {
         // Sixteen distinct repositories fill the slots; threads waiting for those same
         // repositories do not count, and a seventeenth repository waits for a free slot.
-        let held: Vec<FetchSlot> = (0..FetchSlot::MAX)
-            .map(|i| FetchSlot::take(&repo(&format!("slot-test-{i}"))))
+        // Its own slots: the process-wide ones are used by the other tests' fetches.
+        let slots: &'static FetchSlots = Box::leak(Box::new(FetchSlots::new()));
+        let held: Vec<FetchSlot> = (0..FetchSlots::MAX)
+            .map(|i| slots.take(&repo(&format!("slot-test-{i}"))))
             .collect();
-        assert!(held.iter().all(|s| s.0.is_some()));
-        let same = FetchSlot::take(&repo("slot-test-3"));
+        assert!(held.iter().all(|s| s.1.is_some()));
+        let same = slots.take(&repo("slot-test-3"));
         assert!(
-            same.0.is_none(),
+            same.1.is_none(),
             "a waiter for a repository in flight takes no slot"
         );
         let got = Arc::new(AtomicBool::new(false));
         let waiter = {
             let got = got.clone();
             std::thread::spawn(move || {
-                let _slot = FetchSlot::take(&repo("slot-test-extra"));
+                let _slot = slots.take(&repo("slot-test-extra"));
                 got.store(true, SeqCst);
             })
         };
