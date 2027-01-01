@@ -2605,3 +2605,58 @@ fn package_loads_fetch_their_repositories_concurrently() {
     assert!(exec.package_cache().load(&loader, &broken).is_err());
     assert_eq!(fetched(), 3, "a cached failure does not fetch again");
 }
+
+/// The piece loads of a lazily expanded package fetch their repositories the same way, and a
+/// piece the graph already holds is not fetched for again.
+#[test]
+fn piece_loads_fetch_their_repositories_concurrently() {
+    let dir = tmpdir("concurrent-piece-repo-fetch");
+    let mut inner = SimpleRepoResolver::new(PathFragment::create(dir.join("ws").to_str().unwrap()));
+    for r in ["r1", "r2"] {
+        std::fs::create_dir_all(dir.join(r)).unwrap();
+        std::fs::write(dir.join(r).join("BUILD"), "filegroup(name = \"f\")\n").unwrap();
+        inner.external.insert(
+            r.into(),
+            PathFragment::create(dir.join(r).to_str().unwrap()),
+        );
+        inner
+            .apparent
+            .insert(r.into(), zel_cmdline::RepositoryName::create(r).unwrap());
+    }
+    std::fs::create_dir_all(dir.join("ws")).unwrap();
+    let (exec, _ws) = local_exec(&dir.join("ws"));
+    exec.sync("opts-v1");
+    let resolver = Arc::new(OverlappingFetchResolver {
+        inner,
+        fetching: Default::default(),
+        overlapped: Default::default(),
+    });
+    let mut cfg = LoaderConfig::new(exec.recording_fs(), resolver.clone());
+    cfg.package_cache = Some(exec.package_cache());
+    cfg.lazy_macro_expansion_packages = vec!["*".to_string()];
+    let loader = PackageLoader::new(cfg);
+    let load = |r: &str| {
+        let id = PackageIdentifier::create_unvalidated(
+            zel_cmdline::RepositoryName::create(r).unwrap(),
+            PathFragment::empty(),
+        );
+        loader.load_package_for_target(&id, "f").is_ok()
+    };
+    std::thread::scope(|scope| {
+        for r in ["r1", "r2"] {
+            let load = &load;
+            scope.spawn(move || assert!(load(r)));
+        }
+    });
+    let count = |c: &std::sync::atomic::AtomicUsize| c.load(std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(
+        count(&resolver.overlapped),
+        2,
+        "both repositories were fetched at the same time"
+    );
+    assert_eq!(count(&resolver.fetching), 2);
+    // A clean piece is answered without fetching again.
+    assert!(load("r1"));
+    assert!(load("r2"));
+    assert_eq!(count(&resolver.fetching), 2, "a clean piece does not fetch");
+}
