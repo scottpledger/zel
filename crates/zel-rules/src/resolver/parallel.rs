@@ -176,12 +176,6 @@ impl TargetResolver {
         WORKER.with(std::cell::Cell::get)
     }
 
-    /// Whether the analyses on this thread keep frames: a worker's, and those of a speculative
-    /// lookup (`DepResolver::speculatively`), whose abandoned walks must not be kept either.
-    fn tracks_aborts() -> bool {
-        Self::is_worker() || super::SPECULATIVE_LOOKUP.with(std::cell::Cell::get)
-    }
-
     /// Runs `f` as a worker would: its outputs are buffered and its cycles are not reported.
     #[cfg(test)]
     pub(crate) fn as_worker<R>(f: impl FnOnce() -> R) -> R {
@@ -195,7 +189,7 @@ impl TargetResolver {
 
     /// A worker starts analyzing a key: its outputs go to a fresh buffer.
     pub(super) fn begin_frame() {
-        if Self::tracks_aborts() {
+        if Self::is_worker() {
             let aborts = ABORTS.with(std::cell::Cell::get);
             FRAMES.with(|f| f.borrow_mut().push((aborts, Vec::new())));
         }
@@ -205,7 +199,7 @@ impl TargetResolver {
     /// below it was given up (its result must not be kept: a dependency it converted into an
     /// analysis failure may only be a speculative abort).
     pub(super) fn end_frame() -> (Vec<OutEntry>, bool) {
-        if !Self::tracks_aborts() {
+        if !Self::is_worker() {
             return (Vec::new(), false);
         }
         let (start, entries) = FRAMES
@@ -233,19 +227,7 @@ impl TargetResolver {
     /// A walk that already gave up on this worker may be working from fallback values: what it
     /// computes from now on is not shared (the aspect cache).
     pub(super) fn walk_given_up() -> bool {
-        let aborts = ABORTS.with(std::cell::Cell::get);
-        if Self::is_worker() {
-            return aborts > 0;
-        }
-        // On the calling thread only a speculative lookup gives walks up, and only those given
-        // up since it began count: an earlier probe's abort does not affect later analyses.
-        super::SPECULATIVE_LOOKUP.with(std::cell::Cell::get)
-            && aborts > super::SPECULATIVE_ABORT_BASE.with(std::cell::Cell::get)
-    }
-
-    /// Walks this thread has given up so far.
-    pub(super) fn aborts_so_far() -> u64 {
-        ABORTS.with(std::cell::Cell::get)
+        Self::is_worker() && ABORTS.with(std::cell::Cell::get) > 0
     }
 
     /// Reports analysis-time rule warnings.
@@ -863,28 +845,6 @@ mod inflight_tests {
             std::thread::sleep(Duration::from_millis(2));
         }
         assert_eq!(gate.done.load(SeqCst), 40);
-    }
-
-    #[test]
-    fn a_speculative_lookup_is_given_up_only_by_aborts_made_inside_it() {
-        use zel_analysis::starlark_rule::DepResolver as _;
-        let r = resolver();
-        assert!(!TargetResolver::walk_given_up());
-        r.speculatively(&mut || {
-            assert!(!TargetResolver::walk_given_up());
-            TargetResolver::note_abort();
-            assert!(TargetResolver::walk_given_up(), "its own abort counts");
-        });
-        assert!(
-            !TargetResolver::walk_given_up(),
-            "outside a probe nothing is given up"
-        );
-        r.speculatively(&mut || {
-            assert!(
-                !TargetResolver::walk_given_up(),
-                "an earlier probe's abort is not this probe's"
-            );
-        });
     }
 
     /// Two keys whose waiters sleep on different condition variables.

@@ -11041,49 +11041,6 @@ sh_library(name = "a", deps = [":b", ":c"])
     assert!(err.contains("cycle in dependency graph:") && !err.contains("already-reported"));
 }
 
-/// A lookup made only to decide what to prefetch (`DepResolver::speculatively`) does not use up
-/// the report of the cycles it meets: the lookup that follows prints the cycle in full.
-#[test]
-fn a_speculative_lookup_does_not_report_the_cycles_it_meets() {
-    let cfg = BuildConfigurationKey::target("k8", "fastbuild");
-    let label = |n: &str| Label::parse_canonical(&format!("//:{n}")).unwrap();
-    let cyc = Ws::new(&[(
-        "BUILD",
-        "sh_library(name = \"x\", deps = [\":y\"])\nsh_library(name = \"y\", deps = [\":x\"])\n",
-    )]);
-    let r = cyc.resolver();
-    let mut speculative = None;
-    r.speculatively(&mut || speculative = Some(r.analyze(&label("x"), &cfg)));
-    assert!(speculative.unwrap().is_err());
-    let err = r.analyze(&label("x"), &cfg).unwrap_err();
-    assert!(
-        err.contains("cycle in dependency graph:") && !err.contains("already-reported"),
-        "{err}"
-    );
-}
-
-/// With `--allow_analysis_failures` an analysis that fails is kept as a failure target; the walk a
-/// speculative lookup gives up at a cycle must not leave such a target behind.
-#[test]
-fn a_speculative_cycle_is_not_kept_as_an_analysis_failure() {
-    let mut cfg = BuildConfigurationKey::target("k8", "fastbuild");
-    cfg.options
-        .insert("allow_analysis_failures".into(), "true".into());
-    let label = |n: &str| Label::parse_canonical(&format!("//:{n}")).unwrap();
-    let cyc = Ws::new(&[(
-        "BUILD",
-        "sh_library(name = \"x\", deps = [\":y\"])\nsh_library(name = \"y\", deps = [\":x\"])\n",
-    )]);
-    let r = cyc.resolver();
-    r.speculatively(&mut || {
-        let _ = r.analyze(&label("x"), &cfg);
-    });
-    assert!(
-        r.analyzed_targets().is_empty(),
-        "the speculative walk left a failure target behind"
-    );
-}
-
 /// Real worker threads give the serial output, and idle workers do not keep the resolver alive.
 #[test]
 fn worker_threads_match_serial_output_and_release_the_resolver() {

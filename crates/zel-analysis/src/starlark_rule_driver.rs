@@ -188,17 +188,12 @@ fn attr_to_value(
 /// analysis: Bazel requests a target's dependencies together (`ConfiguredTargetFunction`'s
 /// `computeDependencies`), so the workers can analyze them concurrently instead of finding them
 /// one attribute at a time while the rule's attributes are converted. Only attributes that keep
-/// the rule's own configuration are covered (no exec or transition attributes); anything else is
-/// looked up, and queued, when its attribute is converted.
+/// the rule's own configuration are covered (no exec or transition attributes) and `select()`s
+/// are not resolved here; anything else is looked up, and queued, when its attribute is
+/// converted.
 pub fn prefetch_rule_dependencies(rule: &RuleInstance, cfg: &BuildConfigurationKey, resolver: &dyn DepResolver) {
     let Some(rc) = rule.extra.rule_class.as_ref() else { return };
-    if !resolver.prefetches_dependencies() {
-        return;
-    }
     let mut labels: Vec<Label> = Vec::new();
-    // Selects are resolved after the ordinary dependencies are announced: a condition in an
-    // external repository fetches it, and the others must not wait for that.
-    let mut selects: Vec<(&String, AttrValue)> = Vec::new();
     // Declared attributes first, then the implicit (underscore) ones, as conversion does.
     for implicit in [false, true] {
         for (name, attr) in &rc.attrs {
@@ -223,14 +218,13 @@ pub fn prefetch_rule_dependencies(rule: &RuleInstance, cfg: &BuildConfigurationK
             {
                 continue;
             }
+            // A `select()` is resolved by real lookups of its conditions, which publish analysis
+            // order, warnings, edges and cycle reports; those stay with the attribute's own
+            // conversion.
             let av = match rule.extra.attr_values.get(name) {
                 Some(AttrValue::Unset) | None => attr.default_value(),
                 Some(v) => v.clone(),
             };
-            if matches!(av, AttrValue::Select(_)) {
-                selects.push((name, av));
-                continue;
-            }
             match &av {
                 AttrValue::Label(Some(l)) => labels.push(l.clone()),
                 AttrValue::LabelList(ls) => labels.extend(ls.iter().cloned()),
@@ -239,29 +233,6 @@ pub fn prefetch_rule_dependencies(rule: &RuleInstance, cfg: &BuildConfigurationK
                 AttrValue::StrKeyedLabelDict(items) => labels.extend(items.iter().map(|(_, l)| l.clone())),
                 _ => {}
             }
-        }
-    }
-    if !labels.is_empty() {
-        resolver.prefetch_configured_targets(&labels, cfg);
-        labels.clear();
-    }
-    // Bazel resolves every attribute's `select()`s before it requests any dependency
-    // (`ConfiguredTargetFunction.computeDependencies`), so the dependencies a select picks are
-    // announced together. The conditions are looked up the same way the attribute's conversion
-    // looks them up (and memoized), and a select that does not resolve is left for that
-    // conversion to report.
-    for (name, av) in selects {
-        let mut resolved = None;
-        resolver.speculatively(&mut || {
-            resolved = crate::select::resolve_select(&av, name, rule, cfg, resolver).ok();
-        });
-        match resolved {
-            Some(AttrValue::Label(Some(l))) => labels.push(l),
-            Some(AttrValue::LabelList(ls)) => labels.extend(ls),
-            Some(AttrValue::LabelListDict(d)) => labels.extend(d.into_iter().flat_map(|(_, ls)| ls)),
-            Some(AttrValue::LabelKeyedStrDict(items)) => labels.extend(items.into_iter().map(|(l, _)| l)),
-            Some(AttrValue::StrKeyedLabelDict(items)) => labels.extend(items.into_iter().map(|(_, l)| l)),
-            _ => {}
         }
     }
     if !labels.is_empty() {
