@@ -535,12 +535,20 @@ impl TargetResolver {
                 move || {
                     WORKER.with(|w| w.set(true));
                     ABORTS.with(|a| a.set(0));
-                    if let Some(r) = me.upgrade() {
+                    let r = me.upgrade();
+                    if let Some(r) = &r {
                         let _ = r.analyze(&label, &cfg);
                         r.par.helpers.fetch_sub(1, SeqCst);
                     }
                     pool.running.fetch_sub(1, SeqCst);
                     pool.active.fetch_sub(1, SeqCst);
+                    // The slot this helper held may be what kept queued jobs waiting while every
+                    // worker is parked on a claim: give it to a thread for them.
+                    if let Some(r) = &r {
+                        if !pool.quiescing.load(SeqCst) {
+                            r.spawn_for_backlog();
+                        }
+                    }
                     pool.cv.notify_all();
                 }
             });
