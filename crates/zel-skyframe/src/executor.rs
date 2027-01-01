@@ -673,12 +673,14 @@ impl PackageCache for SkyframePackageCache {
         id: &PackageIdentifier,
         target_name: &str,
     ) -> Result<Package, PackageLoadError> {
-        *self.exec.pkg_ctx.loader.lock().unwrap() = Some(Arc::downgrade(loader));
-        self.exec.pkg_ctx.note_requester([id]);
         let key = SkyKey::PackagePiece(id.clone(), target_name.to_string());
+        // Before the loader is installed: the fetch can block while another caller installs its
+        // own, and the evaluation must run with this caller's.
         if self.exec.evaluator.peek(&key).is_none() {
             Self::fetch_repo_before_evaluation(loader, id);
         }
+        *self.exec.pkg_ctx.loader.lock().unwrap() = Some(Arc::downgrade(loader));
+        self.exec.pkg_ctx.note_requester([id]);
         let opts = EvaluationOptions {
             keep_going: self.exec.package_load_keep_going.load(Ordering::SeqCst),
             threads: self.exec.package_load_threads.load(Ordering::SeqCst),
