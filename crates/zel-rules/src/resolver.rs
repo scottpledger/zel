@@ -3698,6 +3698,9 @@ impl TargetResolver {
 thread_local! {
     /// Set while [`DepResolver::speculatively`] runs on this thread.
     static SPECULATIVE_LOOKUP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Abort count of the thread when the outermost speculative lookup began: only walks given
+    /// up since then belong to it.
+    pub(super) static SPECULATIVE_ABORT_BASE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 impl DepResolver for TargetResolver {
@@ -3713,7 +3716,12 @@ impl DepResolver for TargetResolver {
 
     fn speculatively(&self, f: &mut dyn FnMut()) {
         let previous = SPECULATIVE_LOOKUP.with(|s| s.replace(true));
+        let base = SPECULATIVE_ABORT_BASE.with(std::cell::Cell::get);
+        if !previous {
+            SPECULATIVE_ABORT_BASE.with(|b| b.set(Self::aborts_so_far()));
+        }
         f();
+        SPECULATIVE_ABORT_BASE.with(|b| b.set(base));
         SPECULATIVE_LOOKUP.with(|s| s.set(previous));
     }
 
