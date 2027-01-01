@@ -704,6 +704,14 @@ impl Rt {
         self: &Arc<Self>,
         canonical: &str,
     ) -> Result<PathBuf, FetchRepoError> {
+        // A thread of the analysis pool that waits for a download lets another thread run.
+        zel_util::blocking::scope(|| self.fetch_repo_detailed_blocking(canonical))
+    }
+
+    fn fetch_repo_detailed_blocking(
+        self: &Arc<Self>,
+        canonical: &str,
+    ) -> Result<PathBuf, FetchRepoError> {
         if canonical.is_empty() {
             return Ok(self.opts.workspace_root.clone());
         }

@@ -430,7 +430,7 @@ impl TargetResolver {
                 self.par.waiters.fetch_add(1, SeqCst);
                 if worker {
                     drop(inflight);
-                    self.release_slot();
+                    zel_util::blocking::enter();
                     inflight = self.par.inflight.lock().unwrap();
                     continue;
                 }
@@ -451,7 +451,7 @@ impl TargetResolver {
         drop(inflight);
         if let Some(prev) = registered {
             if worker {
-                self.par.pool.running.fetch_add(1, SeqCst);
+                zel_util::blocking::exit();
             }
             self.par.waiters.fetch_sub(1, SeqCst);
             let mut waiting = self.par.waiting_on.lock().unwrap();
@@ -474,6 +474,7 @@ impl TargetResolver {
             .stack_size(256 << 20)
             .spawn(move || {
                 WORKER.with(|w| w.set(true));
+                TargetResolver::install_worker_hook(&me, &pool);
                 loop {
                     // Only the pool is held while idle: the resolver may be dropped meanwhile.
                     let job = {
@@ -509,8 +510,29 @@ impl TargetResolver {
                     pool.active.fetch_sub(1, SeqCst);
                     pool.cv.notify_all();
                 }
+                zel_util::blocking::set_hook(None);
                 pool.nthreads.fetch_sub(1, SeqCst);
             });
+    }
+
+    /// Makes this worker thread's blocking regions (`zel_util::blocking`) give up its running
+    /// slot while it blocks, as a wait for another thread's analysis does, and take it back
+    /// when it resumes.
+    fn install_worker_hook(me: &std::sync::Weak<TargetResolver>, pool: &std::sync::Arc<Pool>) {
+        let me = me.clone();
+        let pool = pool.clone();
+        zel_util::blocking::set_hook(Some(std::sync::Arc::new(move |blocking| {
+            if blocking {
+                match me.upgrade() {
+                    Some(r) => r.release_slot(),
+                    None => {
+                        pool.running.fetch_sub(1, SeqCst);
+                    }
+                }
+            } else {
+                pool.running.fetch_add(1, SeqCst);
+            }
+        })));
     }
 
     /// A worker about to block gives up its running slot; a spare thread takes over when work
@@ -845,6 +867,29 @@ mod inflight_tests {
             std::thread::sleep(Duration::from_millis(2));
         }
         assert_eq!(gate.done.load(SeqCst), 40);
+    }
+
+    #[test]
+    fn a_blocking_region_gives_up_the_running_slot_of_a_worker() {
+        let r = resolver();
+        let pool = r.par.pool.clone();
+        pool.running.store(1, SeqCst);
+        let me = r.me.clone();
+        let seen = std::thread::spawn(move || {
+            TargetResolver::install_worker_hook(&me, &pool);
+            let during = zel_util::blocking::scope(|| {
+                // A wait inside the region changes nothing more.
+                zel_util::blocking::scope(|| pool.running.load(SeqCst))
+            });
+            (during, pool.running.load(SeqCst))
+        })
+        .join()
+        .unwrap();
+        assert_eq!(
+            seen,
+            (0, 1),
+            "the slot is free while blocked and back afterwards"
+        );
     }
 
     /// Two keys whose waiters sleep on different condition variables.

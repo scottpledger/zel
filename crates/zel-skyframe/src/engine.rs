@@ -1099,7 +1099,9 @@ impl InMemoryMemoizingEvaluator {
     }
 
     pub fn evaluate_with(&self, roots: &[SkyKey], opts: &EvaluationOptions) -> EvaluationResult {
-        let _serial = self.eval_lock.lock().unwrap();
+        // Waiting for another evaluation is blocking, like a download: a pool thread that waits
+        // lets another run.
+        let _serial = zel_util::blocking::scope(|| self.eval_lock.lock().unwrap());
         let version = {
             let mut v = self.version.lock().unwrap();
             *v += 1;
