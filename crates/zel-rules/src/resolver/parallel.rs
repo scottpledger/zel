@@ -572,6 +572,20 @@ impl TargetResolver {
         // to take it, as `release_slot` does for a worker that is about to block.
         self.spawn_for_backlog();
         pool.cv.notify_all();
+        for dep in deps {
+            trace_label(
+                dep,
+                &format!(
+                    "counters nthreads={} active={} running={} limit={} queued={} idle={}",
+                    pool.nthreads.load(SeqCst),
+                    pool.active.load(SeqCst),
+                    pool.running.load(SeqCst),
+                    pool.limit.load(SeqCst),
+                    pool.queued.load(SeqCst),
+                    pool.idle.load(SeqCst)
+                ),
+            );
+        }
         self.fetch_repos_of(deps);
     }
 
