@@ -317,13 +317,13 @@ pub struct MerkleTreeComputer {
     /// Digests of files already read by this computer, trusted without looking at the file again
     /// (Bazel stats an input once per build, `SingleBuildFileCache`). One computer serves one
     /// command; the files a spawn writes are forgotten when it ends ([`Self::forget_under`]).
-    trusted: std::sync::RwLock<Trusted>,
+    trusted: ShardedTrusted,
     /// Expansions of directory inputs (their files, with the executable bit), by directory.
     dir_inputs: std::sync::RwLock<std::collections::BTreeMap<String, DirWalk>>,
     /// Built file lists of directories, by real directory.
     file_chunks: std::sync::RwLock<std::collections::BTreeMap<String, Vec<FileChunk>>>,
     /// Where a path really is (see [`Self::real_key`]).
-    real_paths: std::sync::RwLock<FxMap<String, String>>,
+    real_paths: ShardedPaths,
 }
 
 /// A fast hasher for the path-keyed maps looked up once per input of every spawn (the standard
@@ -371,10 +371,6 @@ struct Trusted {
 }
 
 impl Trusted {
-    fn get(&self, key: &str) -> Option<&Digest> {
-        self.by_key.get(key).map(|(d, _)| d)
-    }
-
     /// Whether `key` was read as a regular file, not through a link.
     fn is_plain(&self, key: &str) -> bool {
         self.by_key.get(key).is_some_and(|(_, plain)| *plain)
@@ -384,6 +380,14 @@ impl Trusted {
         if self.by_key.insert(key.clone(), (digest, plain)).is_none() {
             self.index.insert(key);
         }
+    }
+
+    /// Whether `path` or anything below it is remembered.
+    fn has_under(&self, path: &str) -> bool {
+        self.index
+            .range::<str, _>((std::ops::Bound::Included(path), std::ops::Bound::Unbounded))
+            .next()
+            .is_some_and(|k| k.starts_with(path))
     }
 
     /// Forgets `path` and everything below it.
@@ -397,6 +401,118 @@ impl Trusted {
         for k in doomed {
             self.index.remove(&k);
             self.by_key.remove(&k);
+        }
+    }
+}
+
+/// How many independent locks a map read by every spawn is split over: inputs are looked up by
+/// many threads at once and new ones written as they are met, so a single lock makes them queue.
+const SHARDS: usize = 64;
+
+fn shard_of(key: &str) -> usize {
+    use std::hash::BuildHasher;
+    // Bits the maps use neither for the bucket (the low ones) nor for the control byte (the top
+    // seven), so that the keys of one shard still spread over all of its buckets.
+    ((std::hash::BuildHasherDefault::<FxHasher>::default().hash_one(key) >> 51) as usize) % SHARDS
+}
+
+/// The real-path memo, split over several locks by spelling.
+struct ShardedPaths {
+    shards: Box<[std::sync::RwLock<FxMap<String, String>>]>,
+}
+
+impl Default for ShardedPaths {
+    fn default() -> Self {
+        Self {
+            shards: (0..SHARDS).map(|_| Default::default()).collect(),
+        }
+    }
+}
+
+impl ShardedPaths {
+    fn get(&self, spelled: &str) -> Option<String> {
+        self.shards[shard_of(spelled)]
+            .read()
+            .unwrap()
+            .get(spelled)
+            .cloned()
+    }
+
+    fn insert(&self, spelled: String, real: String) {
+        self.shards[shard_of(&spelled)]
+            .write()
+            .unwrap()
+            .insert(spelled, real);
+    }
+
+    fn remove(&self, spelled: &str) {
+        self.shards[shard_of(spelled)]
+            .write()
+            .unwrap()
+            .remove(spelled);
+    }
+}
+
+/// The digests of the files read, split over several locks by real path.
+struct ShardedTrusted {
+    shards: Box<[std::sync::RwLock<Trusted>]>,
+}
+
+impl Default for ShardedTrusted {
+    fn default() -> Self {
+        Self {
+            shards: (0..SHARDS).map(|_| Default::default()).collect(),
+        }
+    }
+}
+
+impl ShardedTrusted {
+    fn get(&self, key: &str) -> Option<(Digest, bool)> {
+        self.shards[shard_of(key)]
+            .read()
+            .unwrap()
+            .by_key
+            .get(key)
+            .cloned()
+    }
+
+    fn contains(&self, key: &str) -> bool {
+        self.shards[shard_of(key)]
+            .read()
+            .unwrap()
+            .by_key
+            .contains_key(key)
+    }
+
+    fn is_plain(&self, key: &str) -> bool {
+        self.shards[shard_of(key)].read().unwrap().is_plain(key)
+    }
+
+    fn set_plain(&self, key: &str) {
+        if let Some(e) = self.shards[shard_of(key)]
+            .write()
+            .unwrap()
+            .by_key
+            .get_mut(key)
+        {
+            e.1 = true;
+        }
+    }
+
+    fn insert(&self, key: String, digest: Digest, plain: bool) {
+        self.shards[shard_of(&key)]
+            .write()
+            .unwrap()
+            .insert(key, digest, plain);
+    }
+
+    /// Forgets `path` and everything below it (which is spread over every shard).
+    fn purge(&self, path: &str) {
+        for s in &self.shards {
+            // Most writes are of files never read as inputs: look under the read lock first.
+            if s.read().unwrap().has_under(path) {
+                s.write().unwrap().purge(path);
+            }
         }
     }
 }
@@ -452,13 +568,13 @@ impl MerkleTreeComputer {
     fn real_key(&self, path: &Path) -> Option<String> {
         // Without a path conversion to make, the spelling is looked up as it is.
         if !cfg!(windows) {
-            if let Some(k) = self.real_paths.read().unwrap().get(path.to_str()?) {
-                return Some(k.clone());
+            if let Some(k) = self.real_paths.get(path.to_str()?) {
+                return Some(k);
             }
         }
         let spelled = memo_key(path)?;
-        if let Some(k) = self.real_paths.read().unwrap().get(&spelled) {
-            return Some(k.clone());
+        if let Some(k) = self.real_paths.get(&spelled) {
+            return Some(k);
         }
         // A name inside a directory whose real place is known is at that place plus the name,
         // unless it is itself a link: one `lstat` instead of resolving every component.
@@ -475,17 +591,14 @@ impl MerkleTreeComputer {
             Some(k) => k,
             None => memo_key(&std::fs::canonicalize(path).ok()?)?,
         };
-        self.real_paths
-            .write()
-            .unwrap()
-            .insert(spelled, real.clone());
+        self.real_paths.insert(spelled, real.clone());
         Some(real)
     }
 
     /// Whether this computer already read `path` as a regular file.
     pub fn is_trusted_file(&self, path: &Path) -> bool {
         self.real_key(path)
-            .is_some_and(|k| self.trusted.read().unwrap().get(&k).is_some())
+            .is_some_and(|k| self.trusted.contains(&k))
     }
 
     /// The files found under directory `dir` the last time it was walked, if it was and nothing
@@ -544,7 +657,7 @@ impl MerkleTreeComputer {
         // What was remembered about where the written path is may no longer hold (a file
         // replaced by a link).
         if let Some(spelled) = memo_key(path) {
-            self.real_paths.write().unwrap().remove(&spelled);
+            self.real_paths.remove(&spelled);
         }
         // The written path itself may be a link (an output symlink), so only its directory is
         // resolved.
@@ -577,7 +690,7 @@ impl MerkleTreeComputer {
             }
         }
         for p in spellings {
-            self.trusted.write().unwrap().purge(&p);
+            self.trusted.purge(&p);
             purge(&mut self.file_chunks.write().unwrap(), &p, true);
             let mut walks = self.dir_inputs.write().unwrap();
             purge(&mut walks, &p, true);
@@ -592,24 +705,17 @@ impl MerkleTreeComputer {
 
     fn file_digest(&self, path: &PathBuf) -> io::Result<Digest> {
         let key = self.real_key(path);
-        if let Some((k, (d, plain))) = key.as_ref().and_then(|k| {
-            self.trusted
-                .read()
-                .unwrap()
-                .by_key
-                .get(k)
-                .cloned()
-                .map(|e| (k, e))
-        }) {
+        if let Some((k, (d, plain))) = key
+            .as_ref()
+            .and_then(|k| self.trusted.get(k).map(|e| (k, e)))
+        {
             // The entry may have been made by reading a link that leads here: this path itself
             // can be the plain file.
             if !plain
                 && std::fs::symlink_metadata(path)
                     .is_ok_and(|m| m.is_file() && is_not_a_link(&m, path))
             {
-                if let Some(e) = self.trusted.write().unwrap().by_key.get_mut(k) {
-                    e.1 = true;
-                }
+                self.trusted.set_plain(k);
             }
             return Ok(d);
         }
@@ -618,7 +724,7 @@ impl MerkleTreeComputer {
             // Looked at once per file read, so that building a chunk need not look again.
             let plain = std::fs::symlink_metadata(path)
                 .is_ok_and(|m| m.is_file() && is_not_a_link(&m, path));
-            self.trusted.write().unwrap().insert(k, d.clone(), plain);
+            self.trusted.insert(k, d.clone(), plain);
         }
         Ok(d)
     }
@@ -889,7 +995,7 @@ impl MerkleTreeComputer {
                 return None;
             }
             let key = self.real_key(local)?;
-            if key != join_key(dir_key, name) || !self.trusted.read().unwrap().is_plain(&key) {
+            if key != join_key(dir_key, name) || !self.trusted.is_plain(&key) {
                 return None;
             }
         }
@@ -2490,6 +2596,19 @@ mod tests {
         let again = c.build(&some_a).unwrap();
         assert!(std::sync::Arc::ptr_eq(&again.shared[0], &second.shared[0]));
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn purging_a_path_forgets_what_is_below_it_in_every_shard() {
+        let t = ShardedTrusted::default();
+        let d = Digest::default();
+        for i in 0..500 {
+            t.insert(format!("/w/a/f{i}"), d.clone(), true);
+            t.insert(format!("/w/b/f{i}"), d.clone(), true);
+        }
+        t.purge("/w/a");
+        assert!((0..500).all(|i| !t.contains(&format!("/w/a/f{i}"))));
+        assert!((0..500).all(|i| t.contains(&format!("/w/b/f{i}"))));
     }
 
     #[cfg(unix)]
