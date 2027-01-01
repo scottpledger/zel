@@ -504,6 +504,81 @@ struct SkyframePackageCache {
     prefetched_fetch_failures: Mutex<HashMap<PackageIdentifier, PackageLoadError>>,
 }
 
+impl SkyframePackageCache {
+    /// Fetches the repository of `id` before the package is evaluated. `evaluate_with` runs one
+    /// evaluation at a time, so a fetch done inside it (by the lookup of the package's root)
+    /// keeps every other package load waiting for the download; here the fetch holds no lock, so
+    /// analysis threads that need different repositories download them at the same time, as
+    /// Bazel's `RepositoryFetchFunction` does, and the evaluation then finds the repository
+    /// fetched. A failed fetch is reported by the evaluation itself.
+    fn fetch_repo_before_evaluation(loader: &Arc<PackageLoader>, id: &PackageIdentifier) {
+        let resolver = &loader.config().lookup.resolver;
+        let repo = id.repository();
+        // The repositories the resolver's prefetch skips (the main one, `_main`, invisible ones)
+        // need no slot, and the resolver is not asked about them (its session may be lazy).
+        if repo.is_visible()
+            && !repo.is_main()
+            && repo.name() != "_main"
+            && resolver.can_prefetch_concurrently()
+        {
+            let _slot = FETCHING.take(repo);
+            resolver.prefetch_repo(repo);
+        }
+    }
+}
+
+/// Repositories being fetched before an evaluation, across all threads: at most as many as the
+/// queued prefetch of dependencies' repositories allows. A thread whose repository is already
+/// being fetched by another thread takes no slot (it only waits for that fetch), so waiters
+/// cannot keep a different repository from starting. Fetches the evaluation itself starts (the
+/// holder of a fetch claim loading another repository) are not counted, so a fetch waiting for
+/// a slot never holds up the one that would free it.
+struct FetchSlots {
+    /// The repositories being fetched.
+    fetching: std::sync::Mutex<Vec<String>>,
+    freed: std::sync::Condvar,
+}
+
+/// The fetches of all threads of the process.
+static FETCHING: FetchSlots = FetchSlots::new();
+
+struct FetchSlot<'a>(&'a FetchSlots, Option<String>);
+
+impl FetchSlots {
+    const MAX: usize = 16;
+
+    const fn new() -> Self {
+        Self {
+            fetching: std::sync::Mutex::new(Vec::new()),
+            freed: std::sync::Condvar::new(),
+        }
+    }
+
+    fn take(&self, repo: &zel_cmdline::RepositoryName) -> FetchSlot<'_> {
+        let mut guard = self.fetching.lock().unwrap();
+        loop {
+            let fetching = &mut *guard;
+            if fetching.iter().any(|r| r == repo.name()) {
+                return FetchSlot(self, None);
+            }
+            if fetching.len() < Self::MAX {
+                fetching.push(repo.name().to_string());
+                return FetchSlot(self, Some(repo.name().to_string()));
+            }
+            guard = self.freed.wait(guard).unwrap();
+        }
+    }
+}
+
+impl Drop for FetchSlot<'_> {
+    fn drop(&mut self) {
+        if let Some(repo) = &self.1 {
+            self.0.fetching.lock().unwrap().retain(|r| r != repo);
+            self.0.freed.notify_all();
+        }
+    }
+}
+
 impl PackageCache for SkyframePackageCache {
     fn load(
         &self,
@@ -517,12 +592,19 @@ impl PackageCache for SkyframePackageCache {
         // A package that is already loaded needs no evaluation. `evaluate_with` runs one
         // evaluation at a time, so waiting for it would hold this thread behind another
         // thread's repository fetch.
-        if let Some(v) = self.exec.evaluator.peek(&key) {
-            if let Some(v) = v.downcast_ref::<PackageLoadValue>() {
-                if v.0.is_ok() {
-                    return v.0.clone();
-                }
+        let clean = self.exec.evaluator.peek(&key);
+        if let Some(v) = clean
+            .as_ref()
+            .and_then(|v| v.downcast_ref::<PackageLoadValue>())
+        {
+            if v.0.is_ok() {
+                return v.0.clone();
             }
+        }
+        // A clean node (a cached failure too) is answered without evaluating, so its repository
+        // must not be fetched, or revalidated, for it.
+        if clean.is_none() {
+            Self::fetch_repo_before_evaluation(loader, id);
         }
         *self.exec.pkg_ctx.loader.lock().unwrap() = Some(Arc::downgrade(loader));
         self.exec.pkg_ctx.note_requester([id]);
@@ -597,9 +679,14 @@ impl PackageCache for SkyframePackageCache {
         id: &PackageIdentifier,
         target_name: &str,
     ) -> Result<Package, PackageLoadError> {
+        let key = SkyKey::PackagePiece(id.clone(), target_name.to_string());
+        // Before the loader is installed: the fetch can block while another caller installs its
+        // own, and the evaluation must run with this caller's.
+        if self.exec.evaluator.peek(&key).is_none() {
+            Self::fetch_repo_before_evaluation(loader, id);
+        }
         *self.exec.pkg_ctx.loader.lock().unwrap() = Some(Arc::downgrade(loader));
         self.exec.pkg_ctx.note_requester([id]);
-        let key = SkyKey::PackagePiece(id.clone(), target_name.to_string());
         let opts = EvaluationOptions {
             keep_going: self.exec.package_load_keep_going.load(Ordering::SeqCst),
             threads: self.exec.package_load_threads.load(Ordering::SeqCst),
@@ -738,5 +825,52 @@ impl SkyFunction for ActionExecutionFunction {
         Ok(Some(Arc::new(ActionExecutionValue {
             output_digest: digest,
         })))
+    }
+}
+
+#[cfg(test)]
+mod fetch_slot_tests {
+    use super::{FetchSlot, FetchSlots};
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+    use zel_cmdline::RepositoryName;
+
+    fn repo(name: &str) -> RepositoryName {
+        RepositoryName::create(name).unwrap()
+    }
+
+    #[test]
+    fn waiters_for_a_repository_in_flight_take_no_slot() {
+        // Sixteen distinct repositories fill the slots; threads waiting for those same
+        // repositories do not count, and a seventeenth repository waits for a free slot.
+        // Its own slots: the process-wide ones are used by the other tests' fetches.
+        let slots: &'static FetchSlots = Box::leak(Box::new(FetchSlots::new()));
+        let held: Vec<FetchSlot> = (0..FetchSlots::MAX)
+            .map(|i| slots.take(&repo(&format!("slot-test-{i}"))))
+            .collect();
+        assert!(held.iter().all(|s| s.1.is_some()));
+        let same = slots.take(&repo("slot-test-3"));
+        assert!(
+            same.1.is_none(),
+            "a waiter for a repository in flight takes no slot"
+        );
+        let got = Arc::new(AtomicBool::new(false));
+        let waiter = {
+            let got = got.clone();
+            std::thread::spawn(move || {
+                let _slot = slots.take(&repo("slot-test-extra"));
+                got.store(true, SeqCst);
+            })
+        };
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!got.load(SeqCst), "no slot is free for another repository");
+        drop(held);
+        let started = Instant::now();
+        while !got.load(SeqCst) && started.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(got.load(SeqCst), "a freed slot lets it start");
+        waiter.join().unwrap();
     }
 }
