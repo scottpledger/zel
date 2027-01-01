@@ -515,8 +515,40 @@ impl SkyframePackageCache {
         let resolver = &loader.config().lookup.resolver;
         let repo = id.repository();
         if !repo.is_main() && resolver.can_prefetch_concurrently() {
+            let _slot = FetchSlot::take();
             resolver.prefetch_repo(repo);
         }
+    }
+}
+
+/// Repository fetches started before an evaluation at the same time, across all threads, as
+/// many as the queued prefetch of dependencies' repositories allows. Fetches the evaluation
+/// itself starts (the holder of a fetch claim loading another repository) are not counted, so
+/// a fetch waiting for a slot never holds up the one that would free it.
+struct FetchSlot;
+
+static FETCHES_RUNNING: (std::sync::Mutex<usize>, std::sync::Condvar) =
+    (std::sync::Mutex::new(0), std::sync::Condvar::new());
+
+impl FetchSlot {
+    const MAX: usize = 16;
+
+    fn take() -> Self {
+        let (count, cv) = &FETCHES_RUNNING;
+        let mut n = count.lock().unwrap();
+        while *n >= Self::MAX {
+            n = cv.wait(n).unwrap();
+        }
+        *n += 1;
+        Self
+    }
+}
+
+impl Drop for FetchSlot {
+    fn drop(&mut self) {
+        let (count, cv) = &FETCHES_RUNNING;
+        *count.lock().unwrap() -= 1;
+        cv.notify_one();
     }
 }
 

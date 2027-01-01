@@ -4158,23 +4158,41 @@ user(name = "u")
 #[cfg(unix)]
 #[test]
 fn repositories_of_select_dependencies_in_different_attributes_fetch_together() {
+    // An explicit count of one or zero disables the prefetching this test is about.
+    if std::env::var("ZEL_ANALYSIS_THREADS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .is_some_and(|n| n < 2)
+    {
+        return;
+    }
     let w = make_ws("select-dep-repos");
+    // Each repository rule announces itself and waits until the other has started, so the
+    // build only succeeds if both run at the same time, however slow the machine is.
+    let marks = w.ws.parent().unwrap().join("marks");
+    std::fs::create_dir_all(&marks).unwrap();
+    let marks = marks.to_str().unwrap().to_string();
     w.write(
         "MODULE.bazel",
         r#"module(name = "w")
 slow = use_repo_rule("//:slow.bzl", "slow")
-slow(name = "a")
-slow(name = "b")
+slow(name = "a", tag = "a")
+slow(name = "b", tag = "b")
 "#,
     );
     w.write(
         "slow.bzl",
-        r#"
+        &format!(
+            r#"
 def _impl(rctx):
-    rctx.execute(["sleep", "4"])
+    script = "touch {marks}/$1; for i in $(seq 1 600); do [ -e {marks}/a ] && [ -e {marks}/b ] && exit 0; sleep 0.1; done; exit 1"
+    r = rctx.execute(["sh", "-c", script, "sh", rctx.attr.tag])
+    if r.return_code != 0:
+        fail("the other repository was not fetched at the same time")
     rctx.file("BUILD", "filegroup(name = 'x', visibility = ['//visibility:public'])\n")
-slow = repository_rule(implementation = _impl)
-"#,
+slow = repository_rule(implementation = _impl, attrs = {{"tag": attr.string()}})
+"#
+        ),
     );
     w.write(
         "defs.bzl",
@@ -4196,14 +4214,8 @@ two(
 )
 "#,
     );
-    let t = std::time::Instant::now();
-    let res = w.run(&["build", "//:t"]);
-    let elapsed = t.elapsed();
+    let res = w.run(&["build", "--loading_phase_threads=4", "//:t"]);
     assert_eq!(res.code, 0, "{}", res.err);
-    assert!(
-        elapsed < std::time::Duration::from_secs(7),
-        "the repositories were fetched one after the other: {elapsed:?}"
-    );
 }
 
 #[test]
