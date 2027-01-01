@@ -766,7 +766,8 @@ fn parse_net_dev_counters(text: &str) -> Option<NetworkCounters> {
     found.then_some(total)
 }
 
-/// Cumulative received/transmitted bytes over non-loopback interfaces on Linux.
+/// Cumulative received/transmitted bytes over non-loopback interfaces. On macOS a reading is
+/// taken at most once a second (see below): other calls have none.
 pub fn system_network_bytes() -> Option<(u64, u64)> {
     #[cfg(target_os = "linux")]
     {
@@ -774,6 +775,20 @@ pub fn system_network_bytes() -> Option<(u64, u64)> {
     }
     #[cfg(target_os = "macos")]
     {
+        // `netstat` is a process to start and a table to print: asked for at every sample of
+        // the profile (five a second) it cost more CPU than the counters are worth, so it is
+        // run once a second at most. Between runs there is no new reading (`None`), and the
+        // profile takes its rate from the readings it has.
+        static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+        {
+            let mut last = LAST
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if last.is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(1)) {
+                return None;
+            }
+            *last = Some(std::time::Instant::now());
+        }
         let out = std::process::Command::new("netstat")
             .arg("-ib")
             .output()
@@ -790,11 +805,35 @@ pub fn system_network_bytes() -> Option<(u64, u64)> {
     }
 }
 
+/// Current resident size of a process of this user, without starting `ps` (that is a process
+/// to start at every sample of the profile).
+#[cfg(target_os = "macos")]
+fn macos_resident_bytes(pid: u32) -> Option<u64> {
+    // SAFETY: an all-zero `proc_taskinfo` is a valid value of that plain-data struct.
+    let mut info: libc::proc_taskinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of::<libc::proc_taskinfo>() as libc::c_int;
+    // SAFETY: `proc_pidinfo` writes at most `size` bytes into the live local `info`.
+    let written = unsafe {
+        libc::proc_pidinfo(
+            pid as libc::c_int,
+            libc::PROC_PIDTASKINFO,
+            0,
+            std::ptr::addr_of_mut!(info).cast::<libc::c_void>(),
+            size,
+        )
+    };
+    (written == size).then_some(info.pti_resident_size)
+}
+
 /// Current resident set size in bytes for a process on Linux.
 pub fn process_resident_bytes(pid: u32) -> Option<u64> {
     #[cfg(target_os = "linux")]
     {
         parse_vmrss(&std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?)
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(bytes) = macos_resident_bytes(pid) {
+        return Some(bytes);
     }
     #[cfg(all(unix, not(target_os = "linux")))]
     {
@@ -821,6 +860,13 @@ pub fn worker_resident_bytes() -> Option<u64> {
     let pids = zel_sandbox::worker::live_worker_pids();
     if pids.is_empty() {
         return Some(0);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let sizes: Vec<Option<u64>> = pids.iter().map(|p| macos_resident_bytes(*p)).collect();
+        if sizes.iter().all(Option::is_some) {
+            return Some(sizes.into_iter().flatten().sum());
+        }
     }
     #[cfg(all(unix, not(target_os = "linux")))]
     {

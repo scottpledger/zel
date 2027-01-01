@@ -613,6 +613,45 @@ fn output_directories_roundtrip_through_tree_blobs() {
 }
 
 #[test]
+fn a_directory_input_reused_from_an_earlier_spawn_gives_the_same_input_root() {
+    let server = FakeReapiServer::new();
+    let roots: Arc<std::sync::Mutex<Vec<String>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let roots2 = roots.clone();
+    server.set_executor(move |ctx| {
+        let d = ctx.action.input_root_digest.clone().unwrap();
+        roots2.lock().unwrap().push(d.hash);
+        Ok(ActionResult::default())
+    });
+    let ws = tmp("graft-reuse");
+    std::fs::create_dir_all(ws.join("d/sub")).unwrap();
+    std::fs::write(ws.join("d/a"), "a").unwrap();
+    std::fs::write(ws.join("d/sub/t"), "t").unwrap();
+    std::fs::write(ws.join("i"), "i").unwrap();
+    let plain = spawn(&["tool", "1"], &["d", "i"], &["o1"]);
+    // An output directory that is a file inside the input directory.
+    let mut with_tree = spawn(&["tool", "2"], &["d", "i"], &["o2"]);
+    mark_tree_output(&mut with_tree, "d/sub/t");
+    let warm = runner(&server, true, &[], counting());
+    for s in [&plain, &with_tree, &with_tree] {
+        // The fake server produces no outputs, so the spawns fail after the input root is seen.
+        run(&warm, s, &ws);
+    }
+    // The same spawns on a runner that never walked the directory before.
+    for s in [&plain, &with_tree] {
+        let cold = runner(&server, true, &[], counting());
+        run(&cold, s, &ws);
+    }
+    let roots = roots.lock().unwrap().clone();
+    assert_eq!(roots.len(), 5, "{roots:?}");
+    assert_eq!(roots[0], roots[3], "plain spawn");
+    assert_eq!(
+        roots[1], roots[4],
+        "spawn with a tree output inside the input"
+    );
+    assert_eq!(roots[1], roots[2]);
+}
+
+#[test]
 fn command_proto_matches_bazel_conventions() {
     let server = FakeReapiServer::new();
     let seen: Arc<std::sync::Mutex<Option<(Command, Action)>>> =

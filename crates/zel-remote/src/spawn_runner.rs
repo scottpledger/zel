@@ -611,7 +611,7 @@ struct RemoteAction {
 impl RemoteAction {
     /// All positive-size blobs the executor/cache needs: input tree + command + action.
     fn all_blobs(&self) -> BTreeMap<Digest, BlobSource> {
-        let mut b = self.tree.blobs.clone();
+        let mut b = self.tree.all_blobs();
         if self.command_digest.size_bytes > 0 {
             b.insert(
                 self.command_digest.clone(),
@@ -1243,7 +1243,7 @@ impl RemoteSpawnRunner {
         spawn: &Spawn,
         execroot: &Path,
         scrub_rule: Option<&CompiledScrubRule>,
-    ) -> Result<Vec<MerkleInput>, ActionBuildError> {
+    ) -> Result<(Vec<MerkleInput>, Vec<crate::merkle::Graft>), ActionBuildError> {
         // The read side is held for the whole walk of the inputs, which can take long enough for
         // a writer to queue and every other reader to wait behind it; with no remote metadata
         // there is nothing to look up and no lock to hold.
@@ -1256,15 +1256,55 @@ impl RemoteSpawnRunner {
             &guard
         };
         let mut out = Vec::new();
+        let mut grafts: Vec<crate::merkle::Graft> = Vec::new();
+        // Tools are listed by file (node properties, worker key), so their directories are
+        // always expanded; so is everything when inputs are renamed.
+        let tool_paths: Vec<String> = if spawn.path_mapper.is_noop() {
+            spawn
+                .tool_inputs
+                .iter()
+                .map(|p| p.path_string().to_string())
+                .chain(
+                    spawn
+                        .tool_tree_inputs
+                        .keys()
+                        .map(|p| p.path_string().to_string()),
+                )
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let may_graft = |rel: &str| {
+            spawn.path_mapper.is_noop()
+                && !tool_paths.iter().any(|t| {
+                    t == rel
+                        || t.strip_prefix(rel).is_some_and(|r| r.starts_with('/'))
+                        || rel
+                            .strip_prefix(t.as_str())
+                            .is_some_and(|r| r.starts_with('/'))
+                })
+        };
         let mut missing = Vec::new();
+        // The inputs that are named as such, to leave out of the declared output directories
+        // staged as empty ones (only looked at when there are any).
+        let has_tree_outputs = !tree_outputs(spawn).is_empty();
         let mut covered_roots: HashSet<String> = HashSet::new();
+        let symlink_inputs: HashSet<&str> = spawn
+            .symlink_inputs
+            .iter()
+            .map(zel_vfs::PathFragment::path_string)
+            .collect();
         for inp in &spawn.inputs {
             let rel = inp.path_string().to_string();
             if scrub_rule.is_some_and(|r| r.omits_input(&rel)) {
                 continue;
             }
-            covered_roots.insert(rel.clone());
-            if let Some(r) = lazy.get(&rel) {
+            if has_tree_outputs {
+                covered_roots.insert(rel.clone());
+            }
+            if lazy.is_empty() {
+                // No remote outputs are held back: nothing to look up for this input.
+            } else if let Some(r) = lazy.get(&rel) {
                 out.push(MerkleInput {
                     path: rel,
                     kind: InputKind::Remote {
@@ -1276,7 +1316,11 @@ impl RemoteSpawnRunner {
                 continue;
             }
             // Lazy outputs nested under a directory input.
-            let prefix = format!("{rel}/");
+            let prefix = if lazy.is_empty() {
+                String::new()
+            } else {
+                format!("{rel}/")
+            };
             let mut had_nested = false;
             for (k, r) in crate::action_filesystem::entries_under(lazy, &prefix) {
                 if scrub_rule.is_some_and(|sr| sr.omits_input(k)) {
@@ -1293,7 +1337,7 @@ impl RemoteSpawnRunner {
                 });
             }
             let full = execroot.join(&rel);
-            if spawn.symlink_inputs.iter().any(|s| s.path_string() == rel) {
+            if symlink_inputs.contains(rel.as_str()) {
                 match std::fs::read_link(&full) {
                     Ok(target) => {
                         let norm_target = crate::merkle::normalize_read_link_target(&target);
@@ -1314,7 +1358,11 @@ impl RemoteSpawnRunner {
             let reusable = scrub_rule.is_none() && !had_nested;
             if reusable {
                 if let Some(files) = self.merkle.cached_dir_files(&full, &rel) {
-                    out.extend(files.iter().cloned());
+                    if may_graft(&rel) {
+                        grafts.push(crate::merkle::Graft { rel, walk: files });
+                    } else {
+                        out.extend(files.files.iter().cloned());
+                    }
                     continue;
                 }
             }
@@ -1351,10 +1399,18 @@ impl RemoteSpawnRunner {
         // Declared output directories (tree artifacts) are staged as empty directories in the
         // input Merkle tree (`MerkleTreeComputer.buildForSpawn`).
         for tree_out in tree_outputs(spawn) {
+            let under = format!("{tree_out}/");
+            let is_input = |i: &MerkleInput| i.path == tree_out || i.path.starts_with(&under);
+            // Files of a grafted directory count too (looked at only where the paths meet).
+            let in_graft = |g: &crate::merkle::Graft| {
+                (tree_out == g.rel
+                    || tree_out.starts_with(&format!("{}/", g.rel))
+                    || g.rel.starts_with(&under))
+                    && g.walk.files.iter().any(is_input)
+            };
             if !covered_roots.contains(&tree_out)
-                && !out
-                    .iter()
-                    .any(|i| i.path == tree_out || i.path.starts_with(&format!("{tree_out}/")))
+                && !out.iter().any(is_input)
+                && !grafts.iter().any(in_graft)
             {
                 out.push(MerkleInput::empty_dir(&tree_out));
             }
@@ -1390,7 +1446,7 @@ impl RemoteSpawnRunner {
                 seen.insert(i.path.clone())
             });
         }
-        Ok(out)
+        Ok((out, grafts))
     }
 
     /// `RemoteExecutionService.getToolSignature`: for worker-capable spawns with tools (and
@@ -1476,7 +1532,10 @@ impl RemoteSpawnRunner {
         execroot: &Path,
     ) -> Result<RemoteAction, ActionBuildError> {
         let scrub_rule = self.scrubber.match_spawn(spawn);
-        let mut inputs = self.collect_inputs(spawn, execroot, scrub_rule)?;
+        let collect_span = zel_util::phase_timing::span("spawn.collect_inputs");
+        let inputs = self.collect_inputs(spawn, execroot, scrub_rule);
+        drop(collect_span);
+        let (mut inputs, grafts) = inputs?;
         let tool_signature = self.tool_signature(spawn, &inputs)?;
         if let Some(sig) = &tool_signature {
             // `MerkleTreeComputer.TOOL_NODE_PROPERTIES`.
@@ -1494,10 +1553,10 @@ impl RemoteSpawnRunner {
                 i.node_properties = Some(tool_props.clone());
             }
         }
-        let tree = self
-            .merkle
-            .build(&inputs)
-            .map_err(|e| ActionBuildError::MissingInputs(vec![e.to_string()]))?;
+        let merkle_span = zel_util::phase_timing::span("spawn.merkle_build");
+        let tree = self.merkle.build_with_grafts(&inputs, &grafts);
+        drop(merkle_span);
+        let tree = tree.map_err(|e| ActionBuildError::MissingInputs(vec![e.to_string()]))?;
         let trees = tree_outputs(spawn);
         let out_dir_set: std::collections::BTreeSet<String> = spawn
             .output_dirs
@@ -2896,7 +2955,10 @@ impl RemoteSpawnRunner {
         if !self.has_cache() {
             return self.run_local(spawn, execroot, fs, None, mode);
         }
-        let mut ra = match self.build_action(spawn, &root) {
+        let build_span = zel_util::phase_timing::span("spawn.build_action");
+        let built = self.build_action(spawn, &root);
+        drop(build_span);
+        let mut ra = match built {
             Ok(ra) => ra,
             Err(ActionBuildError::MissingInputs(_missing)) => {
                 // Let the local runner produce the canonical missing-inputs diagnostics.
@@ -2931,7 +2993,10 @@ impl RemoteSpawnRunner {
         let mut force_skip_cache_lookup = false;
 
         // 1. ActionCache lookup (disk first, then remote).
-        match self.lookup_cache(&ra, spawn) {
+        let lookup_span = zel_util::phase_timing::span("spawn.cache_lookup");
+        let looked_up = self.lookup_cache(&ra, spawn);
+        drop(lookup_span);
+        match looked_up {
             Ok(Some(hit)) => {
                 let (r, is_remote_hit, runner) = match hit {
                     CacheHit::Disk(r) => (r, false, "disk cache hit"),
@@ -2942,7 +3007,10 @@ impl RemoteSpawnRunner {
                 if r.exit_code != 0 || Self::validate_mandatory_outputs(&r, spawn).is_err() {
                     force_skip_cache_lookup = true;
                 } else {
-                    match self.stage_result(&r, spawn, &ra.meta, true) {
+                    let stage_span = zel_util::phase_timing::span("spawn.hit_stage_result");
+                    let staged = self.stage_result(&r, spawn, &ra.meta, true);
+                    drop(stage_span);
+                    match staged {
                         Ok(staged) => {
                             // CombinedCache: populate disk AC on remote AC hit when disk writes
                             // are allowed (failing the lookup if disk write errors).
@@ -2984,28 +3052,31 @@ impl RemoteSpawnRunner {
                             if mode.hooks.is_cancelled() || !mode.hooks.lock(r.exit_code) {
                                 return Err(zel_sandbox::cancelled_error());
                             }
-                            let (stdout, stderr, _all_downloaded) =
-                                match self.commit_staged_result(staged, spawn, &root) {
-                                    Ok(v) => v,
-                                    Err(e) => {
-                                        if self.opts.local_fallback && mode.allow_local {
-                                            self.warn(format!("Remote Cache: {e}"));
-                                            return self.run_local(
-                                                spawn,
-                                                execroot,
-                                                fs,
-                                                Some(&ra),
-                                                mode,
-                                            );
-                                        }
-                                        return Ok(self.failed_with_code(
-                                            format!("Failed to write cached outputs: {e}"),
-                                            start,
-                                            SpawnStatus::ExecutionFailed,
-                                            REMOTE_ERROR_EXIT_CODE,
-                                        ));
+                            let commit_span =
+                                zel_util::phase_timing::span("spawn.hit_commit_result");
+                            let committed = self.commit_staged_result(staged, spawn, &root);
+                            drop(commit_span);
+                            let (stdout, stderr, _all_downloaded) = match committed {
+                                Ok(v) => v,
+                                Err(e) => {
+                                    if self.opts.local_fallback && mode.allow_local {
+                                        self.warn(format!("Remote Cache: {e}"));
+                                        return self.run_local(
+                                            spawn,
+                                            execroot,
+                                            fs,
+                                            Some(&ra),
+                                            mode,
+                                        );
                                     }
-                                };
+                                    return Ok(self.failed_with_code(
+                                        format!("Failed to write cached outputs: {e}"),
+                                        start,
+                                        SpawnStatus::ExecutionFailed,
+                                        REMOTE_ERROR_EXIT_CODE,
+                                    ));
+                                }
+                            };
                             if let Some(cb) = &mode.hooks.stream_out {
                                 if !stdout.is_empty() {
                                     cb(&stdout);

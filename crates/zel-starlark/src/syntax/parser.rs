@@ -350,7 +350,8 @@ impl Parser {
         self.eat(&TokenKind::For)?;
         let var_names = self.parse_var_list()?;
         self.eat(&TokenKind::In)?;
-        let iter = self.parse_expr()?;
+        // Bazel's grammar allows an unparenthesised tuple here: `for k in "a", "b":`.
+        let iter = self.parse_expr_or_tuple()?;
         let body = self.parse_suite()?;
         Ok(Stmt::For {
             var_names,

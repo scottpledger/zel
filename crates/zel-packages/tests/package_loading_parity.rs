@@ -2285,3 +2285,77 @@ fn rule_definition_digest_matches_bazel() {
         other => panic!("expected rule a, got {other:?}"),
     }
 }
+
+#[test]
+fn analysis_test_transition_accepts_experimental_options() {
+    let fs = Arc::new(InMemoryFileSystem::default());
+    let root = PathFragment::create("/ws");
+    write(
+        &fs,
+        &root,
+        "pkg/defs.bzl",
+        r#"
+def _impl(ctx):
+    return [DefaultInfo()]
+
+r = rule(implementation = _impl, attrs = {
+    "dep": attr.label(cfg = analysis_test_transition(
+        settings = {"//command_line_option:experimental_output_paths": "strip"},
+    )),
+})
+"#,
+    );
+    write(
+        &fs,
+        &root,
+        "pkg/BUILD",
+        "load(':defs.bzl', 'r')\nr(name = 'x')\n",
+    );
+    let resolver = SimpleRepoResolver::new(root);
+    let mut cfg = LoaderConfig::new(fs, Arc::new(resolver));
+    cfg.use_prelude = false;
+    let loader = PackageLoader::new(cfg);
+    let pkg = loader
+        .load_package(&PackageIdentifier::create_in_main_repo("pkg").unwrap())
+        .unwrap();
+    assert!(!pkg.contains_errors, "{:?}", pkg.events);
+}
+
+#[test]
+fn symbolic_macro_unset_label_list_attr_defaults_to_empty_list() {
+    let fs = Arc::new(InMemoryFileSystem::default());
+    let root = PathFragment::create("/ws");
+    write(
+        &fs,
+        &root,
+        "pkg/defs.bzl",
+        r#"
+def _impl(name, visibility, srcs, deps):
+    native.filegroup(name = name + "_fg", srcs = [Label("//pkg:b")] + deps + srcs)
+
+m = macro(
+    implementation = _impl,
+    attrs = {
+        "srcs": attr.label_list(allow_files = True, mandatory = True),
+        "deps": attr.label_list(doc = "optional"),
+    },
+)
+"#,
+    );
+    write(
+        &fs,
+        &root,
+        "pkg/BUILD",
+        "load(':defs.bzl', 'm')\nfilegroup(name = 'a')\nfilegroup(name = 'b')\nm(name = 'x', srcs = [':a'])\n",
+    );
+    let mut cfg = LoaderConfig::new(
+        Arc::clone(&fs) as Arc<dyn FileSystem>,
+        Arc::new(SimpleRepoResolver::new(root)),
+    );
+    cfg.use_prelude = false;
+    let loader = PackageLoader::new(cfg);
+    let pkg = loader
+        .load_package(&PackageIdentifier::create_in_main_repo("pkg").unwrap())
+        .unwrap();
+    assert!(!pkg.contains_errors, "{:?}", pkg.events);
+}

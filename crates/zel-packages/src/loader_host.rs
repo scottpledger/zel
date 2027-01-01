@@ -903,7 +903,9 @@ impl PackageLoader {
                     let canon = validate_transition_option_key(
                         &ks,
                         &cctx,
-                        false,
+                        // Bazel exempts analysis_test_transition from the
+                        // experimental_*/incompatible_* check.
+                        true,
                         &self.cfg.incompatible_disable_transitions_on,
                     )
                     .map_err(|e| herr(ctx, e))?;
@@ -4824,6 +4826,7 @@ impl PackageLoader {
                             let mut c = a.clone();
                             c.mandatory = false;
                             c.default = None;
+                            c.inherited = true;
                             dst.retain(|x| x.name != c.name);
                             dst.push(c);
                         }
@@ -5146,6 +5149,13 @@ impl PackageLoader {
                         );
                     } else if let Some(def) = &a.default {
                         values.insert(a.name.clone(), def.clone());
+                    } else if !a.mandatory && !a.inherited
+                    {
+                        // An omitted attribute declared in `attrs` reaches the implementation
+                        // as its type's default (`[]`, `""`, `0`, `False`, `None` for labels).
+                        // Inherited attributes stay `None` so they do not override the wrapped
+                        // rule's defaults.
+                        values.insert(a.name.clone(), a.default_value());
                     }
                 }
             }
