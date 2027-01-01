@@ -403,7 +403,9 @@ const SHARDS: usize = 64;
 
 fn shard_of(key: &str) -> usize {
     use std::hash::BuildHasher;
-    (std::hash::BuildHasherDefault::<FxHasher>::default().hash_one(key) >> 7) as usize % SHARDS
+    // Bits the maps use neither for the bucket (the low ones) nor for the control byte (the top
+    // seven), so that the keys of one shard still spread over all of its buckets.
+    ((std::hash::BuildHasherDefault::<FxHasher>::default().hash_one(key) >> 51) as usize) % SHARDS
 }
 
 /// The real-path memo, split over several locks by spelling.
