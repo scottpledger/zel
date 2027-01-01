@@ -514,7 +514,13 @@ impl SkyframePackageCache {
     fn fetch_repo_before_evaluation(loader: &Arc<PackageLoader>, id: &PackageIdentifier) {
         let resolver = &loader.config().lookup.resolver;
         let repo = id.repository();
-        if !repo.is_main() && resolver.can_prefetch_concurrently() {
+        // The repositories the resolver's prefetch skips (the main one, `_main`, invisible ones)
+        // need no slot, and the resolver is not asked about them (its session may be lazy).
+        if repo.is_visible()
+            && !repo.is_main()
+            && repo.name() != "_main"
+            && resolver.can_prefetch_concurrently()
+        {
             let _slot = FETCHING.take(repo);
             resolver.prefetch_repo(repo);
         }
