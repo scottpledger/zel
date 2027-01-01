@@ -515,40 +515,49 @@ impl SkyframePackageCache {
         let resolver = &loader.config().lookup.resolver;
         let repo = id.repository();
         if !repo.is_main() && resolver.can_prefetch_concurrently() {
-            let _slot = FetchSlot::take();
+            let _slot = FetchSlot::take(repo);
             resolver.prefetch_repo(repo);
         }
     }
 }
 
-/// Repository fetches started before an evaluation at the same time, across all threads, as
-/// many as the queued prefetch of dependencies' repositories allows. Fetches the evaluation
-/// itself starts (the holder of a fetch claim loading another repository) are not counted, so
-/// a fetch waiting for a slot never holds up the one that would free it.
-struct FetchSlot;
+/// Repositories being fetched before an evaluation, across all threads: at most as many as the
+/// queued prefetch of dependencies' repositories allows. A thread whose repository is already
+/// being fetched by another thread takes no slot (it only waits for that fetch), so waiters
+/// cannot keep a different repository from starting. Fetches the evaluation itself starts (the
+/// holder of a fetch claim loading another repository) are not counted, so a fetch waiting for
+/// a slot never holds up the one that would free it.
+struct FetchSlot(Option<String>);
 
-static FETCHES_RUNNING: (std::sync::Mutex<usize>, std::sync::Condvar) =
-    (std::sync::Mutex::new(0), std::sync::Condvar::new());
+static FETCHING: (std::sync::Mutex<Vec<String>>, std::sync::Condvar) =
+    (std::sync::Mutex::new(Vec::new()), std::sync::Condvar::new());
 
 impl FetchSlot {
     const MAX: usize = 16;
 
-    fn take() -> Self {
-        let (count, cv) = &FETCHES_RUNNING;
-        let mut n = count.lock().unwrap();
-        while *n >= Self::MAX {
-            n = cv.wait(n).unwrap();
+    fn take(repo: &zel_cmdline::RepositoryName) -> Self {
+        let (set, cv) = &FETCHING;
+        let mut fetching = set.lock().unwrap();
+        loop {
+            if fetching.iter().any(|r| r == repo.name()) {
+                return Self(None);
+            }
+            if fetching.len() < Self::MAX {
+                fetching.push(repo.name().to_string());
+                return Self(Some(repo.name().to_string()));
+            }
+            fetching = cv.wait(fetching).unwrap();
         }
-        *n += 1;
-        Self
     }
 }
 
 impl Drop for FetchSlot {
     fn drop(&mut self) {
-        let (count, cv) = &FETCHES_RUNNING;
-        *count.lock().unwrap() -= 1;
-        cv.notify_one();
+        if let Some(repo) = &self.0 {
+            let (set, cv) = &FETCHING;
+            set.lock().unwrap().retain(|r| r != repo);
+            cv.notify_all();
+        }
     }
 }
 
@@ -796,5 +805,50 @@ impl SkyFunction for ActionExecutionFunction {
         Ok(Some(Arc::new(ActionExecutionValue {
             output_digest: digest,
         })))
+    }
+}
+
+#[cfg(test)]
+mod fetch_slot_tests {
+    use super::FetchSlot;
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+    use zel_cmdline::RepositoryName;
+
+    fn repo(name: &str) -> RepositoryName {
+        RepositoryName::create(name).unwrap()
+    }
+
+    #[test]
+    fn waiters_for_a_repository_in_flight_take_no_slot() {
+        // Sixteen distinct repositories fill the slots; threads waiting for those same
+        // repositories do not count, and a seventeenth repository waits for a free slot.
+        let held: Vec<FetchSlot> = (0..FetchSlot::MAX)
+            .map(|i| FetchSlot::take(&repo(&format!("slot-test-{i}"))))
+            .collect();
+        assert!(held.iter().all(|s| s.0.is_some()));
+        let same = FetchSlot::take(&repo("slot-test-3"));
+        assert!(
+            same.0.is_none(),
+            "a waiter for a repository in flight takes no slot"
+        );
+        let got = Arc::new(AtomicBool::new(false));
+        let waiter = {
+            let got = got.clone();
+            std::thread::spawn(move || {
+                let _slot = FetchSlot::take(&repo("slot-test-extra"));
+                got.store(true, SeqCst);
+            })
+        };
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!got.load(SeqCst), "no slot is free for another repository");
+        drop(held);
+        let started = Instant::now();
+        while !got.load(SeqCst) && started.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(got.load(SeqCst), "a freed slot lets it start");
+        waiter.join().unwrap();
     }
 }
