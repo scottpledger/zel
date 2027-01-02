@@ -2661,6 +2661,41 @@ mod tests {
         assert!((0..500).all(|i| t.contains(&format!("/w/b/f{i}"))));
     }
 
+    /// What a spawn wrote forgets the walks of the directories above it and below it, and keeps
+    /// those of unrelated ones (the gate that skips the write lock must not miss either).
+    #[test]
+    fn forgetting_a_written_path_drops_the_walks_of_its_ancestors_and_descendants_only() {
+        let root = std::env::temp_dir().join(format!("zel-forget-walks-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for d in ["dir/sub", "other"] {
+            std::fs::create_dir_all(root.join(d)).unwrap();
+        }
+        std::fs::write(root.join("dir/sub/f"), "x").unwrap();
+        let walks = |c: &MerkleTreeComputer| {
+            ["dir", "dir/sub", "other"].map(|d| c.cached_dir_files(&root.join(d), d).is_some())
+        };
+        let remember = |c: &MerkleTreeComputer| {
+            for d in ["dir", "dir/sub", "other"] {
+                c.remember_dir_files(&root.join(d), d, Vec::new(), Vec::new());
+            }
+        };
+        let c = MerkleTreeComputer::new(DigestFn::Sha256);
+        remember(&c);
+        assert_eq!(walks(&c), [true, true, true]);
+        // A file below both: the walks above it go, the unrelated one stays.
+        c.forget_under(&root.join("dir/sub/f"));
+        assert_eq!(walks(&c), [false, false, true]);
+        // A directory: itself and what is below it go.
+        remember(&c);
+        c.forget_under(&root.join("dir"));
+        assert_eq!(walks(&c), [false, false, true]);
+        // Something unrelated to every walk leaves them all.
+        remember(&c);
+        c.forget_under(&root.join("elsewhere/out"));
+        assert_eq!(walks(&c), [true, true, true]);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_file_read_through_a_link_is_still_a_chunk_candidate_when_read_itself() {
