@@ -598,7 +598,12 @@ impl TargetResolver {
         // one at a time.
         // A lone dependency is reached by the analysis that announced it, and idle workers take
         // what they can: helpers are for several dependencies with no worker to spare.
-        let few = (2..=HELPER_FANOUT).contains(&deps.len()) && pool.idle.load(SeqCst) < deps.len();
+        let few = (2..=HELPER_FANOUT).contains(&deps.len())
+            && pool
+                .idle
+                .load(SeqCst)
+                .saturating_sub(pool.queued.load(SeqCst))
+                < deps.len();
         let mut helped: Vec<Label> = Vec::new();
         for dep in deps {
             let k = key(dep, cfg);
