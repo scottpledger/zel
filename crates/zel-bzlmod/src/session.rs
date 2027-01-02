@@ -2958,38 +2958,71 @@ fn fetch_repos_in_parallel(
     configure: bool,
     force_configure_only: bool,
 ) -> Result<(), String> {
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    let fetch_one = |n: &String| -> Result<(), String> {
+    // Filter and reset markers before any fetch starts, so no worker can be fetching a repo whose
+    // marker is being removed.
+    let mut selected: Vec<&String> = Vec::with_capacity(names.len());
+    for n in names {
         if configure && !rt.is_configure_repo(n)? {
-            return Ok(());
+            continue;
         }
         if force_configure_only {
             let _ = std::fs::remove_file(rt.external_dir().join(format!("@{n}.marker")));
         }
-        rt.fetch_repo(n).map(|_| ())
-    };
-    let threads = threads.min(names.len());
-    if threads <= 1 {
-        return names.iter().try_for_each(fetch_one);
+        selected.push(n);
     }
-    let next = AtomicUsize::new(0);
-    let failed = AtomicBool::new(false);
-    let errors: std::sync::Mutex<Vec<(usize, String)>> = std::sync::Mutex::new(Vec::new());
+    let fetch_one = |n: &String| -> Result<(), String> { rt.fetch_repo(n).map(|_| ()) };
+    let threads = threads.min(selected.len());
+    if threads <= 1 {
+        return selected.into_iter().try_for_each(fetch_one);
+    }
+    // Claiming the next repo and publishing a failure share one lock, so once a failure is
+    // published no worker can claim a repo that was not already in flight.
+    struct State {
+        next: usize,
+        errors: Vec<(usize, String)>,
+    }
+    let state = std::sync::Mutex::new(State {
+        next: 0,
+        errors: Vec::new(),
+    });
+    // Repo rules and `.bzl` evaluation recurse deeply, so workers get a large stack like the
+    // command thread. On Windows `CreateThread` commits the stack eagerly: cap it to 16 MiB.
+    #[cfg(unix)]
+    const WORKER_STACK_BYTES: usize = 256 << 20;
+    #[cfg(not(unix))]
+    const WORKER_STACK_BYTES: usize = 16 << 20;
+    let mut started = 0usize;
     std::thread::scope(|scope| {
-        for _ in 0..threads {
-            scope.spawn(|| {
-                while !failed.load(Ordering::Relaxed) {
-                    let i = next.fetch_add(1, Ordering::Relaxed);
-                    let Some(n) = names.get(i) else { break };
-                    if let Err(e) = fetch_one(n) {
-                        failed.store(true, Ordering::Relaxed);
-                        errors.lock().unwrap().push((i, e));
+        for w in 0..threads {
+            let work = || loop {
+                let i = {
+                    let mut st = state.lock().unwrap();
+                    if !st.errors.is_empty() {
+                        break;
                     }
+                    let i = st.next;
+                    st.next += 1;
+                    i
+                };
+                let Some(n) = selected.get(i) else { break };
+                if let Err(e) = fetch_one(n) {
+                    state.lock().unwrap().errors.push((i, e));
                 }
-            });
+            };
+            let spawned = std::thread::Builder::new()
+                .name(format!("zel-fetch-{w}"))
+                .stack_size(WORKER_STACK_BYTES)
+                .spawn_scoped(scope, work);
+            if spawned.is_err() {
+                break;
+            }
+            started += 1;
         }
     });
-    let mut errors = errors.into_inner().unwrap();
+    if started == 0 {
+        return selected.into_iter().try_for_each(fetch_one);
+    }
+    let mut errors = state.into_inner().unwrap().errors;
     errors.sort_by_key(|(i, _)| *i);
     match errors.into_iter().next() {
         Some((_, e)) => Err(e),
