@@ -281,39 +281,66 @@ enum ExecutorMsg {
 }
 
 /// The result of the workspace status run, shared with whoever waits for it.
-pub(crate) struct StatusDone(std::sync::Mutex<Option<bool>>, std::sync::Condvar);
+pub(crate) struct StatusDone {
+    /// The run's result, and whether the build was aborted (the executor stops waiting).
+    state: std::sync::Mutex<(Option<bool>, bool)>,
+    changed: std::sync::Condvar,
+}
 
 impl StatusDone {
     fn new(result: Option<bool>) -> Arc<Self> {
-        Arc::new(Self(
-            std::sync::Mutex::new(result),
-            std::sync::Condvar::new(),
-        ))
+        Arc::new(Self {
+            state: std::sync::Mutex::new((result, false)),
+            changed: std::sync::Condvar::new(),
+        })
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, (Option<bool>, bool)> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     fn set(&self, ok: bool) {
-        let mut state = self
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if state.is_none() {
-            *state = Some(ok);
+        let mut state = self.lock();
+        if state.0.is_none() {
+            state.0 = Some(ok);
         }
-        self.1.notify_all();
+        self.changed.notify_all();
+    }
+
+    /// Releases a waiting executor without a result: the build is over.
+    fn abort(&self) {
+        self.lock().1 = true;
+        self.changed.notify_all();
     }
 
     /// Waits for the run; `false` when it failed.
     pub(crate) fn wait(&self) -> bool {
-        let mut state = self
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut state = self.lock();
         loop {
-            if let Some(ok) = *state {
+            if let Some(ok) = state.0 {
                 return ok;
             }
             state = self
-                .1
+                .changed
+                .wait(state)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+    }
+
+    /// As [`wait`](Self::wait), and `false` once the build was aborted.
+    fn wait_to_submit(&self) -> bool {
+        let mut state = self.lock();
+        loop {
+            if state.1 {
+                return false;
+            }
+            if let Some(ok) = state.0 {
+                return ok;
+            }
+            state = self
+                .changed
                 .wait(state)
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
         }
@@ -420,7 +447,7 @@ impl StreamingExecutor {
                         let mut gate_open = true;
                         for msg in rx {
                             match msg {
-                                ExecutorMsg::Gate(done) => gate_open = done.wait(),
+                                ExecutorMsg::Gate(done) => gate_open = done.wait_to_submit(),
                                 ExecutorMsg::Submit(_) if !gate_open => {}
                                 ExecutorMsg::Submit(actions) => submitter.submit(actions),
                                 ExecutorMsg::Release => submitter.release(),
@@ -612,6 +639,10 @@ impl<'a> StreamingSession<'a> {
     /// Waits for the running actions, drops their results and events, and leaves the build to the
     /// sequential flow.
     pub(crate) fn abandon(&mut self) {
+        // An executor still waiting for the status files must not start what it holds.
+        if let Some(status) = &self.status {
+            status.done.abort();
+        }
         if let Some(executor) = self.executor.take() {
             // The results are dropped: without `--keep_going` the build ends here, so actions
             // that have not started yet need not run (Bazel interrupts the execution too).
