@@ -484,7 +484,7 @@ impl TargetResolver {
         let cap = self.par.workers() * 8;
         let Ok(i) = pool
             .nthreads
-            .fetch_update(SeqCst, SeqCst, |n| (n < cap).then_some(n + 1))
+            .try_update(SeqCst, SeqCst, |n| (n < cap).then_some(n + 1))
         else {
             return false;
         };
