@@ -521,8 +521,25 @@ impl SkyframePackageCache {
             && repo.name() != "_main"
             && resolver.can_prefetch_concurrently()
         {
+            let t0 = std::time::Instant::now();
             let _slot = FETCHING.take(repo);
+            let waited = t0.elapsed();
+            let t1 = std::time::Instant::now();
             resolver.prefetch_repo(repo);
+            if std::env::var_os("ZEL_FETCH_TRACE").is_some() {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs_f64())
+                    .unwrap_or(0.0);
+                if waited.as_millis() > 20 || t1.elapsed().as_millis() > 300 {
+                    eprintln!(
+                        "FETCHTRACE {now:.3} load {} slot_wait={}ms fetch={}ms",
+                        repo.name(),
+                        waited.as_millis(),
+                        t1.elapsed().as_millis()
+                    );
+                }
+            }
         }
     }
 }

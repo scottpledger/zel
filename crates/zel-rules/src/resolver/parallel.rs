@@ -684,6 +684,17 @@ impl TargetResolver {
                     queue.push_back(repo.clone());
                 }
             }
+            if std::env::var_os("ZEL_FETCH_TRACE").is_some() {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs_f64())
+                    .unwrap_or(0.0);
+                eprintln!(
+                    "FETCHTRACE {now:.3} queue len={} threads={}",
+                    queue.len(),
+                    par.fetch_threads.load(SeqCst)
+                );
+            }
             let threads = par.fetch_threads.load(SeqCst);
             let start = queue
                 .len()
@@ -715,7 +726,21 @@ impl TargetResolver {
                             }
                         };
                         drop(r);
+                        let t0 = std::time::Instant::now();
                         resolver.prefetch_repo(&repo);
+                        if std::env::var_os("ZEL_FETCH_TRACE").is_some()
+                            && t0.elapsed().as_millis() > 300
+                        {
+                            let now = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map(|d| d.as_secs_f64())
+                                .unwrap_or(0.0);
+                            eprintln!(
+                                "FETCHTRACE {now:.3} prefetch {} fetch={}ms",
+                                repo.name(),
+                                t0.elapsed().as_millis()
+                            );
+                        }
                         if let Some(r) = me.upgrade() {
                             r.par.fetch_active.fetch_sub(1, SeqCst);
                         }
