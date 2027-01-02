@@ -476,14 +476,25 @@ impl TargetResolver {
 
     // ---- workers ----
 
-    fn spawn_worker(&self) {
+    /// Starts a worker thread unless the pool is at its thread cap; the thread is counted by an
+    /// atomic reservation, so concurrent callers (a parking worker, a finishing helper, the
+    /// backlog) cannot grow the pool past the cap together. Returns whether one was started.
+    fn spawn_worker(&self) -> bool {
         let pool = self.par.pool.clone();
-        let i = pool.nthreads.fetch_add(1, SeqCst);
+        let cap = self.par.workers() * 8;
+        let Ok(i) = pool
+            .nthreads
+            .fetch_update(SeqCst, SeqCst, |n| (n < cap).then_some(n + 1))
+        else {
+            return false;
+        };
         let me = self.me.clone();
-        let _ = std::thread::Builder::new()
+        let thread_pool = pool.clone();
+        let spawned = std::thread::Builder::new()
             .name(format!("zel-analysis-{i}"))
             .stack_size(256 << 20)
             .spawn(move || {
+                let pool = thread_pool;
                 WORKER.with(|w| w.set(true));
                 loop {
                     // Only the pool is held while idle: the resolver may be dropped meanwhile.
@@ -522,6 +533,11 @@ impl TargetResolver {
                 }
                 pool.nthreads.fetch_sub(1, SeqCst);
             });
+        if spawned.is_err() {
+            pool.nthreads.fetch_sub(1, SeqCst);
+            return false;
+        }
+        true
     }
 
     /// Analyzes `label` on a thread of its own (already counted in `running`, `active` and
@@ -541,17 +557,20 @@ impl TargetResolver {
                     let r = me.upgrade();
                     if let Some(r) = &r {
                         let _ = r.analyze(&label, &cfg);
-                        r.par.helpers.fetch_sub(1, SeqCst);
                     }
+                    // Only the running slot is given up before the backlog is looked at: the
+                    // helper and active reservations stay until that is done, so new batches
+                    // cannot reuse them while this thread (and its stack) is still alive.
                     pool.running.fetch_sub(1, SeqCst);
-                    pool.active.fetch_sub(1, SeqCst);
                     // The slot this helper held may be what kept queued jobs waiting while every
                     // worker is parked on a claim: give it to a thread for them.
                     if let Some(r) = &r {
                         if !pool.quiescing.load(SeqCst) {
                             r.spawn_for_backlog();
                         }
+                        r.par.helpers.fetch_sub(1, SeqCst);
                     }
+                    pool.active.fetch_sub(1, SeqCst);
                     pool.cv.notify_all();
                 }
             });
@@ -570,10 +589,7 @@ impl TargetResolver {
     fn release_slot(&self) {
         let pool = &self.par.pool;
         pool.running.fetch_sub(1, SeqCst);
-        if pool.queued.load(SeqCst) > 0
-            && pool.idle.load(SeqCst) == 0
-            && pool.nthreads.load(SeqCst) < self.par.workers() * 8
-        {
+        if pool.queued.load(SeqCst) > 0 && pool.idle.load(SeqCst) == 0 {
             self.spawn_worker();
         }
         pool.cv.notify_all();
@@ -586,7 +602,9 @@ impl TargetResolver {
             return;
         }
         while pool.nthreads.load(SeqCst) < self.par.workers() {
-            self.spawn_worker();
+            if !self.spawn_worker() {
+                break;
+            }
         }
         let mut seen = self.par.seen.lock().unwrap();
         let mut q = pool.queue.lock().unwrap();
@@ -757,7 +775,9 @@ impl TargetResolver {
             .saturating_sub(pool.running.load(SeqCst));
         let room = (self.par.workers() * 8).saturating_sub(nthreads);
         for _ in 0..uncovered.min(free).min(room) {
-            self.spawn_worker();
+            if !self.spawn_worker() {
+                break;
+            }
         }
     }
 }
@@ -1073,6 +1093,34 @@ mod inflight_tests {
         r.par.pool.running.store(2, SeqCst);
         r.queue_dependencies(std::slice::from_ref(&label), &cfg);
         assert_eq!(r.par.pool.nthreads.load(SeqCst), 2);
+    }
+
+    /// Callers that start a worker at the same time (a parking worker, a finishing helper, the
+    /// backlog) cannot grow the pool past its cap together.
+    #[test]
+    fn concurrent_callers_cannot_start_workers_past_the_cap() {
+        let r = resolver();
+        r.set_analysis_threads(2);
+        let cap = r.par.workers() * 8;
+        r.par.pool.nthreads.store(cap - 1, SeqCst);
+        let started = Arc::new(AtomicUsize::new(0));
+        let barrier = Arc::new(std::sync::Barrier::new(8));
+        let threads: Vec<_> = (0..8)
+            .map(|_| {
+                let (r, started, barrier) = (r.clone(), started.clone(), barrier.clone());
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    if r.spawn_worker() {
+                        started.fetch_add(1, SeqCst);
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        assert_eq!(started.load(SeqCst), 1, "only the one free place was taken");
+        assert!(r.par.pool.nthreads.load(SeqCst) <= cap);
     }
 
     #[test]
