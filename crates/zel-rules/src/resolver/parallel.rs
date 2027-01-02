@@ -598,7 +598,12 @@ impl TargetResolver {
         for dep in deps {
             let k = key(dep, cfg);
             if seen.insert(k) && !self.cache.lock().unwrap().contains_key(&k) {
-                if few && self.par.helpers.load(SeqCst) < MAX_HELPERS {
+                // Within the helper cap and the pool's slots, counting those already taken by this batch.
+                let taken = helped.len();
+                if few
+                    && self.par.helpers.load(SeqCst) + taken < MAX_HELPERS
+                    && pool.running.load(SeqCst) + taken < pool.limit.load(SeqCst)
+                {
                     helped.push(dep.clone());
                     continue;
                 }
@@ -726,7 +731,12 @@ impl TargetResolver {
     fn spawn_for_backlog(&self) {
         let pool = &self.par.pool;
         let nthreads = pool.nthreads.load(SeqCst);
-        let takers = nthreads.saturating_sub(pool.active.load(SeqCst));
+        // `active` also counts helper threads, which take no jobs from the queue.
+        let busy_workers = pool
+            .active
+            .load(SeqCst)
+            .saturating_sub(self.par.helpers.load(SeqCst));
+        let takers = nthreads.saturating_sub(busy_workers);
         let uncovered = pool.queued.load(SeqCst).saturating_sub(takers);
         let free = pool
             .limit
@@ -980,7 +990,7 @@ mod inflight_tests {
         r.par.helpers.store(MAX_HELPERS, SeqCst);
         r.set_analysis_threads(2);
         r.par.pool.nthreads.store(2, SeqCst);
-        r.par.pool.active.store(2, SeqCst);
+        r.par.pool.active.store(2 + MAX_HELPERS, SeqCst);
         let label = Label::parse_canonical("//p:t0").unwrap();
         r.queue_dependencies(&[label], &BuildConfigurationKey::default());
         assert_eq!(
@@ -1001,7 +1011,7 @@ mod inflight_tests {
         r.par.helpers.store(MAX_HELPERS, SeqCst);
         r.set_analysis_threads(2);
         r.par.pool.nthreads.store(2, SeqCst);
-        r.par.pool.active.store(1, SeqCst);
+        r.par.pool.active.store(1 + MAX_HELPERS, SeqCst);
         r.queue_dependencies(std::slice::from_ref(&label), &cfg);
         assert_eq!(r.par.pool.nthreads.load(SeqCst), 2);
         // A second job has no taker: one thread is started for it.
@@ -1013,7 +1023,7 @@ mod inflight_tests {
         r.par.helpers.store(MAX_HELPERS, SeqCst);
         r.set_analysis_threads(2);
         r.par.pool.nthreads.store(2, SeqCst);
-        r.par.pool.active.store(2, SeqCst);
+        r.par.pool.active.store(2 + MAX_HELPERS, SeqCst);
         r.par.pool.running.store(2, SeqCst);
         r.queue_dependencies(std::slice::from_ref(&label), &cfg);
         assert_eq!(r.par.pool.nthreads.load(SeqCst), 2);
