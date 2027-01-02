@@ -2667,7 +2667,7 @@ mod tests {
     fn forgetting_a_written_path_drops_the_walks_of_its_ancestors_and_descendants_only() {
         let root = std::env::temp_dir().join(format!("zel-forget-walks-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        for d in ["dir/sub", "other"] {
+        for d in ["dir/sub", "other", "elsewhere"] {
             std::fs::create_dir_all(root.join(d)).unwrap();
         }
         std::fs::write(root.join("dir/sub/f"), "x").unwrap();
