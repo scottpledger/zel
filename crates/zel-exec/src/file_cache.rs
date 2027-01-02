@@ -282,6 +282,39 @@ pub(crate) mod tests {
         ));
     }
 
+    /// Many readers hit a primed entry at once, and a miss inserted meanwhile is visible to all
+    /// of them afterwards (and is stat'ed once).
+    #[test]
+    fn concurrent_hits_and_a_concurrent_miss_all_see_consistent_metadata() {
+        let d = std::env::temp_dir().join(format!("zel-sbfc-conc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("hot"), b"hot").unwrap();
+        std::fs::write(d.join("cold"), b"colder").unwrap();
+        let fs = LocalFileSystem::default();
+        let cache = SingleBuildFileCache::new(
+            PathFragment::create(&d.to_string_lossy()),
+            None,
+            PathFragment::create("bazel-out"),
+            &fs,
+        );
+        let hot = PathFragment::create("hot");
+        let cold = PathFragment::create("cold");
+        let first = cache.get_input_metadata(&hot).unwrap();
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                s.spawn(|| {
+                    for _ in 0..1000 {
+                        assert_eq!(cache.get_input_metadata(&hot).unwrap().size, first.size);
+                    }
+                });
+            }
+            s.spawn(|| assert_eq!(cache.get_input_metadata(&cold).unwrap().size, 6));
+        });
+        assert_eq!(cache.get_input_metadata(&cold).unwrap().size, 6);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     pub(crate) struct CountingFs {

@@ -1041,4 +1041,36 @@ mod tests {
         let d = s.get_or_compute("k", || s.get_or_compute("k", || Some("inner".into())));
         assert_eq!(d.as_deref(), Some("inner"));
     }
+    /// Readers that noted directories at the old generation while an invalidation ran: none of
+    /// the affected directories may be left (noted before it, they were dropped by it; noted
+    /// after it, the generation no longer matched).
+    #[test]
+    fn plain_dirs_noted_concurrently_with_an_invalidation_leave_no_affected_directory() {
+        for _ in 0..50 {
+            let s = Arc::new(ArtifactMetadataStore::new());
+            let old = s.generation();
+            let barrier = Arc::new(std::sync::Barrier::new(5));
+            let readers: Vec<_> = (0..4)
+                .map(|t| {
+                    let (s, barrier) = (s.clone(), barrier.clone());
+                    std::thread::spawn(move || {
+                        barrier.wait();
+                        for i in 0..50 {
+                            s.note_plain_dirs(old, vec![format!("/out/pkg{t}/d{i}")]);
+                        }
+                    })
+                })
+                .collect();
+            barrier.wait();
+            s.invalidate_outputs(&["/out".to_string()]);
+            for r in readers {
+                r.join().unwrap();
+            }
+            for t in 0..4 {
+                for i in 0..50 {
+                    assert!(!s.is_plain_dir(&format!("/out/pkg{t}/d{i}")));
+                }
+            }
+        }
+    }
 }
