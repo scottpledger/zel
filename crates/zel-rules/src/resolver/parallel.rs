@@ -161,6 +161,20 @@ impl ParallelAnalysis {
         }
     }
 
+    /// Threads the pool may grow to: workers that block on a claim give up their slot and a
+    /// spare thread takes the queued work. `ZEL_ANALYSIS_THREAD_FACTOR` (default 8) scales it.
+    fn max_threads(&self) -> usize {
+        static FACTOR: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        let factor = *FACTOR.get_or_init(|| {
+            std::env::var("ZEL_ANALYSIS_THREAD_FACTOR")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .filter(|f| *f > 0)
+                .unwrap_or(8)
+        });
+        self.workers() * factor
+    }
+
     fn workers(&self) -> usize {
         match self.threads.load(SeqCst) {
             0 | 1 => 0,
@@ -477,7 +491,7 @@ impl TargetResolver {
     /// backlog) cannot grow the pool past the cap together. Returns whether one was started.
     fn spawn_worker(&self) -> bool {
         let pool = self.par.pool.clone();
-        let cap = self.par.workers() * 8;
+        let cap = self.par.max_threads();
         let Ok(i) = pool
             .nthreads
             .try_update(SeqCst, SeqCst, |n| (n < cap).then_some(n + 1))
@@ -769,7 +783,7 @@ impl TargetResolver {
             .limit
             .load(SeqCst)
             .saturating_sub(pool.running.load(SeqCst));
-        let room = (self.par.workers() * 8).saturating_sub(nthreads);
+        let room = (self.par.max_threads()).saturating_sub(nthreads);
         for _ in 0..uncovered.min(free).min(room) {
             if !self.spawn_worker() {
                 break;
