@@ -1013,14 +1013,16 @@ mod inflight_tests {
             "both went to helpers, none to the queue"
         );
         let started = std::time::Instant::now();
-        while r.par.helpers.load(SeqCst) != 0 || pool.running.load(SeqCst) != 0 {
+        while r.par.helpers.load(SeqCst) != 0
+            || pool.running.load(SeqCst) != 0
+            || pool.active.load(SeqCst) != 0
+        {
             assert!(
                 started.elapsed() < Duration::from_secs(30),
                 "helpers finish and release their slots"
             );
             std::thread::sleep(Duration::from_millis(10));
         }
-        assert_eq!(pool.active.load(SeqCst), 0);
         assert_eq!(pool.queued.load(SeqCst), 0);
     }
 
