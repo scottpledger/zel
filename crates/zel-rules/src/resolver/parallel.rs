@@ -88,6 +88,8 @@ pub(super) struct ParallelAnalysis {
     pool: std::sync::Arc<Pool>,
     /// Helper threads running (see `spawn_helper`).
     helpers: AtomicUsize,
+    /// Serializes `spawn_for_backlog`.
+    backlog: Mutex<()>,
     /// Keys already handed to the workers.
     seen: Mutex<HashSet<NodeKey>>,
     /// Repositories whose fetch was already started for a queued dependency.
@@ -143,6 +145,7 @@ impl ParallelAnalysis {
                 quiescing: AtomicBool::new(false),
             }),
             helpers: AtomicUsize::new(0),
+            backlog: Mutex::new(()),
             seen: Mutex::new(HashSet::new()),
             fetching: Mutex::new(HashSet::new()),
             fetch_queue: Mutex::new(VecDeque::new()),
@@ -593,7 +596,9 @@ impl TargetResolver {
         // A few dependencies of one target are analyzed at once by helper threads: the pool's
         // threads may all be parked on claims, and the analysis that announced them reaches them
         // one at a time.
-        let few = deps.len() <= HELPER_FANOUT;
+        // A lone dependency is reached by the analysis that announced it, and idle workers take
+        // what they can: helpers are for several dependencies with no worker to spare.
+        let few = (2..=HELPER_FANOUT).contains(&deps.len()) && pool.idle.load(SeqCst) < deps.len();
         let mut helped: Vec<Label> = Vec::new();
         for dep in deps {
             let k = key(dep, cfg);
@@ -729,6 +734,9 @@ impl TargetResolver {
     /// starting thread takes one job itself. Bounded by the free slots and the thread cap;
     /// `spawn_worker` counts a new thread at once, so concurrent callers do not overshoot.
     fn spawn_for_backlog(&self) {
+        // One caller at a time, so that two of them do not start threads for the same job or
+        // past the cap (`spawn_worker` counts its thread before it returns).
+        let _one_at_a_time = self.par.backlog.lock().unwrap();
         let pool = &self.par.pool;
         let nthreads = pool.nthreads.load(SeqCst);
         // `active` also counts helper threads, which take no jobs from the queue.
