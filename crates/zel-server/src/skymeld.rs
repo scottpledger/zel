@@ -307,6 +307,15 @@ impl WorkspaceStatusTask {
         }
     }
 
+    /// A run that already ended with this result.
+    pub(crate) fn finished(ok: bool) -> Self {
+        Self {
+            done: Arc::new((std::sync::Mutex::new(Some(ok)), std::sync::Condvar::new())),
+            thread: None,
+            started: true,
+        }
+    }
+
     /// Waits for the run; `false` when it failed (or its thread could not start).
     fn wait(&self) -> bool {
         if !self.started {

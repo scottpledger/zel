@@ -2215,7 +2215,7 @@ impl ServerRuntime {
             self.dirs.output_base.clone(),
             package_roots.to_vec(),
         );
-        session.set_workspace_status(status);
+        session.set_workspace_status(Some(status));
         Some((prep, prep_stderr, session))
     }
 
@@ -3617,7 +3617,12 @@ impl ServerRuntime {
         }
 
         // An overlapped build wrote the status files up front; stamp actions may be reading them.
-        if let Err(e) = if stream_session.is_some() {
+        // (A streamed run whose status run failed has no files: the command runs again here and
+        // its failure is reported.)
+        if let Err(e) = if stream_session
+            .as_ref()
+            .is_some_and(|s| !s.status_run_failed())
+        {
             Ok(())
         } else {
             self.write_workspace_status_files(&parsed, &self.dirs.output_path())
@@ -5986,22 +5991,26 @@ impl ServerRuntime {
     }
 
     /// Waits for the workspace status run on a thread of its own and writes the status files
-    /// there, so analysis does not wait for the command. `None` when no run was started early
-    /// (the files are then written at once, without a command to wait for).
+    /// there, so analysis does not wait for the command. Without a run started early
+    /// (the files are then written at once, without a command to wait for, and the task is
+    /// already finished).
     fn defer_workspace_status(
         &self,
         parsed: &ParsedCommandOptions,
         output_path: &zel_vfs::PathFragment,
-    ) -> Option<skymeld::WorkspaceStatusTask> {
+    ) -> skymeld::WorkspaceStatusTask {
         let early = self.early_workspace_status.lock().unwrap().take();
         let Some(handle) = early else {
             let _span = zel_util::phase_timing::span("pre_analysis:workspace_status");
-            let _ = self.write_workspace_status_files(parsed, output_path);
-            return None;
+            // A failure is reported by the sequential flow, which runs the command again.
+            let ok = self
+                .write_workspace_status_files(parsed, output_path)
+                .is_ok();
+            return skymeld::WorkspaceStatusTask::finished(ok);
         };
         let fs = self.fs.clone();
         let output_path = output_path.clone();
-        Some(skymeld::WorkspaceStatusTask::spawn(move || {
+        skymeld::WorkspaceStatusTask::spawn(move || {
             let _span = zel_util::phase_timing::span("pre_analysis:workspace_status");
             match handle.join() {
                 Ok(Ok(status)) => {
@@ -6010,7 +6019,7 @@ impl ServerRuntime {
                 }
                 _ => false,
             }
-        }))
+        })
     }
 
     /// Writes `stable-status.txt` and `volatile-status.txt`, running `--workspace_status_command`.

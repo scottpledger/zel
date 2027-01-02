@@ -2736,6 +2736,33 @@ fn test_slow_workspace_status_command_runs_and_finishes_with_the_build() {
     assert!(marker.exists(), "{}", res.err);
 }
 
+/// A failing status command fails a build whose analysis succeeds, with the command's error.
+#[test]
+fn test_workspace_status_failure_fails_a_build_that_analyzes_fine() {
+    let w = make_ws("wsc-fail-ok-analysis");
+    w.write(
+        "pkg/BUILD",
+        "genrule(name = \"g\", outs = [\"o\"], cmd = \"echo hi > $@\")\n",
+    );
+    let res = w.run(&[
+        "build",
+        "--workspace_status_command=/nonexistent/wsc",
+        "//pkg:g",
+    ]);
+    assert_eq!(res.code, 1, "{}", res.err);
+    assert!(
+        res.err
+            .contains("BazelWorkspaceStatusAction stable-status.txt failed"),
+        "{}",
+        res.err
+    );
+    assert!(
+        !res.err.contains("Build completed successfully"),
+        "{}",
+        res.err
+    );
+}
+
 #[test]
 fn test_workspace_status_failure_precedes_analysis_error() {
     let w = make_ws("wsc-order");
