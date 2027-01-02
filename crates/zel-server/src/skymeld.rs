@@ -329,6 +329,10 @@ impl StatusDone {
         }
     }
 
+    fn is_aborted(&self) -> bool {
+        self.lock().1
+    }
+
     /// As [`wait`](Self::wait), and `false` once the build was aborted.
     fn wait_to_submit(&self) -> bool {
         let mut state = self.lock();
@@ -444,11 +448,19 @@ impl StreamingExecutor {
                     &opts,
                     |submitter| {
                         // Ends when the sender is dropped (`finish`, or an abandoned build).
+                        let mut gate: Option<Arc<StatusDone>> = None;
                         let mut gate_open = true;
                         for msg in rx {
                             match msg {
-                                ExecutorMsg::Gate(done) => gate_open = done.wait_to_submit(),
-                                ExecutorMsg::Submit(_) if !gate_open => {}
+                                ExecutorMsg::Gate(done) => {
+                                    gate_open = done.wait_to_submit();
+                                    gate = Some(done);
+                                }
+                                // An abandoned build (abort flag set, possibly just after the
+                                // gate opened) starts nothing more, ahead of its `Stop`.
+                                ExecutorMsg::Submit(_)
+                                    if !gate_open
+                                        || gate.as_ref().is_some_and(|g| g.is_aborted()) => {}
                                 ExecutorMsg::Submit(actions) => submitter.submit(actions),
                                 ExecutorMsg::Release => submitter.release(),
                                 ExecutorMsg::Stop => submitter.stop(),
@@ -1100,5 +1112,56 @@ mod tests {
     fn no_keys_never_signals() {
         let mut w = AnalysisOperationWatcher::new(Vec::new(), 100);
         assert_eq!(w.concluded("//p:x"), WatcherSignal::default());
+    }
+}
+
+#[cfg(test)]
+mod status_task_tests {
+    use super::*;
+
+    #[test]
+    fn a_finished_run_reports_its_result() {
+        assert!(WorkspaceStatusTask::finished(true).done().wait());
+        assert!(!WorkspaceStatusTask::finished(false).done().wait());
+    }
+
+    #[test]
+    fn a_spawned_run_reports_its_result_and_is_joined() {
+        let mut ok = WorkspaceStatusTask::spawn(|| true);
+        assert!(ok.done().wait());
+        ok.join();
+        let bad = WorkspaceStatusTask::spawn(|| false);
+        assert!(!bad.done().wait());
+    }
+
+    #[test]
+    fn a_panicking_run_is_a_failure_not_a_hang() {
+        let task = WorkspaceStatusTask::spawn(|| panic!("status run failed badly"));
+        assert!(!task.done().wait());
+    }
+
+    #[test]
+    fn an_abort_releases_the_gate_but_not_the_result() {
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        let mut task = WorkspaceStatusTask::spawn(move || {
+            let _ = wait.recv();
+            true
+        });
+        let done = task.done();
+        assert!(!done.is_aborted());
+        done.abort();
+        assert!(done.is_aborted());
+        // The executor's wait returns at once, without a result.
+        assert!(!done.wait_to_submit());
+        // The run's own result is still published when it ends.
+        release.send(()).unwrap();
+        assert!(done.wait());
+        task.join();
+    }
+
+    #[test]
+    fn the_gate_opens_when_the_run_succeeds() {
+        let task = WorkspaceStatusTask::spawn(|| true);
+        assert!(task.done().wait_to_submit());
     }
 }
