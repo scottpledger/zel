@@ -311,9 +311,9 @@ impl DirBuilder {
 /// Computes Merkle trees, caching file digests by `(path, size, mtime)`.
 pub struct MerkleTreeComputer {
     pub digest_fn: DigestFn,
-    cache: Mutex<HashMap<FileKey, Digest>>,
+    cache: ShardedMutexMap<FileKey, Digest>,
     /// Files being hashed right now: concurrent requests for one file wait for the first.
-    in_flight: Mutex<HashMap<FileKey, std::sync::Arc<Mutex<()>>>>,
+    in_flight: ShardedMutexMap<FileKey, std::sync::Arc<Mutex<()>>>,
     /// Digests of files already read by this computer, trusted without looking at the file again
     /// (Bazel stats an input once per build, `SingleBuildFileCache`). One computer serves one
     /// command; the files a spawn writes are forgotten when it ends ([`Self::forget_under`]).
@@ -416,6 +416,38 @@ fn shard_of(key: &str) -> usize {
     ((std::hash::BuildHasherDefault::<FxHasher>::default().hash_one(key) >> 51) as usize) % SHARDS
 }
 
+/// A map behind several locks, by the hash of the key.
+struct ShardedMutexMap<K, V> {
+    shards: Box<[Mutex<HashMap<K, V>>]>,
+}
+
+impl<K, V> Default for ShardedMutexMap<K, V> {
+    fn default() -> Self {
+        Self {
+            shards: (0..SHARDS).map(|_| Mutex::default()).collect(),
+        }
+    }
+}
+
+impl<K: std::hash::Hash + Eq, V> ShardedMutexMap<K, V> {
+    /// The locked shard that holds `key`.
+    fn lock(&self, key: &K) -> std::sync::MutexGuard<'_, HashMap<K, V>> {
+        use std::hash::BuildHasher;
+        let h = std::hash::BuildHasherDefault::<FxHasher>::default().hash_one(key);
+        self.shards[((h >> 51) as usize) % SHARDS].lock().unwrap()
+    }
+
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.shards.iter().all(|s| s.lock().unwrap().is_empty())
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.shards.iter().map(|s| s.lock().unwrap().len()).sum()
+    }
+}
+
 /// The real-path memo, split over several locks by spelling.
 struct ShardedPaths {
     shards: Box<[std::sync::RwLock<FxMap<String, String>>]>,
@@ -446,10 +478,10 @@ impl ShardedPaths {
     }
 
     fn remove(&self, spelled: &str) {
-        self.shards[shard_of(spelled)]
-            .write()
-            .unwrap()
-            .remove(spelled);
+        let shard = &self.shards[shard_of(spelled)];
+        if shard.read().unwrap().contains_key(spelled) {
+            shard.write().unwrap().remove(spelled);
+        }
     }
 }
 
@@ -553,8 +585,8 @@ impl MerkleTreeComputer {
     pub fn new(digest_fn: DigestFn) -> Self {
         Self {
             digest_fn,
-            cache: Mutex::new(HashMap::new()),
-            in_flight: Mutex::new(HashMap::new()),
+            cache: ShardedMutexMap::default(),
+            in_flight: ShardedMutexMap::default(),
             trusted: Default::default(),
             dir_inputs: Default::default(),
             file_chunks: Default::default(),
@@ -639,6 +671,21 @@ impl MerkleTreeComputer {
     pub fn forget_under(&self, path: &Path) {
         // Keys are paths with `/` separators, so a prefix of the string covers everything below
         // (and, harmlessly, siblings that share the spelling).
+        // Whether `purge` would remove anything: looked at under the read lock, so that the
+        // many spawns writing files nobody read as inputs never block the readers.
+        fn affects<V>(
+            map: &std::collections::BTreeMap<String, V>,
+            path: &str,
+            ancestors: bool,
+        ) -> bool {
+            map.range::<str, _>((std::ops::Bound::Included(path), std::ops::Bound::Unbounded))
+                .next()
+                .is_some_and(|(k, _)| k.starts_with(path))
+                || (ancestors
+                    && path
+                        .match_indices('/')
+                        .any(|(i, _)| map.contains_key(&path[..i])))
+        }
         fn purge<V>(map: &mut std::collections::BTreeMap<String, V>, path: &str, ancestors: bool) {
             let doomed: Vec<String> = map
                 .range::<String, _>(path.to_string()..)
@@ -691,15 +738,24 @@ impl MerkleTreeComputer {
         }
         for p in spellings {
             self.trusted.purge(&p);
-            purge(&mut self.file_chunks.write().unwrap(), &p, true);
-            let mut walks = self.dir_inputs.write().unwrap();
-            purge(&mut walks, &p, true);
+            if affects(&self.file_chunks.read().unwrap(), &p, true) {
+                purge(&mut self.file_chunks.write().unwrap(), &p, true);
+            }
             // Walks whose links lead to, into, or around what was written.
-            walks.retain(|_, (_, _, targets)| {
-                !targets
+            let through_link = |targets: &Vec<String>| {
+                targets
                     .iter()
                     .any(|t| t.starts_with(p.as_str()) || p.starts_with(t.as_str()))
-            });
+            };
+            let touched = {
+                let walks = self.dir_inputs.read().unwrap();
+                affects(&walks, &p, true) || walks.values().any(|(_, _, t)| through_link(t))
+            };
+            if touched {
+                let mut walks = self.dir_inputs.write().unwrap();
+                purge(&mut walks, &p, true);
+                walks.retain(|_, (_, _, targets)| !through_link(targets));
+            }
         }
     }
 
@@ -738,32 +794,26 @@ impl MerkleTreeComputer {
             .map(|d| d.as_nanos())
             .unwrap_or(0);
         let key = (path.clone(), md.len(), mtime);
-        if let Some(d) = self.cache.lock().unwrap().get(&key) {
+        if let Some(d) = self.cache.lock(&key).get(&key) {
             return Ok(d.clone());
         }
         // Actions that share an input (a tool binary, say) are built on many threads at once;
         // without this each of them hashed the same 150 MB file (38 times in one OpenROAD build,
         // 16 at a time).
-        let gate = std::sync::Arc::clone(
-            self.in_flight
-                .lock()
-                .unwrap()
-                .entry(key.clone())
-                .or_default(),
-        );
+        let gate = std::sync::Arc::clone(self.in_flight.lock(&key).entry(key.clone()).or_default());
         let held = gate
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let cached = self.cache.lock().unwrap().get(&key).cloned();
+        let cached = self.cache.lock(&key).get(&key).cloned();
         let result = match cached {
             Some(d) => Ok(d),
             None => self.digest_fn.digest_file(path).inspect(|d| {
-                self.cache.lock().unwrap().insert(key.clone(), d.clone());
+                self.cache.lock(&key).insert(key.clone(), d.clone());
             }),
         };
         // Releasing our reference under the map's lock makes "nobody else has the gate" exact:
         // whoever drops last finds only the map's reference and removes the entry.
-        let mut flights = self.in_flight.lock().unwrap();
+        let mut flights = self.in_flight.lock(&key);
         drop(held);
         drop(gate);
         if flights
@@ -2611,6 +2661,41 @@ mod tests {
         assert!((0..500).all(|i| t.contains(&format!("/w/b/f{i}"))));
     }
 
+    /// What a spawn wrote forgets the walks of the directories above it and below it, and keeps
+    /// those of unrelated ones (the gate that skips the write lock must not miss either).
+    #[test]
+    fn forgetting_a_written_path_drops_the_walks_of_its_ancestors_and_descendants_only() {
+        let root = std::env::temp_dir().join(format!("zel-forget-walks-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for d in ["dir/sub", "other", "elsewhere"] {
+            std::fs::create_dir_all(root.join(d)).unwrap();
+        }
+        std::fs::write(root.join("dir/sub/f"), "x").unwrap();
+        let walks = |c: &MerkleTreeComputer| {
+            ["dir", "dir/sub", "other"].map(|d| c.cached_dir_files(&root.join(d), d).is_some())
+        };
+        let remember = |c: &MerkleTreeComputer| {
+            for d in ["dir", "dir/sub", "other"] {
+                c.remember_dir_files(&root.join(d), d, Vec::new(), Vec::new());
+            }
+        };
+        let c = MerkleTreeComputer::new(DigestFn::Sha256);
+        remember(&c);
+        assert_eq!(walks(&c), [true, true, true]);
+        // A file below both: the walks above it go, the unrelated one stays.
+        c.forget_under(&root.join("dir/sub/f"));
+        assert_eq!(walks(&c), [false, false, true]);
+        // A directory: itself and what is below it go.
+        remember(&c);
+        c.forget_under(&root.join("dir"));
+        assert_eq!(walks(&c), [false, false, true]);
+        // Something unrelated to every walk leaves them all.
+        remember(&c);
+        c.forget_under(&root.join("elsewhere/out"));
+        assert_eq!(walks(&c), [true, true, true]);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_file_read_through_a_link_is_still_a_chunk_candidate_when_read_itself() {
@@ -2639,8 +2724,8 @@ mod tests {
                 s.spawn(|| assert_eq!(c.file_digest(&path).unwrap(), want));
             }
         });
-        assert!(c.in_flight.lock().unwrap().is_empty());
-        assert_eq!(c.cache.lock().unwrap().len(), 1);
+        assert!(c.in_flight.is_empty());
+        assert_eq!(c.cache.len(), 1);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
