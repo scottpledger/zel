@@ -331,15 +331,6 @@ impl TargetResolver {
         if Self::is_worker() {
             return;
         }
-        // No worker, no helper and nothing queued (helpers run and jobs queue even when a worker
-        // thread could not be created, so the thread count alone does not say).
-        if self.par.pool.nthreads.load(SeqCst) == 0
-            && self.par.pool.active.load(SeqCst) == 0
-            && self.par.pool.queued.load(SeqCst) == 0
-        {
-            self.quiesce_fetches();
-            return;
-        }
         let pool = &self.par.pool;
         let drain = || {
             let mut q = pool.queue.lock().unwrap();
