@@ -993,6 +993,37 @@ mod inflight_tests {
         other.join().unwrap();
     }
 
+    /// A few dependencies announced together are analyzed on helper threads, which are counted
+    /// while they run and leave every counter as it was once they finish.
+    #[test]
+    fn helpers_are_counted_while_they_run_and_leave_the_counters_as_they_were() {
+        let r = resolver();
+        r.set_analysis_threads(4);
+        let pool = r.par.pool.clone();
+        // Workers exist already, so only helpers are started.
+        pool.nthreads.store(r.par.workers(), SeqCst);
+        pool.idle.store(0, SeqCst);
+        let deps = [
+            Label::parse_canonical("//p:t0").unwrap(),
+            Label::parse_canonical("//p:t1").unwrap(),
+        ];
+        r.queue_dependencies(&deps, &BuildConfigurationKey::default());
+        assert!(
+            pool.queue.lock().unwrap().is_empty(),
+            "both went to helpers, none to the queue"
+        );
+        let started = std::time::Instant::now();
+        while r.par.helpers.load(SeqCst) != 0 || pool.running.load(SeqCst) != 0 {
+            assert!(
+                started.elapsed() < Duration::from_secs(30),
+                "helpers finish and release their slots"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(pool.active.load(SeqCst), 0);
+        assert_eq!(pool.queued.load(SeqCst), 0);
+    }
+
     /// Every worker is parked on a claim (inside a job, its slot given up, not waiting for a
     /// job): work queued meanwhile gets a thread of its own instead of waiting for one of them to
     /// finish.
