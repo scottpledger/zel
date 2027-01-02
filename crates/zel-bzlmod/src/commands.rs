@@ -738,6 +738,57 @@ mod tests {
     }
 
     #[test]
+    fn fetch_all_fetches_many_repos_in_parallel_and_reports_a_failure() {
+        let f = fixture(
+            "fetch_all_parallel",
+            r#"
+module(name = "root", version = "0.1")
+e = use_extension("//:e.bzl", "ext")
+use_repo(e, "p0", "p1", "p2", "p3", "p4", "p5", "p6", "p7")
+"#,
+        );
+        write(&f.ws, "BUILD.bazel", "");
+        let rule = "def _r(rctx):\n    if rctx.attr.name.endswith('p5') and rctx.os.environ.get('FAIL_P5'):\n        fail('boom from p5')\n    rctx.file('BUILD.bazel', '')\n    rctx.file('data.txt', rctx.attr.name)\nr = repository_rule(implementation = _r)\n";
+        let calls: String = (0..8).map(|i| format!("    r(name = 'p{i}')\n")).collect();
+        write(
+            &f.ws,
+            "e.bzl",
+            &format!(
+                "{rule}def _impl(mctx):\n{calls}ext = module_extension(implementation = _impl)\n"
+            ),
+        );
+        let out = run(&f, "fetch", &["--all", "--loading_phase_threads=4"]);
+        assert_eq!(out.exit_code, 0, "{}", out.stderr);
+        let repos: Vec<_> = std::fs::read_dir(f.ob.join("external"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        for i in 0..8 {
+            let dir = repos
+                .iter()
+                .find(|n| n.ends_with(&format!("p{i}")) && !n.ends_with(".marker"))
+                .unwrap_or_else(|| panic!("p{i} missing from {repos:?}"));
+            assert_eq!(
+                std::fs::read_to_string(f.ob.join("external").join(dir).join("data.txt")).unwrap(),
+                *dir
+            );
+        }
+        let out = run(
+            &f,
+            "fetch",
+            &[
+                "--all",
+                "--force",
+                "--repo_env=FAIL_P5=1",
+                "--loading_phase_threads=4",
+            ],
+        );
+        assert_ne!(out.exit_code, 0, "{}", out.stderr);
+        assert!(out.stderr.contains("boom from p5"), "{}", out.stderr);
+    }
+
+    #[test]
     fn bzl_with_repository_rule_can_use_config_common_toolchain_type() {
         // rules_rust's `crates_vendor.bzl` defines a `rule` with
         // `config_common.toolchain_type(...)` next to a `repository_rule`, so it is evaluated by the

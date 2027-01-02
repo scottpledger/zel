@@ -1800,19 +1800,18 @@ pub fn run_fetch(cfg: BzlmodConfig, parsed: &ParsedCommandOptions) -> CmdOutput 
             }
         }
         let names = rt.all_repo_names().map_err(|e| (EXIT_FETCH_FAILED, e))?;
-        for n in names {
-            if configure
-                && !rt
-                    .is_configure_repo(&n)
-                    .map_err(|e| (EXIT_FETCH_FAILED, e))?
-            {
-                continue;
-            }
-            if force_configure_only {
-                let _ = std::fs::remove_file(rt.external_dir().join(format!("@{n}.marker")));
-            }
-            rt.fetch_repo(&n).map_err(|e| (EXIT_FETCH_FAILED, e))?;
-        }
+        // `FetchCommand.fetchAll` evaluates every repo in one Skyframe evaluation with
+        // `--loading_phase_threads` threads. All extensions were evaluated above, so no module
+        // context is active while repo rules run here.
+        let threads = fetch_threads(
+            parsed
+                .get_int("loading_phase_threads")
+                .map(|n| n.to_string())
+                .or_else(|| parsed.get_str("loading_phase_threads").map(str::to_string))
+                .as_deref(),
+        );
+        fetch_repos_in_parallel(&rt, &names, threads, configure, force_configure_only)
+            .map_err(|e| (EXIT_FETCH_FAILED, e))?;
         Ok("All external dependencies fetched successfully.".into())
     })();
     for l in rt.take_log() {
@@ -2922,5 +2921,156 @@ mod allow_yanked_tests {
         // Whitespace is not trimmed.
         assert!(parse(None, &flags(&["a@1.0, b@2.0"])).is_err());
         assert!(parse(None, &flags(&[" a@1.0"])).is_err());
+    }
+}
+
+/// `--loading_phase_threads`: a number or a `HOST_CPUS` expression; `auto` (the default) is the
+/// host CPU count.
+fn fetch_threads(flag: Option<&str>) -> usize {
+    use zel_util::resource_converter::IntegerSpec;
+    let spec = IntegerSpec::THREADS_MIN1;
+    flag.and_then(|f| spec.convert_detected(f).ok())
+        .or_else(|| spec.convert_detected("auto").ok())
+        .map_or(1, |n| n.max(1) as usize)
+}
+
+#[cfg(test)]
+mod fetch_thread_tests {
+    use super::{fetch_threads, run_in_pool};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn pool_overlaps_up_to_the_thread_limit_and_reports_the_earliest_failure() {
+        let (now, peak) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let items: Vec<usize> = (0..12).collect();
+        run_in_pool(&items, 4, |_| {
+            let n = now.fetch_add(1, Ordering::SeqCst) + 1;
+            peak.fetch_max(n, Ordering::SeqCst);
+            // Rendezvous: wait (bounded) until four workers are in flight together.
+            let t = std::time::Instant::now();
+            while now.load(Ordering::SeqCst) < 4 && t.elapsed().as_secs() < 10 {
+                std::thread::yield_now();
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            now.fetch_sub(1, Ordering::SeqCst);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(peak.load(Ordering::SeqCst), 4);
+
+        let started = AtomicUsize::new(0);
+        let err = run_in_pool(&items, 3, |i| {
+            started.fetch_add(1, Ordering::SeqCst);
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            if *i % 4 == 1 {
+                Err(format!("bad {i}"))
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap_err();
+        assert_eq!(err, "bad 1");
+        assert!(started.load(Ordering::SeqCst) < items.len());
+    }
+
+    #[test]
+    fn loading_phase_threads_sizes_the_fetch_pool() {
+        assert_eq!(fetch_threads(Some("1")), 1);
+        assert_eq!(fetch_threads(Some("3")), 3);
+        assert!(fetch_threads(None) >= 1);
+        assert!(fetch_threads(Some("auto")) >= 1);
+        assert!(fetch_threads(Some("HOST_CPUS*.5")) >= 1);
+    }
+}
+
+/// Fetches `names` on up to `threads` threads. Repo fetches are single-flight per repo, so repos
+/// that need each other wait for the other fetch. After the first failure no new repo is started,
+/// and the error of the earliest failing repo in `names` order is returned.
+fn fetch_repos_in_parallel(
+    rt: &Arc<crate::rt::Rt>,
+    names: &[String],
+    threads: usize,
+    configure: bool,
+    force_configure_only: bool,
+) -> Result<(), String> {
+    // Filter and reset markers before any fetch starts, so no worker can be fetching a repo whose
+    // marker is being removed.
+    let mut selected: Vec<&String> = Vec::with_capacity(names.len());
+    for n in names {
+        if configure && !rt.is_configure_repo(n)? {
+            continue;
+        }
+        if force_configure_only {
+            let _ = std::fs::remove_file(rt.external_dir().join(format!("@{n}.marker")));
+        }
+        selected.push(n);
+    }
+    run_in_pool(&selected, threads, |n| rt.fetch_repo(n).map(|_| ()))
+}
+
+/// Runs `f` over `items` on up to `threads` large-stack threads. Claiming the next item and
+/// publishing a failure share one lock, so once a failure is published no worker can claim an
+/// item that was not already in flight. Returns the error of the earliest failing item.
+fn run_in_pool<T: Sync>(
+    items: &[T],
+    threads: usize,
+    f: impl Fn(&T) -> Result<(), String> + Sync,
+) -> Result<(), String> {
+    let threads = threads.min(items.len());
+    if threads <= 1 {
+        return items.iter().try_for_each(f);
+    }
+    // Claiming the next repo and publishing a failure share one lock, so once a failure is
+    // published no worker can claim a repo that was not already in flight.
+    struct State {
+        next: usize,
+        errors: Vec<(usize, String)>,
+    }
+    let state = std::sync::Mutex::new(State {
+        next: 0,
+        errors: Vec::new(),
+    });
+    // Repo rules and `.bzl` evaluation recurse deeply, so workers get a large stack like the
+    // command thread. On Windows `CreateThread` commits the stack eagerly: cap it to 16 MiB.
+    #[cfg(unix)]
+    const WORKER_STACK_BYTES: usize = 256 << 20;
+    #[cfg(not(unix))]
+    const WORKER_STACK_BYTES: usize = 16 << 20;
+    let mut started = 0usize;
+    std::thread::scope(|scope| {
+        for w in 0..threads {
+            let work = || loop {
+                let i = {
+                    let mut st = state.lock().unwrap();
+                    if !st.errors.is_empty() {
+                        break;
+                    }
+                    let i = st.next;
+                    st.next += 1;
+                    i
+                };
+                let Some(n) = items.get(i) else { break };
+                if let Err(e) = f(n) {
+                    state.lock().unwrap().errors.push((i, e));
+                }
+            };
+            let spawned = std::thread::Builder::new()
+                .name(format!("zel-fetch-{w}"))
+                .stack_size(WORKER_STACK_BYTES)
+                .spawn_scoped(scope, work);
+            if spawned.is_err() {
+                break;
+            }
+            started += 1;
+        }
+    });
+    if started == 0 {
+        return items.iter().try_for_each(&f);
+    }
+    let mut errors = state.into_inner().unwrap().errors;
+    errors.sort_by_key(|(i, _)| *i);
+    match errors.into_iter().next() {
+        Some((_, e)) => Err(e),
+        None => Ok(()),
     }
 }
