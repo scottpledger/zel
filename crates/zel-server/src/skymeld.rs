@@ -272,10 +272,149 @@ pub(crate) trait RootAnalysisHook {
 }
 
 enum ExecutorMsg {
+    /// Nothing is submitted before this run succeeds; after a failure nothing is.
+    Gate(Arc<StatusDone>),
     Submit(Vec<Arc<ActionAnalysisMetadata>>),
     Release,
     /// The build is over: running actions finish, nothing queued starts.
     Stop,
+}
+
+/// The result of the workspace status run, shared with whoever waits for it.
+pub(crate) struct StatusDone {
+    /// The run's result, and whether the build was aborted (the executor stops waiting).
+    state: std::sync::Mutex<(Option<bool>, bool)>,
+    changed: std::sync::Condvar,
+}
+
+impl StatusDone {
+    fn new(result: Option<bool>) -> Arc<Self> {
+        Arc::new(Self {
+            state: std::sync::Mutex::new((result, false)),
+            changed: std::sync::Condvar::new(),
+        })
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, (Option<bool>, bool)> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn set(&self, ok: bool) {
+        let mut state = self.lock();
+        if state.0.is_none() {
+            state.0 = Some(ok);
+        }
+        self.changed.notify_all();
+    }
+
+    /// Releases a waiting executor without a result: the build is over.
+    fn abort(&self) {
+        self.lock().1 = true;
+        self.changed.notify_all();
+    }
+
+    /// Waits for the run; `false` when it failed.
+    pub(crate) fn wait(&self) -> bool {
+        let mut state = self.lock();
+        loop {
+            if let Some(ok) = state.0 {
+                return ok;
+            }
+            state = self
+                .changed
+                .wait(state)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+    }
+
+    fn is_aborted(&self) -> bool {
+        self.lock().1
+    }
+
+    /// As [`wait`](Self::wait), and `false` once the build was aborted.
+    fn wait_to_submit(&self) -> bool {
+        let mut state = self.lock();
+        loop {
+            if state.1 {
+                return false;
+            }
+            if let Some(ok) = state.0 {
+                return ok;
+            }
+            state = self
+                .changed
+                .wait(state)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+    }
+}
+
+/// Publishes a failure if the run ends without a result (a panic), so nobody waits forever.
+struct StatusGuard(Arc<StatusDone>);
+
+impl Drop for StatusGuard {
+    fn drop(&mut self) {
+        self.0.set(false);
+    }
+}
+
+/// The workspace status run and the writing of its files, on a thread of its own. The executor
+/// submits the first action once it is done; a failure gives up on the streamed run, and the
+/// sequential flow runs the command again and reports it.
+pub(crate) struct WorkspaceStatusTask {
+    done: Arc<StatusDone>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl WorkspaceStatusTask {
+    /// Runs `run` on a thread of its own, or here when no thread can be started (the run owns
+    /// the command's handle, which a dropped closure would detach).
+    pub(crate) fn spawn(run: impl FnOnce() -> bool + Send + 'static) -> Self {
+        let done = StatusDone::new(None);
+        let job = Arc::new(std::sync::Mutex::new(Some(run)));
+        let (signal, shared) = (done.clone(), job.clone());
+        let spawned = std::thread::Builder::new()
+            .name("workspace-status-files".into())
+            .spawn(move || {
+                let guard = StatusGuard(signal);
+                let run = shared.lock().unwrap().take();
+                if let Some(run) = run {
+                    let ok = run();
+                    guard.0.set(ok);
+                }
+            });
+        match spawned {
+            Ok(thread) => Self {
+                done,
+                thread: Some(thread),
+            },
+            Err(_) => {
+                let run = job.lock().unwrap().take();
+                done.set(run.is_some_and(|run| run()));
+                Self { done, thread: None }
+            }
+        }
+    }
+
+    /// A run that already ended with this result.
+    pub(crate) fn finished(ok: bool) -> Self {
+        Self {
+            done: StatusDone::new(Some(ok)),
+            thread: None,
+        }
+    }
+
+    pub(crate) fn done(&self) -> Arc<StatusDone> {
+        self.done.clone()
+    }
+
+    fn join(&mut self) {
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
 }
 
 /// Runs the streaming scheduler on its own thread so actions execute while the calling thread
@@ -309,8 +448,19 @@ impl StreamingExecutor {
                     &opts,
                     |submitter| {
                         // Ends when the sender is dropped (`finish`, or an abandoned build).
+                        let mut gate: Option<Arc<StatusDone>> = None;
+                        let mut gate_open = true;
                         for msg in rx {
                             match msg {
+                                ExecutorMsg::Gate(done) => {
+                                    gate_open = done.wait_to_submit();
+                                    gate = Some(done);
+                                }
+                                // An abandoned build (abort flag set, possibly just after the
+                                // gate opened) starts nothing more, ahead of its `Stop`.
+                                ExecutorMsg::Submit(_)
+                                    if !gate_open
+                                        || gate.as_ref().is_some_and(|g| g.is_aborted()) => {}
                                 ExecutorMsg::Submit(actions) => submitter.submit(actions),
                                 ExecutorMsg::Release => submitter.release(),
                                 ExecutorMsg::Stop => submitter.stop(),
@@ -331,6 +481,11 @@ impl StreamingExecutor {
             // A closed receiver means the scheduler already stopped; nothing left to feed.
             let _ = tx.send(msg);
         }
+    }
+
+    /// Holds back the submissions until the workspace status files exist.
+    pub(crate) fn gate_on(&self, done: Arc<StatusDone>) {
+        self.send(ExecutorMsg::Gate(done));
     }
 
     pub(crate) fn submit(&self, actions: Vec<Arc<ActionAnalysisMetadata>>) {
@@ -423,6 +578,8 @@ pub(crate) struct StreamingSession<'a> {
     registered: HashSet<u64>,
     watcher: Option<AnalysisOperationWatcher>,
     overlap: u32,
+    /// The workspace status run whose files the first action waits for.
+    status: Option<WorkspaceStatusTask>,
     /// The streamed run was abandoned (a conflict that `--keep_going` cannot isolate, a target that may be incompatible with the
     /// platform, or an analysis failure): its results and events were dropped and the regular
     /// sequential flow builds everything, with the action cache turning what already ran into hits.
@@ -462,20 +619,42 @@ impl<'a> StreamingSession<'a> {
             registered: HashSet::new(),
             watcher: None,
             overlap: overlap_percentage(parsed),
+            status: None,
             abandoned: false,
             roots_submitted: 0,
         }
     }
 
+    pub(crate) fn set_workspace_status(&mut self, status: WorkspaceStatusTask) {
+        if let Some(executor) = &self.executor {
+            executor.gate_on(status.done());
+        }
+        self.status = Some(status);
+    }
+
+    /// The streamed run's workspace status run failed (waits for it): the command is run again by
+    /// the sequential flow that reports the failure before an analysis error.
+    pub(crate) fn status_run_failed(&self) -> bool {
+        self.status.as_ref().is_some_and(|t| !t.done.wait())
+    }
+
     /// Releases anything held back for the overlap threshold, waits for the actions and returns
     /// their schedule. `None` once the run was abandoned.
     pub(crate) fn finish(&mut self) -> Option<ScheduleResult> {
-        self.executor.take().map(StreamingExecutor::finish)
+        let result = self.executor.take().map(StreamingExecutor::finish);
+        if let Some(status) = &mut self.status {
+            status.join();
+        }
+        result
     }
 
     /// Waits for the running actions, drops their results and events, and leaves the build to the
     /// sequential flow.
     pub(crate) fn abandon(&mut self) {
+        // An executor still waiting for the status files must not start what it holds.
+        if let Some(status) = &self.status {
+            status.done.abort();
+        }
         if let Some(executor) = self.executor.take() {
             // The results are dropped: without `--keep_going` the build ends here, so actions
             // that have not started yet need not run (Bazel interrupts the execution too).
@@ -486,6 +665,17 @@ impl<'a> StreamingSession<'a> {
         }
         self.reporter.discard_deferred_action_events();
         self.abandoned = true;
+        if let Some(status) = &mut self.status {
+            status.join();
+        }
+    }
+}
+
+impl Drop for StreamingSession<'_> {
+    fn drop(&mut self) {
+        if let Some(status) = &mut self.status {
+            status.join();
+        }
     }
 }
 
@@ -922,5 +1112,56 @@ mod tests {
     fn no_keys_never_signals() {
         let mut w = AnalysisOperationWatcher::new(Vec::new(), 100);
         assert_eq!(w.concluded("//p:x"), WatcherSignal::default());
+    }
+}
+
+#[cfg(test)]
+mod status_task_tests {
+    use super::*;
+
+    #[test]
+    fn a_finished_run_reports_its_result() {
+        assert!(WorkspaceStatusTask::finished(true).done().wait());
+        assert!(!WorkspaceStatusTask::finished(false).done().wait());
+    }
+
+    #[test]
+    fn a_spawned_run_reports_its_result_and_is_joined() {
+        let mut ok = WorkspaceStatusTask::spawn(|| true);
+        assert!(ok.done().wait());
+        ok.join();
+        let bad = WorkspaceStatusTask::spawn(|| false);
+        assert!(!bad.done().wait());
+    }
+
+    #[test]
+    fn a_panicking_run_is_a_failure_not_a_hang() {
+        let task = WorkspaceStatusTask::spawn(|| panic!("status run failed badly"));
+        assert!(!task.done().wait());
+    }
+
+    #[test]
+    fn an_abort_releases_the_gate_but_not_the_result() {
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        let mut task = WorkspaceStatusTask::spawn(move || {
+            let _ = wait.recv();
+            true
+        });
+        let done = task.done();
+        assert!(!done.is_aborted());
+        done.abort();
+        assert!(done.is_aborted());
+        // The executor's wait returns at once, without a result.
+        assert!(!done.wait_to_submit());
+        // The run's own result is still published when it ends.
+        release.send(()).unwrap();
+        assert!(done.wait());
+        task.join();
+    }
+
+    #[test]
+    fn the_gate_opens_when_the_run_succeeds() {
+        let task = WorkspaceStatusTask::spawn(|| true);
+        assert!(task.done().wait_to_submit());
     }
 }

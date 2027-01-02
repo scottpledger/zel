@@ -2151,11 +2151,6 @@ impl ServerRuntime {
             )
             .ok()?;
         }
-        {
-            let _span = zel_util::phase_timing::span("pre_analysis:workspace_status");
-            self.write_workspace_status_files(parsed, &self.dirs.output_path())
-                .ok()?;
-        }
         let bt_dir = std::path::PathBuf::from(
             self.dirs
                 .output_base
@@ -2206,7 +2201,10 @@ impl ServerRuntime {
             )
             .ok()?
         };
-        let session = skymeld::StreamingSession::new(
+        // The status command runs alongside analysis, as Bazel's workspace status action does:
+        // the first action is submitted only once its files exist (see `StreamingSession`).
+        let status = self.defer_workspace_status(parsed, &self.dirs.output_path());
+        let mut session = skymeld::StreamingSession::new(
             executor,
             reporter.clone(),
             parsed,
@@ -2217,6 +2215,7 @@ impl ServerRuntime {
             self.dirs.output_base.clone(),
             package_roots.to_vec(),
         );
+        session.set_workspace_status(status);
         Some((prep, prep_stderr, session))
     }
 
@@ -2640,6 +2639,7 @@ impl ServerRuntime {
         // `TargetPatternPhaseFunction.maybeReportDeprecation` runs after the test determination,
         // and `--build_tests_only` replaces the targets to build by their tests (a `test_suite`
         // by the tests it represents), so only test rules are reported then.
+        zel_util::phase_timing::mark("resolve_for_build done");
         let build_tests_only = crate::exec_phase::opt_bool(&parsed, "build_tests_only", false);
         for t in &resolved_targets {
             if let zel_packages::Target::Rule(r) = t {
@@ -2975,7 +2975,9 @@ impl ServerRuntime {
         // Like Bazel, load only the dependencies the configuration picks: the whole-closure walk
         // follows every `select()` branch, loading the packages (and fetching the repositories)
         // of platforms this build never uses.
+        zel_util::phase_timing::mark("load_closure start");
         let (order, _errors) = resolver.load_closure_outside_select_branches(&resolved_targets);
+        zel_util::phase_timing::mark("load_closure done");
         Self::report_events(stderr, &resolver.drain_new_events());
         if self.repo_resolver.has_errors() && !parsed.keep_going {
             for m in self.repo_resolver.take_messages() {
@@ -3060,6 +3062,7 @@ impl ServerRuntime {
                 default_inst_filter_msgs = Some(f);
             }
         }
+        zel_util::phase_timing::mark("config key done");
         let analysis_cache_check = {
             let _span = zel_util::phase_timing::span("pre_analysis:check_analysis_cache");
             self.check_analysis_cache(&parsed, &config, stderr)
@@ -3108,6 +3111,7 @@ impl ServerRuntime {
             });
             return ExitCode::SUCCESS;
         }
+        zel_util::phase_timing::mark("analysis cache check done");
         let pre_analysis_len = stderr.len();
         // Skymeld: when the build allows it, execution starts while analysis is still running.
         let package_roots = build_loader.config().lookup.package_roots.clone();
@@ -3170,10 +3174,12 @@ impl ServerRuntime {
                     }
                     // The workspace status action is a dependency of the whole build and fails
                     // first: without --keep_going its error replaces the analysis failure.
-                    // A streamed build already ran the command successfully before analysis.
+                    // A streamed build whose status run succeeded has nothing to report.
                     if code == ExitCode::BUILD_FAILURE
                         && !parsed.keep_going
-                        && stream_session.is_none()
+                        && stream_session
+                            .as_ref()
+                            .is_none_or(skymeld::StreamingSession::status_run_failed)
                         && !zel_options::typed::WorkspaceStatusOptions::from_parsed(&parsed)
                             .status_command
                             .is_empty()
@@ -3219,6 +3225,13 @@ impl ServerRuntime {
                 }
             }
         };
+        // A failed workspace status run held back every action: the sequential flow runs the
+        // command again and reports the failure.
+        if let Some(s) = stream_session.as_mut() {
+            if s.status_run_failed() {
+                s.abandon();
+            }
+        }
         self.release_failed_resolvers();
         *self.last_resolver.lock().unwrap() = Some(analysis.resolver.clone());
         self.mark_resolver_current();
@@ -3611,7 +3624,12 @@ impl ServerRuntime {
         }
 
         // An overlapped build wrote the status files up front; stamp actions may be reading them.
-        if let Err(e) = if stream_session.is_some() {
+        // (A streamed run whose status run failed has no files: the command runs again here and
+        // its failure is reported.)
+        if let Err(e) = if stream_session
+            .as_ref()
+            .is_some_and(|s| !s.status_run_failed())
+        {
             Ok(())
         } else {
             self.write_workspace_status_files(&parsed, &self.dirs.output_path())
@@ -5979,6 +5997,38 @@ impl ServerRuntime {
         post_exit
     }
 
+    /// Waits for the workspace status run on a thread of its own and writes the status files
+    /// there, so analysis does not wait for the command. Without a run started early
+    /// (the files are then written at once, without a command to wait for, and the task is
+    /// already finished).
+    fn defer_workspace_status(
+        &self,
+        parsed: &ParsedCommandOptions,
+        output_path: &zel_vfs::PathFragment,
+    ) -> skymeld::WorkspaceStatusTask {
+        let early = self.early_workspace_status.lock().unwrap().take();
+        let Some(handle) = early else {
+            let _span = zel_util::phase_timing::span("pre_analysis:workspace_status");
+            // A failure is reported by the sequential flow, which runs the command again.
+            let ok = self
+                .write_workspace_status_files(parsed, output_path)
+                .is_ok();
+            return skymeld::WorkspaceStatusTask::finished(ok);
+        };
+        let fs = self.fs.clone();
+        let output_path = output_path.clone();
+        skymeld::WorkspaceStatusTask::spawn(move || {
+            let _span = zel_util::phase_timing::span("pre_analysis:workspace_status");
+            match handle.join() {
+                Ok(Ok(status)) => {
+                    Self::write_workspace_status_to(fs.as_ref(), &status, &output_path);
+                    true
+                }
+                _ => false,
+            }
+        })
+    }
+
     /// Writes `stable-status.txt` and `volatile-status.txt`, running `--workspace_status_command`.
     /// A run started by [`start_workspace_status`](Self::start_workspace_status) is waited for
     /// instead of running the command again.
@@ -6143,7 +6193,14 @@ impl ServerRuntime {
         status: &WorkspaceStatus,
         output_path: &zel_vfs::PathFragment,
     ) {
-        let fs = &self.fs;
+        Self::write_workspace_status_to(self.fs.as_ref(), status, output_path);
+    }
+
+    fn write_workspace_status_to(
+        fs: &dyn FileSystem,
+        status: &WorkspaceStatus,
+        output_path: &zel_vfs::PathFragment,
+    ) {
         let stable_map = &status.stable;
         let volatile_map = &status.volatile;
         let _ = fs.create_directory_and_parents(output_path);

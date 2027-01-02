@@ -2711,6 +2711,85 @@ fn test_build_tag_filters_do_not_drop_tests_under_test_command() {
     );
 }
 
+/// The status command runs alongside analysis and is finished when the build ends.
+#[test]
+fn test_slow_workspace_status_command_runs_and_finishes_with_the_build() {
+    let w = make_ws("wsc-slow");
+    w.write(
+        "pkg/BUILD",
+        "genrule(name = \"g\", outs = [\"o\"], cmd = \"echo hi > $@\")\n",
+    );
+    let marker = w.ws.join("wsc-ran.marker");
+    w.write(
+        "wsc.sh",
+        &format!(
+            "#!/bin/sh\nsleep 1\necho done > '{}'\necho STABLE_SLOW yes\n",
+            marker.display()
+        ),
+    );
+    let cmd = format!(
+        "--workspace_status_command={}",
+        w.ws.join("wsc.sh").display()
+    );
+    let res = w.run(&["build", &cmd, "//pkg:g"]);
+    assert_eq!(res.code, 0, "{}", res.err);
+    assert!(marker.exists(), "{}", res.err);
+}
+
+/// A stamped action runs only once the status files exist, even when the command outlasts the
+/// analysis of the whole build.
+#[test]
+fn test_stamped_action_waits_for_a_slow_workspace_status_command() {
+    let w = make_ws("wsc-stamped");
+    w.write(
+        "pkg/BUILD",
+        "genrule(name = \"g\", outs = [\"o\"], stamp = 1, cmd = \"cat bazel-out/volatile-status.txt > $@\")\n",
+    );
+    w.write(
+        "wsc.sh",
+        "#!/bin/sh\nsleep 2\necho SLOW_STATUS_TOKEN present\n",
+    );
+    let cmd = format!(
+        "--workspace_status_command={}",
+        w.ws.join("wsc.sh").display()
+    );
+    let res = w.run(&["build", "--stamp", &cmd, "//pkg:g"]);
+    assert_eq!(res.code, 0, "{}", res.err);
+    let out = std::fs::read_to_string(w.ws.join("bazel-bin/pkg/o")).unwrap_or_default();
+    assert!(
+        out.contains("SLOW_STATUS_TOKEN present"),
+        "{out}\n{}",
+        res.err
+    );
+}
+
+/// A failing status command fails a build whose analysis succeeds, with the command's error.
+#[test]
+fn test_workspace_status_failure_fails_a_build_that_analyzes_fine() {
+    let w = make_ws("wsc-fail-ok-analysis");
+    w.write(
+        "pkg/BUILD",
+        "genrule(name = \"g\", outs = [\"o\"], cmd = \"echo hi > $@\")\n",
+    );
+    let res = w.run(&[
+        "build",
+        "--workspace_status_command=/nonexistent/wsc",
+        "//pkg:g",
+    ]);
+    assert_eq!(res.code, 1, "{}", res.err);
+    assert!(
+        res.err
+            .contains("BazelWorkspaceStatusAction stable-status.txt failed"),
+        "{}",
+        res.err
+    );
+    assert!(
+        !res.err.contains("Build completed successfully"),
+        "{}",
+        res.err
+    );
+}
+
 #[test]
 fn test_workspace_status_failure_precedes_analysis_error() {
     let w = make_ws("wsc-order");
