@@ -2736,6 +2736,33 @@ fn test_slow_workspace_status_command_runs_and_finishes_with_the_build() {
     assert!(marker.exists(), "{}", res.err);
 }
 
+/// A stamped action runs only once the status files exist, even when the command outlasts the
+/// analysis of the whole build.
+#[test]
+fn test_stamped_action_waits_for_a_slow_workspace_status_command() {
+    let w = make_ws("wsc-stamped");
+    w.write(
+        "pkg/BUILD",
+        "genrule(name = \"g\", outs = [\"o\"], stamp = 1, cmd = \"cat bazel-out/volatile-status.txt > $@\")\n",
+    );
+    w.write(
+        "wsc.sh",
+        "#!/bin/sh\nsleep 2\necho SLOW_STATUS_TOKEN present\n",
+    );
+    let cmd = format!(
+        "--workspace_status_command={}",
+        w.ws.join("wsc.sh").display()
+    );
+    let res = w.run(&["build", "--stamp", &cmd, "//pkg:g"]);
+    assert_eq!(res.code, 0, "{}", res.err);
+    let out = std::fs::read_to_string(w.ws.join("bazel-bin/pkg/o")).unwrap_or_default();
+    assert!(
+        out.contains("SLOW_STATUS_TOKEN present"),
+        "{out}\n{}",
+        res.err
+    );
+}
+
 /// A failing status command fails a build whose analysis succeeds, with the command's error.
 #[test]
 fn test_workspace_status_failure_fails_a_build_that_analyzes_fine() {

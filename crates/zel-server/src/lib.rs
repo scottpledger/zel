@@ -2215,7 +2215,7 @@ impl ServerRuntime {
             self.dirs.output_base.clone(),
             package_roots.to_vec(),
         );
-        session.set_workspace_status(Some(status));
+        session.set_workspace_status(status);
         Some((prep, prep_stderr, session))
     }
 
@@ -3225,6 +3225,13 @@ impl ServerRuntime {
                 }
             }
         };
+        // A failed workspace status run held back every action: the sequential flow runs the
+        // command again and reports the failure.
+        if let Some(s) = stream_session.as_mut() {
+            if s.status_run_failed() {
+                s.abandon();
+            }
+        }
         self.release_failed_resolvers();
         *self.last_resolver.lock().unwrap() = Some(analysis.resolver.clone());
         self.mark_resolver_current();

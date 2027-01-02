@@ -272,62 +272,111 @@ pub(crate) trait RootAnalysisHook {
 }
 
 enum ExecutorMsg {
+    /// Nothing is submitted before this run succeeds; after a failure nothing is.
+    Gate(Arc<StatusDone>),
     Submit(Vec<Arc<ActionAnalysisMetadata>>),
     Release,
     /// The build is over: running actions finish, nothing queued starts.
     Stop,
 }
 
-/// The workspace status run and the writing of its files, on a thread of its own. The first
-/// action is submitted once it is done; a failure gives up on the streamed run, and the
+/// The result of the workspace status run, shared with whoever waits for it.
+pub(crate) struct StatusDone(std::sync::Mutex<Option<bool>>, std::sync::Condvar);
+
+impl StatusDone {
+    fn new(result: Option<bool>) -> Arc<Self> {
+        Arc::new(Self(
+            std::sync::Mutex::new(result),
+            std::sync::Condvar::new(),
+        ))
+    }
+
+    fn set(&self, ok: bool) {
+        let mut state = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.is_none() {
+            *state = Some(ok);
+        }
+        self.1.notify_all();
+    }
+
+    /// Waits for the run; `false` when it failed.
+    pub(crate) fn wait(&self) -> bool {
+        let mut state = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        loop {
+            if let Some(ok) = *state {
+                return ok;
+            }
+            state = self
+                .1
+                .wait(state)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+    }
+}
+
+/// Publishes a failure if the run ends without a result (a panic), so nobody waits forever.
+struct StatusGuard(Arc<StatusDone>);
+
+impl Drop for StatusGuard {
+    fn drop(&mut self) {
+        self.0.set(false);
+    }
+}
+
+/// The workspace status run and the writing of its files, on a thread of its own. The executor
+/// submits the first action once it is done; a failure gives up on the streamed run, and the
 /// sequential flow runs the command again and reports it.
 pub(crate) struct WorkspaceStatusTask {
-    done: Arc<(std::sync::Mutex<Option<bool>>, std::sync::Condvar)>,
+    done: Arc<StatusDone>,
     thread: Option<std::thread::JoinHandle<()>>,
-    /// The thread started (its result will be set).
-    started: bool,
 }
 
 impl WorkspaceStatusTask {
+    /// Runs `run` on a thread of its own, or here when no thread can be started (the run owns
+    /// the command's handle, which a dropped closure would detach).
     pub(crate) fn spawn(run: impl FnOnce() -> bool + Send + 'static) -> Self {
-        let done = Arc::new((std::sync::Mutex::new(None), std::sync::Condvar::new()));
-        let signal = done.clone();
+        let done = StatusDone::new(None);
+        let job = Arc::new(std::sync::Mutex::new(Some(run)));
+        let (signal, shared) = (done.clone(), job.clone());
         let spawned = std::thread::Builder::new()
             .name("workspace-status-files".into())
             .spawn(move || {
-                let ok = run();
-                *signal.0.lock().unwrap() = Some(ok);
-                signal.1.notify_all();
+                let guard = StatusGuard(signal);
+                let run = shared.lock().unwrap().take();
+                if let Some(run) = run {
+                    let ok = run();
+                    guard.0.set(ok);
+                }
             });
-        let thread = spawned.ok();
-        Self {
-            done,
-            started: thread.is_some(),
-            thread,
+        match spawned {
+            Ok(thread) => Self {
+                done,
+                thread: Some(thread),
+            },
+            Err(_) => {
+                let run = job.lock().unwrap().take();
+                done.set(run.is_some_and(|run| run()));
+                Self { done, thread: None }
+            }
         }
     }
 
     /// A run that already ended with this result.
     pub(crate) fn finished(ok: bool) -> Self {
         Self {
-            done: Arc::new((std::sync::Mutex::new(Some(ok)), std::sync::Condvar::new())),
+            done: StatusDone::new(Some(ok)),
             thread: None,
-            started: true,
         }
     }
 
-    /// Waits for the run; `false` when it failed (or its thread could not start).
-    fn wait(&self) -> bool {
-        if !self.started {
-            return false;
-        }
-        let mut state = self.done.0.lock().unwrap();
-        loop {
-            if let Some(ok) = *state {
-                return ok;
-            }
-            state = self.done.1.wait(state).unwrap();
-        }
+    pub(crate) fn done(&self) -> Arc<StatusDone> {
+        self.done.clone()
     }
 
     fn join(&mut self) {
@@ -368,8 +417,11 @@ impl StreamingExecutor {
                     &opts,
                     |submitter| {
                         // Ends when the sender is dropped (`finish`, or an abandoned build).
+                        let mut gate_open = true;
                         for msg in rx {
                             match msg {
+                                ExecutorMsg::Gate(done) => gate_open = done.wait(),
+                                ExecutorMsg::Submit(_) if !gate_open => {}
                                 ExecutorMsg::Submit(actions) => submitter.submit(actions),
                                 ExecutorMsg::Release => submitter.release(),
                                 ExecutorMsg::Stop => submitter.stop(),
@@ -390,6 +442,11 @@ impl StreamingExecutor {
             // A closed receiver means the scheduler already stopped; nothing left to feed.
             let _ = tx.send(msg);
         }
+    }
+
+    /// Holds back the submissions until the workspace status files exist.
+    pub(crate) fn gate_on(&self, done: Arc<StatusDone>) {
+        self.send(ExecutorMsg::Gate(done));
     }
 
     pub(crate) fn submit(&self, actions: Vec<Arc<ActionAnalysisMetadata>>) {
@@ -484,8 +541,6 @@ pub(crate) struct StreamingSession<'a> {
     overlap: u32,
     /// The workspace status run whose files the first action waits for.
     status: Option<WorkspaceStatusTask>,
-    /// The status run failed: the sequential flow runs the command again and reports it.
-    pub(crate) status_failed: bool,
     /// The streamed run was abandoned (a conflict that `--keep_going` cannot isolate, a target that may be incompatible with the
     /// platform, or an analysis failure): its results and events were dropped and the regular
     /// sequential flow builds everything, with the action cache turning what already ran into hits.
@@ -526,34 +581,22 @@ impl<'a> StreamingSession<'a> {
             watcher: None,
             overlap: overlap_percentage(parsed),
             status: None,
-            status_failed: false,
             abandoned: false,
             roots_submitted: 0,
         }
     }
 
-    pub(crate) fn set_workspace_status(&mut self, status: Option<WorkspaceStatusTask>) {
-        self.status = status;
+    pub(crate) fn set_workspace_status(&mut self, status: WorkspaceStatusTask) {
+        if let Some(executor) = &self.executor {
+            executor.gate_on(status.done());
+        }
+        self.status = Some(status);
     }
 
     /// The streamed run's workspace status run failed (waits for it): the command is run again by
     /// the sequential flow that reports the failure before an analysis error.
     pub(crate) fn status_run_failed(&self) -> bool {
-        self.status.as_ref().is_some_and(|t| !t.wait())
-    }
-
-    /// Waits for the workspace status files before the first action is submitted. `false` when
-    /// the run failed: the streamed run is abandoned.
-    fn status_ready(&mut self) -> bool {
-        let Some(status) = &self.status else {
-            return true;
-        };
-        if status.wait() {
-            return true;
-        }
-        self.status_failed = true;
-        self.abandon();
-        false
+        self.status.as_ref().is_some_and(|t| !t.done.wait())
     }
 
     /// Releases anything held back for the overlap threshold, waits for the actions and returns
@@ -617,9 +660,6 @@ impl RootAnalysisHook for StreamingSession<'_> {
         root: &Arc<ConfiguredTarget>,
     ) {
         if self.executor.is_none() {
-            return;
-        }
-        if !self.status_ready() {
             return;
         }
         let mut reachable = resolver.reachable_targets(std::slice::from_ref(root));
