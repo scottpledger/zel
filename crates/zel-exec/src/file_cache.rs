@@ -19,7 +19,7 @@
 
 use std::collections::HashMap;
 use std::io;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, RwLock};
 use zel_analysis::Artifact;
 use zel_vfs::{FileSystem, PathFragment};
 
@@ -73,7 +73,7 @@ pub struct SingleBuildFileCache<'a> {
     fs: FsRef<'a>,
     digest_fn: Option<crate::DigestFunction>,
     computed_digest_cache_limit: usize,
-    cache: Mutex<HashMap<PathFragment, Result<CachedFileMetadata, FileCacheError>>>,
+    cache: RwLock<HashMap<PathFragment, Result<CachedFileMetadata, FileCacheError>>>,
 }
 
 impl std::fmt::Debug for SingleBuildFileCache<'_> {
@@ -101,7 +101,7 @@ impl SingleBuildFileCache<'static> {
             fs: FsRef::Owned(fs),
             digest_fn: Some(digest_fn),
             computed_digest_cache_limit: 0,
-            cache: Mutex::new(HashMap::new()),
+            cache: RwLock::new(HashMap::new()),
         }
     }
 
@@ -125,7 +125,7 @@ impl<'a> SingleBuildFileCache<'a> {
             fs: FsRef::Borrowed(fs),
             digest_fn: None,
             computed_digest_cache_limit: 0,
-            cache: Mutex::new(HashMap::new()),
+            cache: RwLock::new(HashMap::new()),
         }
     }
 
@@ -170,7 +170,7 @@ impl<'a> SingleBuildFileCache<'a> {
         disk_path: &PathFragment,
     ) -> Result<CachedFileMetadata, FileCacheError> {
         {
-            let guard = self.cache.lock().unwrap();
+            let guard = self.cache.read().unwrap();
             if let Some(cached) = guard.get(exec_path) {
                 return cached.clone();
             }
@@ -206,7 +206,7 @@ impl<'a> SingleBuildFileCache<'a> {
             }
             Err(e) => Err(FileCacheError::Io(e.to_string())),
         };
-        let mut guard = self.cache.lock().unwrap();
+        let mut guard = self.cache.write().unwrap();
         guard
             .entry(exec_path.clone())
             .or_insert_with(|| computed.clone());
@@ -217,6 +217,7 @@ impl<'a> SingleBuildFileCache<'a> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use std::sync::Mutex;
     use zel_cmdline::Label;
     use zel_vfs::LocalFileSystem;
 
@@ -279,6 +280,39 @@ pub(crate) mod tests {
             cache.get_artifact_metadata(&derived),
             Err(FileCacheError::IllegalState(_))
         ));
+    }
+
+    /// Many readers hit a primed entry at once, and a miss inserted meanwhile is visible to all
+    /// of them afterwards (and is stat'ed once).
+    #[test]
+    fn concurrent_hits_and_a_concurrent_miss_all_see_consistent_metadata() {
+        let d = std::env::temp_dir().join(format!("zel-sbfc-conc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("hot"), b"hot").unwrap();
+        std::fs::write(d.join("cold"), b"colder").unwrap();
+        let fs = LocalFileSystem::default();
+        let cache = SingleBuildFileCache::new(
+            PathFragment::create(&d.to_string_lossy()),
+            None,
+            PathFragment::create("bazel-out"),
+            &fs,
+        );
+        let hot = PathFragment::create("hot");
+        let cold = PathFragment::create("cold");
+        let first = cache.get_input_metadata(&hot).unwrap();
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                s.spawn(|| {
+                    for _ in 0..1000 {
+                        assert_eq!(cache.get_input_metadata(&hot).unwrap().size, first.size);
+                    }
+                });
+            }
+            s.spawn(|| assert_eq!(cache.get_input_metadata(&cold).unwrap().size, 6));
+        });
+        assert_eq!(cache.get_input_metadata(&cold).unwrap().size, 6);
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     use std::sync::atomic::{AtomicUsize, Ordering};
