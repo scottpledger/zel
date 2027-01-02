@@ -2936,7 +2936,42 @@ fn fetch_threads(flag: Option<&str>) -> usize {
 
 #[cfg(test)]
 mod fetch_thread_tests {
-    use super::fetch_threads;
+    use super::{fetch_threads, run_in_pool};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn pool_overlaps_up_to_the_thread_limit_and_reports_the_earliest_failure() {
+        let (now, peak) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let items: Vec<usize> = (0..12).collect();
+        run_in_pool(&items, 4, |_| {
+            let n = now.fetch_add(1, Ordering::SeqCst) + 1;
+            peak.fetch_max(n, Ordering::SeqCst);
+            // Rendezvous: wait (bounded) until four workers are in flight together.
+            let t = std::time::Instant::now();
+            while now.load(Ordering::SeqCst) < 4 && t.elapsed().as_secs() < 10 {
+                std::thread::yield_now();
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            now.fetch_sub(1, Ordering::SeqCst);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(peak.load(Ordering::SeqCst), 4);
+
+        let started = AtomicUsize::new(0);
+        let err = run_in_pool(&items, 3, |i| {
+            started.fetch_add(1, Ordering::SeqCst);
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            if *i % 4 == 1 {
+                Err(format!("bad {i}"))
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap_err();
+        assert_eq!(err, "bad 1");
+        assert!(started.load(Ordering::SeqCst) < items.len());
+    }
 
     #[test]
     fn loading_phase_threads_sizes_the_fetch_pool() {
@@ -2970,10 +3005,20 @@ fn fetch_repos_in_parallel(
         }
         selected.push(n);
     }
-    let fetch_one = |n: &String| -> Result<(), String> { rt.fetch_repo(n).map(|_| ()) };
-    let threads = threads.min(selected.len());
+    run_in_pool(&selected, threads, |n| rt.fetch_repo(n).map(|_| ()))
+}
+
+/// Runs `f` over `items` on up to `threads` large-stack threads. Claiming the next item and
+/// publishing a failure share one lock, so once a failure is published no worker can claim an
+/// item that was not already in flight. Returns the error of the earliest failing item.
+fn run_in_pool<T: Sync>(
+    items: &[T],
+    threads: usize,
+    f: impl Fn(&T) -> Result<(), String> + Sync,
+) -> Result<(), String> {
+    let threads = threads.min(items.len());
     if threads <= 1 {
-        return selected.into_iter().try_for_each(fetch_one);
+        return items.iter().try_for_each(f);
     }
     // Claiming the next repo and publishing a failure share one lock, so once a failure is
     // published no worker can claim a repo that was not already in flight.
@@ -3004,8 +3049,8 @@ fn fetch_repos_in_parallel(
                     st.next += 1;
                     i
                 };
-                let Some(n) = selected.get(i) else { break };
-                if let Err(e) = fetch_one(n) {
+                let Some(n) = items.get(i) else { break };
+                if let Err(e) = f(n) {
                     state.lock().unwrap().errors.push((i, e));
                 }
             };
@@ -3020,7 +3065,7 @@ fn fetch_repos_in_parallel(
         }
     });
     if started == 0 {
-        return selected.into_iter().try_for_each(fetch_one);
+        return items.iter().try_for_each(&f);
     }
     let mut errors = state.into_inner().unwrap().errors;
     errors.sort_by_key(|(i, _)| *i);
