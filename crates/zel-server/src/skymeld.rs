@@ -278,6 +278,56 @@ enum ExecutorMsg {
     Stop,
 }
 
+/// The workspace status run and the writing of its files, on a thread of its own. The first
+/// action is submitted once it is done; a failure gives up on the streamed run, and the
+/// sequential flow runs the command again and reports it.
+pub(crate) struct WorkspaceStatusTask {
+    done: Arc<(std::sync::Mutex<Option<bool>>, std::sync::Condvar)>,
+    thread: Option<std::thread::JoinHandle<()>>,
+    /// The thread started (its result will be set).
+    started: bool,
+}
+
+impl WorkspaceStatusTask {
+    pub(crate) fn spawn(run: impl FnOnce() -> bool + Send + 'static) -> Self {
+        let done = Arc::new((std::sync::Mutex::new(None), std::sync::Condvar::new()));
+        let signal = done.clone();
+        let spawned = std::thread::Builder::new()
+            .name("workspace-status-files".into())
+            .spawn(move || {
+                let ok = run();
+                *signal.0.lock().unwrap() = Some(ok);
+                signal.1.notify_all();
+            });
+        let thread = spawned.ok();
+        Self {
+            done,
+            started: thread.is_some(),
+            thread,
+        }
+    }
+
+    /// Waits for the run; `false` when it failed (or its thread could not start).
+    fn wait(&self) -> bool {
+        if !self.started {
+            return false;
+        }
+        let mut state = self.done.0.lock().unwrap();
+        loop {
+            if let Some(ok) = *state {
+                return ok;
+            }
+            state = self.done.1.wait(state).unwrap();
+        }
+    }
+
+    fn join(&mut self) {
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
 /// Runs the streaming scheduler on its own thread so actions execute while the calling thread
 /// keeps analyzing. Everything it needs is owned or reference counted.
 pub(crate) struct StreamingExecutor {
@@ -423,6 +473,10 @@ pub(crate) struct StreamingSession<'a> {
     registered: HashSet<u64>,
     watcher: Option<AnalysisOperationWatcher>,
     overlap: u32,
+    /// The workspace status run whose files the first action waits for.
+    status: Option<WorkspaceStatusTask>,
+    /// The status run failed: the sequential flow runs the command again and reports it.
+    pub(crate) status_failed: bool,
     /// The streamed run was abandoned (a conflict that `--keep_going` cannot isolate, a target that may be incompatible with the
     /// platform, or an analysis failure): its results and events were dropped and the regular
     /// sequential flow builds everything, with the action cache turning what already ran into hits.
@@ -462,15 +516,45 @@ impl<'a> StreamingSession<'a> {
             registered: HashSet::new(),
             watcher: None,
             overlap: overlap_percentage(parsed),
+            status: None,
+            status_failed: false,
             abandoned: false,
             roots_submitted: 0,
         }
     }
 
+    pub(crate) fn set_workspace_status(&mut self, status: Option<WorkspaceStatusTask>) {
+        self.status = status;
+    }
+
+    /// The streamed run's workspace status run failed (waits for it): the command is run again by
+    /// the sequential flow that reports the failure before an analysis error.
+    pub(crate) fn status_run_failed(&self) -> bool {
+        self.status.as_ref().is_some_and(|t| !t.wait())
+    }
+
+    /// Waits for the workspace status files before the first action is submitted. `false` when
+    /// the run failed: the streamed run is abandoned.
+    fn status_ready(&mut self) -> bool {
+        let Some(status) = &self.status else {
+            return true;
+        };
+        if status.wait() {
+            return true;
+        }
+        self.status_failed = true;
+        self.abandon();
+        false
+    }
+
     /// Releases anything held back for the overlap threshold, waits for the actions and returns
     /// their schedule. `None` once the run was abandoned.
     pub(crate) fn finish(&mut self) -> Option<ScheduleResult> {
-        self.executor.take().map(StreamingExecutor::finish)
+        let result = self.executor.take().map(StreamingExecutor::finish);
+        if let Some(status) = &mut self.status {
+            status.join();
+        }
+        result
     }
 
     /// Waits for the running actions, drops their results and events, and leaves the build to the
@@ -486,6 +570,17 @@ impl<'a> StreamingSession<'a> {
         }
         self.reporter.discard_deferred_action_events();
         self.abandoned = true;
+        if let Some(status) = &mut self.status {
+            status.join();
+        }
+    }
+}
+
+impl Drop for StreamingSession<'_> {
+    fn drop(&mut self) {
+        if let Some(status) = &mut self.status {
+            status.join();
+        }
     }
 }
 
@@ -513,6 +608,9 @@ impl RootAnalysisHook for StreamingSession<'_> {
         root: &Arc<ConfiguredTarget>,
     ) {
         if self.executor.is_none() {
+            return;
+        }
+        if !self.status_ready() {
             return;
         }
         let mut reachable = resolver.reachable_targets(std::slice::from_ref(root));

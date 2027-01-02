@@ -2151,11 +2151,6 @@ impl ServerRuntime {
             )
             .ok()?;
         }
-        {
-            let _span = zel_util::phase_timing::span("pre_analysis:workspace_status");
-            self.write_workspace_status_files(parsed, &self.dirs.output_path())
-                .ok()?;
-        }
         let bt_dir = std::path::PathBuf::from(
             self.dirs
                 .output_base
@@ -2206,7 +2201,10 @@ impl ServerRuntime {
             )
             .ok()?
         };
-        let session = skymeld::StreamingSession::new(
+        // The status command runs alongside analysis, as Bazel's workspace status action does:
+        // the first action is submitted only once its files exist (see `StreamingSession`).
+        let status = self.defer_workspace_status(parsed, &self.dirs.output_path());
+        let mut session = skymeld::StreamingSession::new(
             executor,
             reporter.clone(),
             parsed,
@@ -2217,6 +2215,7 @@ impl ServerRuntime {
             self.dirs.output_base.clone(),
             package_roots.to_vec(),
         );
+        session.set_workspace_status(status);
         Some((prep, prep_stderr, session))
     }
 
@@ -3175,10 +3174,12 @@ impl ServerRuntime {
                     }
                     // The workspace status action is a dependency of the whole build and fails
                     // first: without --keep_going its error replaces the analysis failure.
-                    // A streamed build already ran the command successfully before analysis.
+                    // A streamed build whose status run succeeded has nothing to report.
                     if code == ExitCode::BUILD_FAILURE
                         && !parsed.keep_going
-                        && stream_session.is_none()
+                        && stream_session
+                            .as_ref()
+                            .is_none_or(skymeld::StreamingSession::status_run_failed)
                         && !zel_options::typed::WorkspaceStatusOptions::from_parsed(&parsed)
                             .status_command
                             .is_empty()
@@ -5984,6 +5985,34 @@ impl ServerRuntime {
         post_exit
     }
 
+    /// Waits for the workspace status run on a thread of its own and writes the status files
+    /// there, so analysis does not wait for the command. `None` when no run was started early
+    /// (the files are then written at once, without a command to wait for).
+    fn defer_workspace_status(
+        &self,
+        parsed: &ParsedCommandOptions,
+        output_path: &zel_vfs::PathFragment,
+    ) -> Option<skymeld::WorkspaceStatusTask> {
+        let early = self.early_workspace_status.lock().unwrap().take();
+        let Some(handle) = early else {
+            let _span = zel_util::phase_timing::span("pre_analysis:workspace_status");
+            let _ = self.write_workspace_status_files(parsed, output_path);
+            return None;
+        };
+        let fs = self.fs.clone();
+        let output_path = output_path.clone();
+        Some(skymeld::WorkspaceStatusTask::spawn(move || {
+            let _span = zel_util::phase_timing::span("pre_analysis:workspace_status");
+            match handle.join() {
+                Ok(Ok(status)) => {
+                    Self::write_workspace_status_to(fs.as_ref(), &status, &output_path);
+                    true
+                }
+                _ => false,
+            }
+        }))
+    }
+
     /// Writes `stable-status.txt` and `volatile-status.txt`, running `--workspace_status_command`.
     /// A run started by [`start_workspace_status`](Self::start_workspace_status) is waited for
     /// instead of running the command again.
@@ -6148,7 +6177,14 @@ impl ServerRuntime {
         status: &WorkspaceStatus,
         output_path: &zel_vfs::PathFragment,
     ) {
-        let fs = &self.fs;
+        Self::write_workspace_status_to(self.fs.as_ref(), status, output_path);
+    }
+
+    fn write_workspace_status_to(
+        fs: &dyn FileSystem,
+        status: &WorkspaceStatus,
+        output_path: &zel_vfs::PathFragment,
+    ) {
         let stable_map = &status.stable;
         let volatile_map = &status.volatile;
         let _ = fs.create_directory_and_parents(output_path);
