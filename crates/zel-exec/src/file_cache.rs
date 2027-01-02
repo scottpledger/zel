@@ -19,7 +19,7 @@
 
 use std::collections::HashMap;
 use std::io;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, RwLock};
 use zel_analysis::Artifact;
 use zel_vfs::{FileSystem, PathFragment};
 
@@ -73,7 +73,7 @@ pub struct SingleBuildFileCache<'a> {
     fs: FsRef<'a>,
     digest_fn: Option<crate::DigestFunction>,
     computed_digest_cache_limit: usize,
-    cache: Mutex<HashMap<PathFragment, Result<CachedFileMetadata, FileCacheError>>>,
+    cache: RwLock<HashMap<PathFragment, Result<CachedFileMetadata, FileCacheError>>>,
 }
 
 impl std::fmt::Debug for SingleBuildFileCache<'_> {
@@ -101,7 +101,7 @@ impl SingleBuildFileCache<'static> {
             fs: FsRef::Owned(fs),
             digest_fn: Some(digest_fn),
             computed_digest_cache_limit: 0,
-            cache: Mutex::new(HashMap::new()),
+            cache: RwLock::new(HashMap::new()),
         }
     }
 
@@ -125,7 +125,7 @@ impl<'a> SingleBuildFileCache<'a> {
             fs: FsRef::Borrowed(fs),
             digest_fn: None,
             computed_digest_cache_limit: 0,
-            cache: Mutex::new(HashMap::new()),
+            cache: RwLock::new(HashMap::new()),
         }
     }
 
@@ -170,7 +170,7 @@ impl<'a> SingleBuildFileCache<'a> {
         disk_path: &PathFragment,
     ) -> Result<CachedFileMetadata, FileCacheError> {
         {
-            let guard = self.cache.lock().unwrap();
+            let guard = self.cache.read().unwrap();
             if let Some(cached) = guard.get(exec_path) {
                 return cached.clone();
             }
@@ -206,7 +206,7 @@ impl<'a> SingleBuildFileCache<'a> {
             }
             Err(e) => Err(FileCacheError::Io(e.to_string())),
         };
-        let mut guard = self.cache.lock().unwrap();
+        let mut guard = self.cache.write().unwrap();
         guard
             .entry(exec_path.clone())
             .or_insert_with(|| computed.clone());
@@ -217,6 +217,7 @@ impl<'a> SingleBuildFileCache<'a> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use std::sync::Mutex;
     use zel_cmdline::Label;
     use zel_vfs::LocalFileSystem;
 

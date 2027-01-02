@@ -23,7 +23,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::ThreadId;
 
 /// (generation, digests by path, tree listings by directory, index of their dependencies)
@@ -213,7 +213,7 @@ pub enum DigestOutcome {
 #[derive(Debug)]
 pub struct ArtifactMetadataStore {
     /// `(generation, digests)`; the generation advances on every `invalidate_all`.
-    digests: Mutex<StoreState>,
+    digests: RwLock<StoreState>,
     /// Keys being computed right now, `(is_listing, key)`. Always taken before `digests`.
     flights: Mutex<HashMap<(bool, String), Arc<Flight>>>,
     /// Absolute paths known to be directories that are not symlinks (shared by all lookups of a
@@ -232,7 +232,7 @@ impl Default for ArtifactMetadataStore {
     fn default() -> Self {
         crate::PLAIN_DIRS_EPOCH.fetch_add(1, Ordering::AcqRel);
         Self {
-            digests: Mutex::default(),
+            digests: RwLock::default(),
             flights: Mutex::default(),
             plain_dirs: std::sync::RwLock::default(),
             log: Mutex::default(),
@@ -250,7 +250,7 @@ impl ArtifactMetadataStore {
 
     /// The current invalidation generation (see [`note_plain_dirs`](Self::note_plain_dirs)).
     pub fn generation(&self) -> u64 {
-        self.digests.lock().map_or(0, |m| m.0)
+        self.digests.read().map_or(0, |m| m.0)
     }
 
     /// Records plain directories seen at `generation`; dropped if an invalidation happened since.
@@ -259,7 +259,7 @@ impl ArtifactMetadataStore {
             return;
         }
         // Lock order: `digests` before `plain_dirs`, as in the invalidations.
-        let Ok(m) = self.digests.lock() else { return };
+        let Ok(m) = self.digests.read() else { return };
         if m.0 != generation {
             return;
         }
@@ -275,7 +275,7 @@ impl ArtifactMetadataStore {
     /// The digest recorded for `rel` in this build, if any (counted as a hit). Never waits for a
     /// computation in progress and never computes.
     pub fn recorded(&self, rel: &str) -> Option<String> {
-        let m = self.digests.lock().ok()?;
+        let m = self.digests.read().ok()?;
         let d = m.1.get(rel)?.value.clone();
         self.hits.fetch_add(1, Ordering::Relaxed);
         Some(d)
@@ -384,7 +384,7 @@ impl ArtifactMetadataStore {
             }
             DigestOutcome::Recorded(d, deps) => (d, deps),
         };
-        if let Ok(mut m) = self.digests.lock() {
+        if let Ok(mut m) = self.digests.write() {
             let current = self.computed_value_is_current(generation, m.0, deps.as_ref());
             if !current && walk_diag() {
                 eprintln!(
@@ -421,7 +421,7 @@ impl ArtifactMetadataStore {
         adopt: impl Fn(&Flight, u64) -> Option<T>,
     ) -> Option<Claim<'_, T>> {
         {
-            let m = self.digests.lock().ok()?;
+            let m = self.digests.read().ok()?;
             if let Some(v) = lookup(&m) {
                 self.hits.fetch_add(1, Ordering::Relaxed);
                 return Some(Claim::Hit(v));
@@ -431,7 +431,7 @@ impl ArtifactMetadataStore {
         loop {
             let mut flights = self.flights.lock().ok()?;
             let generation = {
-                let m = self.digests.lock().ok()?;
+                let m = self.digests.read().ok()?;
                 if let Some(v) = lookup(&m) {
                     self.hits.fetch_add(1, Ordering::Relaxed);
                     return Some(Claim::Hit(v));
@@ -461,7 +461,7 @@ impl ArtifactMetadataStore {
                     drop(done);
                     // Nothing was recorded, but the owner may have shared what it computed; it
                     // is only good if no invalidation happened since.
-                    let generation = self.digests.lock().ok()?.0;
+                    let generation = self.digests.read().ok()?.0;
                     if let Some(v) = adopt(&f, generation) {
                         self.hits.fetch_add(1, Ordering::Relaxed);
                         return Some(Claim::Hit(v));
@@ -493,7 +493,7 @@ impl ArtifactMetadataStore {
     /// alias or nest inside other memoized paths (symlinks, tree children, runfiles), so exact-path
     /// invalidation would be unsound. A digest computed concurrently is discarded.
     pub fn invalidate_all(&self) {
-        if let Ok(mut m) = self.digests.lock() {
+        if let Ok(mut m) = self.digests.write() {
             if walk_diag() {
                 let trees =
                     m.1.keys()
@@ -525,7 +525,7 @@ impl ArtifactMetadataStore {
     /// outputs, other paths are assumed unchanged. A value being computed concurrently is discarded
     /// (the generation advances).
     pub fn invalidate_outputs(&self, outputs: &[String]) {
-        if let Ok(mut m) = self.digests.lock() {
+        if let Ok(mut m) = self.digests.write() {
             m.0 += 1;
             crate::PLAIN_DIRS_EPOCH.fetch_add(1, Ordering::AcqRel);
             if let Ok(mut log) = self.log.lock() {
@@ -623,7 +623,7 @@ impl ArtifactMetadataStore {
         self.computes.fetch_add(1, Ordering::Relaxed);
         let (l, deps) = compute()?;
         let l = Arc::new(l);
-        if let Ok(mut m) = self.digests.lock() {
+        if let Ok(mut m) = self.digests.write() {
             if self.computed_value_is_current(generation, m.0, deps.as_ref()) {
                 if let Some(old) = m.2.remove(dir) {
                     m.3.remove(true, dir, old.deps.as_ref());
@@ -644,7 +644,7 @@ impl ArtifactMetadataStore {
     /// Whether a digest is recorded for `rel`, i.e. the artifact was digested (so it existed) in
     /// this build and nothing that could have removed or replaced it has run since.
     pub fn contains(&self, rel: &str) -> bool {
-        self.digests.lock().is_ok_and(|m| m.1.contains_key(rel))
+        self.digests.read().is_ok_and(|m| m.1.contains_key(rel))
     }
 
     /// Number of lookups answered from the store.
@@ -757,13 +757,13 @@ mod tests {
                 dirs.retain(|p| !outs.iter().any(|o| paths_related(p, o)));
                 for (listing, key, _) in &model {
                     let present = if *listing {
-                        s.digests.lock().unwrap().2.contains_key(key)
+                        s.digests.read().unwrap().2.contains_key(key)
                     } else {
                         s.contains(key)
                     };
                     assert!(present, "{key} must survive {outs:?}");
                 }
-                let m = s.digests.lock().unwrap();
+                let m = s.digests.read().unwrap();
                 assert_eq!(m.1.len() + m.2.len(), model.len(), "after {outs:?}");
                 drop(m);
                 let d = s.plain_dirs.read().unwrap();
