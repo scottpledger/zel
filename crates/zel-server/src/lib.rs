@@ -2640,6 +2640,7 @@ impl ServerRuntime {
         // `TargetPatternPhaseFunction.maybeReportDeprecation` runs after the test determination,
         // and `--build_tests_only` replaces the targets to build by their tests (a `test_suite`
         // by the tests it represents), so only test rules are reported then.
+        zel_util::phase_timing::mark("resolve_for_build done");
         let build_tests_only = crate::exec_phase::opt_bool(&parsed, "build_tests_only", false);
         for t in &resolved_targets {
             if let zel_packages::Target::Rule(r) = t {
@@ -2975,7 +2976,9 @@ impl ServerRuntime {
         // Like Bazel, load only the dependencies the configuration picks: the whole-closure walk
         // follows every `select()` branch, loading the packages (and fetching the repositories)
         // of platforms this build never uses.
+        zel_util::phase_timing::mark("load_closure start");
         let (order, _errors) = resolver.load_closure_outside_select_branches(&resolved_targets);
+        zel_util::phase_timing::mark("load_closure done");
         Self::report_events(stderr, &resolver.drain_new_events());
         if self.repo_resolver.has_errors() && !parsed.keep_going {
             for m in self.repo_resolver.take_messages() {
@@ -3060,6 +3063,7 @@ impl ServerRuntime {
                 default_inst_filter_msgs = Some(f);
             }
         }
+        zel_util::phase_timing::mark("config key done");
         let analysis_cache_check = {
             let _span = zel_util::phase_timing::span("pre_analysis:check_analysis_cache");
             self.check_analysis_cache(&parsed, &config, stderr)
@@ -3108,6 +3112,7 @@ impl ServerRuntime {
             });
             return ExitCode::SUCCESS;
         }
+        zel_util::phase_timing::mark("analysis cache check done");
         let pre_analysis_len = stderr.len();
         // Skymeld: when the build allows it, execution starts while analysis is still running.
         let package_roots = build_loader.config().lookup.package_roots.clone();
